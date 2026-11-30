@@ -1,0 +1,40 @@
+{
+  "name": "pi-bot",
+  "version": "0.0.0",
+  "description": "Turn any Pi session into an addressable bot.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "boadij",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/boadij/pi-bot.git"
+  },
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-extension",
+    "pi-coding-agent",
+    "github",
+    "bot"
+  ],
+  "files": [
+    "extensions/"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test",
+    "check": "tsc --noEmit && npm test"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.7.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}
