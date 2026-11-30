@@ -1,0 +1,449 @@
+import assert from "node:assert/strict";
+import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { GithubError, type Github } from "../extensions/github.ts";
+import { registerBot } from "../extensions/index.ts";
+import { Inbox, digest, envelope, type BotState, type IncomingMessage } from "../extensions/inbox.ts";
+
+const account = { id: "account", login: "sender" };
+const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
+const original = (id: string, body = "@bot benign test\r\n末尾\n", publishedAt = new Date(Date.now() + 10_000).toISOString()): IncomingMessage => ({
+  id, repository, source: "issue_comment", thread: { repositoryId: repository.id, kind: "issue", number: 1 },
+  author: account, url: "https://github.com/owner/repo/issues/1#issuecomment-1", body, publishedAt, lastEditedAt: null, editorId: null,
+});
+type Scan = Github["scan"];
+
+async function waitFor<T>(check: () => T | Promise<T>): Promise<NonNullable<T>> {
+  const deadline = Date.now() + 5000;
+  do {
+    const result = await check();
+    if (result) return result;
+    await delay(5);
+  } while (Date.now() < deadline);
+  throw new Error("Timed out waiting for listener");
+}
+
+async function harness(t: TestContext, scan: Scan, identity = async () => account) {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bot-index-"));
+  type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
+  const handlers = new Map<string, Handler>();
+  let command!: (args: string, ctx: ExtensionContext) => Promise<void>;
+  const sent: { text: string; options: unknown }[] = [];
+  const api = {
+    on: (name: string, handler: Handler) => handlers.set(name, handler),
+    registerCommand: (name: string, options: { handler: typeof command }) => { assert.equal(name, "bot"); command = options.handler; },
+    sendUserMessage: (text: string, options: unknown) => { sent.push({ text, options }); },
+  } as unknown as ExtensionAPI;
+  const github = {
+    pin: async () => ({ ...github, recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
+      if ((await identity()).id === expected.id) return "same";
+      fence();
+      return "changed";
+    } }),
+    account: identity, repository: async () => repository, discover: async () => repository,
+    author: async (login: string) => login === account.login ? account : { id: login, login },
+    preflight: async () => ({ discussionsEnabled: false, degraded: [] }), scan,
+  } as unknown as Github;
+  registerBot(api, () => dir, () => github);
+  let latest: ExtensionContext | undefined;
+  t.after(async () => {
+    if (latest) await handlers.get("session_shutdown")!({}, latest);
+    await rm(dir, { recursive: true, force: true });
+  });
+  const session = (id: string) => {
+    const file = join(dir, id + ".jsonl");
+    const inbox = new Inbox(dir, id, file);
+    const entries: unknown[] = [];
+    const selections: (string | number | undefined)[] = [];
+    const inputs: (string | undefined)[] = [];
+    const confirmations: boolean[] = [];
+    const edited: string[] = [];
+    const notifications: string[] = [];
+    let idle = true;
+    const ctx = {
+      cwd: dir, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
+      sessionManager: { getSessionId: () => id, getSessionFile: () => file, getEntries: () => entries, getBranch: () => [] },
+      ui: {
+        setStatus: () => {}, notify: (message: string) => { notifications.push(message); },
+        input: async () => inputs.shift(),
+        select: async (_title: string, options: string[]) => {
+          const choice = selections.shift();
+          return typeof choice === "number" ? options[choice] : choice;
+        }, confirm: async () => confirmations.shift() ?? true,
+        editor: async (_title: string, body: string) => { edited.push(body); },
+      },
+    } as unknown as ExtensionContext;
+    return {
+      file, inbox, entries, selections, inputs, confirmations, edited, notifications, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
+      settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
+      command: (arg: string) => command(arg, ctx),
+    };
+  };
+  return { session, sent, github };
+}
+
+const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
+
+function state(id: string, file: string, active: boolean): BotState {
+  return {
+    version: 1, sessionId: id, sessionFile: file, account, active, config: {
+      handle: "@bot", sources: ["issue_comment"], repositories: [repository], authors: [account], pollIntervalSeconds: 30,
+    }, activatedAt: "2026-01-01T00:00:00.000Z", checkpoints: {}, messages: {},
+  };
+}
+
+const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("durably dispatches after native settlement and confirms exact receipt outside the active branch", async t => {
+  const message = original("msg");
+  const h = await harness(t, async (_repo, group) => group === "issue_comments" ? {
+    messages: [original("historical", "@bot old", "2025-01-01T00:00:00.000Z"), message], rejectedEdits: 0,
+  } : noMessages);
+  const session = h.session("delivery");
+  session.setIdle(false);
+  await session.start();
+  await session.command("@bot");
+  await waitFor(async () => (await session.state())?.messages.msg);
+  assert.deepEqual(Object.keys((await session.state())!.messages), ["msg"]);
+  assert.equal(h.sent.length, 0);
+  session.setIdle(true);
+  await session.settled();
+  const submission = await waitFor(() => h.sent[0]);
+  const attempted = (await session.state())!.messages.msg;
+  assert.equal(attempted.status, "dispatching");
+  assert.equal(attempted.envelopeDigest, digest(submission.text));
+  assert.equal(submission.text.endsWith(message.body), true);
+  assert.deepEqual(submission.options, { deliverAs: "followUp", expandPromptTemplates: false });
+  const entry = userEntry(submission.text);
+  session.entries.push(entry);
+  await appendFile(session.file, JSON.stringify(entry) + "\n");
+  await session.settled();
+  await waitFor(async () => (await session.state())?.messages.msg.status === "delivered");
+  await session.start();
+  assert.equal((await session.state())?.messages.msg.status, "delivered");
+  assert.equal(h.sent.length, 1);
+});
+
+test("a modified envelope or memory-only receipt remains uncertain on restoration", async t => {
+  const h = await harness(t, async () => noMessages);
+  const session = h.session("restore");
+  const saved = state("restore", session.file, true);
+  for (const id of ["modified", "memory-only"]) {
+    const incoming = original(id);
+    assert.equal(await session.inbox.accept(saved, incoming), true);
+    const record = saved.messages[id];
+    const submitted = envelope(record, "@bot", incoming.body);
+    const entry = userEntry(id === "modified" ? submitted + " modified" : submitted);
+    session.entries.push(entry);
+    if (id === "modified") await appendFile(session.file, JSON.stringify(entry) + "\n");
+    saved.messages[id] = { ...record, status: "dispatching", envelopeDigest: digest(submitted), dispatchedAt: new Date().toISOString() };
+  }
+  await session.inbox.save(saved);
+  await session.start();
+  const restored = await session.state();
+  assert.deepEqual(Object.values(restored!.messages).map(r => r.status), ["uncertain", "uncertain"]);
+  assert.equal(h.sent.length, 0);
+});
+
+test("late scans cannot enter a replacement session or advance old checkpoints", async t => {
+  let yielded!: (result: Awaited<ReturnType<Scan>>) => void;
+  let signal: AbortSignal | undefined;
+  const h = await harness(t, async (_repo, group, options) => {
+    if (group !== "issue_comments") return noMessages;
+    signal = options.signal;
+    return new Promise(resolve => { yielded = resolve; }); // deliberately ignores cancellation
+  });
+  const first = h.session("first");
+  await first.inbox.save(state("first", first.file, true));
+  await first.start();
+  await waitFor(() => yielded);
+  const second = h.session("second");
+  await second.start();
+  assert.equal(signal?.aborted, true);
+  yielded({ messages: [original("late")], rejectedEdits: 0 });
+  await delay(10);
+  assert.equal(await second.state(), undefined);
+  assert.deepEqual((await first.state())!.messages, {});
+  assert.deepEqual((await first.state())!.checkpoints, {});
+  assert.equal(h.sent.length, 0);
+});
+
+test("over-limit Markdown is inspectable in full and discard retains the durable record", async t => {
+  const body = "@bot\n" + "é".repeat(65_536) + "\n";
+  let scanned = false;
+  const h = await harness(t, async () => { scanned = true; return noMessages; });
+  const session = h.session("oversized");
+  const saved = state("oversized", session.file, true);
+  assert.equal(await session.inbox.accept(saved, original("large", body)), true);
+  await session.start();
+  await waitFor(() => scanned);
+  session.selections.push(0, "Inspect Markdown");
+  await session.command("inbox");
+  assert.deepEqual(session.edited, [body]);
+  session.selections.push(0, "Discard");
+  await session.command("inbox");
+  const discarded = (await session.state())!.messages.large;
+  assert.equal(discarded.status, "discarded");
+  assert.equal(await session.inbox.readArtifact(discarded), body);
+  assert.equal(h.sent.length, 0);
+});
+
+test("pause and unchanged resume preserve reception, but a new handle excludes earlier publications", async t => {
+  const previous = original("old-new-handle", "!other earlier publication", "2026-01-02T00:00:00.000Z");
+  const h = await harness(t, async () => ({ ...noMessages, messages: [previous] }));
+  const session = h.session("reception");
+  const saved = state("reception", session.file, false);
+  await session.inbox.save(saved);
+  await session.start();
+  await session.command("@bot");
+  assert.equal((await session.state())?.activatedAt, saved.activatedAt);
+  await session.command("stop");
+  assert.equal((await session.state())?.active, false);
+  await session.command("!other");
+  await waitFor(async () => Object.keys((await session.state())!.checkpoints).length);
+  const updated = (await session.state())!;
+  assert.equal(updated.active, true);
+  assert.ok(Date.parse(updated.activatedAt) > Date.parse(previous.publishedAt));
+  assert.deepEqual(updated.messages, {});
+  assert.equal(h.sent.length, 0);
+});
+
+test("an uncertain retry requires explicit confirmation and gets a new delivery marker", async t => {
+  const h = await harness(t, async () => noMessages);
+  const session = h.session("retry");
+  const saved = state("retry", session.file, true);
+  await session.inbox.accept(saved, original("uncertain"));
+  const record = saved.messages.uncertain;
+  saved.messages.uncertain = { ...record, status: "uncertain" };
+  await session.inbox.save(saved);
+  await session.start();
+  session.selections.push(0, "Retry");
+  session.confirmations.push(false);
+  await session.command("inbox");
+  assert.equal((await session.state())?.messages.uncertain.status, "uncertain");
+  assert.equal(h.sent.length, 0);
+  session.selections.push(0, "Retry");
+  session.confirmations.push(true);
+  await session.command("inbox");
+  const submission = await waitFor(() => h.sent[0]);
+  const attempted = (await session.state())!.messages.uncertain;
+  assert.notEqual(attempted.deliveryId, record.deliveryId);
+  assert.equal(attempted.envelopeDigest, digest(submission.text));
+});
+
+test("scope widening keeps the backlog; re-added scope can dispatch pending but not unseen history", async t => {
+  const old = original("old-eligible", "@bot old eligible", "2026-01-04T00:00:00.000Z");
+  const added = { id: "added", login: "added" };
+  const historical = { ...old, id: "newly-eligible-history", author: added };
+  let candidates = [old, historical];
+  const h = await harness(t, async (_repo, _group, options) => ({
+    // The overlap/API can return older publications; exercise admission, not only the scan's since.
+    messages: candidates.filter(message => message.id === "previously-unseen" || !options.since || Date.parse(message.publishedAt) >= Date.parse(options.since)),
+    rejectedEdits: 0,
+  }));
+  const s = h.session("scope");
+  s.setIdle(false);
+  const saved = state("scope", s.file, false);
+  saved.checkpoints[repository.id + ":issue_comments"] = "2026-01-03T00:00:00.000Z";
+  await s.inbox.save(saved);
+  await s.start();
+  async function authors(value: string) {
+    s.inputs.push("", "", value, "");
+    s.selections.push("Done", "Keep current thread filters");
+    await s.command("config");
+  }
+  await authors("sender, added");
+  const widened = (await s.state())!;
+  assert.equal(widened.priorScopes?.[0].cutoff, saved.activatedAt);
+  assert.deepEqual(widened.checkpoints, saved.checkpoints);
+  await s.command("@bot");
+  await waitFor(async () => (await s.state())?.messages[old.id]);
+  assert.equal((await s.state())?.messages[historical.id], undefined);
+  await s.command("stop");
+  await authors("added");
+  await authors("sender, added");
+  const readded = (await s.state())!;
+  assert.equal(readded.priorScopes?.length, 3);
+  const fresh = original("fresh-after-readd", "@bot fresh", readded.activatedAt);
+  candidates = [{ ...old, id: "previously-unseen" }, fresh];
+  s.setIdle(true);
+  await s.command("@bot");
+  const submission = await waitFor(() => h.sent[0]);
+  assert.ok(submission.text.endsWith(old.body));
+  await waitFor(async () => (await s.state())?.messages[fresh.id]);
+  assert.equal((await s.state())?.messages["previously-unseen"], undefined);
+  assert.equal((await s.state())?.messages[old.id].status, "dispatching");
+});
+
+test("keeping authors does not resolve a reassigned login; replacing explicitly does", async t => {
+  const h = await harness(t, async () => noMessages);
+  const reassigned = { id: "reassigned", login: account.login };
+  const lookup = t.mock.method(h.github, "author", async () => reassigned);
+  const s = h.session("author-identity");
+  const saved = state("author-identity", s.file, false);
+  await s.inbox.save(saved);
+  await s.start();
+  s.inputs.push("", "", "", "42");
+  s.selections.push("Done", "Keep current thread filters");
+  await s.command("config");
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.deepEqual((await s.state())?.config.authors, saved.config.authors);
+  assert.equal((await s.state())?.config.pollIntervalSeconds, 42);
+  s.inputs.push("", "", account.login, "");
+  s.selections.push("Done", "Keep current thread filters");
+  await s.command("config");
+  assert.equal(lookup.mock.callCount(), 1);
+  assert.deepEqual((await s.state())?.config.authors, [reassigned]);
+});
+
+test("a rebound repository name cannot change kept scope without explicit reselection", async t => {
+  const h = await harness(t, async () => noMessages);
+  const rebound = { ...repository, id: "rebound" };
+  t.mock.method(h.github, "repository", async () => rebound);
+  const s = h.session("repo-identity");
+  await s.inbox.save(state("repo-identity", s.file, false));
+  const saved = await s.state();
+  await s.start();
+  s.inputs.push("", "", "", "42");
+  s.selections.push("Done", "Keep current thread filters");
+  await s.command("config");
+  assert.deepEqual(await s.state(), saved);
+  assert.match(s.notifications.at(-1) ?? "", /explicitly reselect/i);
+  s.inputs.push("", repository.nameWithOwner, "", "42");
+  s.selections.push("Done", "Keep current thread filters");
+  await s.command("config");
+  assert.deepEqual((await s.state())?.config.repositories, [{ id: rebound.id, nameWithOwner: rebound.nameWithOwner }]);
+  assert.equal((await s.state())?.config.pollIntervalSeconds, 42);
+});
+
+test("editing only poll interval can explicitly keep existing thread restrictions", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("thread-filters");
+  const saved = state("thread-filters", s.file, false);
+  saved.config.threads = [original("thread").thread];
+  await s.inbox.save(saved);
+  await s.start();
+  s.inputs.push("", "", "", "42");
+  s.selections.push("Done", "Keep current thread filters");
+  await s.command("config");
+  const updated = (await s.state())!;
+  assert.equal(updated.config.pollIntervalSeconds, 42);
+  assert.deepEqual(updated.config.threads, saved.config.threads);
+  assert.equal(updated.activatedAt, saved.activatedAt);
+  assert.equal(updated.priorScopes, undefined);
+  s.inputs.push("", "", "", "");
+  s.selections.push("Done", "Replace thread filters");
+  s.inputs.push("123", "", "");
+  await s.command("config");
+  assert.deepEqual((await s.state())?.config.threads, [{ ...saved.config.threads[0], number: 123 }]);
+  s.inputs.push("", "", "", "");
+  s.selections.push("Done", "Clear thread filters (all threads)");
+  await s.command("config");
+  assert.equal((await s.state())?.config.threads, undefined);
+});
+
+for (const failure of ["changed account", "HTTP 401", "ambiguous account error"] as const) {
+  test("explicit revalidation fences an in-flight dispatch save: " + failure, async t => {
+    let changed = false;
+    let checked = false;
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const save = Inbox.prototype.save;
+    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+      if (Object.values(next.messages).some(r => r.status === "dispatching")) {
+        entered = true;
+        await gate;
+      }
+      return save.call(this, next);
+    });
+    const h = await harness(t, async () => noMessages, async () => {
+      if (!changed) return account;
+      checked = true;
+      if (failure === "HTTP 401") throw new GithubError("Unauthenticated", 401);
+      if (failure === "ambiguous account error") throw new GithubError("No response");
+      return { id: "another", login: "another" };
+    });
+    const s = h.session("revalidation");
+    const saved = state("revalidation", s.file, true);
+    await s.inbox.accept(saved, original("queued"));
+    await s.start();
+    let command: Promise<void> | undefined;
+    try {
+      await waitFor(() => entered);
+      changed = true;
+      command = s.command("@bot");
+      await waitFor(() => checked);
+      await delay(0); // Let the revalidation continuation reach the occupied mutation queue.
+    } finally { release(); }
+    await command;
+    await waitFor(async () => (await s.state())?.messages.queued.status === "pending");
+    assert.equal(h.sent.length, 0);
+    assert.equal((await s.state())?.active, failure === "ambiguous account error");
+  });
+}
+
+test("a scan quota cooldown does not fence same-generation verified delivery", async t => {
+  let limited = false;
+  const h = await harness(t, async () => {
+    limited = true;
+    throw new GithubError("Rate limited", 429, Date.now() + 60_000);
+  });
+  const s = h.session("quota");
+  s.setIdle(false);
+  await s.inbox.accept(state("quota", s.file, true), original("queued"));
+  await s.start();
+  await waitFor(() => limited);
+  s.setIdle(true);
+  await s.settled();
+  await waitFor(() => h.sent[0]);
+  assert.equal((await s.state())?.messages.queued.status, "dispatching");
+});
+
+test("REST fetch includes the publication cutoff without admitting the preceding second", async t => {
+  const cutoff = "2026-01-03T00:00:00.000Z";
+  const preceding = "2026-01-02T23:59:59.000Z";
+  const boundary = original("boundary", "@bot boundary", cutoff);
+  const historical = original("historical", "@bot historical", preceding);
+  let requested: string | undefined;
+  const h = await harness(t, async (_repo, _group, { since }) => {
+    requested = since;
+    // Synthetic strict 'updated after since': both candidates last updated at cutoff.
+    return { ...noMessages, messages: since && Date.parse(cutoff) > Date.parse(since) ? [boundary, historical] : [] };
+  });
+  const s = h.session("strict-since");
+  s.setIdle(false);
+  await s.inbox.save({ ...state("strict-since", s.file, true), activatedAt: cutoff });
+  await s.start();
+  await waitFor(async () => (await s.state())?.checkpoints[repository.id + ":issue_comments"]);
+  assert.equal(requested, preceding);
+  assert.deepEqual(Object.keys((await s.state())!.messages), [boundary.id]);
+});
+
+test("an active account switch mid-scan discards results, preserves checkpoint, and pauses", async t => {
+  let active = account;
+  let complete!: (result: Awaited<ReturnType<Scan>>) => void;
+  let scanSignal: AbortSignal | undefined;
+  const h = await harness(t, async (_repo, _group, { signal }) => {
+    scanSignal = signal;
+    return new Promise(resolve => { complete = resolve; });
+  }, async () => active);
+  const s = h.session("account-switch");
+  const saved = state("account-switch", s.file, true);
+  saved.checkpoints[repository.id + ":issue_comments"] = "2026-01-02T00:00:00.000Z";
+  await s.inbox.save(saved);
+  await s.start();
+  await waitFor(() => complete);
+  active = { id: "other", login: "other" };
+  complete({ ...noMessages, messages: [original("late")] });
+  await waitFor(async () => (await s.state())?.active === false);
+  assert.equal(scanSignal?.aborted, true);
+  assert.deepEqual((await s.state())?.messages, {});
+  assert.deepEqual((await s.state())?.checkpoints, saved.checkpoints);
+  assert.equal(h.sent.length, 0);
+});
