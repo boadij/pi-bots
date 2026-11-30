@@ -1,5 +1,5 @@
 {
-  "name": "pi-bot",
+  "name": "pi-bots",
   "version": "0.1.0",
   "description": "Turn any Pi session into an addressable bot.",
   "type": "module",
@@ -7,7 +7,7 @@
   "author": "boadij",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/boadij/pi-bot.git"
+    "url": "git+https://github.com/boadij/pi-bots.git"
   },
   "keywords": [
     "pi-package",

@@ -28,7 +28,7 @@ async function waitFor<T>(check: () => T | Promise<T>): Promise<NonNullable<T>> 
 }
 
 async function harness(t: TestContext, scan: Scan, identity = async () => account) {
-  const dir = await mkdtemp(join(tmpdir(), "pi-bot-index-"));
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-index-"));
   type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
   const handlers = new Map<string, Handler>();
   let command!: (args: string, ctx: ExtensionContext) => Promise<void>;

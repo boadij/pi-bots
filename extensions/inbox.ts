@@ -211,7 +211,7 @@ export class Inbox {
     }
     this.sessionId = sessionId;
     this.sessionFile = sessionFile;
-    const bot = resolve(agentDir, "pi-bot");
+    const bot = resolve(agentDir, "pi-bots");
     const sessions = join(bot, "sessions");
     const session = join(sessions, sessionId);
     this.directories = [bot, sessions, session];
