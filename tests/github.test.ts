@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -16,6 +17,9 @@ interface Response {
   queryParts?: string[];
   refreshType?: string;
   overflow?: boolean;
+  raw?: string;
+  stderr?: string;
+  token?: string;
 }
 async function fixture(t: TestContext, responses: Response[]) {
   const dir = await mkdtemp(join(tmpdir(), "pi-bot-gh-"));
@@ -33,6 +37,7 @@ async function fixture(t: TestContext, responses: Response[]) {
     'const queue = JSON.parse(fs.readFileSync("responses.json", "utf8"));',
     'const response = queue.shift();',
     'if (!response || !response.args?.every(arg => process.argv.slice(2).includes(arg))) process.exit(90);',
+    'if (response.token !== undefined && ((process.env.GH_TOKEN ?? "") !== response.token || process.argv.includes(response.token))) process.exit(93);',
     'if (response.queryParts && !response.queryParts.every(part => process.argv.some(arg => arg.startsWith("query=") && arg.includes(part)))) process.exit(91);',
     'if (response.refreshType) {',
     '  const query = process.argv.find(arg => arg.startsWith("query=")) ?? "";',
@@ -41,7 +46,8 @@ async function fixture(t: TestContext, responses: Response[]) {
     '}',
     'fs.writeFileSync("responses.json", JSON.stringify(queue));',
     'if (!response.plain) console.log(["HTTP/2 " + (response.status ?? 200) + " OK", ...(response.headers ?? []), ""].join("\\r\\n"));',
-    'console.log(JSON.stringify(response.value));',
+    'console.log(response.raw ?? JSON.stringify(response.value));',
+    'if (response.stderr) console.error(response.stderr);',
     'if (response.overflow) process.stdout.write(Buffer.alloc(33 * 1024 * 1024, 97));',
     'process.exitCode = response.exit ?? 0;',
   ].join("\n"), { mode: 0o700 });
@@ -302,4 +308,76 @@ test("only authoritative publication admits null-parent inline comments; ambiguo
   assert.deepEqual(result.messages.map(m => [m.id, m.publishedAt]), [["explicit", later]]);
   assert.equal(result.unverifiedPublications, 2);
   assert.equal(result.rejectedEdits, 0);
+});
+
+test("pinned requests use only the operation token and recheck observes independent active credentials", async t => {
+  const ambient = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = "synthetic-ambient";
+  t.after(() => { if (ambient === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = ambient; });
+  const token = (raw: string): Response => ({ args: ["auth", "token", "--hostname", "github.com"], token: "synthetic-ambient", value: null, plain: true, raw });
+  const who = { id: "U_sender", login: "sender" };
+  const gh = await fixture(t, [
+    token("synthetic-A"), { args: ["user"], token: "synthetic-A", value: { login: who.login } },
+    { ...gql({ viewer: who }), token: "synthetic-A" },
+    { ...verified(), token: "synthetic-A" }, { ...rest("issues", 1, []), token: "synthetic-A" }, { ...verified(), token: "synthetic-A" },
+    token("synthetic-A"), token("synthetic-B"),
+    { args: ["user"], token: "synthetic-B", value: { login: "other" } },
+    { ...gql({ viewer: { id: "U_other", login: "other" } }), token: "synthetic-B" },
+    { ...token("synthetic-secret"), exit: 1, stderr: "synthetic-secret" },
+  ]);
+  const op = await gh.pin();
+  assert.deepEqual(await op.account(), who);
+  await op.scan(repo, "issues", { sources: ["issue"] });
+  assert.equal(await op.recheck(who), "same");
+  let fenced = false;
+  assert.equal(await op.recheck(who, undefined, () => { fenced = true; }), "changed");
+  assert.equal(fenced, true);
+  assert.equal(process.env.GH_TOKEN, "synthetic-ambient");
+  await assert.rejects(gh.pin(), { message: "GitHub CLI active credential could not be obtained" });
+});
+
+test("child-process debug logging refuses gh before spawn without disclosing credentials", async t => {
+  const token = "synthetic-child-debug-token";
+  const viewer = { id: "U_sender", login: "sender" };
+  await fixture(t, [
+    { args: ["auth", "token"], value: null, plain: true, raw: token },
+    { args: ["user"], value: viewer, token },
+    { ...gql({ viewer }), token },
+  ]);
+  const script = [
+    "import { Github, GithubError } from " + JSON.stringify(new URL("../extensions/github.ts", import.meta.url).href),
+    "try { console.log((await (await new Github(process.argv[1]).pin()).account()).id); }",
+    "catch (error) { console.error(error instanceof GithubError ? error.message : 'Unexpected error'); process.exitCode = 1; }",
+  ].join(String.fromCharCode(10));
+  const path = process.env.PATH!;
+  const cwd = path.split(delimiter)[0];
+  for (const mode of ["CHILD_PROCESS", "http,child_*"]) {
+    const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, cwd], {
+      encoding: "utf8", env: { PATH: path, NODE_DEBUG: mode, GH_TOKEN: token },
+    });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr.includes(token), false, "stderr must not contain the synthetic credential");
+    assert.equal(result.stderr.trim(), "GitHub CLI disabled while Node child-process debug logging is enabled");
+  }
+  const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, cwd], {
+    encoding: "utf8", env: { PATH: path, NODE_DEBUG: "http" },
+  });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout.trim(), viewer.id);
+  assert.equal(result.stderr, "");
+});
+
+test("a nested cursor cannot resume under a different pinned credential on the same signal", async t => {
+  const token = (raw: string): Response => ({ args: ["auth", "token"], value: null, plain: true, raw });
+  const gh = await fixture(t, [
+    token("synthetic-A"), { ...verified(), token: "synthetic-A" }, { ...initialDiscussion(), token: "synthetic-A" },
+    { ...limited("after=comments-next"), token: "synthetic-A" },
+    token("synthetic-B"), { ...verified(), token: "synthetic-B" },
+    { ...gql({ node: { id: repo.id, discussions: conn([]) } }, "id=" + repo.id), token: "synthetic-B" },
+  ]);
+  const options = { signal: new AbortController().signal, sources: ["discussion", "discussion_comment"] as const };
+  const scanOptions = { ...options, sources: [...options.sources] };
+  await assert.rejects((await gh.pin()).scan(repo, "discussions", scanOptions), (e: unknown) => e instanceof GithubError && e.status === 429);
+  assert.deepEqual((await (await gh.pin()).scan(repo, "discussions", scanOptions)).messages, []);
 });

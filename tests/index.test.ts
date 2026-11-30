@@ -39,6 +39,11 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     sendUserMessage: (text: string, options: unknown) => { sent.push({ text, options }); },
   } as unknown as ExtensionAPI;
   const github = {
+    pin: async () => ({ ...github, recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
+      if ((await identity()).id === expected.id) return "same";
+      fence();
+      return "changed";
+    } }),
     account: identity, repository: async () => repository, discover: async () => repository,
     author: async (login: string) => login === account.login ? account : { id: login, login },
     preflight: async () => ({ discussionsEnabled: false, degraded: [] }), scan,
@@ -398,4 +403,47 @@ test("a scan quota cooldown does not fence same-generation verified delivery", a
   await s.settled();
   await waitFor(() => h.sent[0]);
   assert.equal((await s.state())?.messages.queued.status, "dispatching");
+});
+
+test("REST fetch includes the publication cutoff without admitting the preceding second", async t => {
+  const cutoff = "2026-01-03T00:00:00.000Z";
+  const preceding = "2026-01-02T23:59:59.000Z";
+  const boundary = original("boundary", "@bot boundary", cutoff);
+  const historical = original("historical", "@bot historical", preceding);
+  let requested: string | undefined;
+  const h = await harness(t, async (_repo, _group, { since }) => {
+    requested = since;
+    // Synthetic strict 'updated after since': both candidates last updated at cutoff.
+    return { ...noMessages, messages: since && Date.parse(cutoff) > Date.parse(since) ? [boundary, historical] : [] };
+  });
+  const s = h.session("strict-since");
+  s.setIdle(false);
+  await s.inbox.save({ ...state("strict-since", s.file, true), activatedAt: cutoff });
+  await s.start();
+  await waitFor(async () => (await s.state())?.checkpoints[repository.id + ":issue_comments"]);
+  assert.equal(requested, preceding);
+  assert.deepEqual(Object.keys((await s.state())!.messages), [boundary.id]);
+});
+
+test("an active account switch mid-scan discards results, preserves checkpoint, and pauses", async t => {
+  let active = account;
+  let complete!: (result: Awaited<ReturnType<Scan>>) => void;
+  let scanSignal: AbortSignal | undefined;
+  const h = await harness(t, async (_repo, _group, { signal }) => {
+    scanSignal = signal;
+    return new Promise(resolve => { complete = resolve; });
+  }, async () => active);
+  const s = h.session("account-switch");
+  const saved = state("account-switch", s.file, true);
+  saved.checkpoints[repository.id + ":issue_comments"] = "2026-01-02T00:00:00.000Z";
+  await s.inbox.save(saved);
+  await s.start();
+  await waitFor(() => complete);
+  active = { id: "other", login: "other" };
+  complete({ ...noMessages, messages: [original("late")] });
+  await waitFor(async () => (await s.state())?.active === false);
+  assert.equal(scanSignal?.aborted, true);
+  assert.deepEqual((await s.state())?.messages, {});
+  assert.deepEqual((await s.state())?.checkpoints, saved.checkpoints);
+  assert.equal(h.sent.length, 0);
 });

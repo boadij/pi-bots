@@ -336,7 +336,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     async function tick() {
       if (!live()) return;
       const { config, account, activatedAt, priorScopes } = b.state!;
-      const earliest = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt);
+      // REST's since is exclusive; admission still applies the inclusive cutoff.
+      const floor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt) - 1000;
       const primary = config.pollIntervalSeconds * 1000;
       const regular = Date.now() >= regularDue;
       const nestedEnabled = groups.some(([, kinds, nested]) => nested && kinds.some(kind => config.sources.includes(kind)));
@@ -344,9 +345,29 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       try {
         b.verified = false;
         const authEpoch = b.authEpoch;
-        const identity = await b.gh.account(signal);
+        const operation = await b.gh.pin(signal);
+        const identity = await operation.account(signal);
         if (!live()) return;
         if (identity.id !== account.id) { await pauseAuth(b); return; }
+        let fenced = false;
+        const fence = () => {
+          if (fenced || !live()) return;
+          fenced = true;
+          b.verified = false;
+          b.authEpoch++;
+        };
+        const recheck = async () => {
+          try {
+            const result = await operation.recheck(identity, signal, fence);
+            if (result === "changed") throw new GithubError("GitHub account changed during polling", 401);
+            if (result === "rotated") throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+          } catch (error) {
+            fence();
+            throw error;
+          }
+        };
+        await recheck();
+        if (!live()) return;
         b.verified = authEpoch === b.authEpoch;
         schedulePump(b);
         let degraded = false;
@@ -356,8 +377,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           let resolved: Awaited<ReturnType<Github["repository"]>>;
           const repoKey = repo.id + ":repository";
           try {
-            resolved = await b.gh.repository(repo.nameWithOwner, signal);
+            resolved = await operation.repository(repo.nameWithOwner, signal);
           } catch (error) {
+            if (!live()) return;
+            if (!(error instanceof GithubError && error.status === 401)) await recheck();
             if (!live()) return;
             if (mustStopCycle(error)) throw error;
             degraded = true;
@@ -382,11 +405,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const started = Date.now();
             if (nested && started < (due.get(key) ?? 0)) continue;
             const checkpoint = b.state!.checkpoints[key];
-            const since = nested ? undefined : new Date(Math.max(earliest, checkpoint ? Date.parse(checkpoint) - overlap : earliest)).toISOString();
+            const since = nested ? undefined : new Date(Math.max(floor, checkpoint ? Date.parse(checkpoint) - overlap : floor)).toISOString();
             let result: Awaited<ReturnType<Github["scan"]>>;
             try {
-              result = await b.gh.scan(resolved, group, { since, sources, signal, candidate: body => containsHandle(body, config.handle) });
+              result = await operation.scan(resolved, group, { since, sources, signal, candidate: body => containsHandle(body, config.handle) });
             } catch (error) {
+              if (!live()) return;
+              if (!(error instanceof GithubError && error.status === 401)) await recheck();
               if (!live()) return;
               if (mustStopCycle(error)) throw error;
               degraded = true;
@@ -395,6 +420,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             }
             if (!live()) return;
             const committed = await serialized(async () => {
+              if (!live()) return false;
+              // Check at the admission boundary, not before waiting for other inbox work.
+              await recheck();
+              if (!live()) return false;
               try {
                 for (const message of result.messages) {
                   if (!live()) return false;

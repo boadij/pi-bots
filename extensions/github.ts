@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
+import { debuglog } from "node:util";
 import type { GitHubIdentity, IncomingMessage, Repository, SourceKind } from "./inbox.ts";
+
+const childProcessDebug = debuglog("child_process");
 
 export type ScanGroup = "issues" | "issue_comments" | "review_comments" | "reviews" | "discussions";
 export interface ScanOptions {
@@ -125,20 +128,25 @@ interface PausedSweep {
   narrow: boolean;
   scope: string;
   signal: AbortSignal;
+  credential?: string;
   clear: () => void;
 }
 
 export class Github {
   readonly #cwd: string;
-  readonly #paused = new Map<string, PausedSweep>();
+  #paused = new Map<string, PausedSweep>();
+  #token?: string;
   constructor(cwd: string) { this.#cwd = cwd; }
 
-  async #run(args: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string; failed: boolean }> {
+  async #run(args: string[], signal?: AbortSignal, pinned = true): Promise<{ stdout: string; stderr: string; failed: boolean }> {
     signal?.throwIfAborted();
+    // Node logs spawn options in the parent, including inherited or pinned credentials.
+    if (childProcessDebug.enabled) throw new GithubError("GitHub CLI disabled while Node child-process debug logging is enabled");
     return new Promise((resolve, reject) => {
       execFile("gh", args, {
         cwd: this.#cwd, signal, timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024,
-        env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_DEBUG: "", GH_PAGER: "cat", NO_COLOR: "1", GH_REPO: "" },
+        env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_DEBUG: "", GH_PAGER: "cat", NO_COLOR: "1", GH_REPO: "",
+          ...(pinned && this.#token ? { GH_TOKEN: this.#token, GITHUB_TOKEN: "" } : {}) },
       }, (error, stdout, stderr) => {
         if (signal?.aborted) reject(signal.reason);
         else if (error?.code === "ENOENT") reject(new GithubError("GitHub CLI or working directory not found"));
@@ -147,6 +155,39 @@ export class Github {
         else resolve({ stdout, stderr, failed: !!error });
       });
     });
+  }
+
+  async #activeToken(signal?: AbortSignal): Promise<string> {
+    // Bypass the operation environment so this checks gh's active credential,
+    // not the pinned credential being used for API requests.
+    const { stdout, stderr, failed } = await this.#run(["auth", "token", "--hostname", "github.com"], signal, false);
+    const token = stdout.trim();
+    if (failed || !/^[!-~]+$/.test(token)) {
+      const missing = failed && /no (?:oauth )?token|not logged|gh auth login/i.test(stderr);
+      throw new GithubError("GitHub CLI active credential could not be obtained", missing ? 401 : undefined);
+    }
+    return token;
+  }
+
+  #withToken(token: string): Github {
+    const operation = new Github(this.#cwd);
+    operation.#token = token;
+    operation.#paused = this.#paused;
+    return operation;
+  }
+
+  async pin(signal?: AbortSignal): Promise<Github> {
+    return this.#withToken(await this.#activeToken(signal));
+  }
+
+  async recheck(expected: GitHubIdentity, signal?: AbortSignal, onDifference?: () => void): Promise<"same" | "rotated" | "changed"> {
+    const active = await this.#activeToken(signal);
+    if (active === this.#token) return "same";
+    onDifference?.();
+    for (const sweep of this.#paused.values()) if (sweep.signal === signal) sweep.clear();
+    // Account lookup is needed only if the active credential actually changed.
+    const identity = await this.#withToken(active).account(signal);
+    return identity.id === expected.id ? "rotated" : "changed";
   }
 
   async #api(args: string[], signal?: AbortSignal): Promise<{ value: unknown; headers: Map<string, string> }> {
@@ -240,7 +281,7 @@ export class Github {
     const key = JSON.stringify([repo.id, group]);
     const scope = JSON.stringify([repo.nameWithOwner, [...new Set(sources)].sort()]);
     let paused = this.#paused.get(key);
-    if (paused && (paused.signal !== signal || paused.scope !== scope)) {
+    if (paused && (paused.signal !== signal || paused.scope !== scope || paused.credential !== this.#token)) {
       paused.clear();
       paused = undefined;
     }
@@ -280,7 +321,7 @@ export class Github {
             if (this.#paused.get(key) === entry) this.#paused.delete(key);
             signal.removeEventListener("abort", clear);
           };
-          const entry = { iterator, clock, request, narrow, scope, signal, clear };
+          const entry = { iterator, clock, request, narrow, scope, signal, credential: this.#token, clear };
           this.#paused.get(key)?.clear();
           this.#paused.set(key, entry);
           signal.addEventListener("abort", clear, { once: true });
