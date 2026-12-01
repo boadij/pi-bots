@@ -275,8 +275,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     for (const r of ordered) {
       if (r.status !== "pending") continue;
       let body: string;
+      let path: string;
       try {
         body = await b.inbox.readArtifact(r);
+        path = b.inbox.exposedPath(r);
       } catch {
         if (!bound(b) || b.poll !== poll) return;
         if (!b.holds.has(r.messageId)) b.ctx.ui.notify("An inbox artifact cannot be verified; delivery was held.", "error");
@@ -293,7 +295,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         continue;
       }
       b.holds.delete(r.messageId);
-      const text = envelope(r, s.config.handle, body);
+      const text = envelope(r, s.config.handle, body, path);
       const attempt: InboxRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
       if (!b.ctx.isIdle() || b.ctx.hasPendingMessages()) return;
       if (!await patchRecord(b, attempt) || !bound(b)) return;
@@ -495,12 +497,18 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const actions = ["Inspect Markdown"];
     if (r.status !== "dispatching") actions.push("Discard");
     if (r.status === "uncertain") actions.push("Retry");
-    const action = await ctx.ui.select("Artifact: " + r.artifactPath, actions, { signal });
+    let path: string | undefined;
+    try {
+      await b.inbox.readArtifact(r);
+      path = b.inbox.exposedPath(r);
+    } catch { /* Still allow inbox actions without exposing an unverified path. */ }
+    if (!bound(b) || signal.aborted || b.state?.messages[r.messageId] !== r) return;
+    const action = await ctx.ui.select(path === undefined ? "Artifact unavailable" : "Artifact: " + path, actions, { signal });
     if (!bound(b) || signal.aborted) return;
     if (action === "Inspect Markdown") {
       try {
         const body = await b.inbox.readArtifact(r);
-        if (bound(b) && !signal.aborted) await ctx.ui.editor("Read-only inspection (edits ignored): " + r.artifactPath, body);
+        if (bound(b) && !signal.aborted) await ctx.ui.editor("Read-only inspection (edits ignored): " + b.inbox.exposedPath(r), body);
       }
       catch { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to verify or display the original artifact.", "error"); }
       return;

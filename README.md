@@ -99,6 +99,14 @@ extension does not convert the inbox back.
 
 Accepted Markdown is stored verbatim under
 `<agent-dir>/pi-bots/sessions/<session-id>/artifacts/` in the active Pi profile.
+New requests are exposed as short absolute paths such as
+`<agent-dir>/pi-bots/files/startup-recovery.md`. Names come from the first
+usable Markdown heading, the request's verified title, or the body text, with
+a source/thread fallback and numeric suffixes for collisions. These names
+are hard links to the same file, so both directories must be on the same
+filesystem. Treat received artifacts as read-only: editing either name changes
+the same file. Paths are stable across worktrees, listener restarts, pause,
+reconfiguration, delivery, and discard. Older artifacts keep their original paths.
 Pi receives source metadata (including the sender, trigger, and verified title
 when available), the absolute artifact path, and the original body. Forward
 the artifact itself when delegating. Messages over 128 KiB are
