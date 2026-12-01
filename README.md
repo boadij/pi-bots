@@ -38,7 +38,9 @@ Open Pi in a GitHub repository and run:
 ```
 
 The session starts listening in the current repository, accepting requests
-only from your authenticated GitHub account by default.
+only from your normal CLI identity by default. A named default changes the
+bot's GitHub activity, not who may send it requests. If quick activation cannot
+verify the normal CLI identity, use `/bot config` to choose a sender explicitly.
 
 **3. Send a task from GitHub**
 
@@ -116,14 +118,29 @@ the request. Treat artifacts as read-only.
 | --- | --- |
 | `/bot @handle` | Activate or resume a listener |
 | `/bot` | Show status and configuration |
-| `/bot config` | Configure listening scope |
+| `/bot config` | Open Pi Bots settings |
 | `/bot inbox` | Inspect and manage unresolved requests |
 | `/bot stop` | Pause monitoring and delivery |
 
-Use `/bot config` to select repositories, authorized GitHub accounts, source
-types, individual threads, a custom handle, the polling interval and GitHub
-writes.
-Being a repository collaborator or knowing the handle does not grant access.
+Use `/bot config` in interactive Pi to edit repositories, authorized senders,
+listening sources, thread filters, handle, polling interval, GitHub writes and
+receipt labels. Return from field editors to the main list and press
+**Ctrl+S** to save. **Esc** cancels a field edit, or closes the main list
+with a discard confirmation if there are unsaved changes.
+
+**Bot GitHub account** chooses normal CLI credentials or a named account
+already stored in `gh`. **Global default account** sets the default for new
+bots in this Pi profile, even before a bot is configured. To use it for an
+existing bot, select **Copy global default** in the bot account row and save.
+This saves a concrete choice; later default changes do not affect that bot.
+Choosing a bot account does not switch your active CLI account or change the
+bot's authorized senders. Being a collaborator or knowing the handle does
+not grant access.
+
+Listing named accounts requires a `gh` version that supports
+`gh auth status --json hosts`. On older versions (for example, 2.46.0),
+upgrade to browse and choose stored accounts. Normal CLI credentials remain
+available in the menu even when account discovery fails.
 
 ## Receipts and replies
 

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { debuglog } from "node:util";
-import { addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validReactionContent } from "./inbox.ts";
+import { addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./inbox.ts";
 import type { GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./inbox.ts";
 
 const childProcessDebug = debuglog("child_process");
@@ -22,6 +22,12 @@ export interface ScanResult {
   unverifiedPublications?: number;
   /** Original discovery start of a completed, resumed issues sweep. */
   checkpointAt?: string;
+}
+
+export interface GithubAccountStatus {
+  login: string;
+  state: string;
+  active: boolean;
 }
 
 export class GithubError extends Error {
@@ -421,19 +427,27 @@ export class Github {
   readonly #cwd: string;
   #paused = new Map<string, PausedSweep>();
   #token?: string;
+  #login?: string;
   readonly #destinations = new WeakMap<ReplyDestination, "reply" | "feedback">();
   readonly #labels = new WeakMap<ReplyDestination, { id: string; name: string }>();
   constructor(cwd: string) { this.#cwd = cwd; }
 
-  async #run(args: string[], signal?: AbortSignal, pinned = true, input?: string): Promise<{ stdout: string; stderr: string; failed: boolean }> {
+  async #run(args: string[], signal?: AbortSignal, credentials: "pinned" | "ambient" | "stored" = "pinned", input?: string): Promise<{ stdout: string; stderr: string; failed: boolean }> {
     signal?.throwIfAborted();
     // Node logs spawn options in the parent, including inherited or pinned credentials.
     if (childProcessDebug.enabled) throw new GithubError("GitHub CLI disabled while Node child-process debug logging is enabled");
+    const env: NodeJS.ProcessEnv = { ...process.env, GH_PROMPT_DISABLED: "1", GH_DEBUG: "", GH_PAGER: "cat", NO_COLOR: "1", GH_REPO: "" };
+    if (credentials === "stored") {
+      delete env.GH_TOKEN;
+      delete env.GITHUB_TOKEN;
+    } else if (credentials === "pinned" && this.#token) {
+      env.GH_TOKEN = this.#token;
+      env.GITHUB_TOKEN = "";
+    }
     return new Promise((resolve, reject) => {
       const child = execFile("gh", args, {
         cwd: this.#cwd, signal, timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024,
-        env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_DEBUG: "", GH_PAGER: "cat", NO_COLOR: "1", GH_REPO: "",
-          ...(pinned && this.#token ? { GH_TOKEN: this.#token, GITHUB_TOKEN: "" } : {}) },
+        env,
       }, (error, stdout, stderr) => {
         if (signal?.aborted) reject(input === undefined ? signal.reason : new GithubError("GitHub write interrupted"));
         else if (error?.code === "ENOENT") reject(new GithubError("GitHub CLI or working directory not found"));
@@ -446,41 +460,62 @@ export class Github {
     });
   }
 
-  async #activeToken(signal?: AbortSignal): Promise<string> {
-    // Bypass the operation environment so this checks gh's active credential,
-    // not the pinned credential being used for API requests.
-    const { stdout, stderr, failed } = await this.#run(["auth", "token", "--hostname", "github.com"], signal, false);
+  async listAccounts(signal?: AbortSignal): Promise<GithubAccountStatus[]> {
+    const { stdout, failed } = await this.#run(["auth", "status", "--hostname", "github.com", "--json", "hosts", "--jq",
+      '(.hosts["github.com"] // []) | map({login, state, active})'], signal, "stored");
+    if (failed) throw new GithubError("Could not list stored GitHub accounts; use a GitHub CLI version that supports gh auth status --json hosts");
+    const invalid = () => new GithubError("GitHub CLI returned invalid account status; check the GitHub CLI version and run gh auth status");
+    let entries: unknown;
+    try { entries = JSON.parse(stdout); } catch { throw invalid(); }
+    if (!Array.isArray(entries)) throw invalid();
+    return entries.map((entry: unknown) => {
+      const { login, state, active } = obj(entry) ?? {};
+      if (!validAccountLogin(login) || !str(state) || !/^[a-z_]+$/.test(state) || typeof active !== "boolean") throw invalid();
+      return { login, state, active };
+    });
+  }
+
+  async #resolveToken(signal?: AbortSignal, login?: string): Promise<string> {
+    const args = ["auth", "token", "--hostname", "github.com"];
+    if (login !== undefined) {
+      if (!validAccountLogin(login)) throw new GithubError("Invalid stored GitHub account login", 401);
+      args.push("--user", login);
+    }
+    // Resolve independently of the pin, and ignore ambient credentials for a named account.
+    const { stdout, stderr, failed } = await this.#run(args, signal, login === undefined ? "ambient" : "stored");
     const token = stdout.trim();
     if (failed || !/^[!-~]+$/.test(token)) {
       const missing = failed && /no (?:oauth )?token|not logged|gh auth login/i.test(stderr);
-      throw new GithubError("GitHub CLI active credential could not be obtained", missing ? 401 : undefined);
+      throw new GithubError(login === undefined ? "GitHub CLI active credential could not be obtained" :
+        "GitHub CLI stored account credential could not be obtained", missing || (login !== undefined && !failed) ? 401 : undefined);
     }
     return token;
   }
 
-  #withToken(token: string): Github {
+  #withToken(token: string, login?: string): Github {
     const operation = new Github(this.#cwd);
     operation.#token = token;
+    operation.#login = login;
     operation.#paused = this.#paused;
     return operation;
   }
 
-  async pin(signal?: AbortSignal): Promise<Github> {
-    return this.#withToken(await this.#activeToken(signal));
+  async pin(signal?: AbortSignal, login?: string): Promise<Github> {
+    return this.#withToken(await this.#resolveToken(signal, login), login);
   }
 
   async recheck(expected: GitHubIdentity, signal?: AbortSignal, onDifference?: () => void): Promise<"same" | "rotated" | "changed"> {
-    const active = await this.#activeToken(signal);
+    const active = await this.#resolveToken(signal, this.#login);
     if (active === this.#token) return "same";
     onDifference?.();
     for (const sweep of this.#paused.values()) if (sweep.signal === signal) sweep.clear();
-    // Account lookup is needed only if the active credential actually changed.
-    const identity = await this.#withToken(active).account(signal);
+    // Account lookup is needed only if the selected credential actually changed.
+    const identity = await this.#withToken(active, this.#login).account(signal);
     return identity.id === expected.id ? "rotated" : "changed";
   }
 
   async #api(args: string[], signal?: AbortSignal, input?: string): Promise<{ value: unknown; headers: Map<string, string> }> {
-    const { stdout, stderr, failed } = await this.#run(["api", "--hostname", "github.com", "--include", ...args], signal, true, input);
+    const { stdout, stderr, failed } = await this.#run(["api", "--hostname", "github.com", "--include", ...args], signal, "pinned", input);
     const boundary = /\r?\n\r?\n/.exec(stdout);
     const lines = boundary ? stdout.slice(0, boundary.index).split(/\r?\n/) : [];
     const status = Number(/^HTTP\/\S+ (\d{3})\b/.exec(lines.shift() ?? "")?.[1]) || undefined;
@@ -527,6 +562,9 @@ export class Github {
     const { login } = required((await this.#api(["user"], signal)).value);
     const user = identity((await this.#graphql("query { viewer { id login } }", {}, signal)).viewer);
     if (!user || typeof login !== "string" || user.login.toLowerCase() !== login.toLowerCase()) throw new GithubError("GitHub account could not be verified", 401);
+    if (this.#login !== undefined && user.login.toLowerCase() !== this.#login.toLowerCase()) {
+      throw new GithubError("GitHub credential does not match the selected stored account login", 401);
+    }
     return user;
   }
 

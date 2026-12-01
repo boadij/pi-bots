@@ -16,11 +16,12 @@ orchestration framework and must remain usable without Pi Herdsman.
 
 - `extensions/index.ts`: Pi extension entry point, commands, configuration,
   session lifecycle, polling coordination, delivery and receipt reconciliation.
+- `extensions/settings.ts`: native settings UI and draft editing.
 - `extensions/github.ts`: GitHub CLI transport, credentials, identity checks,
   REST/GraphQL discovery, pagination, rate limits and provenance verification.
 - `extensions/inbox.ts`: shared types, addressing and reception rules, persistent
-  inbox, deduplication, Markdown artifacts, migration and envelope generation.
-- `tests/{github,inbox,index}.test.ts`: corresponding native Node.js test suites.
+  inbox, profile preferences, deduplication, artifacts, migration and envelopes.
+- `tests/{github,inbox,index,settings}.test.ts`: corresponding Node.js test suites.
 - `docs/behavior.md`: detailed behavior, invariants and recovery semantics.
 - `README.md`: user-facing usage and examples.
 

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import fs, { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, matches, matchesDelivery, matchesReception, matchingOwnedReply, receiptLabelName, receptionCutoff, receptionWindow } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, matches, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { BotState, IncomingMessage, ReplyIntent } from "../extensions/inbox.ts";
 
 const cutoff = "2026-11-30T12:00:01.000Z";
@@ -27,7 +28,7 @@ async function fixture(t: TestContext) {
   const artifactPath = join(sessionDir, "artifacts", digest(message.id) + ".md");
   const sessionFile = join(dir, "session.jsonl");
   const state: BotState = {
-    version: 3, sessionId, sessionFile, account: message.sender, active: true,
+    version: 4, sessionId, sessionFile, account: message.sender, active: true,
     config: {
       handle: "@bot", sources: [message.source], repositories: [message.repository],
       authors: [message.sender], pollIntervalSeconds: 30, writesEnabled: true,
@@ -311,7 +312,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), legacy);
   const start = Date.now();
   const loaded = (await inbox.load())!;
-  assert.equal(loaded.version, 3);
+  assert.equal(loaded.version, 4);
   assert.ok(Date.parse(loaded.addressingSince) >= Date.parse(receptionCutoff(new Date(start))));
   assert.ok(Date.parse(loaded.addressingSince) <= Date.parse(receptionCutoff()));
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), loaded);
@@ -592,11 +593,11 @@ function publishedReply(): Extract<ReplyIntent, { status: "published" }> {
   };
 }
 
-test("owned reply routing requires a durable, unchanged, session/account/handle-bound original", async t => {
+test("owned reply routing requires a durable, unchanged, session-owned original and historical author proof", async t => {
   const { inbox, state, dir, sessionFile } = await fixture(t);
   const reply = publishedReply();
   const target = { ...message, contentId: reply.contentId, body: "Exact reply café\r\n" };
-const snapshot = { ...target, publishedAt: reply.publishedAt };
+  const snapshot = { ...target, publishedAt: reply.publishedAt };
   const action: IncomingMessage = { ...reacted("R", target), trigger: {
     kind: "reacted", reactionId: "R", reaction: "HEART", reply: { id: reply.id, handle: reply.handle },
   } };
@@ -613,36 +614,63 @@ const snapshot = { ...target, publishedAt: reply.publishedAt };
   assert.equal(await inbox.accept(state, { ...action, thread: { ...target.thread, number: 125 } }), false);
   assert.equal(await inbox.accept(state, { ...action, body: "Different" }), false);
   await assert.rejects(new Inbox(dir, "other-session", sessionFile).accept(state, action), /different Pi session/);
-  assert.equal(await inbox.accept(state, action), true);
+  const pendingAction = { ...action, id: "reaction:Pending", trigger: { ...action.trigger, reactionId: "Pending" } };
+  assert.equal(await inbox.accept(state, pendingAction), true);
+  const switched = { ...state, accountLogin: "new-bot", account: { login: "new-bot", id: "new" } };
+  assert.deepEqual(matchingOwnedReply(snapshot, switched), reply);
+  assert.equal(matchingOwnedReply({ ...snapshot, sender: switched.account }, switched), undefined);
+  assert.equal(matchingOwnedReply({ ...snapshot, publishedAt: "2026-11-30T12:00:00Z" }, switched), undefined);
+  assert.equal(await inbox.accept(switched, action), false); // Current authority has not been persisted yet.
+  await inbox.save(switched);
+  assert.equal(await inbox.accept(state, action), false);
+  assert.equal(await inbox.accept({ ...switched, replies: { [reply.id]: { ...reply, accountId: "forged" } } }, action), false);
+  assert.equal(await inbox.accept(switched, action), true);
   const loaded = (await inbox.load())!;
+  assert.equal(matchesDelivery(loaded.messages[pendingAction.id], target.body, loaded), true);
   const record = loaded.messages[action.id];
   assert.equal(await inbox.readArtifact(record), target.body);
   assert.equal(matchesDelivery(record, target.body, loaded), true);
-  assert.equal(matchesDelivery(record, target.body, { ...loaded, account: { ...loaded.account, id: "new" } }), false);
+  assert.equal(loaded.accountLogin, "new-bot");
+  assert.deepEqual(loaded.config.authors, state.config.authors);
+  assert.equal(matchesDelivery(record, target.body, { ...loaded, config: { ...loaded.config, authors: [] } }), false);
   const other = { ...loaded, config: { ...loaded.config, handle: "@other" } };
   assert.equal(matchesDelivery(record, target.body, other), false);
   assert.equal(matchesReception(reacted("R2", { ...target, body: "@other" }), other), true);
 });
 
-test("v3 validates bindings and feedback and durably recovers interrupted publications", async t => {
+test("v3 migration preserves original feedback owners and recovers interrupted publications", async t => {
   const { inbox, state, statePath } = await fixture(t);
   assert.equal(await inbox.accept(state, message), true);
   const record = state.messages[message.id];
   Object.assign(record, { status: "delivered", deliveredAt: cutoff, dispatchedAt: cutoff, envelopeDigest: digest("confirmed") });
-  record.feedback = { accountId: state.account.id, handle: state.config.handle, eyes: "pending",
+  const legacyFeedback = { accountId: "historical", handle: state.config.handle, eyes: "pending",
     label: { name: receiptLabelName("seen")!, status: "applied" } };
   const reply = publishedReply();
   const { contentId, url: _url, publishedAt: _published, ...intent } = reply;
   state.replies[reply.id] = { ...intent, status: "publishing" };
-  await inbox.save(state);
+  const legacy = { ...state, version: 3, messages: { [message.id]: { ...record, feedback: legacyFeedback } } };
+  await writeFile(statePath, JSON.stringify(legacy));
+  await assert.rejects(inbox.save(state), /Reload inbox/);
   const recovered = (await inbox.load())!;
-  assert.equal(recovered.replies[reply.id].status, "uncertain");
+  const expected: BotState = { ...state, replies: { [reply.id]: { ...intent, status: "uncertain" } },
+    messages: { [message.id]: { ...record, feedback: {
+      handle: state.config.handle, eyes: { status: "attempted", accountId: "historical" },
+      label: { name: legacyFeedback.label.name, status: "applied", accountId: "historical" },
+    } } },
+  };
+  assert.deepEqual(recovered, expected);
+  assert.equal(await inbox.readArtifact(recovered.messages[message.id]), message.body);
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), recovered);
   const target = { contentId, repository: reply.repository, thread: reply.thread, source: message.source };
   const registered = { ...recovered, reactionTargets: { [contentId]: target }, replies: { [reply.id]: reply } };
+  const currentRecord = registered.messages[message.id];
+  currentRecord.feedback = { handle: state.config.handle, eyes: { status: "queued" },
+    label: { name: legacyFeedback.label.name, status: "applied", accountId: "historical" } };
   await inbox.save(registered);
+  assert.deepEqual(await inbox.load(), registered);
   for (const bad of [
     { ...registered, reactionSince: "never" },
+    { ...registered, accountLogin: "--user" },
     { ...registered, replies: { different: reply } },
     { ...registered, replies: { [reply.id]: reply, other: { ...reply, id: "other" } } },
     { ...registered, replies: { [reply.id]: { ...reply, status: "uncertain" } } },
@@ -651,13 +679,76 @@ test("v3 validates bindings and feedback and durably recovers interrupted public
       reply.url.replace("/123", "/124"), reply.url.replace("#issuecomment-456", "#pullrequestreview-456")].map(url =>
       ({ ...registered, replies: { [reply.id]: { ...reply, url } } })),
     { ...registered, reactionTargets: { [contentId]: { ...target, source: "pull_request_comment" } } },
-    { ...registered, messages: { [message.id]: { ...record, dispatchedAt: undefined } } },
-    { ...registered, messages: { [message.id]: { ...record, status: "pending" } } },
-    { ...registered, messages: { [message.id]: { ...record, feedback: { ...record.feedback, label: { name: "wrong", status: "pending" } } } } },
+    { ...registered, messages: { [message.id]: { ...currentRecord, dispatchedAt: undefined } } },
+    { ...registered, messages: { [message.id]: { ...currentRecord, status: "pending" } } },
+    { ...registered, messages: { [message.id]: { ...currentRecord, feedback: { ...currentRecord.feedback, label: { name: "wrong", status: "queued" } } } } },
+    ...[{ status: "attempted" }, { status: "applied", accountId: "reaction:fake" }, { status: "queued", accountId: "A" }].map(eyes =>
+      ({ ...registered, messages: { [message.id]: { ...currentRecord, feedback: { ...currentRecord.feedback, eyes } } } })),
   ]) {
     const raw = JSON.stringify(bad);
     await writeFile(statePath, raw);
     await assert.rejects(inbox.load(), /Invalid inbox/);
     assert.equal(await readFile(statePath, "utf8"), raw);
   }
+});
+
+test("global settings are profile-local and reject unsafe or unreadable preferences without replacing them", async t => {
+  const { dir } = await fixture(t);
+  const directory = join(dir, "pi-bots");
+  const path = join(directory, "settings.json");
+  const settings = { defaultAccount: "My-Bot1" };
+  assert.deepEqual(await readGlobalSettings(dir), {});
+  await assert.rejects(saveGlobalSettings(dir, { defaultAccount: "--user" }), /Invalid Pi Bots global settings/);
+  assert.deepEqual(await readdir(dir), []);
+  await saveGlobalSettings(dir, settings);
+  assert.deepEqual(await readGlobalSettings(dir), settings);
+  if (process.platform !== "win32") {
+    assert.equal((await stat(directory)).mode & 0o777, 0o700);
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+  }
+  await saveGlobalSettings(dir, {});
+  assert.deepEqual(await readGlobalSettings(dir), {});
+  for (const raw of ["{", "[]", '{"defaultAccount":null}', '{"defaultAccount":""}', '{"defaultAccount":"a b"}', '{"extra":true}']) {
+    await writeFile(path, raw);
+    await assert.rejects(readGlobalSettings(dir), /Pi Bots global settings/);
+    await assert.rejects(saveGlobalSettings(dir, settings), /Pi Bots global settings/);
+    assert.equal(await readFile(path, "utf8"), raw);
+  }
+  await rm(path);
+  if (process.platform !== "win32") {
+    const target = join(dir, "target.json");
+    await symlink(target, path); // Even a dangling link is not "absent".
+    await assert.rejects(readGlobalSettings(dir), { code: "ELOOP" });
+    await assert.rejects(saveGlobalSettings(dir, settings), { code: "ELOOP" });
+    await assert.rejects(stat(target), { code: "ENOENT" });
+    await rm(path);
+    await rm(directory, { recursive: true });
+    await mkdir(target);
+    await symlink(target, directory);
+    await assert.rejects(readGlobalSettings(dir), /Invalid inbox directory/);
+    await assert.rejects(saveGlobalSettings(dir, settings), /Invalid inbox directory/);
+    assert.deepEqual(await readdir(target), []);
+  }
+});
+
+test("aborting a global save after staging preserves settings and removes the temp file", async t => {
+  const { dir } = await fixture(t);
+  const settings = { defaultAccount: "old-bot" };
+  await saveGlobalSettings(dir, settings);
+  const controller = new AbortController();
+  const stage = fs.writeFile;
+  const write = t.mock.method(fs, "writeFile", async (...args: Parameters<typeof stage>) => {
+    await stage(...args);
+    controller.abort();
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(saveGlobalSettings(dir, { defaultAccount: "new-bot" }, controller.signal), { name: "AbortError" });
+    assert.equal(write.mock.callCount(), 1);
+  } finally {
+    write.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(await readGlobalSettings(dir), settings);
+  assert.deepEqual(await readdir(join(dir, "pi-bots")), ["settings.json"]);
 });
