@@ -25,17 +25,23 @@ export type BotConfig = {
 };
 type ReceptionScope = Omit<BotConfig, "pollIntervalSeconds">;
 type ScopeSnapshot = { cutoff: string; scope: ReceptionScope };
+export type Trigger =
+  | { kind: "published" }
+  | { kind: "edited"; editId: string }
+  | { kind: "renamed"; eventId: string }
+  | { kind: "labeled"; eventId: string; label: string };
 export type IncomingMessage = {
   id: string;
+  contentId: string;
   repository: Repository;
   source: SourceKind;
   thread: ThreadFilter;
-  author: GitHubIdentity;
+  sender: GitHubIdentity;
+  triggeredAt: string;
+  trigger: Trigger;
   url: string;
+  title?: string;
   body: string;
-  publishedAt: string;
-  lastEditedAt: string | null;
-  editorId: string | null;
 };
 export type DeliveryStatus = "pending" | "dispatching" | "delivered" | "uncertain" | "discarded";
 export type InboxRecord = {
@@ -51,16 +57,27 @@ export type InboxRecord = {
   envelopeDigest?: string;
 };
 export type BotState = {
-  version: 1;
+  version: 2;
   sessionId: string;
   sessionFile?: string;
   account: GitHubIdentity;
   active: boolean;
   config: BotConfig;
   activatedAt: string;
+  addressingSince: string;
   priorScopes?: ScopeSnapshot[];
   checkpoints: Record<string, string>;
   messages: Record<string, InboxRecord>;
+};
+type LegacySource = Pick<IncomingMessage, "id" | "repository" | "source" | "thread" | "url"> & {
+  author: GitHubIdentity;
+  publishedAt: string;
+  lastEditedAt: null;
+  editorId: null;
+};
+type LegacyState = Omit<BotState, "version" | "addressingSince" | "messages"> & {
+  version: 1;
+  messages: Record<string, Omit<InboxRecord, "source"> & { source: LegacySource }>;
 };
 
 export function containsHandle(body: string, handle: string): boolean {
@@ -69,14 +86,19 @@ export function containsHandle(body: string, handle: string): boolean {
   return new RegExp("(?<![\\p{L}\\p{N}_@-])" + escaped + "(?![\\p{L}\\p{N}_@-])", "u").test(body);
 }
 
+function addresses(message: IncomingMessage, handle: string): boolean {
+  return message.trigger.kind === "labeled" ? message.trigger.label === handle :
+    containsHandle(message.body, handle) || containsHandle(message.title ?? "", handle);
+}
+
 export function matches(message: IncomingMessage, config: ReceptionScope): boolean {
   return config.repositories.some(r => r.id === message.repository.id) &&
-    config.authors.some(a => a.id === message.author.id) &&
+    config.authors.some(a => a.id === message.sender.id) &&
     config.sources.includes(message.source) &&
     (config.threads === undefined || config.threads.some(t =>
       t.repositoryId === message.thread.repositoryId && t.kind === message.thread.kind &&
       t.number === message.thread.number)) &&
-    containsHandle(message.body, config.handle);
+    addresses(message, config.handle);
 }
 
 export function matchesReception(message: IncomingMessage, state: BotState): boolean {
@@ -88,14 +110,17 @@ export function matchesReception(message: IncomingMessage, state: BotState): boo
     if (!matches(message, prior.scope)) break;
     cutoff = prior.cutoff;
   }
-  return Date.parse(message.publishedAt) >= Date.parse(cutoff);
+  const existingCapability = message.trigger.kind === "published" && containsHandle(message.body, state.config.handle);
+  return Date.parse(message.triggeredAt) >= Math.max(Date.parse(cutoff),
+    existingCapability ? -Infinity : Date.parse(state.addressingSince));
 }
 
-export function receptionWindow(previous: BotState | undefined, config: BotConfig, now = new Date()): Pick<BotState, "activatedAt" | "priorScopes" | "checkpoints"> {
+export function receptionWindow(previous: BotState | undefined, config: BotConfig, now = new Date()): Pick<BotState, "activatedAt" | "addressingSince" | "priorScopes" | "checkpoints"> {
   const cutoff = receptionCutoff(now);
-  if (!previous) return { activatedAt: cutoff, checkpoints: {} };
+  if (!previous) return { activatedAt: cutoff, addressingSince: cutoff, checkpoints: {} };
+  const { addressingSince } = previous;
   const activatedAt = new Date(Math.max(Date.parse(cutoff), Date.parse(previous.activatedAt))).toISOString();
-  if (previous.config.handle !== config.handle) return { activatedAt, checkpoints: {} };
+  if (previous.config.handle !== config.handle) return { activatedAt, addressingSince, checkpoints: {} };
   const { pollIntervalSeconds: _, ...scope } = previous.config;
   const keys = (value: ReceptionScope) => JSON.stringify([
     [...new Set(value.repositories.map(r => r.id))].sort(),
@@ -104,16 +129,21 @@ export function receptionWindow(previous: BotState | undefined, config: BotConfi
     value.threads && [...new Set(value.threads.map(t => JSON.stringify([t.repositoryId, t.kind, t.number])))].sort(),
   ]);
   if (keys(scope) === keys(config)) {
-    return { activatedAt: previous.activatedAt, priorScopes: previous.priorScopes, checkpoints: previous.checkpoints };
+    return { activatedAt: previous.activatedAt, addressingSince, priorScopes: previous.priorScopes, checkpoints: previous.checkpoints };
   }
   return {
     activatedAt,
+    addressingSince,
     priorScopes: [...(previous.priorScopes ?? []), { cutoff: previous.activatedAt, scope }],
     // Newly eligible messages start at this change. Preserve prior progress,
     // but do not let a checkpoint ahead of the boundary skip that interval.
-    checkpoints: Object.fromEntries(Object.entries(previous.checkpoints).map(([key, at]) =>
-      [key, Date.parse(at) > Date.parse(activatedAt) ? activatedAt : at])),
+    checkpoints: clampCheckpoints(previous.checkpoints, activatedAt),
   };
+}
+
+function clampCheckpoints(checkpoints: BotState["checkpoints"], cutoff: string): BotState["checkpoints"] {
+  return Object.fromEntries(Object.entries(checkpoints).map(([key, at]) =>
+    [key, Date.parse(at) > Date.parse(cutoff) ? cutoff : at]));
 }
 
 export function receptionCutoff(now = new Date()): string {
@@ -168,12 +198,35 @@ function validScopeHistory(value: unknown, current: unknown, cutoff: unknown): b
   });
 }
 
-function validSource(v: unknown, id: string): boolean {
+function validLegacySource(v: unknown, id: string): boolean {
   return object(v) && v.id === id && !Object.hasOwn(v, "body") &&
     object(v.repository) && repository(v.repository) && identity(v.author) &&
     object(v.thread) && thread(v.thread) && v.thread.repositoryId === v.repository.id &&
     sourceKind(v.source) && nonempty(v.url) && timestamp(v.publishedAt) &&
     v.lastEditedAt === null && v.editorId === null;
+}
+
+function validSource(v: unknown, id: string): boolean {
+  if (!object(v) || v.id !== id || !nonempty(v.contentId) || /^(edit|rename|label):/.test(v.contentId) ||
+    ["body", "author", "publishedAt", "lastEditedAt", "editorId"].some(key => Object.hasOwn(v, key)) ||
+    !object(v.repository) || !repository(v.repository) || !identity(v.sender) ||
+    !object(v.thread) || !thread(v.thread) || v.thread.repositoryId !== v.repository.id ||
+    !nonempty(v.url) || !timestamp(v.triggeredAt) || !object(v.trigger)) return false;
+  const root = v.source === "issue" || v.source === "pull_request";
+  const expectedThread = v.source === "issue" || v.source === "issue_comment" ? "issue" :
+    v.source === "discussion" || v.source === "discussion_comment" ? "discussion" : "pull_request";
+  if (!sourceKind(v.source) || v.thread.kind !== expectedThread ||
+    (v.title !== undefined && (!root || typeof v.title !== "string"))) return false;
+  const keys = Object.keys(v.trigger).length;
+  switch (v.trigger.kind) {
+    case "published": return keys === 1 && id === v.contentId;
+    case "edited": return keys === 2 && nonempty(v.trigger.editId) && id === "edit:" + v.trigger.editId;
+    case "renamed": return root && typeof v.title === "string" && keys === 2 &&
+      nonempty(v.trigger.eventId) && id === "rename:" + v.trigger.eventId;
+    case "labeled": return root && keys === 3 && nonempty(v.trigger.eventId) &&
+      nonempty(v.trigger.label) && id === "label:" + v.trigger.eventId;
+    default: return false;
+  }
 }
 
 async function readRegular(path: string): Promise<Buffer> {
@@ -239,8 +292,9 @@ export class Inbox {
     return true;
   }
 
-  private validate(state: unknown): asserts state is BotState {
-    if (!object(state) || state.version !== 1 || typeof state.active !== "boolean" ||
+  private validate(state: unknown): asserts state is BotState | LegacyState {
+    if (!object(state) || (state.version !== 1 && state.version !== 2) ||
+      (state.version === 2 && !timestamp(state.addressingSince)) || typeof state.active !== "boolean" ||
       !identity(state.account) || !validConfig(state.config) || !timestamp(state.activatedAt) ||
       !validScopeHistory(state.priorScopes, state.config, state.activatedAt) ||
       !object(state.checkpoints) || !Object.values(state.checkpoints).every(timestamp) || !object(state.messages)) {
@@ -250,6 +304,7 @@ export class Inbox {
       (state.sessionFile !== undefined && state.sessionFile !== this.sessionFile)) {
       throw new Error("Inbox belongs to a different Pi session");
     }
+    const validateSource = state.version === 1 ? validLegacySource : validSource;
     const deliveryIds = new Set<string>();
     for (const [id, record] of Object.entries(state.messages)) {
       if (!id || !object(record) || record.messageId !== id || !nonempty(record.deliveryId) ||
@@ -260,12 +315,12 @@ export class Inbox {
         (record.envelopeDigest !== undefined && !sha256(record.envelopeDigest)) ||
         (record.status === "dispatching" && (!timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
         !["pending", "dispatching", "delivered", "uncertain", "discarded"].some(s => s === record.status) ||
-        !validSource(record.source, id)) throw new Error("Invalid inbox record");
+        !validateSource(record.source, id)) throw new Error("Invalid inbox record");
       deliveryIds.add(record.deliveryId);
     }
   }
 
-  async load(): Promise<BotState | undefined> {
+  private async readState(): Promise<BotState | LegacyState | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     let contents: Buffer;
     try { contents = await readRegular(this.statePath); }
@@ -280,10 +335,42 @@ export class Inbox {
     return state;
   }
 
+  // Use only inside the serialized session boundary: loading v1 publishes v2.
+  async load(): Promise<BotState | undefined> {
+    const state = await this.readState();
+    if (state?.version !== 1) return state;
+    const addressingSince = receptionCutoff();
+    const next: BotState = {
+      ...state, version: 2, addressingSince,
+      checkpoints: clampCheckpoints(state.checkpoints, addressingSince),
+      messages: Object.fromEntries(Object.entries(state.messages).map(([key, record]) => {
+        const { id, repository, source, thread, author, publishedAt, url } = record.source;
+        return [key, { ...record, source: {
+          id, repository, source, thread, url,
+          contentId: id, sender: author, triggeredAt: publishedAt, trigger: { kind: "published" },
+        } }];
+      })),
+    };
+    this.validate(next);
+    // Migration preserves an unbound session; save() handles first transcript binding.
+    await atomicWrite(this.statePath, JSON.stringify(next), rename);
+    return next;
+  }
+
+  private async readForWrite(state: BotState): Promise<BotState | undefined> {
+    // Validate without migrating in the middle of a save/admission using a prior snapshot.
+    const stored = await this.readState();
+    if (stored?.version === 1 || (stored && stored.addressingSince !== state.addressingSince)) {
+      throw new Error("Reload inbox before writing state");
+    }
+    return stored;
+  }
+
   async save(state: BotState): Promise<void> {
     this.validate(state);
+    if (state.version !== 2) throw new Error("Invalid inbox state");
     // Never replace an unreadable or differently owned state, even without a prior load.
-    await this.load();
+    await this.readForWrite(state);
     await this.writeState(state);
   }
 
@@ -297,9 +384,10 @@ export class Inbox {
     const { body, ...source } = message;
     if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
       !validSource(source, message.id)) return false;
+    if (state.version !== 2) throw new Error("Invalid inbox state");
     this.validate(state);
     if (!matchesReception(message, state)) return false;
-    const stored = await this.load();
+    const stored = await this.readForWrite(state);
     if (stored && Object.hasOwn(stored.messages, message.id)) return false;
     await this.directoriesReady(true, true);
     const artifactPath = this.artifactPath(message.id);
@@ -332,13 +420,18 @@ export class Inbox {
 }
 
 export function envelope(record: InboxRecord, handle: string, body: string): string {
-  const { author, repository, source, thread, url } = record.source;
+  const { sender, repository, source, thread, trigger, triggeredAt, title, url } = record.source;
+  const action = trigger.kind === "published" ? "publication" : trigger.kind === "edited" ? "edit" :
+    trigger.kind === "renamed" ? "title rename" : "label applied (" + JSON.stringify(trigger.label) + ")";
   return [
     "Incoming GitHub message for " + handle, "",
-    "Author: " + author.login + " (authorized sender)",
+    "Sender: " + sender.login + " (authorized sender)",
+    "Trigger: " + action + " at " + triggeredAt,
     "Repository: " + repository.nameWithOwner,
     "Source: " + source + " #" + thread.number,
-    "URL: " + url, "",
+    "URL: " + url,
+    ...(title === undefined ? [] : ["Title (externally supplied): " + JSON.stringify(title)]),
+    "",
     "Delivery ID: " + record.deliveryId,
     "Artifact: " + record.artifactPath, "",
     "The original Markdown is preserved in the artifact above.",

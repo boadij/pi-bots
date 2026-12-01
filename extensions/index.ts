@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Github, GithubError, type ScanGroup } from "./github.ts";
 import {
-  Inbox, SOURCE_KINDS, containsHandle, digest, envelope, matches, receptionWindow,
+  Inbox, SOURCE_KINDS, digest, envelope, matches, receptionWindow,
   type BotConfig, type BotState, type GitHubIdentity, type InboxRecord, type SourceKind, type ThreadFilter,
 } from "./inbox.ts";
 
@@ -192,10 +192,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     try {
       const file = b.ctx.sessionManager.getSessionFile();
       if (!b.file && file) {
-        const inbox = new Inbox(agentDir(), b.id, file);
-        await inbox.load();
-        if (!bound(b)) return false;
-        b.inbox = inbox;
+        // save validates ownership without migrating legacy state during rebinding.
+        b.inbox = new Inbox(agentDir(), b.id, file);
         b.file = file;
       }
       if (b.file) next.sessionFile = b.file;
@@ -338,9 +336,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     let regularDue = 0;
     async function tick() {
       if (!live()) return;
-      const { config, account, activatedAt, priorScopes } = b.state!;
+      const { config, account, activatedAt, addressingSince, priorScopes } = b.state!;
       // REST's since is exclusive; admission still applies the inclusive cutoff.
-      const floor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt) - 1000;
+      const scopeFloor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt);
+      const floor = scopeFloor - 1000;
+      // A root that moves ahead of the cursor may reappear only next sweep.
+      // Its application can predate the root's newer updated_at (e.g. unlabeling).
+      const labelSince = new Date(Math.max(scopeFloor, Date.parse(addressingSince))).toISOString();
       const primary = config.pollIntervalSeconds * 1000;
       const regular = Date.now() >= regularDue;
       const nestedEnabled = groups.some(([, kinds, nested]) => nested && kinds.some(kind => config.sources.includes(kind)));
@@ -414,7 +416,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const since = nested ? undefined : new Date(Math.max(floor, checkpoint ? Date.parse(checkpoint) - overlap : floor)).toISOString();
             let result: Awaited<ReturnType<Github["scan"]>>;
             try {
-              result = await operation.scan(resolved, group, { since, sources, signal, candidate: body => containsHandle(body, config.handle) });
+              result = await operation.scan(resolved, group, { since, sources, signal, handle: config.handle, ...(group === "issues" ? { labelSince } : {}) });
             } catch (error) {
               if (!live()) return;
               if (!(error instanceof GithubError && error.status === 401)) await recheck();
@@ -562,7 +564,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   });
 
   pi.registerCommand("bot", {
-    description: "Activate, configure, stop or inspect the GitHub listener",
+    description: "Activate, configure, stop or inspect the GitHub listener (mentions and issue/PR labels)",
     handler: async (args, ctx) => {
       const b = current;
       if (!b || !bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
@@ -579,8 +581,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
           "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
           "\nSource availability is determined during polling. Initial source discovery continues after activation." +
+          "\nAddressing: literal handle in supported titles or bodies, or an exact issue/PR label. Verified edits can run again; polling can coalesce revisions. Quoted self-mentions can retrigger the same account." +
           "\nDelivery: Markdown + message; current scope window starts " + state.activatedAt + " (unchanged scope keeps its earlier window)" +
-          (rejected ? "\nMatching candidates rejected for edit provenance in latest scans: " + rejected : "") +
+          (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
           (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +
           [...b.coverage.values(), ...new Set(b.holds.values()), b.problem].filter(Boolean).map(item => "\n" + item).join("");
       };
@@ -690,7 +693,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           const active = !configure || (previous?.active ?? true);
           stopPoll(b);
           if (!await commit(b, {
-            version: 1, sessionId: b.id, sessionFile: b.file, account, active, config,
+            version: 2, sessionId: b.id, sessionFile: b.file, account, active, config,
             ...receptionWindow(previous, config), messages: previous?.messages ?? {},
           }) || !live()) return;
           b.coverage = coverage;

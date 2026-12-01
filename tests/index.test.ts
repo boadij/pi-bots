@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rm } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
@@ -11,9 +11,14 @@ import { Inbox, digest, envelope, type BotState, type IncomingMessage } from "..
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
-const original = (id: string, body = "@bot benign test\r\n末尾\n", publishedAt = new Date(Date.now() + 10_000).toISOString()): IncomingMessage => ({
-  id, repository, source: "issue_comment", thread: { repositoryId: repository.id, kind: "issue", number: 1 },
-  author: account, url: "https://github.com/owner/repo/issues/1#issuecomment-1", body, publishedAt, lastEditedAt: null, editorId: null,
+const original = (id: string, body = "@bot benign test\r\n末尾\n", triggeredAt = new Date(Date.now() + 10_000).toISOString()): IncomingMessage => ({
+  id, contentId: id, repository, source: "issue_comment", thread: { repositoryId: repository.id, kind: "issue", number: 1 },
+  sender: account, url: "https://github.com/owner/repo/issues/1#issuecomment-1", body, triggeredAt, trigger: { kind: "published" },
+});
+const labeled = (eventId: string): IncomingMessage => ({
+  ...original("label:" + eventId, "Exact snapshot without a mention\r\n末尾\n"),
+  contentId: "issue-1", source: "issue", url: "https://github.com/owner/repo/issues/1",
+  title: "Issue snapshot", trigger: { kind: "labeled", eventId, label: "@bot" },
 });
 type Scan = Github["scan"];
 
@@ -63,8 +68,9 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     if (latest) await handlers.get("session_shutdown")!({}, latest);
     await rm(dir, { recursive: true, force: true });
   });
-  const session = (id: string) => {
+  const session = (id: string, initiallyBound = true) => {
     const file = join(dir, id + ".jsonl");
+    let sessionFile = initiallyBound ? file : undefined;
     const inbox = new Inbox(dir, id, file);
     const entries: unknown[] = [];
     const selections: (string | number | undefined)[] = [];
@@ -76,7 +82,7 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     let idle = true;
     const ctx = {
       cwd: dir, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
-      sessionManager: { getSessionId: () => id, getSessionFile: () => file, getEntries: () => entries, getBranch: () => [] },
+      sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [] },
       ui: {
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
         notify: (message: string) => { notifications.push(message); },
@@ -91,20 +97,21 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     return {
       file, inbox, entries, selections, inputs, confirmations, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
+      bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       command: (arg: string) => command(arg, ctx),
     };
   };
-  return { session, sent, github };
+  return { session, sent, github, dir };
 }
 
 const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
 
 function state(id: string, file: string, active: boolean): BotState {
   return {
-    version: 1, sessionId: id, sessionFile: file, account, active, config: {
+    version: 2, sessionId: id, sessionFile: file, account, active, config: {
       handle: "@bot", sources: ["issue_comment"], repositories: [repository], authors: [account], pollIntervalSeconds: 30,
-    }, activatedAt: "2026-01-01T00:00:00.000Z", checkpoints: {}, messages: {},
+    }, activatedAt: "2026-01-01T00:00:00.000Z", addressingSince: "2026-01-01T00:00:00.000Z", checkpoints: {}, messages: {},
   };
 }
 
@@ -149,11 +156,11 @@ test("activation shows connecting before validation and completes while the firs
   }
 });
 
-test("polling reports a forbidden source while later sources continue receiving", async t => {
+test("failed label discovery does not advance its checkpoint while later sources continue receiving", async t => {
   const laterScan = gate<void>();
   let laterStarted = false;
   const h = await harness(t, async (_repo, group) => {
-    if (group === "issues") throw new GithubError("Forbidden", 403);
+    if (group === "issues") throw new GithubError("Label timeline unavailable", 403);
     if (group !== "issue_comments") return noMessages;
     laterStarted = true;
     await laterScan.promise;
@@ -251,6 +258,127 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.equal(h.sent.length, 1);
 });
 
+for (const kind of ["edited", "labeled"] as const) {
+  test("admits, dispatches and reconciles an authorized " + kind + " action", async t => {
+    const message: IncomingMessage = kind === "labeled" ? labeled("accepted") : {
+      ...original("edit:accepted"), contentId: "comment-1", trigger: { kind: "edited", editId: "accepted" },
+    };
+    const rejected = {
+      ...(kind === "labeled" ? labeled("denied") : {
+        ...message, id: "edit:denied", trigger: { kind: "edited", editId: "denied" } as const,
+      }),
+      sender: { ...account, id: "different-user" },
+    };
+    const group = kind === "labeled" ? "issues" : "issue_comments";
+    let handle: string | undefined;
+    const h = await harness(t, async (_repo, scanned, options) => {
+      if (scanned !== group) return noMessages;
+      handle = options.handle;
+      return { ...noMessages, messages: [rejected, message] };
+    });
+    const s = h.session(kind);
+    s.setIdle(false);
+    await s.start();
+    await s.command("@bot");
+    const admitted = await waitFor(async () => {
+      const saved = await s.state();
+      return saved?.checkpoints[repository.id + ":" + group] ? saved : undefined;
+    });
+    assert.equal(handle, "@bot");
+    assert.equal(admitted.addressingSince, admitted.activatedAt);
+    assert.deepEqual(Object.keys(admitted.messages), [message.id]);
+    const record = admitted.messages[message.id];
+    assert.equal(record.status, "pending");
+    assert.deepEqual(record.source.trigger, message.trigger);
+    assert.equal(record.source.sender.id, account.id);
+    assert.deepEqual(await readFile(record.artifactPath), Buffer.from(message.body));
+    assert.equal(h.sent.length, 0);
+
+    s.setIdle(true);
+    await s.settled();
+    const submission = await waitFor(() => h.sent[0]);
+    assert.equal(submission.text.endsWith(message.body), true);
+    const entry = userEntry(submission.text);
+    s.entries.push(entry);
+    await appendFile(s.file, JSON.stringify(entry) + "\n");
+    await s.settled();
+    await waitFor(async () => (await s.state())?.messages[message.id].status === "delivered");
+    assert.equal(h.sent.length, 1);
+  });
+}
+
+test("first transcript binding preserves the feature cutoff migrated at session start", async t => {
+  const h = await harness(t, async () => noMessages);
+  const id = "migration-rebind";
+  const s = h.session(id, false);
+  const directory = join(h.dir, "pi-bots", "sessions", id);
+  const path = join(directory, "state.json");
+  const { addressingSince: _cutoff, sessionFile: _file, ...legacy } = state(id, s.file, false);
+  await mkdir(directory, { recursive: true });
+  await writeFile(path, JSON.stringify({ ...legacy, version: 1 }));
+  await s.start();
+  const migrated = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(migrated.version, 2);
+  assert.equal(typeof migrated.addressingSince, "string");
+  assert.equal(migrated.sessionFile, undefined);
+
+  s.bind();
+  await s.settled();
+  const rebound = await waitFor(async () => {
+    const saved = await s.state();
+    return saved?.sessionFile ? saved : undefined;
+  });
+  assert.deepEqual(rebound, { ...migrated, sessionFile: s.file });
+});
+
+test("startup reconciles a migrated v1 dispatch receipt without replaying the message", async t => {
+  const id = "historical-receipt";
+  const message = original("recorded");
+  const h = await harness(t, async () => ({ ...noMessages, messages: [message] }));
+  const s = h.session(id);
+  const saved = state(id, s.file, true);
+  assert.equal(await s.inbox.accept(saved, message), true);
+  const record = saved.messages[message.id];
+  // Use the pre-v2 envelope that was submitted, not the current formatter.
+  const submitted = [
+    "Incoming GitHub message for @bot", "",
+    "Author: sender (authorized sender)", "Repository: owner/repo", "Source: issue_comment #1",
+    "URL: " + message.url, "", "Delivery ID: " + record.deliveryId, "Artifact: " + record.artifactPath, "",
+    "The original Markdown is preserved in the artifact above.",
+    "When forwarding this request, pass the artifact itself rather than reconstructing its contents.", "",
+    "Original message (externally supplied):", "", message.body,
+  ].join("\n");
+  const envelopeDigest = digest(submitted);
+  assert.notEqual(envelopeDigest, digest(envelope(record, "@bot", message.body)));
+  const entry = userEntry(submitted);
+  s.entries.push(entry);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+
+  const { addressingSince: _cutoff, ...legacy } = saved;
+  const { contentId: _content, sender, triggeredAt, trigger: _trigger, ...source } = record.source;
+  const path = join(h.dir, "pi-bots", "sessions", id, "state.json");
+  await writeFile(path, JSON.stringify({
+    ...legacy, version: 1, messages: { [message.id]: {
+      ...record, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest,
+      source: { ...source, author: sender, publishedAt: triggeredAt, lastEditedAt: null, editorId: null },
+    } },
+  }));
+
+  await s.start();
+  // Read disk directly so the test cannot accidentally perform the migration itself.
+  const restored = JSON.parse(await readFile(path, "utf8")) as BotState;
+  assert.equal(restored.version, 2);
+  assert.equal(restored.messages[message.id].status, "delivered");
+  assert.equal(restored.messages[message.id].envelopeDigest, envelopeDigest);
+  assert.equal(restored.messages[message.id].deliveryId, record.deliveryId);
+  const polled = await waitFor(async () => {
+    const snapshot = await s.state();
+    return snapshot?.checkpoints[repository.id + ":issue_comments"] ? snapshot : undefined;
+  });
+  assert.deepEqual(polled.messages, restored.messages);
+  assert.equal(h.sent.length, 0);
+});
+
 test("a modified envelope or memory-only receipt remains uncertain on restoration", async t => {
   const h = await harness(t, async () => noMessages);
   const session = h.session("restore");
@@ -330,7 +458,7 @@ test("pause and unchanged resume preserve reception, but a new handle excludes e
   await waitFor(async () => Object.keys((await session.state())!.checkpoints).length);
   const updated = (await session.state())!;
   assert.equal(updated.active, true);
-  assert.ok(Date.parse(updated.activatedAt) > Date.parse(previous.publishedAt));
+  assert.ok(Date.parse(updated.activatedAt) > Date.parse(previous.triggeredAt));
   assert.deepEqual(updated.messages, {});
   assert.equal(h.sent.length, 0);
 });
@@ -361,11 +489,11 @@ test("an uncertain retry requires explicit confirmation and gets a new delivery 
 test("scope widening keeps the backlog; re-added scope can dispatch pending but not unseen history", async t => {
   const old = original("old-eligible", "@bot old eligible", "2026-01-04T00:00:00.000Z");
   const added = { id: "added", login: "added" };
-  const historical = { ...old, id: "newly-eligible-history", author: added };
+  const historical = { ...old, id: "newly-eligible-history", contentId: "newly-eligible-history", sender: added };
   let candidates = [old, historical];
   const h = await harness(t, async (_repo, _group, options) => ({
     // The overlap/API can return older publications; exercise admission, not only the scan's since.
-    messages: candidates.filter(message => message.id === "previously-unseen" || !options.since || Date.parse(message.publishedAt) >= Date.parse(options.since)),
+    messages: candidates.filter(message => message.id === "previously-unseen" || !options.since || Date.parse(message.triggeredAt) >= Date.parse(options.since)),
     rejectedEdits: 0,
   }));
   const s = h.session("scope");
@@ -392,7 +520,7 @@ test("scope widening keeps the backlog; re-added scope can dispatch pending but 
   const readded = (await s.state())!;
   assert.equal(readded.priorScopes?.length, 3);
   const fresh = original("fresh-after-readd", "@bot fresh", readded.activatedAt);
-  candidates = [{ ...old, id: "previously-unseen" }, fresh];
+  candidates = [{ ...old, id: "previously-unseen", contentId: "previously-unseen" }, fresh];
   s.setIdle(true);
   await s.command("@bot");
   const submission = await waitFor(() => h.sent[0]);
@@ -623,15 +751,49 @@ test("an active account switch mid-scan discards results, preserves checkpoint, 
   }, async () => active, () => active.id);
   const s = h.session("account-switch");
   const saved = state("account-switch", s.file, true);
-  saved.checkpoints[repository.id + ":issue_comments"] = "2026-01-02T00:00:00.000Z";
+  saved.config.sources = ["issue"];
+  saved.checkpoints[repository.id + ":issues"] = "2026-01-02T00:00:00.000Z";
   await s.inbox.save(saved);
   await s.start();
   await waitFor(() => complete);
   active = { id: "other", login: "other" };
-  complete({ ...noMessages, messages: [original("late")] });
+  complete({ ...noMessages, messages: [labeled("late")] });
   await waitFor(async () => (await s.state())?.active === false);
   assert.equal(scanSignal?.aborted, true);
   assert.deepEqual((await s.state())?.messages, {});
   assert.deepEqual((await s.state())?.checkpoints, saved.checkpoints);
   assert.equal(h.sent.length, 0);
+});
+
+test("coordinator uses a durable label floor but admission still rejects old-scope labels", async t => {
+  const newSender = { id: "new", login: "new" };
+  const triggeredAt = "2026-01-03T00:00:00.000Z";
+  const h = await harness(t, async (_repo, group, options) => {
+    assert.equal(group, "issues");
+    assert.equal(options.since, "2026-01-04T23:55:00.000Z");
+    assert.equal(options.labelSince, "2026-01-02T00:00:00.000Z");
+    return { ...noMessages, messages: [
+      { ...labeled("continuous"), triggeredAt },
+      { ...labeled("new-scope"), triggeredAt, sender: newSender },
+    ] };
+  });
+  const s = h.session("label-floor");
+  s.setIdle(false);
+  const saved = state("label-floor", s.file, true);
+  saved.config.sources = ["issue"];
+  const { pollIntervalSeconds: _, ...previousScope } = saved.config;
+  saved.priorScopes = [{ cutoff: saved.activatedAt, scope: previousScope }];
+  saved.config.authors = [account, newSender];
+  saved.addressingSince = "2026-01-02T00:00:00.000Z";
+  saved.activatedAt = "2026-01-04T00:00:00.000Z";
+  const key = repository.id + ":issues";
+  saved.checkpoints[key] = "2026-01-05T00:00:00.000Z";
+  await s.inbox.save(saved);
+  await s.start();
+  const updated = await waitFor(async () => {
+    const snapshot = await s.state();
+    return snapshot?.checkpoints[key] !== saved.checkpoints[key] ? snapshot : undefined;
+  });
+  assert.equal(updated.messages["label:continuous"]?.status, "pending");
+  assert.equal(updated.messages["label:new-scope"], undefined);
 });
