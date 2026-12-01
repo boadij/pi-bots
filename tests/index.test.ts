@@ -1,5 +1,7 @@
+import type { SettingsDraft } from "../extensions/settings.ts";
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fs, { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
@@ -7,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, digest, envelope, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
+import { Inbox, digest, envelope, readGlobalSettings, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -44,7 +46,7 @@ const feedbackTransport: FeedbackTransport = {
   ensureEyes: async () => {}, resolveReceiptLabel: async () => "label-id", ensureLabel: async () => {},
 };
 
-async function harness(t: TestContext, scan: Scan, identity = async () => account, credential = () => "initial",
+async function harness(t: TestContext, scan: Scan, identity: (login?: string) => Promise<typeof account> = async () => account, credential = () => "initial",
   reactionPages?: Github["reactionPages"], feedback: FeedbackTransport = feedbackTransport,
   replyTransport?: Pick<Github, "resolveReply" | "publishReply">) {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-index-"));
@@ -60,19 +62,23 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     sendUserMessage: (text: string, options: unknown) => { sent.push({ text, options }); },
   } as unknown as ExtensionAPI;
   const github = {
-    pin: async () => {
+    pin: async (_signal?: AbortSignal, login?: string) => {
       const pinned = credential();
-      return { ...github, recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
+      return { ...github, account: () => identity(login), recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
         if (credential() === pinned) return "same";
         fence();
-        return (await identity()).id === expected.id ? "rotated" : "changed";
+        return (await identity(login)).id === expected.id ? "rotated" : "changed";
       } };
     },
-    account: identity, repository: async () => repository, discover: async () => repository,
+    account: () => identity(), repository: async () => repository, discover: async () => repository,
     author: async (login: string) => login === account.login ? account : { id: login, login },
     scan, reactionPages, ...feedback, ...replyTransport,
   } as unknown as Github;
-  registerBot(api, () => dir, () => github);
+  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>) => Promise<void>;
+  const settings = new Map<ExtensionContext, SettingsScript[]>();
+  registerBot(api, () => dir, () => github, async (ctx, draft, { save }) => {
+    await settings.get(ctx)?.shift()?.(draft, save);
+  });
   let latest: ExtensionContext | undefined;
   t.after(async () => {
     if (latest) await handlers.get("session_shutdown")!({}, latest);
@@ -85,8 +91,9 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     const entries: unknown[] = [];
     const selections: (string | number | undefined)[] = [];
     const selectionTitles: string[] = [];
-    const inputs: (string | undefined)[] = [];
-    const confirmations: boolean[] = [];
+    const edits: SettingsScript[] = [];
+    const confirmations: (boolean | Promise<boolean>)[] = [];
+    const confirmationTitles: string[] = [];
     const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
@@ -98,21 +105,37 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
       ui: {
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
         notify: (message: string) => { notifications.push(message); },
-        input: async () => inputs.shift(),
+        input: async () => undefined,
         select: async (title: string, options: string[]) => {
           selectionTitles.push(title);
           const choice = selections.shift();
           return typeof choice === "number" ? options[choice] : choice;
-        }, confirm: async () => confirmations.shift() ?? true,
+        }, confirm: async (title: string) => {
+          confirmationTitles.push(title);
+          return confirmations.shift() ?? true;
+        },
         editor: async (title: string, body: string) => { edited.push({ title, body }); },
       },
     } as unknown as ExtensionToolContext;
+    settings.set(ctx, edits);
     return {
-      file, inbox, entries, selections, selectionTitles, inputs, confirmations, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       command: (arg: string) => command(arg, ctx),
+      configure: (patch: Partial<SettingsDraft>) => {
+        edits.push(async (draft, save) => {
+          Object.assign(draft, { botDirty: true }, patch);
+          const error = await save(draft);
+          if (error) ctx.ui.notify(error, "error");
+        });
+        return command("config", ctx);
+      },
+      configureScript: (script: SettingsScript) => {
+        edits.push(script);
+        return command("config", ctx);
+      },
       reply: (id: string, body = "Plain reply", signal?: AbortSignal, thread = "https://github.com/owner/repo/issues/1") =>
         reply.execute(id, { thread, body }, signal, undefined, ctx),
     };
@@ -124,8 +147,8 @@ const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 }
 
 function state(id: string, file: string, active: boolean): BotState {
   return {
-    version: 3, sessionId: id, sessionFile: file, account, active, config: {
-      handle: "@bot", sources: ["issue_comment"], repositories: [repository], authors: [account], pollIntervalSeconds: 30, writesEnabled: true,
+    version: 4, sessionId: id, sessionFile: file, account, active, config: {
+      handle: "@bot", sources: ["issue_comment"], repositories: [{ id: repository.id, nameWithOwner: repository.nameWithOwner }], authors: [account], pollIntervalSeconds: 30, writesEnabled: true,
     }, activatedAt: "2026-01-01T00:00:00.000Z", addressingSince: "2026-01-01T00:00:00.000Z", checkpoints: {}, messages: {},
     reactionSince: "2026-01-01T00:00:00.000Z", reactionTargets: {}, replies: {},
   };
@@ -167,7 +190,7 @@ test("activation shows connecting before validation and completes while the firs
     await waitFor(() => scanStarted && completed);
     const activated = await s.state();
     assert.equal(activated?.active, true);
-    assert.equal(activated.version, 3);
+    assert.equal(activated.version, 4);
     assert.equal(activated.config.writesEnabled, true);
     assert.equal(activated.config.receiptLabelSuffix, undefined);
     assert.equal(activated.reactionSince, activated.activatedAt);
@@ -190,9 +213,7 @@ test("write settings can be changed and cleared without resetting reception; act
   await s.inbox.save(saved);
   await s.start();
 
-  s.inputs.push("", "", "", "", "seen");
-  s.selections.push("Done", "Keep current thread filters", "Disable GitHub writes");
-  await s.command("config");
+  await s.configure({ writesEnabled: false, receiptLabelSuffix: "seen" });
   const configured = (await s.state())!;
   assert.deepEqual(configured, { ...saved, config: { ...saved.config, writesEnabled: false, receiptLabelSuffix: "seen" } });
   assert.match(s.notifications.at(-1) ?? "", /GitHub writes: disabled; receipt label: pi-bots:received:seen/);
@@ -200,15 +221,11 @@ test("write settings can be changed and cleared without resetting reception; act
   await s.command("@bot");
   assert.deepEqual((await s.state())?.config, configured.config);
   await s.command("stop");
-  s.inputs.push("", "", "", "", "x".repeat(51));
-  s.selections.push("Done", "Keep current thread filters", 0, "Change or clear receipt label");
-  await s.command("config");
+  await s.configure({ receiptLabelSuffix: "x".repeat(51) });
   assert.match(s.notifications.at(-1) ?? "", /Invalid receipt label suffix/);
   assert.deepEqual((await s.state())?.config, configured.config);
 
-  s.inputs.push("", "", "", "", " ");
-  s.selections.push("Done", "Keep current thread filters", 0, "Change or clear receipt label");
-  await s.command("config");
+  await s.configure({ receiptLabelSuffix: undefined });
   assert.deepEqual((await s.state())?.config, { ...saved.config, writesEnabled: false });
   assert.match(s.notifications.at(-1) ?? "", /GitHub writes: disabled; receipt label: off/);
 });
@@ -272,14 +289,14 @@ test("failed label discovery does not advance its checkpoint while later sources
   } finally { laterScan.release(); }
 });
 
-test("cancelled configuration clears connecting and restores paused status", async t => {
+test("opening configuration without saving never connects or changes paused state", async t => {
   const h = await harness(t, async () => noMessages);
   const s = h.session("config-cancelled");
   const saved = state("config-cancelled", s.file, false);
   await s.inbox.save(saved);
   await s.start();
-  await s.command("config"); // The first input returns undefined.
-  assert.deepEqual(s.statuses.slice(-2), ["● bot: connecting…", "○ bot: paused"]);
+  await s.command("config"); // No save is requested.
+  assert.deepEqual(s.statuses, ["○ bot: paused"]);
   assert.deepEqual(await s.state(), saved);
 });
 
@@ -347,9 +364,9 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   await appendFile(session.file, JSON.stringify(entry) + "\n");
   await session.settled();
   await waitFor(async () => (await session.state())?.messages.msg.status === "delivered");
-  assert.deepEqual((await session.state())?.messages.msg.feedback, { accountId: account.id, handle: "@bot", eyes: "pending" });
+  assert.deepEqual((await session.state())?.messages.msg.feedback, { handle: "@bot", eyes: { status: "queued" } });
   await session.start();
-  await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes === "applied");
+  await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes.status === "applied");
   assert.equal((await session.state())?.messages.msg.status, "delivered");
   assert.equal(h.sent.length, 1);
 });
@@ -398,8 +415,8 @@ test("failed eyes do not block receipt labels or inbound scans; status keeps the
   await waitFor(async () => (await s.state())?.checkpoints["repo:issue_comments"]);
   const record = (await s.state())!.messages["edit:action"];
   assert.equal(record.status, "delivered");
-  assert.deepEqual(record.feedback, { accountId: account.id, handle: "@bot", eyes: "pending",
-    label: { name: "pi-bots:received:seen", status: "applied" } });
+  assert.deepEqual(record.feedback, { handle: "@bot", eyes: { status: "attempted", accountId: account.id },
+    label: { name: "pi-bots:received:seen", status: "applied", accountId: account.id } });
   assert.deepEqual(seen, ["eyes:target-id", "pi-bots:received:seen", "issue-1:label-id"]);
   await s.command("");
   assert.match(s.notifications.at(-1) ?? "", /Delivery feedback degraded: 1 reaction and 0 label/);
@@ -431,7 +448,7 @@ test("feedback target verification does not block stop or submit after the poll 
   } finally { release.release(); }
   await nextTurn();
   assert.equal(writes, 0);
-  assert.equal((await s.state())?.messages.confirmed.feedback?.eyes, "pending");
+  assert.equal((await s.state())?.messages.confirmed.feedback?.eyes.status, "queued");
 });
 
 test("confirmed read-only delivery is not backfilled when writes are enabled later", async t => {
@@ -444,9 +461,7 @@ test("confirmed read-only delivery is not backfilled when writes are enabled lat
   await s.start();
   assert.equal((await s.state())?.messages.confirmed.status, "delivered");
   assert.equal((await s.state())?.messages.confirmed.feedback, undefined);
-  s.inputs.push("", "", "", "", "seen");
-  s.selections.push("Done", "Keep current thread filters", "Allow GitHub writes");
-  await s.command("config");
+  await s.configure({ writesEnabled: true, receiptLabelSuffix: "seen" });
   assert.equal((await s.state())?.config.writesEnabled, true);
   assert.equal((await s.state())?.messages.confirmed.feedback, undefined);
 });
@@ -499,12 +514,12 @@ test("credential rotation after target verification retries only with a newly pi
   await clock.scheduled();
   assert.equal(verifications, 1);
   assert.deepEqual(submitted, []);
-  assert.equal((await s.state())?.messages.confirmed.feedback?.eyes, "pending");
+  assert.equal((await s.state())?.messages.confirmed.feedback?.eyes.status, "queued");
   await clock.tick();
   await clock.scheduled();
   assert.equal(verifications, 2);
   assert.deepEqual(submitted, ["confirmed"]);
-  assert.equal((await s.state())?.messages.confirmed.feedback?.eyes, "applied");
+  assert.equal((await s.state())?.messages.confirmed.feedback?.eyes.status, "applied");
 });
 
 for (const kind of ["edited", "labeled"] as const) {
@@ -567,7 +582,7 @@ test("first transcript binding preserves the feature cutoff migrated at session 
   await writeFile(path, JSON.stringify({ ...legacy, version: 1 }));
   await s.start();
   const migrated = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(migrated.version, 3);
+  assert.equal(migrated.version, 4);
   assert.equal(typeof migrated.addressingSince, "string");
   assert.equal(migrated.reactionSince, migrated.addressingSince);
   assert.equal(migrated.config.writesEnabled, true);
@@ -637,7 +652,7 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
   await s.start();
   // Read disk directly so the test cannot accidentally perform the migration itself.
   const restored = JSON.parse(await readFile(path, "utf8")) as BotState;
-  assert.equal(restored.version, 3);
+  assert.equal(restored.version, 4);
   assert.equal(restored.messages[message.id].status, "delivered");
   assert.equal(restored.messages[message.id].envelopeDigest, envelopeDigest);
   assert.equal(restored.messages[message.id].deliveryId, record.deliveryId);
@@ -774,9 +789,7 @@ test("scope widening keeps the backlog; re-added scope can dispatch pending but 
   await s.inbox.save(saved);
   await s.start();
   async function authors(value: string) {
-    s.inputs.push("", "", value, "", "");
-    s.selections.push("Done", "Keep current thread filters", 0);
-    await s.command("config");
+    await s.configure({ authorLogins: value });
   }
   await authors("sender, added");
   const widened = (await s.state())!;
@@ -809,15 +822,11 @@ test("keeping authors does not resolve a reassigned login; replacing explicitly 
   const saved = state("author-identity", s.file, false);
   await s.inbox.save(saved);
   await s.start();
-  s.inputs.push("", "", "", "42", "");
-  s.selections.push("Done", "Keep current thread filters", 0);
-  await s.command("config");
+  await s.configure({ pollIntervalSeconds: "42" });
   assert.equal(lookup.mock.callCount(), 0);
   assert.deepEqual((await s.state())?.config.authors, saved.config.authors);
   assert.equal((await s.state())?.config.pollIntervalSeconds, 42);
-  s.inputs.push("", "", account.login, "", "");
-  s.selections.push("Done", "Keep current thread filters", 0);
-  await s.command("config");
+  await s.configure({ authorLogins: account.login });
   assert.equal(lookup.mock.callCount(), 1);
   assert.deepEqual((await s.state())?.config.authors, [reassigned]);
 });
@@ -830,14 +839,10 @@ test("a rebound repository name cannot change kept scope without explicit resele
   await s.inbox.save(state("repo-identity", s.file, false));
   const saved = await s.state();
   await s.start();
-  s.inputs.push("", "", "", "42", "");
-  s.selections.push("Done", "Keep current thread filters", 0);
-  await s.command("config");
+  await s.configure({ pollIntervalSeconds: "42" });
   assert.deepEqual(await s.state(), saved);
   assert.match(s.notifications.at(-1) ?? "", /explicitly reselect/i);
-  s.inputs.push("", repository.nameWithOwner, "", "42", "");
-  s.selections.push("Done", "Keep current thread filters", 0);
-  await s.command("config");
+  await s.configure({ repositoryNames: repository.nameWithOwner, pollIntervalSeconds: "42" });
   assert.deepEqual((await s.state())?.config.repositories, [{ id: rebound.id, nameWithOwner: rebound.nameWithOwner }]);
   assert.equal((await s.state())?.config.pollIntervalSeconds, 42);
 });
@@ -856,9 +861,7 @@ for (const switchedAccount of [false, true]) {
     const saved = state("config-credential-change", s.file, false);
     await s.inbox.save(saved);
     await s.start();
-    s.inputs.push("@new", "", "proposed", "42", "");
-    s.selections.push("Done", "Keep current thread filters", 0);
-    await s.command("config");
+    await s.configure({ handle: "@new", authorLogins: "proposed", pollIntervalSeconds: "42" });
     assert.equal(credential, "replacement");
     assert.deepEqual(await s.state(), saved);
     assert.match(s.notifications.at(-1) ?? "", switchedAccount ? /authentication changed/i : /retry/i);
@@ -873,22 +876,15 @@ test("editing only poll interval can explicitly keep existing thread restriction
   saved.config.threads = [original("thread").thread];
   await s.inbox.save(saved);
   await s.start();
-  s.inputs.push("", "", "", "42", "");
-  s.selections.push("Done", "Keep current thread filters", 0);
-  await s.command("config");
+  await s.configure({ pollIntervalSeconds: "42" });
   const updated = (await s.state())!;
   assert.equal(updated.config.pollIntervalSeconds, 42);
   assert.deepEqual(updated.config.threads, saved.config.threads);
   assert.equal(updated.activatedAt, saved.activatedAt);
   assert.equal(updated.priorScopes, undefined);
-  s.inputs.push("", "", "", "");
-  s.selections.push("Done", "Replace thread filters", 0);
-  s.inputs.push("123", "", "", "");
-  await s.command("config");
+  await s.configure({ threadEdit: { kind: "replace", groups: [{ repository: repository.nameWithOwner, kind: "issue", numbers: "123" }] } });
   assert.deepEqual((await s.state())?.config.threads, [{ ...saved.config.threads[0], number: 123 }]);
-  s.inputs.push("", "", "", "", "");
-  s.selections.push("Done", "Clear thread filters (all threads)", 0);
-  await s.command("config");
+  await s.configure({ threadEdit: { kind: "clear" } });
   assert.equal((await s.state())?.config.threads, undefined);
 });
 
@@ -959,9 +955,7 @@ test("credential change after initial config validation fences an in-flight disp
   let command: Promise<void> | undefined;
   try {
     await waitFor(() => saving);
-    s.inputs.push("@new", "", "proposed", "42", "");
-    s.selections.push("Done", "Keep current thread filters", 0);
-    command = s.command("config");
+    command = s.configure({ handle: "@new", authorLogins: "proposed", pollIntervalSeconds: "42" });
     await waitFor(() => credential === "replacement");
     await nextTurn(); // Let mocked validation finish while the mutation queue is still held.
   } finally {
@@ -1190,10 +1184,11 @@ test("cross-page repeats of filtered reaction IDs invalidate coverage without lo
   assert.match(s.notifications.at(-1)!, /1 incomplete/);
 });
 
-test("only an unchanged reply owned by this account and handle receives an unmentioned reaction", async t => {
+test("only an unchanged reply verified against its historical author and current handle receives an unmentioned reaction", async t => {
+  const named = { id: "named-id", login: "named" };
   const unchanged = target("owned"), edited = target("edited"), otherHandle = target("other-handle"), otherAccount = target("other-account");
   const body = "Plain reply\r\n末尾\n";
-  const h = await harness(t, async () => noMessages, undefined, undefined, async requests => requests.map(({ target }) => {
+  const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account, undefined, async requests => requests.map(({ target }) => {
     const result = page(target, [target.contentId]);
     return { ...result, snapshot: { ...result.snapshot, body, sender: account,
       ...(target.contentId === edited.contentId ? { revisionAt: reactionAt } : {}) } };
@@ -1201,6 +1196,8 @@ test("only an unchanged reply owned by this account and handle receives an unmen
   const s = h.session("owned-reply");
   s.setIdle(false);
   const saved = state("owned-reply", s.file, true);
+  saved.accountLogin = named.login;
+  saved.account = named;
   for (const locator of [unchanged, edited, otherHandle, otherAccount]) {
     const id = "call-" + locator.contentId;
     saved.reactionTargets[locator.contentId] = locator;
@@ -1376,7 +1373,7 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   assert.deepEqual(result.structuredContent, { status: "published", url, contentId, registered: true });
   assert.equal(result.isError, false);
   assert.deepEqual((await s.reply("parent/0")).structuredContent, result.structuredContent);
-  assert.deepEqual((await s.reply("parent/0", "Changed body")).structuredContent, { status: "failed" });
+  assert.deepEqual((await s.reply("parent/0", "Changed body")).structuredContent, { status: "uncertain" });
   assert.equal((await s.reply("parent/1")).isError, false);
   assert.equal((await s.reply("direct-id")).isError, false);
   assert.equal(calls, 3);
@@ -1504,4 +1501,371 @@ test("bot_reply fences nested calls by repository, thread, session, and cancella
   assert.deepEqual(Object.keys(replies), ["parent/3"]);
   assert.equal(replies["parent/3"].status, "failed");
   assert.equal(calls, 0);
+});
+
+test("global-only save leaves a running bot untouched and new activation saves a concrete selector", async t => {
+  const named = { id: "named-id", login: "named" };
+  const pins: (string | undefined)[] = [];
+  const h = await harness(t, async () => noMessages, async login => {
+    pins.push(login);
+    return login === named.login ? named : account;
+  });
+  const existing = h.session("global-existing");
+  await existing.inbox.save(state("global-existing", existing.file, true));
+  await existing.start();
+  await waitFor(async () => Object.keys((await existing.state())!.checkpoints).length);
+  const before = await existing.state();
+  pins.length = 0;
+  await existing.configure({ botDirty: false, globalDirty: true, defaultAccount: named.login });
+  assert.deepEqual(pins, [named.login]);
+  assert.deepEqual(await existing.state(), before);
+  assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: named.login });
+
+  const fresh = h.session("global-new");
+  await fresh.start();
+  await fresh.command("@bot");
+  assert.equal((await fresh.state())?.accountLogin, named.login);
+  assert.deepEqual((await fresh.state())?.account, named);
+  assert.deepEqual((await fresh.state())?.config.authors, [account]);
+  await fresh.command("stop");
+  await fresh.configure({ botDirty: false, globalDirty: true, defaultAccount: undefined });
+  await fresh.command("@bot");
+  assert.equal((await fresh.state())?.accountLogin, named.login);
+});
+
+test("named candidate failure leaves live authority intact; switching carries queued label but never retries attempted eyes", async t => {
+  const named = { id: "named-id", login: "named" };
+  const oldEyes = gate<void>();
+  let eyesStarted = false;
+  let eyesCalls = 0;
+  let labels = 0;
+  const h = await harness(t, async () => noMessages, async login => {
+    if (login === "missing") throw new GithubError("Unauthenticated", 401);
+    return login === named.login ? named : account;
+  }, undefined, undefined, {
+    ...feedbackTransport,
+    async ensureEyes() {
+      eyesCalls++;
+      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "attempted", accountId: account.id });
+      eyesStarted = true;
+      await oldEyes.promise;
+    },
+    async ensureLabel() {
+      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.label,
+        { status: "attempted", name: "pi-bots:received:seen", accountId: named.id });
+      labels++;
+    },
+  });
+  const s = h.session("feedback-switch");
+  const saved = state("feedback-switch", s.file, true);
+  saved.config.receiptLabelSuffix = "seen";
+  await confirmOnDisk(s, saved, original("confirmed"));
+  await s.inbox.save(saved);
+  await s.start();
+  try {
+    await waitFor(() => eyesStarted);
+    await s.configure({ accountEdited: true, account: { kind: "named", login: "missing" } });
+    assert.equal((await s.state())?.active, true);
+    assert.deepEqual((await s.state())?.account, account);
+    await s.configure({ accountEdited: true, account: { kind: "named", login: named.login } });
+    await waitFor(async () => (await s.state())?.messages.confirmed.feedback?.label?.status === "applied");
+    assert.equal(labels, 1);
+    assert.equal(eyesCalls, 1);
+    assert.deepEqual((await s.state())?.account, named);
+    assert.deepEqual((await s.state())?.config.authors, [account]);
+    assert.equal((await s.state())?.activatedAt, saved.activatedAt);
+    await s.command("");
+    assert.match(s.notifications.at(-1) ?? "", /feedback operations held/);
+  } finally { oldEyes.release(); }
+  await waitFor(async () => (await s.state())?.messages.confirmed.feedback?.eyes.status === "applied");
+  assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "applied", accountId: account.id });
+});
+
+test("bot_reply recognizes a historical publication or uncertainty after a deliberate account switch", async t => {
+  const named = { id: "named-id", login: "named" };
+  let calls = 0;
+  const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account,
+    undefined, undefined, undefined, {
+      resolveReply: async () => replyDestination,
+      publishReply: async () => {
+        if (++calls === 2) throw new GithubError("lost response");
+        return publishedFixture(calls);
+      },
+    });
+  const s = h.session("reply-switch");
+  await s.inbox.save(state("reply-switch", s.file, true));
+  await s.start();
+  await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
+  const first = await s.reply("published");
+  assert.equal((first.structuredContent as { status: string }).status, "published");
+  assert.deepEqual((await s.reply("uncertain")).structuredContent, { status: "uncertain" });
+  await s.configure({ accountEdited: true, account: { kind: "named", login: named.login } });
+  await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
+  assert.deepEqual((await s.reply("published")).structuredContent, first.structuredContent);
+  assert.deepEqual((await s.reply("published", "Different body")).structuredContent, { status: "uncertain" });
+  assert.deepEqual((await s.reply("uncertain")).structuredContent, { status: "uncertain" });
+  assert.equal(calls, 2);
+  assert.equal((await s.state())?.replies.published.accountId, account.id);
+});
+
+test("a partial global write failure rebases the bot draft and retries only the profile preference", async t => {
+  const named = { id: "named-id", login: "named" };
+  const pins: (string | undefined)[] = [];
+  const h = await harness(t, async () => noMessages, async login => {
+    pins.push(login);
+    return login === named.login ? named : account;
+  });
+  const s = h.session("global-partial");
+  await s.inbox.save(state("global-partial", s.file, false));
+  await s.start();
+  const path = join(h.dir, "pi-bots", "settings.json");
+  await s.configureScript(async (draft, save) => {
+    Object.assign(draft, { botDirty: true, globalDirty: true, account: { kind: "global" }, accountEdited: true,
+      authorLogins: account.login, defaultAccount: named.login });
+    await writeFile(path, "malformed test fixture");
+    assert.match(await save(draft) ?? "", /Bot configuration saved and applied; global default was not saved/);
+    assert.equal(draft.botDirty, false);
+    assert.equal(draft.globalDirty, true);
+    assert.equal(draft.authorLogins, undefined);
+    assert.deepEqual(draft.account, { kind: "named", login: named.login });
+    assert.equal((await s.state())?.accountLogin, named.login);
+    assert.equal((await s.state())?.active, false);
+    assert.equal(await readFile(path, "utf8"), "malformed test fixture");
+    await rm(path);
+    pins.length = 0;
+    assert.equal(await save(draft), undefined);
+    assert.deepEqual(pins, [named.login]); // Independent global validation, not a second bot application.
+    assert.equal(draft.globalDirty, false);
+  });
+  assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: named.login });
+});
+
+test("selector changes retain checkpoints only when the verified stable account is unchanged", async t => {
+  const same = { ...account, login: "same" };
+  const named = { id: "named-id", login: "named" };
+  const h = await harness(t, async () => noMessages, async login => login === named.login ? named : login === same.login ? same : account);
+  const s = h.session("checkpoint-switch");
+  const saved = state("checkpoint-switch", s.file, true);
+  saved.checkpoints[repository.id + ":issue_comments"] = reactionAt;
+  saved.reactionTargets.old = { ...target("old"), checkpointAt: reactionAt };
+  assert.equal(await s.inbox.accept(saved, original("pending")), true);
+  await s.inbox.save({ ...saved, active: false });
+  const before = (await s.state())!;
+  await s.start();
+  await s.configure({ accountEdited: true, account: { kind: "named", login: same.login } });
+  const retained = (await s.state())!;
+  assert.deepEqual(retained.checkpoints, before.checkpoints);
+  assert.deepEqual(retained.reactionTargets, before.reactionTargets);
+  await s.configure({ accountEdited: true, account: { kind: "named", login: named.login } });
+  const switched = (await s.state())!;
+  assert.deepEqual(switched.checkpoints, {});
+  assert.deepEqual(switched.reactionTargets.old, target("old"));
+  assert.equal(switched.activatedAt, before.activatedAt);
+  assert.equal(switched.reactionSince, before.reactionSince);
+  assert.equal(switched.addressingSince, before.addressingSince);
+  assert.deepEqual(switched.messages, before.messages);
+  assert.deepEqual(switched.config.authors, before.config.authors);
+});
+
+for (const failure of ["reselection confirmation", "same-token 401"] as const) {
+  test("live locator fences a durable dispatch before " + failure, async t => {
+    const resumeSave = gate<void>();
+    const answer = gate<boolean>();
+    let saving = false;
+    let revoked = false;
+    let rejectedLookup = false;
+    const save = Inbox.prototype.save;
+    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+      if (next.messages.queued?.status === "dispatching") {
+        saving = true;
+        await resumeSave.promise;
+      }
+      return save.call(this, next);
+    });
+    const replacement = { id: "replacement", login: "replacement" };
+    const h = await harness(t, async () => noMessages, async () =>
+      revoked && failure === "reselection confirmation" ? replacement : account);
+    t.mock.method(h.github, "author", async () => {
+      rejectedLookup = true;
+      throw new GithubError("Unauthenticated", 401);
+    });
+    const s = h.session("live-locator");
+    await s.inbox.accept(state("live-locator", s.file, true), original("queued"));
+    await s.start();
+    let command: Promise<void> | undefined;
+    try {
+      await waitFor(() => saving);
+      revoked = true;
+      if (failure === "reselection confirmation") {
+        s.confirmations.push(answer.promise);
+        command = s.configure({ accountEdited: true, account: { kind: "cli" } });
+        await waitFor(() => s.confirmationTitles.includes("GitHub identity changed"));
+      } else {
+        command = s.configure({ authorLogins: "sender" });
+        await waitFor(() => rejectedLookup);
+      }
+      await nextTurn();
+      resumeSave.release();
+      // Allow the old dispatch to finish its storage attempt before confirming.
+      await waitFor(async () => h.sent.length || (await s.state())?.messages.queued.status === "pending");
+      assert.equal(h.sent.length, 0);
+      s.setIdle(false);
+    } finally {
+      resumeSave.release();
+      answer.release(true);
+      await command;
+    }
+    const saved = (await s.state())!;
+    assert.equal(saved.active, failure === "reselection confirmation");
+    assert.deepEqual(saved.account, saved.active ? replacement : account);
+    assert.equal(saved.messages.queued.status, "pending");
+  });
+}
+
+test("a fresh session opens settings and saves global-only changes without waiting for normal CLI identity", async t => {
+  const normalIdentity = gate<typeof account>();
+  const named = { id: "named-id", login: "named" };
+  let normalLookups = 0;
+  const h = await harness(t, async () => noMessages, async login => {
+    if (login === named.login) return named;
+    normalLookups++;
+    return normalIdentity.promise;
+  });
+  const s = h.session("fresh-global-only");
+  await s.start();
+  let opened = false;
+  let saved = false;
+  const command = s.configureScript(async (draft, save) => {
+    opened = true;
+    assert.equal(draft.botDirty, false);
+    assert.deepEqual(draft.authors, []);
+    Object.assign(draft, { globalDirty: true, defaultAccount: named.login });
+    assert.equal(await save(draft), undefined);
+    saved = true;
+  });
+  try {
+    await waitFor(() => opened || normalLookups);
+    assert.equal(opened, true);
+    await command;
+    assert.equal(saved, true);
+    assert.equal(normalLookups, 0);
+    assert.equal(await s.state(), undefined);
+    assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: named.login });
+  } finally {
+    normalIdentity.release(account);
+    await command;
+  }
+  await s.configure({ repositoryNames: repository.nameWithOwner });
+  assert.deepEqual((await s.state())?.config.authors, [account]);
+  assert.deepEqual((await s.state())?.account, named);
+  assert.equal(normalLookups, 1);
+});
+
+for (const stage of ["before rename", "after rename"] as const) {
+  test("a global save aborted by a session switch does not update the old draft " + stage, async t => {
+    const h = await harness(t, async () => noMessages);
+    const old = h.session("global-stale");
+    const replacement = h.session("global-replacement");
+    const temporary = join(h.dir, "pi-bots", "settings.json.");
+    const resume = gate<void>();
+    let waiting = false;
+    await old.start();
+    const method = stage === "before rename" ? "writeFile" : "rm";
+    const realWrite = fs.writeFile;
+    const realRemove = fs.rm;
+    const mock = method === "writeFile" ? t.mock.method(fs, "writeFile", async (...args: Parameters<typeof realWrite>) => {
+      await realWrite(...args);
+      if (String(args[0]).startsWith(temporary)) { waiting = true; await resume.promise; }
+    }) : t.mock.method(fs, "rm", async (...args: Parameters<typeof realRemove>) => {
+      if (String(args[0]).startsWith(temporary)) { waiting = true; await resume.promise; }
+      await realRemove(...args);
+    });
+    syncBuiltinESMExports();
+    let rejected = false;
+    const command = old.configureScript(async (draft, save) => {
+      draft.globalDirty = true;
+      draft.defaultAccount = account.login;
+      await assert.rejects(save(draft), { name: "AbortError" });
+      assert.equal(draft.globalDirty, true);
+      rejected = true;
+    });
+    try {
+      await waitFor(() => waiting);
+      await replacement.start();
+    } finally {
+      resume.release();
+      try { await command; }
+      finally { mock.mock.restore(); syncBuiltinESMExports(); }
+    }
+    assert.equal(rejected, true);
+    assert.deepEqual(old.notifications, []);
+    // Cancellation fences publication before rename, but does not roll back an
+    // already committed preference if the command ends during cleanup.
+    assert.deepEqual(await readGlobalSettings(h.dir), stage === "before rename" ? {} : { defaultAccount: account.login });
+  });
+}
+
+test("opaque live validation error fences dispatch before recheck and polling verifies again", async t => {
+  const clock = pollClock(t);
+  const resumeSave = gate<void>();
+  const resumeRecheck = gate<void>();
+  let saving = false;
+  let rechecking = false;
+  let failAuthor = false;
+  let configSignal: AbortSignal | undefined;
+  let identities = 0;
+  const save = Inbox.prototype.save;
+  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    if (next.messages.queued?.status === "dispatching") {
+      saving = true;
+      await resumeSave.promise;
+    }
+    return save.call(this, next);
+  });
+  const h = await harness(t, async () => noMessages, async () => { identities++; return account; });
+  const pin = h.github.pin;
+  t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+    const operation = await pin(signal, login);
+    if (failAuthor) {
+      configSignal = signal;
+      const recheck = operation.recheck;
+      operation.recheck = async (account, checkSignal, fence) => {
+        if (checkSignal === configSignal) { rechecking = true; await resumeRecheck.promise; }
+        return recheck(account, checkSignal, fence);
+      };
+    }
+    return operation;
+  });
+  t.mock.method(h.github, "author", async () => { throw new GithubError("No response"); });
+  const s = h.session("opaque-recheck");
+  s.setIdle(false);
+  const saved = state("opaque-recheck", s.file, true);
+  await s.inbox.accept(saved, original("queued"));
+  await s.start();
+  await clock.scheduled();
+  s.setIdle(true);
+  await s.settled();
+  let command: Promise<void> | undefined;
+  try {
+    await waitFor(() => saving);
+    failAuthor = true;
+    command = s.configure({ authorLogins: "sender" });
+    await waitFor(() => rechecking);
+    resumeSave.release();
+    await s.settled();
+    await waitFor(async () => h.sent.length || (await s.state())?.messages.queued.status === "pending");
+    assert.equal(h.sent.length, 0);
+  } finally {
+    resumeSave.release();
+    resumeRecheck.release();
+    await command;
+  }
+  assert.equal((await s.state())?.active, true);
+  assert.deepEqual((await s.state())?.config, saved.config);
+  const beforeRetry = identities;
+  failAuthor = false;
+  await clock.tick();
+  await waitFor(() => h.sent.length);
+  assert.ok(identities > beforeRetry);
+  assert.equal(h.sent.length, 1);
 });

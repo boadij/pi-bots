@@ -62,7 +62,16 @@ export type ReplyIntent = ReplyIntentBase & (
   | { status: "publishing" | "failed" | "uncertain"; contentId?: never; url?: never; publishedAt?: never }
   | { status: "published"; contentId: string; url: string; publishedAt: string }
 );
+export type FeedbackAction =
+  | { status: "queued" }
+  | { status: "attempted" | "applied"; accountId: string };
 export type DeliveryFeedback = {
+  handle: string;
+  eyes: FeedbackAction;
+  label?: FeedbackAction & { name: string };
+};
+export type GlobalSettings = { defaultAccount?: string };
+type V3Feedback = {
   accountId: string;
   handle: string;
   eyes: "pending" | "applied";
@@ -105,10 +114,11 @@ export type InboxRecord = {
   historicalReceiptLabel?: true;
 };
 export type BotState = {
-  version: 3;
+  version: 4;
   sessionId: string;
   sessionFile?: string;
   account: GitHubIdentity;
+  accountLogin?: string;
   active: boolean;
   config: BotConfig;
   activatedAt: string;
@@ -126,13 +136,18 @@ type LegacySource = Pick<IncomingMessage, "id" | "repository" | "source" | "thre
   lastEditedAt: null;
   editorId: null;
 };
-type V2State = Omit<BotState, "version" | "config" | "reactionSince" | "reactionTargets" | "replies"> & {
+type V3State = Omit<BotState, "version" | "accountLogin" | "messages"> & {
+  version: 3;
+  messages: Record<string, Omit<InboxRecord, "feedback"> & { feedback?: V3Feedback }>;
+};
+type V2State = Omit<V3State, "version" | "config" | "reactionSince" | "reactionTargets" | "replies" | "messages"> & {
   version: 2;
   config: Omit<BotConfig, "writesEnabled" | "receiptLabelSuffix">;
+  messages: Record<string, Omit<InboxRecord, "feedback" | "historicalReceiptLabel">>;
 };
 type LegacyState = Omit<V2State, "version" | "addressingSince" | "messages"> & {
   version: 1;
-  messages: Record<string, Omit<InboxRecord, "source"> & { source: LegacySource }>;
+  messages: Record<string, Omit<V2State["messages"][string], "source"> & { source: LegacySource }>;
 };
 
 function handlePattern(handle: string, flags: string): RegExp {
@@ -245,10 +260,10 @@ export function matchingOwnedReply(
 ): Extract<ReplyIntent, { status: "published" }> | undefined {
   const publishedAt = Date.parse(snapshot.publishedAt);
   // revisionAt represents any verified post-publication edit, including an edit at the same timestamp.
-  if (!Number.isFinite(publishedAt) || snapshot.revisionAt !== undefined || snapshot.sender.id !== state.account.id) return undefined;
+  if (!Number.isFinite(publishedAt) || snapshot.revisionAt !== undefined) return undefined;
   const bodyDigest = digest(snapshot.body);
   return Object.values(state.replies).find((reply): reply is Extract<ReplyIntent, { status: "published" }> =>
-    bindsReply(reply, snapshot, bodyDigest) && reply.accountId === state.account.id &&
+    bindsReply(reply, snapshot, bodyDigest) && reply.accountId === snapshot.sender.id &&
     reply.handle === state.config.handle && Date.parse(reply.publishedAt) === publishedAt);
 }
 
@@ -275,14 +290,13 @@ export function matches(message: IncomingMessage, config: ReceptionScope): boole
 export function matchesDelivery(record: InboxRecord, body: string, state: BotState): boolean {
   const message = { ...record.source, body };
   const reply = message.trigger.kind === "reacted" && message.trigger.reply ? reactionReply(message, digest(body), state.replies) : undefined;
-  return matchesAddressed(message, state.config, reply?.accountId === state.account.id ? reply : undefined,
+  return matchesAddressed(message, state.config, reply,
     record.historicalReceiptLabel === true);
 }
 
 export function matchesReception(message: IncomingMessage, state: BotState): boolean {
-  const candidate = message.trigger.kind === "reacted" && message.trigger.reply ?
+  const reply = message.trigger.kind === "reacted" && message.trigger.reply ?
     reactionReply(message, digest(message.body), state.replies) : undefined;
-  const reply = candidate?.accountId === state.account.id ? candidate : undefined;
   if (!matchesAddressed(message, state.config, reply)) return false;
   let cutoff = state.activatedAt;
   const history = state.priorScopes ?? [];
@@ -348,6 +362,8 @@ function hash(value: string | Buffer): string {
 
 const object = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonempty = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+export const validAccountLogin = (v: unknown): v is string => nonempty(v) && v.length <= 39 &&
+  /^[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/i.test(v);
 const positiveInteger = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 const timestamp = (v: unknown): boolean => nonempty(v) &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(v) &&
@@ -419,16 +435,31 @@ function sourceThread(source: unknown): ThreadFilter["kind"] {
     source === "discussion" || source === "discussion_comment" ? "discussion" : "pull_request";
 }
 
-function validFeedback(v: unknown, record: Record<string, unknown>, source: Omit<IncomingMessage, "body">): boolean {
+function validFeedbackAction(v: unknown, ...extra: string[]): boolean {
+  return object(v) && (v.status === "queued" ? onlyKeys(v, "status", ...extra) :
+    (v.status === "attempted" || v.status === "applied") && canonicalId(v.accountId) &&
+    onlyKeys(v, "status", "accountId", ...extra));
+}
+
+function validFeedback(v: unknown, record: Record<string, unknown>, source: Omit<IncomingMessage, "body">, legacy: boolean): boolean {
   if (!object(v) || record.status !== "delivered" || !timestamp(record.deliveredAt) ||
-    !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest) || !canonicalId(v.accountId) || !nonempty(v.handle) ||
-    (v.eyes !== "pending" && v.eyes !== "applied") || !onlyKeys(v, "accountId", "handle", "eyes", "label")) return false;
+    !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest) || !nonempty(v.handle)) return false;
+  if (legacy ? !canonicalId(v.accountId) || (v.eyes !== "pending" && v.eyes !== "applied") ||
+    !onlyKeys(v, "accountId", "handle", "eyes", "label") :
+    !validFeedbackAction(v.eyes) || !onlyKeys(v, "handle", "eyes", "label")) return false;
   if (v.label === undefined) return true;
   if (source.thread.kind === "discussion" || !object(v.label) || typeof v.label.name !== "string" ||
-    !v.label.name.startsWith(RECEIPT_PREFIX) || (v.label.status !== "pending" && v.label.status !== "applied") ||
-    !onlyKeys(v.label, "name", "status")) return false;
+    !v.label.name.startsWith(RECEIPT_PREFIX)) return false;
+  if (legacy ? (v.label.status !== "pending" && v.label.status !== "applied") || !onlyKeys(v.label, "name", "status") :
+    !validFeedbackAction(v.label, "name")) return false;
   try { return receiptLabelName(v.label.name.slice(RECEIPT_PREFIX.length)) === v.label.name; }
   catch { return false; }
+}
+
+function migrateFeedback({ accountId, handle, eyes, label }: V3Feedback): DeliveryFeedback {
+  // Legacy pending can represent an already submitted mutation, not fresh work.
+  const action = (status: V3Feedback["eyes"]): FeedbackAction => ({ status: status === "pending" ? "attempted" : "applied", accountId });
+  return { handle, eyes: action(eyes), ...(label && { label: { name: label.name, ...action(label.status) } }) };
 }
 
 function validScopeHistory(value: unknown, current: unknown, cutoff: unknown): boolean {
@@ -505,6 +536,59 @@ async function atomicWrite(path: string, contents: string | Buffer, publish: typ
   }
 }
 
+async function directoriesReady(create: boolean, paths: string[]): Promise<boolean> {
+  for (const path of paths) {
+    if (create) {
+      try { await mkdir(path, { mode: 0o700 }); }
+      catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
+    }
+    try {
+      if (!(await lstat(path)).isDirectory()) throw new Error("Invalid inbox directory");
+    } catch (error) {
+      if (!create && errorCode(error, "ENOENT")) return false;
+      throw error;
+    }
+  }
+  return true;
+}
+
+function validateGlobalSettings(settings: unknown): asserts settings is GlobalSettings {
+  if (!object(settings) || !onlyKeys(settings, "defaultAccount") ||
+    (settings.defaultAccount !== undefined && !validAccountLogin(settings.defaultAccount))) {
+    throw new Error("Invalid Pi Bots global settings");
+  }
+}
+
+export async function readGlobalSettings(agentDir: string): Promise<GlobalSettings> {
+  const directory = resolve(agentDir, "pi-bots");
+  if (!await directoriesReady(false, [directory])) return {};
+  let bytes: Buffer;
+  try { ({ bytes } = await readRegular(join(directory, "settings.json"))); }
+  catch (error) {
+    if (errorCode(error, "ENOENT")) return {};
+    throw error;
+  }
+  let settings: unknown;
+  try { settings = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { throw new Error("Malformed Pi Bots global settings"); }
+  validateGlobalSettings(settings);
+  return settings;
+}
+
+export async function saveGlobalSettings(agentDir: string, settings: GlobalSettings, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  validateGlobalSettings(settings);
+  const directory = resolve(agentDir, "pi-bots");
+  await directoriesReady(true, [directory]);
+  // Never replace malformed or unreadable preferences, including symlinks.
+  await readGlobalSettings(agentDir);
+  await atomicWrite(join(directory, "settings.json"), JSON.stringify(settings), (temp, path) => {
+    // The command can be cancelled during validation or staging. Do not start the rename if stale.
+    signal?.throwIfAborted();
+    return rename(temp, path);
+  });
+}
+
 // Mutations are serialized by the session coordinator.
 export class Inbox {
   private readonly directories: string[];
@@ -545,31 +629,20 @@ export class Inbox {
   }
 
   private async directoriesReady(create: boolean, paths = this.directories): Promise<boolean> {
-    for (const path of paths) {
-      if (create) {
-        try { await mkdir(path, { mode: 0o700 }); }
-        catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
-      }
-      try {
-        if (!(await lstat(path)).isDirectory()) throw new Error("Invalid inbox directory");
-      } catch (error) {
-        if (!create && errorCode(error, "ENOENT")) return false;
-        throw error;
-      }
-    }
-    return true;
+    return directoriesReady(create, paths);
   }
 
-  private validate(state: unknown): asserts state is BotState | V2State | LegacyState {
-    if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3) ||
+  private validate(state: unknown): asserts state is BotState | V3State | V2State | LegacyState {
+    if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3 && state.version !== 4) ||
       (state.version !== 1 && !timestamp(state.addressingSince)) || typeof state.active !== "boolean" ||
-      !identity(state.account) || !validConfig(state.config, state.version === 3) || !timestamp(state.activatedAt) ||
+      !identity(state.account) || !validConfig(state.config, state.version >= 3) || !timestamp(state.activatedAt) ||
+      (state.accountLogin !== undefined && (state.version !== 4 || !validAccountLogin(state.accountLogin))) ||
       !validScopeHistory(state.priorScopes, state.config, state.activatedAt) ||
       !object(state.checkpoints) || !Object.values(state.checkpoints).every(timestamp) || !object(state.messages)) {
       throw new Error("Invalid inbox state");
     }
     const replies = new Map<string, ReplyIntent>();
-    if (state.version === 3) {
+    if (state.version >= 3) {
       if (!timestamp(state.reactionSince) || !object(state.reactionTargets) || !object(state.replies)) {
         throw new Error("Invalid inbox state");
       }
@@ -607,12 +680,12 @@ export class Inbox {
         (record.envelopeDigest !== undefined && !sha256(record.envelopeDigest)) ||
         (record.status === "dispatching" && (!timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
         !["pending", "dispatching", "delivered", "uncertain", "discarded"].some(s => s === record.status) ||
-        !(state.version === 1 ? validLegacySource(record.source, id) : validSource(record.source, id, state.version === 3))) {
+        !(state.version === 1 ? validLegacySource(record.source, id) : validSource(record.source, id, state.version >= 3))) {
         throw new Error("Invalid inbox record");
       }
-      if (state.version === 3) {
+      if (state.version >= 3) {
         if (Object.hasOwn(record, "body") || !validSource(record.source, id) ||
-          (record.feedback !== undefined && !validFeedback(record.feedback, record, record.source)) ||
+          (record.feedback !== undefined && !validFeedback(record.feedback, record, record.source, state.version === 3)) ||
           ((record.source.trigger.kind === "labeled" && isReceiptLabel(record.source.trigger.label)) ?
             record.historicalReceiptLabel !== true : Object.hasOwn(record, "historicalReceiptLabel")) ||
           (record.source.trigger.kind === "reacted" && record.source.trigger.reply &&
@@ -627,7 +700,7 @@ export class Inbox {
     }
   }
 
-  private async readState(): Promise<BotState | V2State | LegacyState | undefined> {
+  private async readState(): Promise<BotState | V3State | V2State | LegacyState | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     let contents: Buffer;
     try { ({ bytes: contents } = await readRegular(this.statePath)); }
@@ -646,11 +719,16 @@ export class Inbox {
   async load(): Promise<BotState | undefined> {
     const state = await this.readState();
     if (!state) return undefined;
-    if (state.version === 3) {
-      if (!Object.values(state.replies).some(reply => reply.status === "publishing")) return state;
+    if (state.version === 3 || state.version === 4) {
+      if (state.version === 4 && !Object.values(state.replies).some(reply => reply.status === "publishing")) return state;
       const replies = Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, ReplyIntent] =>
         [id, reply.status === "publishing" ? { ...reply, status: "uncertain" } : reply]));
-      const next = { ...state, replies };
+      const messages = state.version === 4 ? state.messages : Object.fromEntries(Object.entries(state.messages).map(([id, record]) => {
+        const { feedback, ...rest } = record;
+        return [id, feedback ? { ...rest, feedback: migrateFeedback(feedback) } : rest];
+      }));
+      const next: BotState = { ...state, version: 4, replies, messages };
+      this.validate(next);
       await atomicWrite(this.statePath, JSON.stringify(next), rename);
       return next;
     }
@@ -666,7 +744,7 @@ export class Inbox {
       [id, record.source.trigger.kind === "labeled" && isReceiptLabel(record.source.trigger.label) ?
         { ...record, historicalReceiptLabel: true } : record]));
     const next: BotState = {
-      ...state, version: 3, addressingSince, reactionSince, messages, replies: {}, reactionTargets: {},
+      ...state, version: 4, addressingSince, reactionSince, messages, replies: {}, reactionTargets: {},
       config: { ...state.config, writesEnabled: DEFAULT_WRITES_ENABLED },
       checkpoints: clampCheckpoints(state.checkpoints, reactionSince),
     };
@@ -697,7 +775,7 @@ export class Inbox {
   private async readForWrite(state: BotState): Promise<BotState | undefined> {
     // Validate without migrating in the middle of a save/admission using a prior snapshot.
     const stored = await this.readState();
-    if (stored && (stored.version !== 3 || stored.addressingSince !== state.addressingSince || stored.reactionSince !== state.reactionSince)) {
+    if (stored && (stored.version !== 4 || stored.addressingSince !== state.addressingSince || stored.reactionSince !== state.reactionSince)) {
       throw new Error("Reload inbox before writing state");
     }
     for (const record of Object.values(state.messages)) {
@@ -712,7 +790,7 @@ export class Inbox {
 
   async save(state: BotState): Promise<void> {
     this.validate(state);
-    if (state.version !== 3) throw new Error("Invalid inbox state");
+    if (state.version !== 4) throw new Error("Invalid inbox state");
     // Never replace an unreadable or differently owned state, even without a prior load.
     await this.readForWrite(state);
     await this.writeState(state);
@@ -757,14 +835,17 @@ export class Inbox {
     const { body, ...source } = message;
     if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
       !validSource(source, message.id)) return false;
-    if (state.version !== 3) throw new Error("Invalid inbox state");
+    if (state.version !== 4) throw new Error("Invalid inbox state");
     this.validate(state);
     if (!matchesReception(message, state)) return false;
     const stored = await this.readForWrite(state);
     if (stored && Object.hasOwn(stored.messages, message.id)) return false;
-    if (source.trigger.kind === "reacted" && source.trigger.reply &&
-      (!stored || reactionReply(source, digest(body), stored.replies)?.accountId !== state.account.id ||
-        stored.account.id !== state.account.id || stored.config.handle !== state.config.handle)) return false;
+    if (source.trigger.kind === "reacted" && source.trigger.reply) {
+      if (!stored || stored.account.id !== state.account.id || stored.config.handle !== state.config.handle) return false;
+      const bodyDigest = digest(body);
+      const reply = reactionReply(source, bodyDigest, stored.replies);
+      if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, state.replies))) return false;
+    }
     await this.directoriesReady(true, [...this.directories, this.artifacts, this.files, this.reservations]);
     const artifactPath = this.artifactPath(message.id);
     const bytes = Buffer.from(body, "utf8");

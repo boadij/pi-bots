@@ -5,11 +5,11 @@ For installation, examples and commands, see the [README](../README.md).
 ## Activation and polling
 
 Installation alone does not start monitoring. Activation discovers the
-current GitHub repository and authorizes only your authenticated GitHub account
-by default. Activation validates the authenticated account and repository
-identity, saves the listener configuration, and starts monitoring. Initial
-source discovery continues after activation; polling reports unavailable
-sources in the bot's operational status.
+current GitHub repository and authorizes only your normal CLI identity
+by default, even when the bot uses a named account. Activation validates the
+bot account and repository identity, saves the configuration, and starts
+monitoring. Initial source discovery continues after activation; polling
+reports unavailable sources in the bot's operational status.
 
 New listeners exclude historical content, using the next whole second as the
 reception cutoff. The default polling interval is 30 seconds; nested reviews
@@ -38,8 +38,8 @@ and discussions target a five-minute scan interval.
   can each deliver for the same thread. Discussion labels are not supported.
 - **React:** An authorized GitHub user can address a tracked post with 👍, 👎,
   😄, 🎉, 😕, ❤️ or 🚀. The post must contain the handle in its own body or
-  supported title, or be a registered reply owned by this exact session,
-  account and handle. Prior label delivery alone does not address reactions.
+  supported title, or be a registered reply belonging to this exact session
+  and handle. Prior label delivery alone does not address reactions.
   Owned-reply routing requires the original verified author, publication and
   body with no subsequent edit, even a reverted edit. An edited reply may
   still qualify independently through literal mention routing. 👀 and actions
@@ -75,6 +75,46 @@ choose explicitly whether to keep, replace, or clear existing thread filters.
 GitHub write settings do not reset reception windows. Writes default to on;
 turn them off in `/bot config` to disable receipt feedback and `bot_reply`
 without disabling reaction reception.
+
+## Settings saves and account identity
+
+The native settings list edits a draft. Ctrl+S from the main list validates
+and applies changes; a failed save keeps unapplied edits in the draft. Closing
+a dirty list requires confirmation to discard. Editing alone does not restart
+polling. Saving a new bot configuration activates it; saving an existing
+paused bot keeps it paused.
+
+The bot's credential selector, verified GitHub identity, literal handle and
+authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
+credential lookup, including inherited token variables. Named mode looks up
+the saved login in GitHub CLI storage without inherited token overrides.
+Pi Bots does not save tokens, switch the active CLI account or change the
+environment for ordinary `gh` or Git commands. Polling, reply publication and
+receipt writes all use the bot's selected credential.
+
+An existing bot resumes with its saved selector and must still verify as the
+saved GitHub ID. A missing credential or unexpected identity can pause the
+bot; it does not fall back to another account. To intentionally replace the
+identity, select the account in settings and save; replacing the identity
+under the same selector requires confirmation. An invalid replacement
+candidate does not stop a healthy listener. Untouched sender and repository
+selections retain their stable IDs.
+
+The default for new bots is stored in `<agent-dir>/pi-bots/settings.json`.
+A global-only save does not create, validate or restart the current bot;
+a changed named default is independently verified. Copying the default into
+a bot saves the draft's proposed choice, not a live link to the preference.
+When both parts change, validation precedes saving, then the bot is saved
+before the profile preference. If only the latter write fails, the applied
+bot settings stay clean and the global draft stays dirty for retry without
+restarting the bot again. The two files are not one atomic transaction.
+
+Switching accounts preserves pending deliveries, artifacts, deduplication,
+sender authorization and reply history. If the verified account ID changes,
+discovery and reaction checkpoints reset to cover newly visible actions
+within existing eligibility windows; a selector change that verifies as the
+same ID does not reset them. Previously registered replies remain eligible
+for reactions only with proof of the original author's unchanged publication.
 
 ## Reaction coverage
 
@@ -113,11 +153,15 @@ removes labels and does not apply them to Discussions. The prefix is reserved ca
 new handles cannot use it, and reserved labels do not trigger new requests even
 for pre-upgrade handles. Already accepted historical requests are preserved.
 
-Eyes and labels are verified and recorded independently, with bounded retries
-and separate diagnostics in `/bot`. Feedback requires the original account and
-handle and current authorization. Changing or clearing the suffix does not
-retarget a pending label. Manual removal after verified application does not
-cause automatic reapplication. There is no backfill for old deliveries or for
+Eyes and labels are verified and recorded independently. Each eligible queued
+action is durably marked attempted under the sending account before submission.
+Queued actions can follow a switch if still eligible under the current handle,
+scope and sender authorization. Attempted actions can retry only under their
+original account; actions owned by another account are held and reported in
+`/bot`. A crash between recording an attempt and submission can therefore hold
+an action even if nothing was sent. Applied actions do not repeat. Changing or
+clearing the suffix does not retarget a pending label. Manual removal after
+verified application does not cause automatic reapplication. There is no backfill for old deliveries or for
 deliveries confirmed while writes were off. An existing 👀 may be manual or from
 an earlier delivery, and sessions sharing an account cannot distinguish their
 receipts by reaction alone. It does not acknowledge the latest revision or
@@ -160,9 +204,12 @@ Pi’s `isError` flag on error results. A session-scoped intent is saved before
 submission under the exact native tool-call ID, including nested IDs such as
 `<parent id>/<n>`. A repeated ID with the same destination and body does not
 submit again; reusing the ID with a different fingerprint is rejected. This
-is not remote idempotency. An interrupted or ambiguous submission is never
-reposted automatically; a persisted in-flight intent becomes uncertain on
-reload. An uncertain reply may exist without being registered for reactions.
+is not remote idempotency. An account switch does not change the intent's
+original author or permit reposting. A previous outcome is disclosed only
+when the saved fingerprint and current scope allow it. An interrupted or
+ambiguous submission is never reposted automatically; a persisted in-flight
+intent becomes uncertain on reload. An uncertain reply may exist without being
+registered for reactions.
 
 Writes use a pinned credential and recheck the account, repository, thread,
 active session and write authority before submission. Stop, reconfiguration,
@@ -176,16 +223,19 @@ from inbound coverage.
 Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
 listeners must be configured again. Previously stored artifacts are not deleted.
 
-Within that directory, valid version 1 and 2 inboxes upgrade atomically to
-version 3, preserving accepted records, artifacts and original receipt digests.
+Within that directory, valid version 1–3 inboxes upgrade atomically to version 4,
+preserving accepted records, artifacts and original receipt digests. Upgraded
+bots keep normal CLI selection. Version 3 pending feedback becomes attempted
+under its original account because the mutation might already have reached
+GitHub; applied feedback keeps its original attribution.
 For version 1, title-only publications, edits (including renames), and label
 applications become eligible from the upgrade cutoff; body-based publication
-eligibility is unchanged. For both versions, reactions start at the next
+eligibility is unchanged. For versions 1 and 2, reactions start at the next
 whole second after upgrade. Verified existing mention artifacts can seed
 reaction targets, but reactions before the cutoff are not replayed. Prior
 deliveries do not gain feedback intents. Writes default to enabled for future
 confirmed deliveries, with no receipt label configured by default. Older
-extensions that do not understand v3 cannot read it; downgrading does not
+extensions that do not understand v4 cannot read it; downgrading does not
 convert the inbox back.
 
 Accepted Markdown is stored verbatim under

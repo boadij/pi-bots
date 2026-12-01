@@ -12,6 +12,8 @@ import type { ReactionTarget } from "../extensions/inbox.ts";
 interface Response {
   stdinVariables?: Record<string, string>;
   args?: string[];
+  exactArgs?: string[];
+  env?: Record<string, string | null>;
   value: unknown;
   status?: number;
   headers?: string[];
@@ -40,7 +42,9 @@ async function fixture(t: TestContext, responses: Response[]) {
     'const fs = require("node:fs");',
     'const queue = JSON.parse(fs.readFileSync("responses.json", "utf8"));',
     'const response = queue.shift();',
-    'if (!response || !response.args?.every(arg => process.argv.slice(2).includes(arg))) process.exit(90);',
+    'const args = process.argv.slice(2);',
+    'if (!response || (response.exactArgs ? JSON.stringify(args) !== JSON.stringify(response.exactArgs) : !response.args?.every(arg => args.includes(arg)))) process.exit(90);',
+    'if (Object.entries(response.env ?? {}).some(([key, value]) => (process.env[key] ?? null) !== value)) process.exit(97);',
     'if (response.stdinVariables) {',
     '  const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));',
     '  if (!require("node:util").isDeepStrictEqual(variables, response.stdinVariables) || Object.values(variables).some(value => process.argv.includes(value))) process.exit(94);',
@@ -321,7 +325,7 @@ test("pinned requests use only the operation token and recheck observes independ
   const ambient = process.env.GH_TOKEN;
   process.env.GH_TOKEN = "synthetic-ambient";
   t.after(() => { if (ambient === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = ambient; });
-  const token = (raw: string): Response => ({ args: ["auth", "token", "--hostname", "github.com"], token: "synthetic-ambient", value: null, plain: true, raw });
+  const token = (raw: string): Response => ({ exactArgs: ["auth", "token", "--hostname", "github.com"], token: "synthetic-ambient", value: null, plain: true, raw });
   const who = { id: "U_sender", login: "sender" };
   const gh = await fixture(t, [
     token("synthetic-A"), { args: ["user"], token: "synthetic-A", value: { login: who.login } },
@@ -341,6 +345,63 @@ test("pinned requests use only the operation token and recheck observes independ
   assert.equal(fenced, true);
   assert.equal(process.env.GH_TOKEN, "synthetic-ambient");
   await assert.rejects(gh.pin(), { message: "GitHub CLI active credential could not be obtained" });
+});
+
+function ambientCredentials(t: TestContext) {
+  const env = { GH_TOKEN: "synthetic-ambient-gh", GITHUB_TOKEN: "synthetic-ambient-github", GH_DEBUG: "api" };
+  for (const [key, value] of Object.entries(env)) {
+    const previous = process.env[key];
+    process.env[key] = value;
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  }
+  return env;
+}
+
+const storedEnv = { GH_TOKEN: null, GITHUB_TOKEN: null, GH_DEBUG: "" };
+
+test("account discovery uses structured status without exposing ambient credentials or raw CLI output", async t => {
+  const ambient = ambientCredentials(t);
+  const status = (value: unknown): Response => ({ exactArgs: ["auth", "status", "--hostname", "github.com", "--json", "hosts", "--jq",
+    '(.hosts["github.com"] // []) | map({login, state, active})'], env: storedEnv, value, plain: true });
+  const accounts = [{ login: "bot-42", state: "success", active: true }, { login: "other", state: "error", active: false }];
+  const gh = await fixture(t, [status(accounts), status([]), status([{ login: "not a login", state: "success", active: true }]),
+    status([{ login: "other", state: "error", active: "false" }]), { ...status(null), raw: "synthetic-secret" },
+    { ...status(null), exit: 1, stderr: "unknown flag: --json\nsynthetic-secret" }]);
+  assert.deepEqual(await gh.listAccounts(), accounts);
+  assert.deepEqual(await gh.listAccounts(), []);
+  for (let i = 0; i < 3; i++) await assert.rejects(gh.listAccounts(), /returned invalid account status/);
+  await assert.rejects(gh.listAccounts(), { message: "Could not list stored GitHub accounts; use a GitHub CLI version that supports gh auth status --json hosts" });
+  for (const [key, value] of Object.entries(ambient)) assert.equal(process.env[key], value);
+});
+
+test("named pins and rechecks use the same stored locator independently of active credentials", async t => {
+  ambientCredentials(t);
+  const token = (raw: string): Response => ({ exactArgs: ["auth", "token", "--hostname", "github.com", "--user", "Bot-42"],
+    env: storedEnv, value: null, plain: true, raw });
+  const who = { id: "U_selected", login: "bot-42" };
+  const account = (credential: string, value: typeof who): Response[] => {
+    const env = { GH_TOKEN: credential, GITHUB_TOKEN: "", GH_DEBUG: "" };
+    return [{ args: ["user"], env, value: { login: value.login } }, { ...gql({ viewer: value }), env }];
+  };
+  const gh = await fixture(t, [token("selected-A"), ...account("selected-A", who), token("selected-A"),
+    token("selected-B"), ...account("selected-B", who),
+    token("selected-C"), ...account("selected-C", { ...who, id: "U_reassigned" }),
+    { ...token("synthetic-secret"), exit: 1, stderr: "no oauth token found for github.com account synthetic-secret" },
+    token("wrong"), ...account("wrong", { ...who, login: "other" }), token("invalid token")]);
+  const op = await gh.pin(undefined, "Bot-42");
+  assert.deepEqual(await op.account(), who);
+  // The fake CLI requires --user on every lookup, even after ambient inputs change.
+  process.env.GH_TOKEN = "different-ambient-account";
+  let fences = 0;
+  const recheck = () => op.recheck(who, undefined, () => { fences++; });
+  assert.equal(await recheck(), "same");
+  assert.equal(await recheck(), "rotated");
+  assert.equal(await recheck(), "changed");
+  assert.equal(fences, 2);
+  await assert.rejects(recheck(), { message: "GitHub CLI stored account credential could not be obtained", status: 401 });
+  await assert.rejects((await gh.pin(undefined, "Bot-42")).account(), { message: "GitHub credential does not match the selected stored account login", status: 401 });
+  await assert.rejects(gh.pin(undefined, "Bot-42"), { status: 401 });
+  await assert.rejects(gh.pin(undefined, "--user"), /Invalid stored GitHub account login/);
 });
 
 test("child-process debug logging refuses gh before spawn without disclosing credentials", async t => {
