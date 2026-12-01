@@ -1,14 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Github, GithubError, type ScanGroup } from "./github.ts";
+import { Type, type Static } from "typebox";
+import { Github, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
-  Inbox, SOURCE_KINDS, digest, envelope, matches, receptionWindow,
-  type BotConfig, type BotState, type GitHubIdentity, type InboxRecord, type SourceKind, type ThreadFilter,
+  DEFAULT_WRITES_ENABLED, Inbox, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
+  matchesSender, reactionEmoji, receiptLabelName, receptionWindow,
+  type BotConfig, type BotState, type GitHubIdentity, type InboxRecord, type IncomingMessage, type ReplyIntent, type SourceKind, type ThreadFilter,
 } from "./inbox.ts";
+
+const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
+const replyOutput = Type.Union([
+  Type.Object({ status: Type.Literal("published"), url: Type.String(), contentId: Type.String(), registered: Type.Boolean() }),
+  Type.Object({ status: Type.Literal("failed") }),
+  Type.Object({ status: Type.Literal("uncertain") }),
+]);
+
+function replyResult(structuredContent: Static<typeof replyOutput>, text: string) {
+  return { structuredContent, content: [{ type: "text" as const, text }], details: undefined,
+    isError: structuredContent.status !== "published" || !structuredContent.registered };
+}
 
 const overlap = 300_000;
 const nestedInterval = 300_000;
+const reactionBatch = 16;
+const feedbackBatch = 4;
+const reactionCursorLimit = 10_000;
 const receiptGrace = 30_000;
 const inlineLimit = 128 * 1024;
 const groups: [ScanGroup, SourceKind[], boolean][] = [
@@ -42,9 +59,12 @@ function csv(input: string): string[] {
   return [...new Set(input.split(",").map(item => item.trim()).filter(Boolean))];
 }
 
-function validateHandle(handle: string): void {
+class ConfigError extends Error {}
+
+function validateHandle(handle: string, previous?: string): void {
   // oxlint-disable-next-line no-control-regex -- Literal handles intentionally reject ASCII control characters and DEL.
-  if (!handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new Error("Invalid literal handle.");
+  if (!handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new ConfigError("Invalid literal handle.");
+  if (handle !== previous && isReceiptLabel(handle)) throw new ConfigError("Bot handles cannot start with the reserved " + RECEIPT_PREFIX + " prefix.");
 }
 
 async function editConfig(ctx: ExtensionContext, gh: Github, previous: BotConfig | undefined, account: GitHubIdentity, signal: AbortSignal) {
@@ -57,7 +77,7 @@ async function editConfig(ctx: ExtensionContext, gh: Github, previous: BotConfig
   };
   const handle = await input("Literal bot handle", previous?.handle ?? "@herdsman");
   if (handle === undefined) return;
-  validateHandle(handle);
+  validateHandle(handle, previous?.handle);
   const names = await input("GitHub repositories (comma-separated owner/name; blank keeps saved repositories)", previous?.repositories.map(r => r.nameWithOwner).join(", ") ?? "", false);
   if (names === undefined) return;
   const logins = await input("Authorized GitHub logins (comma-separated; blank keeps current authors)", previous?.authors.map(a => a.login).join(", ") ?? account.login, false);
@@ -117,8 +137,29 @@ async function editConfig(ctx: ExtensionContext, gh: Github, previous: BotConfig
     if (!authors.some(a => a.id === author.id)) authors.push(author);
   }
   if (!repositories.length || !authors.length) throw new Error("Specify at least one repository and author.");
+  const enable = "Allow GitHub writes";
+  const disable = "Disable GitHub writes";
+  const writes = (previous?.writesEnabled ?? DEFAULT_WRITES_ENABLED) ? [enable, disable] : [disable, enable];
+  signal.throwIfAborted();
+  const writeAction = await ctx.ui.select("GitHub writes (current: " + writes[0] + ")", writes, { signal });
+  signal.throwIfAborted();
+  if (writeAction !== enable && writeAction !== disable) return;
+  let receiptLabelSuffix = previous?.receiptLabelSuffix;
+  const keepLabel = "Keep receipt label";
+  const editLabel = "Change or clear receipt label";
+  const labelAction = receiptLabelSuffix === undefined ? editLabel : await ctx.ui.select(
+    "Receipt label (current: " + receiptLabelName(receiptLabelSuffix) + ")", [keepLabel, editLabel], { signal },
+  );
+  signal.throwIfAborted();
+  if (labelAction === editLabel) {
+    const suffix = await input("Receipt label suffix after " + RECEIPT_PREFIX + " (blank disables)", receiptLabelSuffix ?? "", false);
+    if (suffix === undefined) return;
+    try { receiptLabelSuffix = receiptLabelName(suffix) === undefined ? undefined : suffix; }
+    catch { throw new ConfigError("Invalid receipt label suffix: the full label must be at most 50 characters and contain no control characters."); }
+  } else if (labelAction !== keepLabel) return;
   return { handle, repositories, authors, sources: [...selected],
-    threads: threadAction === keep ? previous?.threads : threadAction === replace ? threads : undefined, pollIntervalSeconds };
+    threads: threadAction === keep ? previous?.threads : threadAction === replace ? threads : undefined, pollIntervalSeconds,
+    writesEnabled: writeAction === enable, receiptLabelSuffix };
 }
 
 type Binding = {
@@ -139,6 +180,8 @@ type Binding = {
   authEpoch: number;
   problem?: string;
   coverage: Map<string, string>;
+  reactionCoverage?: string;
+  feedbackProblem?: string;
   rejected: Map<string, number>;
   unverifiedPublications: Map<string, number>;
   holds: Map<string, string>;
@@ -147,7 +190,7 @@ type Binding = {
 export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGithub = (cwd: string) => new Github(cwd)) {
   let current: Binding | undefined;
   let tail = Promise.resolve();
-  // Dialogs and initial validation run outside this queue. Commits recheck credentials inside it.
+  // Outbound writes use only short local checks and durable commits in this queue.
   function serialized<T>(work: () => Promise<T>): Promise<T> {
     const result = tail.then(work);
     tail = result.then(() => undefined, () => undefined);
@@ -156,8 +199,69 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   const bound = (b: Binding) => current === b && !b.life.signal.aborted &&
     b.id === b.ctx.sessionManager.getSessionId() && (!b.file || b.file === b.ctx.sessionManager.getSessionFile());
 
+  // Capture before the first await. Use the same authority and pinned client for
+  // destination resolution, durable intent (if any), and the remote mutation.
+  function captureWrite(ctx: ExtensionContext, cancellation?: AbortSignal) {
+    const candidate = current;
+    if (!candidate?.file || candidate.file !== ctx.sessionManager.getSessionFile() || candidate.id !== ctx.sessionManager.getSessionId() ||
+        !candidate.state || !candidate.poll) return;
+    const { file, poll, authEpoch } = candidate;
+    const { config, account } = candidate.state;
+    const b: Binding = candidate;
+    const signal = cancellation ? AbortSignal.any([b.life.signal, poll.signal, cancellation]) : poll.signal;
+    const sameSession = () => bound(b) && b.file === file && !b.blocked;
+    const sameGeneration = () => sameSession() && b.poll === poll && b.state?.active &&
+      b.state.config === config && b.state.account === account;
+    const live = () => Boolean(sameGeneration() && !signal.aborted && config.writesEnabled && b.verified && b.authEpoch === authEpoch);
+    if (!live()) return;
+    const assertLive = (destination?: ReplyDestination) => {
+      if (!live() || (destination && (destination.repository.id !== destination.thread.repositoryId ||
+          !matchesThreadScope(destination.thread, config)))) throw new GithubWriteRejected("GitHub write is no longer authorized");
+    };
+    const fence = () => {
+      if (!sameGeneration() || b.authEpoch !== authEpoch) return;
+      b.verified = false;
+      b.authEpoch++;
+    };
+    async function checkCredential(gh: Github, destination?: ReplyDestination) {
+      assertLive(destination);
+      let result;
+      try { result = await gh.recheck(account, signal, fence); }
+      catch (error) {
+        if (signal.aborted && b.authEpoch === authEpoch) throw error;
+        fence();
+        if (error instanceof GithubError && error.status === 401 && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
+        throw error;
+      }
+      if (result !== "same") {
+        fence();
+        if (result === "changed" && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
+        throw new GithubWriteRejected("GitHub credential changed before submission");
+      }
+      assertLive(destination);
+    }
+    async function pin(verifiedClient?: Github) {
+      assertLive();
+      if (verifiedClient) return verifiedClient; // Only the poll's already account-checked pin.
+      try {
+        const gh = await b.gh.pin(signal);
+        assertLive();
+        const identity = await gh.account(signal);
+        assertLive();
+        if (identity.id !== account.id) throw new GithubError("GitHub account changed before submission", 401);
+        await checkCredential(gh);
+        return gh;
+      } catch (error) {
+        if (error instanceof GithubError && error.status === 401 && live()) await pauseAuth(b);
+        throw error;
+      }
+    }
+    return { binding: b, config, account, signal, sameSession, live, assertLive, checkCredential, pin };
+  }
+
   function stopPoll(b: Binding) {
     b.verified = false;
+    b.reactionCoverage = undefined;
     b.poll?.abort();
     b.poll = undefined;
     clearTimeout(b.pollTimer);
@@ -170,8 +274,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const s = b.state;
     const records = Object.values(s?.messages ?? {});
     const pending = records.filter(r => r.status === "pending" || r.status === "dispatching").length;
-    const attention = b.problem || b.holds.size || records.some(r => r.status === "uncertain");
-    const degraded = [...b.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
+    const attention = b.problem || b.holds.size || records.some(r => r.status === "uncertain") ||
+      Object.values(s?.replies ?? {}).some(reply => reply.status === "uncertain");
+    const degraded = b.feedbackProblem || b.reactionCoverage || [...b.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
       [...b.rejected.values(), ...b.unverifiedPublications.values()].some(Boolean);
     const connecting = b.activation !== undefined && !b.activation.signal.aborted;
     b.ctx.ui.setStatus("bot", attention ? "● bot: attention required" : connecting ? "● bot: connecting…" :
@@ -207,6 +312,113 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
   }
 
+  pi.registerTool({
+    name: "bot_reply",
+    label: "Reply to conversation",
+    description: "Publish Markdown in an allowed GitHub conversation. Authorized reactions to registered replies can arrive as incoming bot messages.",
+    exposure: "direct",
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    parameters: replyParameters,
+    outputSchema: replyOutput,
+    async execute(toolCallId, params, cancellation, _onUpdate, ctx) {
+      const failed = (text: string) => replyResult({ status: "failed" }, text);
+      const uncertain = () => replyResult({ status: "uncertain" },
+        "The reply may have been published. Inspect the GitHub conversation before issuing a new call; this call will not repost.");
+      const published = ({ url, contentId }: { url: string; contentId: string }, registered: boolean) =>
+        replyResult({ status: "published", url, contentId, registered }, registered ? "Published reply: " + url :
+          "Published reply: " + url + ". Local registration failed; reactions may not be routed. Do not repost.");
+      const authority = captureWrite(ctx, cancellation);
+      const candidate = current;
+      const binding = candidate?.file && bound(candidate) && candidate.id === ctx.sessionManager.getSessionId() &&
+        candidate.file === ctx.sessionManager.getSessionFile() ? candidate : undefined;
+      const previous = () => {
+        const replies = binding?.state?.replies;
+        return replies && Object.hasOwn(replies, toolCallId) ? replies[toolCallId] : undefined;
+      };
+      const withoutFingerprint = (text: string) => {
+        const prior = previous();
+        // Without a verified match, don't disclose a previous publication URL
+        // or imply that a possibly published operation definitively failed.
+        return prior && prior.status !== "failed" ? uncertain() : failed(text);
+      };
+      // Wait for earlier intent commits before concluding that there was no prior publication.
+      const reject = (text: string) => serialized(async () => withoutFingerprint(text));
+      if (!authority) return reject("An active, verified session with GitHub writes enabled is required.");
+      if (!toolCallId || !params || typeof params.thread !== "string" || !params.thread.trim() || typeof params.body !== "string" ||
+          Object.keys(params).some(key => key !== "thread" && key !== "body")) return reject("Expected a GitHub conversation URL and Markdown body.");
+      const { binding: b, config, account, signal } = authority;
+      const { thread, body } = params;
+      try { validateReplyBody(body, config.handle); }
+      catch (error) { return reject(error instanceof GithubWriteRejected ? error.message : "Invalid reply body."); }
+      const bodyDigest = digest(body);
+      let gh: Github;
+      let destination: ReplyDestination;
+      try {
+        gh = await authority.pin();
+        const state = b.state!;
+        const knownTargets = [
+          ...Object.values(state.messages).map(record => record.source).filter(source => source.url === thread),
+          ...Object.values(state.replies).flatMap(reply => {
+            if (reply.status !== "published" || reply.url !== thread) return [];
+            const target = state.reactionTargets[reply.contentId];
+            return target ? [{ ...target, url: reply.url }] : [];
+          }),
+        ];
+        destination = await gh.resolveReply(thread, config.repositories, knownTargets, signal);
+        authority.assertLive(destination);
+      } catch {
+        return reject("Could not verify an authorized GitHub reply destination. No reply was submitted.");
+      }
+      const { id, nameWithOwner } = destination.repository;
+      const intent: ReplyIntent = { id: toolCallId, accountId: account.id, handle: config.handle, repository: { id, nameWithOwner },
+        thread: destination.thread, destinationId: destination.destinationId, bodyDigest, startedAt: new Date().toISOString(), status: "publishing" };
+      const existing = await serialized(async () => {
+        if (!authority.live()) return withoutFingerprint("Reply authorization ended before submission.");
+        const state = b.state!;
+        const prior = previous();
+        if (prior) {
+          if (prior.bodyDigest !== bodyDigest || prior.accountId !== account.id || prior.handle !== config.handle ||
+              prior.repository.id !== intent.repository.id || prior.thread.kind !== intent.thread.kind || prior.thread.number !== intent.thread.number ||
+              prior.destinationId !== intent.destinationId) return failed("This tool-call ID was already used for a different reply.");
+          if (prior.status === "published") return published(prior, true);
+          if (prior.status === "failed") return failed("This tool call previously failed without publishing; it was not resubmitted.");
+          return uncertain();
+        }
+        if (!await commit(b, { ...state, replies: { ...state.replies, [toolCallId]: intent } })) {
+          return failed("Could not save the reply intent. No reply was submitted.");
+        }
+      });
+      if (existing) return existing;
+
+      let submitting = false;
+      let publication: PublishedReply | undefined;
+      let outcome: ReplyIntent;
+      try {
+        await authority.checkCredential(gh, destination);
+        authority.assertLive(destination);
+        submitting = true;
+        publication = await gh.publishReply(destination, body, config.handle, account, signal);
+        const { contentId, url, publishedAt } = publication;
+        outcome = { ...intent, status: "published", contentId, url, publishedAt };
+      } catch (error) {
+        outcome = { ...intent, status: !submitting || error instanceof GithubWriteRejected ? "failed" : "uncertain" };
+      }
+      const registered = await serialized(async () => {
+        if (!authority.sameSession()) return false;
+        const state = b.state!;
+        if (state.replies[toolCallId] !== intent) return false;
+        const reactionTargets = publication ? { ...state.reactionTargets, [publication.contentId]: {
+          contentId: publication.contentId, source: publication.source, repository: intent.repository, thread: intent.thread,
+        } } : state.reactionTargets;
+        const saved = await commit(b, { ...state, replies: { ...state.replies, [toolCallId]: outcome }, reactionTargets });
+        if (saved) status(b);
+        return saved;
+      });
+      if (publication) return published(publication, registered);
+      return outcome.status === "uncertain" ? uncertain() : failed("The GitHub reply was not published.");
+    },
+  });
+
   async function reconcile(b: Binding, restoring = false) {
     const s = b.state;
     if (!s || b.blocked || !bound(b)) return;
@@ -229,7 +441,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     let newlyUncertain = false;
     for (const r of outstanding) {
       if (r.envelopeDigest && native.has(r.envelopeDigest) && persisted.has(r.envelopeDigest)) {
-        messages[r.messageId] = { ...r, status: "delivered", deliveredAt: new Date().toISOString() };
+        const delivered: InboxRecord = { ...r, status: "delivered", deliveredAt: new Date().toISOString() };
+        if (s.config.writesEnabled && r.dispatchedAt) {
+          try {
+            const body = await b.inbox.readArtifact(r);
+            // Legacy or differently addressed receipts still prove delivery, but
+            // cannot authorize new feedback under this configuration.
+            if (matchesDelivery(r, body, s) && r.envelopeDigest === digest(envelope(r, s.config.handle, body, b.inbox.exposedPath(r)))) {
+              const name = r.source.thread.kind === "discussion" ? undefined : receiptLabelName(s.config.receiptLabelSuffix);
+              delivered.feedback = { accountId: s.account.id, handle: s.config.handle, eyes: "pending",
+                ...(name ? { label: { name, status: "pending" } } : {}) };
+            }
+          } catch { /* An unverifiable artifact does not invalidate receipt proof. */ }
+        }
+        messages[r.messageId] = delivered;
       } else if (r.status === "dispatching" && (restoring || (
         b.ctx.isIdle() && !b.ctx.hasPendingMessages() && Date.now() >= Date.parse(r.dispatchedAt ?? "") + receiptGrace
       ))) {
@@ -287,7 +512,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         continue;
       }
       if (!bound(b) || b.poll !== poll || !b.verified || b.authEpoch !== authEpoch) return;
-      if (!matches({ ...r.source, body }, s.config)) {
+      if (!matchesDelivery(r, body, s)) {
         b.holds.set(r.messageId, "excluded by current configuration");
         continue;
       }
@@ -330,6 +555,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   function startPoll(b: Binding) {
     stopPoll(b);
+    b.feedbackProblem = undefined;
     const poll = new AbortController();
     const { signal } = poll;
     b.poll = poll;
@@ -337,15 +563,209 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const due = new Map<string, number>();
     let failures = 0;
     let regularDue = 0;
+    let pinned: Github | undefined;
+    let pinnedEpoch: number | undefined;
+    let reactionsFirst = false;
+    let feedbackFirst = true;
+    // Insertion order is the round-robin queue. Cursors stay in this generation;
+    // only completed sweep starts survive in the inbox.
+    type Sweep = { started: number; floor: string; next: { after: string; before: string }; cursors: Set<string>; ids: Set<string> };
+    type Work = { due: number; sweep?: Sweep; issue?: "unavailable" | "incomplete" };
+    const queue = new Map<string, Work>();
+    const mustStopCycle = (error: unknown) => error instanceof GithubError &&
+      (error.status === 401 || error.status === 429 || error.retryAt !== undefined);
+
+    function updateReactionCoverage(config: BotConfig, primary: number) {
+      let unavailable = 0, incomplete = 0, overdue = 0;
+      const now = Date.now();
+      for (const [id, target] of Object.entries(b.state!.reactionTargets)) {
+        if (!matchesScope(target, config)) continue;
+        if (!queue.has(id)) queue.set(id, { due: target.checkpointAt ? Date.parse(target.checkpointAt) + primary : now });
+        const work = queue.get(id)!;
+        if (work.issue === "unavailable") unavailable++;
+        else if (work.issue === "incomplete") incomplete++;
+        else if (now - (work.sweep?.started ?? work.due) >= primary) overdue++;
+      }
+      b.reactionCoverage = unavailable || incomplete || overdue ?
+        "Reaction coverage degraded: " + unavailable + " unavailable, " + incomplete + " incomplete, " + overdue + " behind polling cadence." : undefined;
+    }
+
+    async function pollReactions(operation: Github, recheck: () => Promise<void>, config: BotConfig, primary: number, floor: number, authEpoch: number) {
+      const authorized = () => live() && b.authEpoch === authEpoch;
+      updateReactionCoverage(config, primary);
+      const started = Date.now();
+      const requests: ReactionPageRequest[] = [];
+      for (const [id, work] of queue) {
+        const target = b.state!.reactionTargets[id];
+        if (!target || !matchesScope(target, config) || work.due > started) continue;
+        const first = requests[0];
+        if (first && (work.sweep || target.source !== first.target.source)) continue;
+        const since = Math.max(floor, target.checkpointAt ? Date.parse(target.checkpointAt) - overlap : floor);
+        requests.push({ target, floor: work.sweep?.floor ?? new Date(since).toISOString(), ...work.sweep?.next });
+        if (work.sweep || requests.length === reactionBatch) break;
+      }
+      if (!requests.length) return false;
+      for (const { target: { contentId } } of requests) {
+        const work = queue.get(contentId)!;
+        queue.delete(contentId);
+        queue.set(contentId, work);
+      }
+      const retry = (work: Work, issue: NonNullable<Work["issue"]>) => {
+        work.issue = issue;
+        work.due = Date.now() + (issue === "unavailable" ? nestedInterval : Math.max(primary, 60_000));
+        work.sweep = undefined;
+      };
+      let results: ReactionPageResult[];
+      try {
+        results = await operation.reactionPages(requests, signal);
+      } catch (error) {
+        if (!live()) return true;
+        if (!(error instanceof GithubError && error.status === 401)) await recheck();
+        if (!live()) return true;
+        if (mustStopCycle(error)) throw error; // Cooldown retains same-authority continuations.
+        for (const { target } of requests) retry(queue.get(target.contentId)!, "incomplete");
+        updateReactionCoverage(config, primary);
+        return true;
+      }
+      for (const [index, request] of requests.entries()) {
+        if (!authorized()) return true;
+        const { target } = request;
+        const work = queue.get(target.contentId)!;
+        const result = results[index];
+        const pageIds = result?.status === "page" ? result.rawIds ?? result.reactions.map(({ id }) => id) : [];
+        const sweep = work.sweep;
+        const cursors = sweep?.cursors ?? new Set<string>();
+        const ids = sweep?.ids ?? new Set<string>();
+        const committed = await serialized(async () => {
+          if (!authorized()) return false;
+          await recheck();
+          if (!authorized()) return false;
+          if (!result || result.status !== "page" || pageIds.some(id => ids.has(id)) ||
+            (result.next && (cursors.has(result.next.after) || cursors.size >= reactionCursorLimit))) {
+            retry(work, result?.status === "unavailable" ? "unavailable" : "incomplete");
+            return true;
+          }
+          const { snapshot, next } = result;
+          const mentioned = addressesTarget(snapshot, config.handle);
+          const reply = !mentioned && snapshot.sender && matchingOwnedReply({ ...snapshot, sender: snapshot.sender }, b.state!);
+          try {
+            if (mentioned || reply) for (const { id, content, createdAt, sender } of result.reactions) {
+              if (!authorized()) return false;
+              const message: IncomingMessage = {
+                contentId: target.contentId, repository: target.repository, source: target.source, thread: target.thread,
+                body: snapshot.body, title: snapshot.title, url: snapshot.url, sender, triggeredAt: createdAt,
+                id: "reaction:" + id, trigger: { kind: "reacted", reactionId: id, reaction: content,
+                  ...(reply ? { reply: { id: reply.id, handle: reply.handle } } : {}) },
+              };
+              await b.inbox.accept(b.state!, message);
+            }
+          } catch {
+            if (bound(b)) failStorage(b);
+            return false;
+          }
+          if (!authorized()) return false;
+          const sweepStart = sweep?.started ?? started;
+          if (next) {
+            cursors.add(next.after);
+            for (const id of pageIds) ids.add(id);
+            work.sweep = { started: sweepStart, floor: request.floor, next, cursors, ids };
+            work.due = started;
+          } else {
+            const checkpointAt = new Date(sweepStart).toISOString();
+            if (!await commit(b, { ...b.state!, reactionTargets: { ...b.state!.reactionTargets,
+              [target.contentId]: { ...target, checkpointAt } } })) return false;
+            work.sweep = undefined;
+            work.due = sweepStart + primary;
+          }
+          work.issue = undefined;
+          return true;
+        });
+        if (!committed || !authorized()) return true;
+        schedulePump(b);
+      }
+      updateReactionCoverage(config, primary);
+      return true;
+    }
+
+    type FeedbackWork = { messageId: string; kind: "eyes" | "label"; due: number; failures: number };
+    const feedbackQueue = new Map<string, FeedbackWork>();
+
+    async function pollFeedback(operation: Github, primary: number) {
+      const authority = captureWrite(b.ctx);
+      if (!authority) return;
+      const { config, account, signal } = authority;
+      const eligible = new Set<string>();
+      for (const record of Object.values(b.state!.messages)) {
+        const intent = record.feedback;
+        if (record.status !== "delivered" || intent?.accountId !== account.id || intent.handle !== config.handle ||
+            !matchesScope(record.source, config) || !matchesSender(record.source.sender, config)) continue;
+        const kinds: FeedbackWork["kind"][] = [];
+        if (intent.eyes === "pending") kinds.push("eyes");
+        if (intent.label?.status === "pending" && intent.label.name === receiptLabelName(config.receiptLabelSuffix)) kinds.push("label");
+        for (const kind of kinds) {
+          const key = kind + ":" + record.messageId;
+          eligible.add(key);
+          if (!feedbackQueue.has(key)) feedbackQueue.set(key, { messageId: record.messageId, kind, due: 0, failures: 0 });
+        }
+      }
+      for (const key of feedbackQueue.keys()) if (!eligible.has(key)) feedbackQueue.delete(key);
+      const batch = [...feedbackQueue].filter(([, work]) => work.due <= Date.now()).slice(0, feedbackBatch);
+      if (!batch.length) return;
+      const gh = await authority.pin(operation);
+      for (const [key, work] of batch) {
+        if (!authority.live()) break;
+        feedbackQueue.delete(key);
+        feedbackQueue.set(key, work);
+        const r = b.state!.messages[work.messageId];
+        const intent = r.feedback!;
+        try {
+          const body = await b.inbox.readArtifact(r);
+          authority.assertLive();
+          if (!matchesDelivery(r, body, b.state!)) { feedbackQueue.delete(key); continue; }
+          const destination = await gh.verifyTarget(r.source, signal);
+          authority.assertLive(destination);
+          const labelId = work.kind === "label" ? await gh.resolveReceiptLabel(destination, intent.label!.name, signal) : undefined;
+          await authority.checkCredential(gh, destination);
+          // Check synchronously after the await and immediately before submitting.
+          authority.assertLive(destination);
+          if (labelId === undefined) await gh.ensureEyes(destination, account, signal);
+          else await gh.ensureLabel(destination, labelId, signal);
+          await serialized(async () => {
+            if (!authority.sameSession()) return;
+            const latest = b.state!.messages[r.messageId];
+            // Preserve a verified outcome under the original intent even if
+            // configuration changed. Never retarget it or update a replacement session.
+            const feedback = latest?.feedback;
+            if (!feedback || latest.deliveryId !== r.deliveryId || feedback.accountId !== intent.accountId || feedback.handle !== intent.handle) return;
+            if (work.kind === "eyes" && feedback.eyes === "pending") {
+              await patchRecord(b, { ...latest, feedback: { ...feedback, eyes: "applied" } });
+            } else if (work.kind === "label" && feedback.label?.status === "pending" && feedback.label.name === intent.label?.name) {
+              await patchRecord(b, { ...latest, feedback: { ...feedback, label: { ...feedback.label, status: "applied" } } });
+            }
+          });
+          feedbackQueue.delete(key);
+        } catch (error) {
+          if (mustStopCycle(error) && live()) throw error;
+          if (!authority.live()) break;
+          work.due = Date.now() + Math.min(900_000, Math.max(primary, 60_000) * 2 ** Math.min(work.failures++, 5));
+        }
+      }
+      if (!live()) return;
+      const failed = [...feedbackQueue.values()].filter(work => work.failures > 0);
+      b.feedbackProblem = failed.length ? "Delivery feedback degraded: " + failed.filter(work => work.kind === "eyes").length +
+        " reaction and " + failed.filter(work => work.kind === "label").length + " label operations waiting to retry." : undefined;
+    }
+
     async function tick() {
       if (!live()) return;
-      const { config, account, activatedAt, addressingSince, priorScopes } = b.state!;
+      const { config, account, activatedAt, addressingSince, priorScopes, reactionSince } = b.state!;
       // REST's since is exclusive; admission still applies the inclusive cutoff.
       const scopeFloor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt);
       const floor = scopeFloor - 1000;
       // A root that moves ahead of the cursor may reappear only next sweep.
       // Its application can predate the root's newer updated_at (e.g. unlabeling).
       const labelSince = new Date(Math.max(scopeFloor, Date.parse(addressingSince))).toISOString();
+      const reactionFloor = Math.max(scopeFloor, Date.parse(reactionSince));
       const primary = config.pollIntervalSeconds * 1000;
       const regular = Date.now() >= regularDue;
       const nestedEnabled = groups.some(([, kinds, nested]) => nested && kinds.some(kind => config.sources.includes(kind)));
@@ -353,34 +773,55 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       try {
         b.verified = false;
         const authEpoch = b.authEpoch;
-        const operation = await b.gh.pin(signal);
-        const identity = await operation.account(signal);
+        if (pinnedEpoch !== authEpoch) {
+          pinned = undefined;
+          for (const work of queue.values()) work.sweep = undefined;
+        }
+        const operation = pinned ?? await b.gh.pin(signal);
         if (!live()) return;
-        if (identity.id !== account.id) { await pauseAuth(b); return; }
         let fenced = false;
         const fence = () => {
-          if (fenced || !live()) return;
+          if (fenced || !live() || b.authEpoch !== authEpoch) return;
           fenced = true;
           b.verified = false;
           b.authEpoch++;
+          pinned = undefined;
+          for (const work of queue.values()) work.sweep = undefined;
         };
         const recheck = async () => {
           try {
-            const result = await operation.recheck(identity, signal, fence);
+            const result = await operation.recheck(account, signal, fence);
             if (result === "changed") throw new GithubError("GitHub account changed during polling", 401);
-            if (result === "rotated") throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+            if (result === "rotated" || b.authEpoch !== authEpoch) {
+              throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+            }
           } catch (error) {
             fence();
             throw error;
           }
         };
+        if (pinned) await recheck(); // Check continuity before reusing a credential or cursor.
+        if (!live()) return;
+        const identity = await operation.account(signal);
+        if (!live()) return;
+        if (identity.id !== account.id) { await pauseAuth(b); return; }
         await recheck();
         if (!live()) return;
+        pinned = operation;
+        pinnedEpoch = authEpoch;
         b.verified = authEpoch === b.authEpoch;
         schedulePump(b);
+        const runFeedbackFirst = feedbackFirst;
+        feedbackFirst = !feedbackFirst;
+        if (runFeedbackFirst) await pollFeedback(operation, primary);
+        if (!live()) return;
+        if (!b.verified) throw new GithubError("GitHub credential could not be verified");
         let degraded = false;
-        const mustStopCycle = (error: unknown) => error instanceof GithubError &&
-          (error.status === 401 || error.status === 429 || error.retryAt !== undefined);
+        // Alternate ordering so a sweep that exhausts this tick's quota does not always go first.
+        const first = reactionsFirst;
+        reactionsFirst = !reactionsFirst;
+        const ranReactions = first && await pollReactions(operation, recheck, config, primary, reactionFloor, authEpoch);
+        if (!live()) return;
         for (const repo of config.repositories) {
           let resolved: Awaited<ReturnType<Github["repository"]>>;
           const repoKey = repo.id + ":repository";
@@ -431,24 +872,34 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               continue;
             }
             if (!live()) return;
+            const authorized = () => live() && b.authEpoch === authEpoch;
             const committed = await serialized(async () => {
-              if (!live()) return false;
+              if (!authorized()) return false;
               // Check at the admission boundary, not before waiting for other inbox work.
               await recheck();
-              if (!live()) return false;
+              if (!authorized()) return false;
               try {
                 for (const message of result.messages) {
-                  if (!live()) return false;
+                  if (!authorized()) return false;
                   await b.inbox.accept(b.state!, message);
                 }
               } catch {
                 if (bound(b)) failStorage(b);
                 return false;
               }
-              if (!live()) return false;
-              return nested || await commit(b, { ...b.state!, checkpoints: { ...b.state!.checkpoints, [key]: result.checkpointAt ?? new Date(started).toISOString() } });
+              if (!authorized()) return false;
+              const state = b.state!;
+              const discovered = (result.targets ?? []).filter(target => target.repository.id === resolved.id &&
+                sources.includes(target.source) && matchesScope(target, config) && !Object.hasOwn(state.reactionTargets, target.contentId));
+              if (nested && !discovered.length) return true;
+              return commit(b, { ...state,
+                checkpoints: nested ? state.checkpoints : { ...state.checkpoints, [key]: result.checkpointAt ?? new Date(started).toISOString() },
+                reactionTargets: { ...state.reactionTargets, ...Object.fromEntries(discovered.map(target => [target.contentId, target])) },
+              });
             });
-            if (!committed || !live()) return;
+            if (!live()) return;
+            if (!committed && !authorized()) throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+            if (!committed) return;
             if (nested) due.set(key, started + nestedInterval);
             b.rejected.set(key, result.rejectedEdits);
             b.unverifiedPublications.set(key, result.unverifiedPublications ?? 0);
@@ -459,6 +910,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }
         }
         if (regular) regularDue = Date.now() + primary;
+        if (!live()) return;
+        if (!ranReactions) await pollReactions(operation, recheck, config, primary, reactionFloor, authEpoch);
+        else updateReactionCoverage(config, primary);
+        if (!runFeedbackFirst && live()) await pollFeedback(operation, primary);
+        if (!live()) return;
+        if (!b.verified) throw new GithubError("GitHub credential could not be verified");
         if (nestedEnabled) wait = Math.min(wait, Math.max(1, regularDue - Date.now()));
         failures = 0;
         b.problem = undefined;
@@ -488,7 +945,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!bound(b) || signal.aborted) return;
     const records = Object.values(b.state?.messages ?? {}).filter(r => ["pending", "dispatching", "uncertain"].includes(r.status));
     if (!records.length) { ctx.ui.notify("No unresolved bot messages.", "info"); return; }
-    const labels = records.map((r, i) => (i + 1) + ". " + r.status + " · " + r.source.url + (b.holds.has(r.messageId) ? " · " + b.holds.get(r.messageId) : ""));
+    const labels = records.map((r, i) => {
+      const { trigger, sender, url } = r.source;
+      const reaction = trigger.kind === "reacted" ? " · " + reactionEmoji(trigger.reaction) + " by " + sender.login : "";
+      return (i + 1) + ". " + r.status + reaction + " · " + url + (b.holds.has(r.messageId) ? " · " + b.holds.get(r.messageId) : "");
+    });
     const label = await ctx.ui.select("Bot inbox", labels, { signal });
     if (!bound(b) || signal.aborted || label === undefined) return;
     const selected = records[labels.indexOf(label)];
@@ -544,7 +1005,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await serialized(async () => {
       if (!bound(b)) return;
       try {
-        b.state = await b.inbox.load();
+        // load upgrades legacy state and recovers interrupted publications only at startup.
+        const restored = await b.inbox.load();
+        if (!bound(b)) return;
+        b.state = restored;
         if (b.state && file && !b.state.sessionFile && !await commit(b, { ...b.state })) return;
       } catch { if (bound(b)) failStorage(b); return; }
       await reconcile(b, true);
@@ -573,7 +1037,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   });
 
   pi.registerCommand("bot", {
-    description: "Activate, configure, stop or inspect the GitHub listener (mentions and issue/PR labels)",
+    description: "Activate, configure, stop or inspect the GitHub listener (mentions, issue/PR labels and reactions)",
     handler: async (args, ctx) => {
       const b = current;
       if (!b || !bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
@@ -583,14 +1047,23 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const { config } = state;
         const rejected = [...b.rejected.values()].reduce((sum, n) => sum + n, 0);
         const unverified = [...b.unverifiedPublications.values()].reduce((sum, n) => sum + n, 0);
+        const replies = Object.values(state.replies);
+        const replyCount = (status: ReplyIntent["status"]) => replies.filter(reply => reply.status === status).length;
         return (state.active ? "Listening as " : "Paused: ") + config.handle +
           "\nRepositories: " + config.repositories.map(r => r.nameWithOwner).join(", ") +
           "\nAuthorized senders: " + config.authors.map(a => a.login).join(", ") +
           "\nSources: " + config.sources.join(", ") + "\nThreads: " + (config.threads?.map(t =>
             (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
           "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
+          "\nReaction targets in scope: " + Object.values(state.reactionTargets).filter(target => matchesScope(target, config)).length +
+          (b.reactionCoverage ? "\n" + b.reactionCoverage : "") +
+          (b.feedbackProblem ? "\n" + b.feedbackProblem : "") +
+          "\nGitHub writes: " + (config.writesEnabled ? "enabled" : "disabled") + "; receipt label: " + (receiptLabelName(config.receiptLabelSuffix) ?? "off") +
+          "\nReplies: " + replyCount("published") + " published, " + replyCount("publishing") + " publishing, " +
+          replyCount("failed") + " failed, " + replyCount("uncertain") + " uncertain" +
           "\nSource availability is determined during polling. Initial source discovery continues after activation." +
           "\nAddressing: literal handle in supported titles or bodies, or an exact issue/PR label. Verified edits can run again; polling can coalesce revisions. Quoted self-mentions can retrigger the same account." +
+          (isReceiptLabel(config.handle) ? "\nThis saved handle uses the reserved receipt prefix and cannot receive new label-addressed requests." : "") +
           "\nDelivery: Markdown + message; current scope window starts " + state.activatedAt + " (unchanged scope keeps its earlier window)" +
           (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
           (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +
@@ -631,7 +1104,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       try {
         if (arg === "inbox") { await inspectInbox(b, ctx, signal); return; }
         const configure = arg === "config";
-        if (!configure) validateHandle(arg);
+        if (!configure) validateHandle(arg, s?.config.handle);
         if (configure && !ctx.hasUI) { ctx.ui.notify("Configuration requires interactive Pi.", "warning"); return; }
         b.activation = command;
         status(b);
@@ -661,7 +1134,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             if (live()) ctx.ui.notify("Unable to discover a GitHub repository. Use /bot config to select one explicitly.", "warning");
             return;
           }
-          config = { handle: arg, repositories: [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }], authors: [account], sources: [...SOURCE_KINDS], pollIntervalSeconds: 30 };
+          config = { handle: arg, repositories: [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }], authors: [account], sources: [...SOURCE_KINDS], pollIntervalSeconds: 30,
+            writesEnabled: DEFAULT_WRITES_ENABLED };
         }
         const coverage = new Map<string, string>();
         for (const repository of config.repositories) {
@@ -695,6 +1169,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         // Fence a dispatch already waiting on storage without waiting for its queue slot.
         const beforeQueue = await recheckCredential();
         const outcome = beforeQueue !== "same" ? beforeQueue : await serialized(async () => {
+          if (!live() || b.blocked) return;
+          // Record receipts already present under the old settings before a
+          // change can enable writes or choose a different label.
+          await reconcile(b);
           // The credential can still change while waiting for the configuration commit.
           const result = await recheckCredential();
           if (!live() || b.blocked || result !== "same") return result;
@@ -702,8 +1180,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           const active = !configure || (previous?.active ?? true);
           stopPoll(b);
           if (!await commit(b, {
-            version: 2, sessionId: b.id, sessionFile: b.file, account, active, config,
-            ...receptionWindow(previous, config), messages: previous?.messages ?? {},
+            version: 3, sessionId: b.id, sessionFile: b.file, account, active, config,
+            ...receptionWindow(previous, config), messages: previous?.messages ?? {}, replies: previous?.replies ?? {},
           }) || !live()) return;
           b.coverage = coverage;
           b.holds.clear();
@@ -726,7 +1204,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (error instanceof GithubError && error.status === 401 && b.state?.active) {
           await pauseAuth(b);
         }
-        else ctx.ui.notify(error instanceof GithubError ? "GitHub validation failed. Check gh authentication and repository access." : "Bot command failed validation; previous configuration was kept.", "error");
+        else ctx.ui.notify(error instanceof GithubError ? "GitHub validation failed. Check gh authentication and repository access." :
+          error instanceof ConfigError ? error.message + " Previous configuration was kept." : "Bot command failed validation; previous configuration was kept.", "error");
       } finally {
         if (b.activation === command) {
           b.activation = undefined;

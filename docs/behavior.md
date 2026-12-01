@@ -36,13 +36,24 @@ and discussions target a five-minute scan interval.
   neither triggers nor cancels a request, and leaving it applied does not
   subscribe the thread to future updates. Publication and label application
   can each deliver for the same thread. Discussion labels are not supported.
+- **React:** An authorized GitHub user can address a tracked post with 👍, 👎,
+  😄, 🎉, 😕, ❤️ or 🚀. The post must contain the handle in its own body or
+  supported title, or be a registered reply owned by this exact session,
+  account and handle. Prior label delivery alone does not address reactions.
+  Owned-reply routing requires the original verified author, publication and
+  body with no subsequent edit, even a reverted edit. An edited reply may
+  still qualify independently through literal mention routing. 👀 and actions
+  without a verified user are ignored. The request names the reaction, actor
+  and target URL and preserves the target’s original Markdown verbatim.
+  Deduplication uses the reaction ID: removal does not cancel an accepted
+  request, and reapplication with a new ID can send another request.
 
 ## Configuration and reception windows
 
 Use `/bot` to view status and `/bot config` to change the handle,
 repositories, authorized authors, source types, thread filters, or polling
 interval. Repositories and senders are matched by stable GitHub IDs. The sender
-is the actor who published, edited, renamed, or applied the label, not
+is the actor who published, edited, renamed, applied the label, or reacted, not
 necessarily the original author. Being a collaborator or knowing the handle is
 not authorization. Handles can be any nonempty literal string (for example,
 `!review`). Title and body matching is case-sensitive and token-bounded,
@@ -61,18 +72,121 @@ Already accepted pending items remain inspectable and can be delivered when
 they match the current filters again. In configuration,
 choose explicitly whether to keep, replace, or clear existing thread filters.
 
+GitHub write settings do not reset reception windows. Writes default to on;
+turn them off in `/bot config` to disable receipt feedback and `bot_reply`
+without disabling reaction reception.
+
+## Reaction coverage
+
+Regular scans discover verified mention targets even when the original author
+is not authorized. Registered replies become targets when publication is recorded.
+A locator is not permission to deliver: the reacting user, current scope and
+continuous eligibility at the action time must all qualify. There is no separate
+historical scan, and reactions need not change GitHub’s `updatedAt`.
+
+The listener interleaves bounded reaction pages with ordinary polling. Each page
+rechecks the target’s publication, identity, repository and thread. For reviews
+and inline review comments, it verifies the exact child’s reaction connection
+and its enclosing PR; the PR back-reference alone does not identify the child.
+Pending reviews and unpublished inline comments are not eligible. The reaction
+must address the verified published snapshot and be strictly later than any
+post-publication revision. Ambiguous same-second revisions do not qualify.
+
+Pages include all reactions at the cutoff second. Verified results are stored
+before advancing the cursor, and only a fully covered sweep advances the durable
+checkpoint to that sweep’s start. Same-credential cooldowns can preserve in-memory
+continuations; changing poll generation or credentials discards them. Restart
+resumes from durable coverage with overlap and deduplication. Pagination is not
+atomic: deleted reactions can be missed, and new reactions can be found on a later
+sweep. Old undiscovered posts may stay undiscovered. As targets accumulate or
+quota is constrained, coverage can fall behind; `/bot` reports unavailable,
+incomplete or overdue coverage rather than promising a fixed delivery interval.
+
+## Confirmed-delivery feedback
+
+When Pi history confirms delivery, Pi Bots records the receipt and, if writes are
+enabled, saves a feedback intent in the same commit. It then ensures 👀 is present
+on the original content, including the target of an incoming reaction. An optional
+suffix in `/bot config` selects an existing `pi-bots:received:<suffix>` label
+on the containing issue or PR. Blank disables labeling. Pi Bots never creates or
+removes labels and does not apply them to Discussions. The prefix is reserved case-insensitively:
+new handles cannot use it, and reserved labels do not trigger new requests even
+for pre-upgrade handles. Already accepted historical requests are preserved.
+
+Eyes and labels are verified and recorded independently, with bounded retries
+and separate diagnostics in `/bot`. Feedback requires the original account and
+handle and current authorization. Changing or clearing the suffix does not
+retarget a pending label. Manual removal after verified application does not
+cause automatic reapplication. There is no backfill for old deliveries or for
+deliveries confirmed while writes were off. An existing 👀 may be manual or from
+an earlier delivery, and sessions sharing an account cannot distinguish their
+receipts by reaction alone. It does not acknowledge the latest revision or
+reaction specifically and never signals task completion.
+
+## Publishing replies
+
+`bot_reply` accepts only `thread` and `body`. Use an HTTPS `github.com` issue,
+PR or Discussion URL, or a supported, verifiable comment or review permalink.
+Unknown or mismatched anchors are rejected. Issue and PR permalinks post an
+ordinary conversation comment on the containing thread, not an inline comment
+or a formal review. A Discussion root URL posts a top-level comment; a comment
+permalink replies to that comment, or to its top-level parent if the permalink
+points to a reply. The allowed repositories and threads govern outgoing writes;
+the incoming sender list does not. Incoming source filters still apply to
+reactions on the resulting comment.
+
+The Markdown body is sent unchanged, with no hidden markers. Blank bodies,
+invalid Unicode, bodies over 262,144 UTF-8 bytes and literal token-bounded
+mentions of the sending listener’s own handle (including in quotes or code)
+are rejected. Other handles can be addressed intentionally.
+
+Pi 1.7+ exposes this as an ordinary tool (`direct` exposure) and makes it
+callable through native Code Mode when active and permitted. Both paths use the
+same execution and authorization, including Pi’s tool selection and permission
+hooks. Herdsman is optional; a restricted role must explicitly allow the tool
+under its existing policy. Code Mode does not grant Bash or bypass that policy.
+The tool is an append-only external write, not a read or an idempotent API.
+
+Scripts can use the tool’s structured result without parsing text:
+
+| Status | Meaning |
+| --- | --- |
+| `published` | `url` and `contentId` identify the verified comment. `registered` says whether the reply and reaction target were saved locally. If false, publication still happened; do not repost to fix local registration. |
+| `failed` | A definite failure, not an ambiguous remote publication. |
+| `uncertain` | Publication could not be verified and may already have happened. Inspect GitHub before explicitly making another call. |
+
+The tool returns human-readable content alongside structured outcomes, with
+Pi’s `isError` flag on error results. A session-scoped intent is saved before
+submission under the exact native tool-call ID, including nested IDs such as
+`<parent id>/<n>`. A repeated ID with the same destination and body does not
+submit again; reusing the ID with a different fingerprint is rejected. This
+is not remote idempotency. An interrupted or ambiguous submission is never
+reposted automatically; a persisted in-flight intent becomes uncertain on
+reload. An uncertain reply may exist without being registered for reactions.
+
+Writes use a pinned credential and recheck the account, repository, thread,
+active session and write authority before submission. Stop, reconfiguration,
+credential changes and cancellation fence pending work; none can revoke an
+already submitted GitHub mutation. Late outcomes must not modify another
+session. `/bot` reports uncertain publications and write diagnostics separately
+from inbound coverage.
+
 ## Inbox and recovery
 
 Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
 listeners must be configured again. Previously stored artifacts are not deleted.
 
-Within that directory, upgrading a valid version 1 inbox to version 2 preserves
-the listener configuration, accepted messages, artifacts, and delivery
-receipts. Title-only publications, edits (including renames), and label
-applications are eligible for discovery only from the upgrade cutoff onward;
-existing body-based publication eligibility is unchanged. Older versions that
-only understand version 1 cannot read the upgraded inbox. Downgrading the
-extension does not convert the inbox back.
+Within that directory, valid version 1 and 2 inboxes upgrade atomically to
+version 3, preserving accepted records, artifacts and original receipt digests.
+For version 1, title-only publications, edits (including renames), and label
+applications become eligible from the upgrade cutoff; body-based publication
+eligibility is unchanged. For both versions, reactions start at the next
+whole second after upgrade. Verified existing mention artifacts can seed
+reaction targets, but reactions before the cutoff are not replayed. Prior
+deliveries do not gain feedback intents. Writes default to enabled for future
+confirmed deliveries, with no receipt label configured by default. Older
+extensions that do not understand v3 cannot read it; downgrading does not
+convert the inbox back.
 
 Accepted Markdown is stored verbatim under
 `<agent-dir>/pi-bots/sessions/<session-id>/artifacts/` in the active Pi profile.
@@ -108,7 +222,8 @@ Pi history entry exists; it does not mean the agent completed the request.
 ## Limits
 
 - Handles only match in configured repositories, not platform-wide. Pi Bots
-  does not create a GitHub bot account and never writes to GitHub.
+  does not create a GitHub bot account. Receipts and replies use the
+  authenticated GitHub account and its existing permissions.
 - An action only authorizes the snapshot at the time it was taken, never a
   later revision. Pi Bots skips actions if it cannot verify who acted and which
   content they addressed. For example, if a title rename and a body edit have
@@ -127,6 +242,23 @@ Pi history entry exists; it does not mean the agent completed the request.
   than reusing results checked before cooldown.
 - Authorization identifies the sender, not the trustworthiness of quoted
   instructions or links in the incoming message.
+
+## GitHub fixture observations
+
+Preimplementation API probes in a disposable fixture exercised reaction reads
+on all eight source classifications, including Discussion replies, and observed
+same-second ties spanning pages. Adding or removing reactions did not change
+any tested target’s `updatedAt`. Review and inline-comment reactions pointed
+back to the enclosing PR, but the tested exact child connections had disjoint
+reaction IDs. The fixture API even accepted reactions on pending review content;
+reaction presence alone is not proof of publication.
+
+The fixture also verified duplicate receipt mutations, returned comment identity,
+Discussion parent semantics and the 262,144-byte comment limit on issue, PR and
+Discussion comments. These are API observations, not end-to-end Pi validation.
+The probes used one authorized account, so they did not verify permission denial
+or cross-account visibility. They did not exercise native Pi invocation, the
+restricted Herdsman Manager profile or the final integrated smoke test.
 
 ## Distribution policy
 

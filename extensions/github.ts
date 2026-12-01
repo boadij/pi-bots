@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { debuglog } from "node:util";
-import { containsHandle } from "./inbox.ts";
-import type { GitHubIdentity, IncomingMessage, Repository, SourceKind } from "./inbox.ts";
+import { addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validReactionContent } from "./inbox.ts";
+import type { GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./inbox.ts";
 
 const childProcessDebug = debuglog("child_process");
 
@@ -17,6 +17,7 @@ export interface ScanOptions {
 }
 export interface ScanResult {
   messages: IncomingMessage[];
+  targets?: ReactionTarget[];
   rejectedEdits: number;
   unverifiedPublications?: number;
   /** Original discovery start of a completed, resumed issues sweep. */
@@ -54,13 +55,6 @@ const markdownFields = "id body url createdAt publishedAt lastEditedAt editor { 
 const edits = "userContentEdits(first:1) { nodes { id editedAt deletedAt editor { __typename ... on User { id login } } } }";
 const renames = "timelineItems(last:1,itemTypes:[RENAMED_TITLE_EVENT]) { nodes { ... on RenamedTitleEvent { id createdAt currentTitle actor { __typename ... on User { id login } } } } }";
 const inlineFields = "state pullRequestReview { submittedAt state }";
-const restFields = {
-  Issue: "number title issueRenames:" + renames,
-  PullRequest: "number title pullRenames:" + renames,
-  IssueComment: "issue { number } pullRequest { number }",
-  PullRequestReviewComment: "pullRequest { number } " + inlineFields,
-};
-
 type Obj = Record<string, unknown>;
 const obj = (value: unknown): Obj | undefined => value && typeof value === "object" && !Array.isArray(value) ? value as Obj : undefined;
 function required(value: unknown): Obj {
@@ -70,6 +64,11 @@ function required(value: unknown): Obj {
 }
 function str(value: unknown): value is string { return typeof value === "string" && value.length > 0; }
 function timestamp(value: unknown): value is string { return str(value) && Number.isFinite(Date.parse(value)); }
+function serverTimestamp(value: unknown): value is string {
+  if (!timestamp(value)) return false;
+  const canonical = new Date(value).toISOString();
+  return value === canonical || value === canonical.replace(".000Z", "Z");
+}
 function identity(value: unknown): GitHubIdentity | undefined {
   const { id, login } = obj(value) ?? {};
   if (str(id) && str(login)) return { id, login };
@@ -158,12 +157,6 @@ function discussionConnections(sources: SourceKind[]): Connection {
   };
 }
 
-const refreshFields = {
-  discussion: ["Discussion", "number repository { id }"],
-  discussion_comment: ["DiscussionComment", "discussion { number repository { id } }"],
-  review: ["PullRequestReview", "pullRequest { number } repository { id } submittedAt state"],
-  review_comment: ["PullRequestReviewComment", "pullRequest { number } repository { id } " + inlineFields],
-} as const;
 type PageRequest = (narrow: boolean) => { query: string; vars: Record<string, string | string[]>; refresh?: true } | { args: string[] };
 type SweepClock = { epoch: number };
 type Sweep = Generator<PageRequest, ScanResult, Obj>;
@@ -178,28 +171,278 @@ interface PausedSweep {
   clear: () => void;
 }
 
+function contentPublication(node: Obj, source: SourceKind, unverified: () => void = () => {}): string | undefined {
+  let published = node.publishedAt === null ? node.createdAt : node.publishedAt;
+  if (source === "review") {
+    if (node.state === "PENDING" || node.submittedAt === null) return;
+    if (!str(node.state)) throw new GithubError("Incomplete GitHub review submission metadata");
+    published = node.submittedAt;
+  } else if (source === "review_comment") {
+    const review = obj(node.pullRequestReview);
+    if (node.state === "PENDING") return;
+    const submitted = review?.submittedAt;
+    const explicit = node.publishedAt;
+    // Never use creation time for inline comments.
+    if (node.state !== "SUBMITTED" || review?.state === "PENDING" || (!timestamp(explicit) && !timestamp(submitted))) {
+      unverified();
+      return;
+    }
+    published = timestamp(explicit) && (!timestamp(submitted) || Date.parse(explicit) >= Date.parse(submitted)) ? explicit : submitted;
+  }
+  if (!timestamp(published) || !timestamp(node.createdAt) || Date.parse(published) < Date.parse(node.createdAt)) throw new GithubError("Incomplete GitHub publication metadata");
+  return published;
+}
+
+function normalizeContent(node: Obj, source: SourceKind, number: unknown, repo: Repository,
+  reject: (id: string) => undefined = () => undefined, unverified: (id: string) => void = () => {},
+  ambiguousRevisions: (id: string) => void = () => {}) {
+  const contentId = node.id;
+  if (typeof node.body !== "string" || !str(contentId)) throw new GithubError("Incomplete GitHub content response");
+  const root = source === "issue" || source === "pull_request";
+  if (root && typeof node.title !== "string") throw new GithubError("Incomplete GitHub title response");
+  const title = root && typeof node.title === "string" ? node.title : undefined;
+  const published = contentPublication(node, source, () => unverified(contentId));
+  if (!published) return;
+  if (!str(node.url) || !numberValid(number) || !timestamp(node.createdAt)) throw new GithubError("Incomplete GitHub publication metadata");
+  const publicationTime = Date.parse(published);
+  let revision: Pick<IncomingMessage, "sender" | "triggeredAt" | "trigger" | "id"> | undefined;
+  if (node.lastEditedAt !== null || node.editor !== null) {
+    const history = obj(node.userContentEdits)?.nodes;
+    const edit = Array.isArray(history) && history.length === 1 ? obj(history[0]) : undefined;
+    const sender = user(edit?.editor);
+    const editor = obj(node.editor);
+    if (!edit || !str(edit.id) || !timestamp(edit.editedAt) || edit.deletedAt !== null || !timestamp(node.lastEditedAt) ||
+        !sender || editor?.__typename !== "User" || editor.id !== sender.id ||
+        Date.parse(edit.editedAt) !== Date.parse(node.lastEditedAt) || Date.parse(edit.editedAt) < Date.parse(node.createdAt)) {
+      return reject(contentId);
+    }
+    const editTime = Date.parse(edit.editedAt);
+    // Equal-second submission and edits of previously unpublished text are ambiguous.
+    if (editTime === publicationTime && (source === "review" || source === "review_comment" || publicationTime > Date.parse(node.createdAt))) {
+      return reject(contentId);
+    }
+    if (editTime >= publicationTime) revision = { id: "edit:" + edit.id, sender, triggeredAt: edit.editedAt, trigger: { kind: "edited", editId: edit.id } };
+  }
+  let revisionTime = revision && Date.parse(revision.triggeredAt);
+  let ambiguous = false;
+  if (root) {
+    const history = obj(node[source === "issue" ? "issueRenames" : "pullRenames"])?.nodes;
+    if (!Array.isArray(history) || history.length > 1) return reject(contentId);
+    if (history.length) {
+      const rename = obj(history[0]);
+      if (!rename || !str(rename.id) || !timestamp(rename.createdAt) || rename.currentTitle !== title ||
+          Date.parse(rename.createdAt) < publicationTime) return reject(contentId);
+      const renameTime = Date.parse(rename.createdAt);
+      // GitHub exposes no linkage distinguishing combined saves from independent
+      // writes at the same second. Matching actors do not supply that linkage.
+      if (renameTime === revisionTime) ambiguous = true;
+      if (revisionTime === undefined || renameTime > revisionTime) {
+        revisionTime = renameTime;
+        const sender = user(rename.actor);
+        if (!sender) ambiguous = true;
+        else revision = { id: "rename:" + rename.id, sender, triggeredAt: rename.createdAt, trigger: { kind: "renamed", eventId: rename.id } };
+      }
+      if (ambiguous) ambiguousRevisions(contentId);
+    }
+  }
+  const kind = threadKind(source);
+  const snapshot = { contentId, repository: repo, source, thread: { repositoryId: repo.id, kind, number },
+    url: node.url, body: node.body, ...(title !== undefined ? { title } : {}) };
+  const author = user(node.author);
+  const action: IncomingMessage | undefined = revision ? { ...snapshot, ...revision } : author ? {
+    ...snapshot, id: contentId, sender: author, triggeredAt: published, trigger: { kind: "published" },
+  } : undefined;
+  return { snapshot, action: !ambiguous ? action : undefined, publicationTime, revisionTime, author };
+}
+
+export type VerifiedSnapshot = ReactionTarget & Pick<IncomingMessage, "body" | "url" | "title"> & {
+  sender?: GitHubIdentity;
+  publishedAt: string;
+  revisionAt?: string;
+};
+export type ReactionPageRequest = { target: ReactionTarget; floor: string; after?: string; before?: string };
+export type ReactionPageResult = { target: ReactionTarget } & (
+  | { status: "unavailable" | "incomplete"; snapshot?: never; reactions?: never; rawIds?: never; next?: never }
+  | { status: "page"; snapshot: VerifiedSnapshot; next?: { after: string; before: string };
+      /** All verified rows in wire order, including ones filtered out of reactions. */
+      rawIds?: string[];
+      reactions: { id: string; content: ReactionContent; createdAt: string; sender: GitHubIdentity }[] }
+);
+
+const sourceFields = {
+  issue: ["Issue", "number repository { id } title issueRenames:" + renames],
+  pull_request: ["PullRequest", "number repository { id } title pullRenames:" + renames],
+  issue_comment: ["IssueComment", "repository { id } issue { id number repository { id } } pullRequest { id number repository { id } }"],
+  pull_request_comment: ["IssueComment", "repository { id } issue { id number repository { id } } pullRequest { id number repository { id } }"],
+  review: ["PullRequestReview", "pullRequest { id number repository { id } } repository { id } submittedAt state"],
+  review_comment: ["PullRequestReviewComment", "pullRequest { id number repository { id } } repository { id } " + inlineFields],
+  discussion: ["Discussion", "number repository { id }"],
+  discussion_comment: ["DiscussionComment", "discussion { id number repository { id } } replyTo { id }"],
+} as const satisfies Record<SourceKind, readonly [string, string]>;
+
+const restSources = { Issue: "issue", PullRequest: "pull_request", IssueComment: "issue_comment", PullRequestReviewComment: "review_comment" } as const;
+const nestedSources = ["discussion", "discussion_comment", "review", "review_comment"] as const;
+
+function threadRoot(node: Obj, source: SourceKind): Obj | undefined {
+  switch (source) {
+    case "issue": case "pull_request": case "discussion": return node;
+    case "issue_comment": return node.pullRequest === null ? obj(node.issue) : undefined;
+    case "pull_request_comment": case "review": case "review_comment": return obj(node.pullRequest);
+    case "discussion_comment": return obj(node.discussion);
+  }
+}
+function threadKind(source: SourceKind): ThreadFilter["kind"] {
+  return source === "issue" || source === "issue_comment" ? "issue" : source.startsWith("discussion") ? "discussion" : "pull_request";
+}
+function targetRoot(node: Obj, target: ReactionTarget): Obj | undefined {
+  const { contentId, source, repository, thread } = target;
+  const root = threadRoot(node, source);
+  const remoteRepo = obj(source === "discussion_comment" ? root?.repository : node.repository);
+  if (node.id === contentId && node.__typename === sourceFields[source][0] && remoteRepo?.id === repository.id &&
+      thread.repositoryId === repository.id && thread.kind === threadKind(source) && root?.number === thread.number && str(root?.id) && obj(root.repository)?.id === repository.id) return root;
+}
+function matchesReactionBackref(reactable: unknown, source: SourceKind, targetId: string, rootId: unknown): boolean {
+  const ref = obj(reactable);
+  if (source === "review" || source === "review_comment") {
+    return str(rootId) && ref?.__typename === "PullRequest" && ref.id === rootId;
+  }
+  return ref?.id === targetId;
+}
+function parseReactionPage(raw: unknown, request: ReactionPageRequest, width: number): ReactionPageResult {
+  const { target, floor, after, before } = request;
+  const incomplete = { target, status: "incomplete" } as const;
+  if (raw === null) return { target, status: "unavailable" };
+  const node = obj(raw);
+  const root = node && targetRoot(node, target);
+  if (!node || !root) return incomplete;
+  const verified = normalizeContent(node, target.source, target.thread.number, target.repository);
+  if (!verified) return incomplete;
+  const { snapshot, author, publicationTime, revisionTime } = verified;
+  const connection = obj(node.reactions);
+  const info = obj(connection?.pageInfo);
+  const nodes = connection?.nodes;
+  if (!info || typeof info.hasNextPage !== "boolean" || !Array.isArray(nodes) || nodes.length > width ||
+      (info.endCursor !== null && (!str(info.endCursor) || info.endCursor.length > maxRestCursorLength)) ||
+      (info.hasNextPage && (!str(info.endCursor) || info.endCursor === after || !nodes.length))) return incomplete;
+  const reactions = [];
+  const seen = new Set<string>();
+  const floorTime = Date.parse(floor);
+  // Live GitHub returned disjoint exact reaction connections on the tested PR,
+  // reviews and inline comments, but review/inline reactions point back to the PR.
+  // Validate the connection's owning node and the typed PR back-reference; a row
+  // grafted from a different connection on the same PR cannot be detected from
+  // those fields alone.
+  const submitted = target.source === "review" || target.source === "review_comment";
+  let last = before;
+  for (const value of nodes) {
+    const row = obj(value);
+    if (!row || !canonicalId(row.id) || seen.has(row.id) || !serverTimestamp(row.createdAt) ||
+        (!validReactionContent(row.content) && row.content !== "EYES") ||
+        !matchesReactionBackref(row.reactable, target.source, target.contentId, root.id) ||
+        (last !== undefined && Date.parse(row.createdAt) > Date.parse(last))) return incomplete;
+    const sender = user(row.user);
+    if (row.user !== null && (!obj(row.user) || !str(obj(row.user)?.__typename) ||
+        (obj(row.user)?.__typename === "User" && !sender))) return incomplete;
+    seen.add(row.id);
+    last = row.createdAt;
+    const at = Date.parse(last);
+    if (at >= floorTime && at >= publicationTime && (!submitted || at > publicationTime) && (revisionTime === undefined || at > revisionTime) &&
+        sender && validReactionContent(row.content)) reactions.push({ id: row.id, content: row.content, createdAt: last, sender });
+  }
+  const next = info.hasNextPage && str(info.endCursor) && last && Date.parse(last) >= floorTime ? { after: info.endCursor, before: last } : undefined;
+  return { target, status: "page", snapshot: { ...snapshot, sender: author, publishedAt: new Date(publicationTime).toISOString(),
+    ...(revisionTime !== undefined ? { revisionAt: new Date(revisionTime).toISOString() } : {}) }, reactions, rawIds: [...seen], ...(next ? { next } : {}) };
+}
+
+export class GithubWriteRejected extends GithubError {}
+export type ReplyDestination = Readonly<{
+  repository: Readonly<Repository>;
+  thread: Readonly<ThreadFilter>;
+  destinationId: string;
+  rootId: string;
+  source: SourceKind;
+}>;
+export type KnownTarget = ReactionTarget & { url: string };
+export type PublishedReply = { contentId: string; url: string; source: SourceKind; publishedAt: string };
+
+export function validateReplyBody(body: string, handle: string): void {
+  if (typeof body !== "string" || !body.trim() || /[\p{Cs}]/u.test(body) || Buffer.byteLength(body) > 262_144) {
+    throw new GithubWriteRejected("Reply body must be nonblank, valid Unicode, and at most 262144 UTF-8 bytes");
+  }
+  if (!str(handle) || containsHandle(body, handle)) throw new GithubWriteRejected("Reply body cannot mention the sending listener");
+}
+
+function parseThreadUrl(value: unknown) {
+  if (!str(value)) throw new GithubError("Invalid GitHub conversation URL");
+  // Check raw syntax before URL normalization (ports, dot segments, escapes, and whitespace are not locators).
+  const match = /^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/(issues|pull|discussions)\/([1-9][0-9]*)(?:#([\w-]+))?$/.exec(value);
+  if (!match || match[0] !== value) throw new GithubError("Invalid GitHub conversation URL");
+  const url = new URL(value);
+  const [, name, path, numberText, anchor] = match;
+  nameParts(name);
+  const number = Number(numberText);
+  if (url.hostname !== "github.com" || !numberValid(number) || number > 2_147_483_647) throw new GithubError("Invalid GitHub conversation URL");
+  const kind: ThreadFilter["kind"] = path === "issues" ? "issue" : path === "pull" ? "pull_request" : "discussion";
+  let child: { source: SourceKind; id: string; path?: string } | undefined;
+  if (anchor) {
+    const parsed = /^(issuecomment-|pullrequestreview-|discussion_r|discussioncomment-)([1-9][0-9]*)$/.exec(anchor);
+    if (!parsed) throw new GithubError("Unsupported GitHub conversation anchor");
+    const [, prefix, id] = parsed;
+    if (prefix === "issuecomment-" && kind !== "discussion") child = { source: kind === "issue" ? "issue_comment" : "pull_request_comment", id, path: "issues/comments/" + id };
+    if (prefix === "pullrequestreview-" && kind === "pull_request") child = { source: "review", id, path: "pulls/" + number + "/reviews/" + id };
+    if (prefix === "discussion_r" && kind === "pull_request") child = { source: "review_comment", id, path: "pulls/comments/" + id };
+    if (prefix === "discussioncomment-" && kind === "discussion") child = { source: "discussion_comment", id };
+    if (!child) throw new GithubError("Unsupported GitHub conversation anchor");
+  }
+  return { name, kind, number, anchor, child };
+}
+function samePermalink(actual: unknown, expected: ReturnType<typeof parseThreadUrl>) {
+  const url = parseThreadUrl(actual);
+  return url.name.toLowerCase() === expected.name.toLowerCase() && url.kind === expected.kind && url.number === expected.number && url.anchor === expected.anchor;
+}
+function destination(repo: Repository, thread: ThreadFilter, rootId: string, destinationId: string, source: SourceKind): ReplyDestination {
+  return Object.freeze({ repository: Object.freeze({ id: repo.id, nameWithOwner: repo.nameWithOwner }),
+    thread: Object.freeze({ ...thread }), rootId, destinationId, source });
+}
+
+const eyesMutation = "mutation($id:ID!) { operation:addReaction(input:{subjectId:$id,content:EYES}) { subject { id } " +
+  "reaction { id content user { __typename id login } reactable { __typename id } } } }";
+const labelMutation = "mutation($id:ID!,$label:ID!) { operation:addLabelsToLabelable(input:{labelableId:$id,labelIds:[$label]}) { " +
+  "labelable { __typename ... on Issue { id number repository { id } labels(first:100) { nodes { id name } } } " +
+  "... on PullRequest { id number repository { id } labels(first:100) { nodes { id name } } } } } }";
+const commentEvidence = "id __typename body url createdAt publishedAt author { __typename ... on User { id login } } ";
+const commentMutation = "mutation($id:ID!,$body:String!) { operation:addComment(input:{subjectId:$id,body:$body}) { " +
+  "subject { id } commentEdge { node { " + commentEvidence + sourceFields.issue_comment[1] + " } } } }";
+const discussionCommentEvidence = " { comment { " + commentEvidence + sourceFields.discussion_comment[1] + " } } }";
+const discussionCommentMutation = "mutation($id:ID!,$body:String!) { operation:addDiscussionComment(input:{discussionId:$id,body:$body})" + discussionCommentEvidence;
+const discussionReplyMutation = "mutation($id:ID!,$body:String!,$replyTo:ID!) { operation:addDiscussionComment(input:{discussionId:$id,body:$body,replyToId:$replyTo})" + discussionCommentEvidence;
+
 export class Github {
   readonly #cwd: string;
   #paused = new Map<string, PausedSweep>();
   #token?: string;
+  readonly #destinations = new WeakMap<ReplyDestination, "reply" | "feedback">();
+  readonly #labels = new WeakMap<ReplyDestination, { id: string; name: string }>();
   constructor(cwd: string) { this.#cwd = cwd; }
 
-  async #run(args: string[], signal?: AbortSignal, pinned = true): Promise<{ stdout: string; stderr: string; failed: boolean }> {
+  async #run(args: string[], signal?: AbortSignal, pinned = true, input?: string): Promise<{ stdout: string; stderr: string; failed: boolean }> {
     signal?.throwIfAborted();
     // Node logs spawn options in the parent, including inherited or pinned credentials.
     if (childProcessDebug.enabled) throw new GithubError("GitHub CLI disabled while Node child-process debug logging is enabled");
     return new Promise((resolve, reject) => {
-      execFile("gh", args, {
+      const child = execFile("gh", args, {
         cwd: this.#cwd, signal, timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024,
         env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_DEBUG: "", GH_PAGER: "cat", NO_COLOR: "1", GH_REPO: "",
           ...(pinned && this.#token ? { GH_TOKEN: this.#token, GITHUB_TOKEN: "" } : {}) },
       }, (error, stdout, stderr) => {
-        if (signal?.aborted) reject(signal.reason);
+        if (signal?.aborted) reject(input === undefined ? signal.reason : new GithubError("GitHub write interrupted"));
         else if (error?.code === "ENOENT") reject(new GithubError("GitHub CLI or working directory not found"));
         else if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") reject(new ResponseTooLarge("GitHub CLI response exceeded output limit"));
         else if (error && typeof error.code !== "number") reject(new GithubError("GitHub CLI request interrupted or output exceeded limit"));
         else resolve({ stdout, stderr, failed: !!error });
       });
+      child.stdin?.on("error", () => { /* An early CLI exit is classified by the callback. */ });
+      child.stdin?.end(input);
     });
   }
 
@@ -236,8 +479,8 @@ export class Github {
     return identity.id === expected.id ? "rotated" : "changed";
   }
 
-  async #api(args: string[], signal?: AbortSignal): Promise<{ value: unknown; headers: Map<string, string> }> {
-    const { stdout, stderr, failed } = await this.#run(["api", "--hostname", "github.com", "--include", ...args], signal);
+  async #api(args: string[], signal?: AbortSignal, input?: string): Promise<{ value: unknown; headers: Map<string, string> }> {
+    const { stdout, stderr, failed } = await this.#run(["api", "--hostname", "github.com", "--include", ...args], signal, true, input);
     const boundary = /\r?\n\r?\n/.exec(stdout);
     const lines = boundary ? stdout.slice(0, boundary.index).split(/\r?\n/) : [];
     const status = Number(/^HTTP\/\S+ (\d{3})\b/.exec(lines.shift() ?? "")?.[1]) || undefined;
@@ -253,9 +496,17 @@ export class Github {
     const limited = status === 429 || (status === 403 && (headers.has("retry-after") || headers.get("x-ratelimit-remaining") === "0")) ||
       errors.some(error => error?.type === "RATE_LIMITED") || /(?:secondary|API) rate limit/i.test(stderr);
     if (limited) throw new GithubError("GitHub rate limit reached", status && status >= 400 ? status : 429, retryTime(headers, true));
+    if (input !== undefined && result?.data == null && (status === 401 || status === 403 || status === 404 || status === 422) && str(result?.message)) {
+      throw new GithubWriteRejected("GitHub rejected the write", status);
+    }
     if (status && status >= 400) throw new GithubError("GitHub API request failed (HTTP " + status + ")", status);
     if (errors.length) {
       const category = errors.every(error => error?.type === "FORBIDDEN") ? 403 : errors.every(error => error?.type === "NOT_FOUND") ? 404 : undefined;
+      if (input !== undefined && category && (result?.data === null ||
+          (obj(result?.data)?.operation === null && Object.keys(required(result?.data)).length === 1)) &&
+          errors.every(error => Array.isArray(error?.path) && error.path[0] === "operation" && error.path.length === 1)) {
+        throw new GithubWriteRejected("GitHub rejected the write", category);
+      }
       throw new GithubError("GitHub API returned incomplete results", category);
     }
     if (failed && /gh auth login|GH_TOKEN environment variable/i.test(stderr)) throw new GithubError("GitHub CLI is not authenticated", 401);
@@ -263,11 +514,11 @@ export class Github {
     return { value, headers };
   }
 
-  async #graphql(query: string, vars: Record<string, string | string[]> = {}, signal?: AbortSignal): Promise<Obj> {
+  async #graphql(query: string, vars: Record<string, string | string[] | number> = {}, signal?: AbortSignal): Promise<Obj> {
     const args = ["graphql", "-H", "X-Github-Next-Global-ID: 1", "-f", "query=" + query];
     for (const [key, value] of Object.entries(vars)) {
       if (Array.isArray(value)) for (const item of value) args.push("-f", key + "[]=" + item);
-      else args.push("-f", key + "=" + value);
+      else args.push(typeof value === "number" ? "-F" : "-f", key + "=" + value);
     }
     return required(required((await this.#api(args, signal)).value).data);
   }
@@ -304,6 +555,228 @@ export class Github {
     const current = await this.repository(repo.nameWithOwner, signal);
     if (current.id !== repo.id) throw new GithubError("GitHub repository identity changed");
     return current;
+  }
+
+  async #mutation(query: string, variables: Record<string, string>, signal?: AbortSignal): Promise<Obj> {
+    if (!this.#token || signal?.aborted || childProcessDebug.enabled) throw new GithubWriteRejected("GitHub write was not submitted");
+    const { value } = await this.#api(["graphql", "-H", "X-Github-Next-Global-ID: 1", "--input", "-"], signal,
+      JSON.stringify({ query, variables }));
+    return required(required(required(value).data).operation);
+  }
+
+  async #targetNode(locator: ReactionTarget, signal?: AbortSignal): Promise<{ node: Obj; rootId: string }> {
+    const [type, fields] = sourceFields[locator.source];
+    const { node: raw } = await this.#graphql("query($id:ID!) { node(id:$id) { id __typename ... on " + type +
+      " { url createdAt publishedAt " + fields + " } } }", { id: locator.contentId }, signal);
+    const node = required(raw);
+    const rootId = targetRoot(node, locator)?.id;
+    if (!str(rootId)) throw new GithubError("GitHub target identity did not verify");
+    return { node, rootId };
+  }
+
+  async verifyTarget(target: ReactionTarget, signal?: AbortSignal): Promise<ReplyDestination> {
+    const repository = await this.#verify(target.repository, signal);
+    const { node, rootId } = await this.#targetNode(target, signal);
+    if (!contentPublication(node, target.source)) throw new GithubError("GitHub feedback target did not verify");
+    const verified = destination(repository, target.thread, rootId, target.contentId, target.source);
+    this.#destinations.set(verified, "feedback");
+    return verified;
+  }
+
+  async #discussionLocator(rootId: string, expected: ReturnType<typeof parseThreadUrl>, signal?: AbortSignal): Promise<string> {
+    let remaining = 100;
+    const search = async (parentId: string, replies: boolean): Promise<string | undefined> => {
+      let after: string | undefined;
+      const cursors = new Set<string>();
+      for (;;) {
+        if (--remaining < 0) throw new GithubError("GitHub Discussion anchor search exceeded limit");
+        const field = replies ? "replies" : "comments";
+        const type = replies ? "DiscussionComment" : "Discussion";
+        const { node } = await this.#graphql("query($id:ID!" + (after ? ",$after:String!" : "") +
+          ") { node(id:$id) { id __typename ... on " + type + " { " + field + "(first:50" + (after ? ",after:$after" : "") +
+          ") { " + pageInfo + " nodes { id url " + (replies ? "" : "replies(first:1) { totalCount }") + " } } } } }",
+          { id: parentId, ...(after ? { after } : {}) }, signal);
+        const parent = required(node);
+        if (parent.id !== parentId || parent.__typename !== type) throw new GithubError("GitHub Discussion lookup identity mismatch");
+        const connection = required(parent[field]);
+        const info = required(connection.pageInfo);
+        if (!Array.isArray(connection.nodes) || connection.nodes.length > 50 || typeof info.hasNextPage !== "boolean") throw new GithubError("Incomplete GitHub Discussion lookup");
+        for (const raw of connection.nodes) {
+          const child = required(raw);
+          if (!str(child.id)) throw new GithubError("Incomplete GitHub Discussion comment identity");
+          if (samePermalink(child.url, expected)) return child.id;
+          if (!replies && obj(child.replies)?.totalCount !== 0) {
+            const found = await search(child.id, true);
+            if (found) return found;
+          }
+        }
+        if (!info.hasNextPage) break;
+        if (!connection.nodes.length || !str(info.endCursor) || info.endCursor.length > maxRestCursorLength || cursors.has(info.endCursor)) {
+          throw new GithubError("GitHub Discussion cursor did not advance");
+        }
+        after = info.endCursor;
+        cursors.add(after);
+      }
+    };
+    const found = await search(rootId, false);
+    if (!found) throw new GithubError("GitHub Discussion comment could not be verified");
+    return found;
+  }
+
+  async resolveReply(url: string, repositories: readonly Repository[], knownTargets: readonly KnownTarget[] = [], signal?: AbortSignal): Promise<ReplyDestination> {
+    const expected = parseThreadUrl(url);
+    const configured = repositories.find(repo => repo.nameWithOwner.toLowerCase() === expected.name.toLowerCase());
+    if (!configured) throw new GithubError("GitHub conversation repository is not configured");
+    const repository = await this.#verify(configured, signal);
+    const [owner, repo] = nameParts(repository.nameWithOwner);
+    const source = expected.kind;
+    const type = sourceFields[source][0];
+    const field = source === "pull_request" ? "pullRequest" : source;
+    const { repository: raw } = await this.#graphql("query($owner:String!,$repo:String!,$number:Int!) { repository(owner:$owner,name:$repo) { id root:" +
+      field + "(number:$number) { id __typename number repository { id } } } }", { owner, repo, number: expected.number }, signal);
+    const remote = required(raw);
+    const root = required(remote.root);
+    const thread = { repositoryId: repository.id, kind: expected.kind, number: expected.number };
+    if (remote.id !== repository.id || obj(root.repository)?.id !== repository.id || root.__typename !== type || root.number !== thread.number || !str(root.id)) {
+      throw new GithubError("GitHub conversation identity did not verify");
+    }
+    let destinationId = root.id;
+    const child = expected.child;
+    if (child) {
+      const canonical = { ...expected, name: repository.nameWithOwner };
+      const known = knownTargets.find(target => target.url === url && target.repository.id === repository.id && target.source === child.source &&
+        target.thread.repositoryId === repository.id && target.thread.kind === thread.kind && target.thread.number === thread.number);
+      let locator = known?.contentId;
+      if (!locator && child.path) {
+        const candidate = required((await this.#api(["--method", "GET", "repos/" + repository.nameWithOwner + "/" + child.path], signal)).value);
+        if (!str(candidate.node_id) || !samePermalink(candidate.html_url, canonical)) throw new GithubError("GitHub comment locator did not verify");
+        const { node } = await this.#graphql("query($id:ID!) { node(id:$id) { id } }", { id: candidate.node_id }, signal);
+        const id = obj(node)?.id;
+        if (!str(id)) throw new GithubError("GitHub comment canonical identity did not verify");
+        locator = id;
+      }
+      locator ??= await this.#discussionLocator(root.id, canonical, signal);
+      const proof = await this.#targetNode({ contentId: locator, repository, thread, source: child.source }, signal);
+      if (proof.rootId !== root.id || !samePermalink(proof.node.url, canonical) ||
+          !contentPublication(proof.node, child.source)) {
+        throw new GithubError("GitHub comment destination did not verify");
+      }
+      if (child.source === "discussion_comment") {
+        destinationId = locator;
+        if (proof.node.replyTo !== null) {
+          const parentId = obj(proof.node.replyTo)?.id;
+          if (!str(parentId) || parentId === locator) throw new GithubError("GitHub Discussion reply parent did not verify");
+          const parent = await this.#targetNode({ contentId: parentId, repository, thread, source: child.source }, signal);
+          if (parent.rootId !== root.id || parent.node.replyTo !== null || !contentPublication(parent.node, child.source)) throw new GithubError("GitHub Discussion reply parent did not verify");
+          destinationId = parentId;
+        }
+      }
+    }
+    const verified = destination(repository, thread, root.id, destinationId, child?.source ?? source);
+    this.#destinations.set(verified, "reply");
+    return verified;
+  }
+
+  async ensureEyes(destination: ReplyDestination, account: GitHubIdentity, signal?: AbortSignal): Promise<void> {
+    if (this.#destinations.get(destination) !== "feedback" || !str(account.id)) throw new GithubWriteRejected("GitHub feedback target is not verified");
+    const { subject, reaction: raw } = await this.#mutation(eyesMutation, { id: destination.destinationId }, signal);
+    const reaction = required(raw);
+    if (obj(subject)?.id !== destination.destinationId ||
+        !matchesReactionBackref(reaction.reactable, destination.source, destination.destinationId, destination.rootId) ||
+        !str(reaction.id) || reaction.content !== "EYES" || user(reaction.user)?.id !== account.id) {
+      throw new GithubError("GitHub reaction outcome could not be verified");
+    }
+  }
+
+  async resolveReceiptLabel(destination: ReplyDestination, name: string, signal?: AbortSignal): Promise<string> {
+    this.#labels.delete(destination);
+    if (this.#destinations.get(destination) !== "feedback" || destination.thread.kind === "discussion" ||
+        !name.startsWith(RECEIPT_PREFIX) || receiptLabelName(name.slice(RECEIPT_PREFIX.length)) !== name) {
+      throw new GithubWriteRejected("GitHub receipt label destination is not allowed");
+    }
+    const [owner, repo] = nameParts(destination.repository.nameWithOwner);
+    const { repository: raw } = await this.#graphql("query($owner:String!,$repo:String!,$name:String!) { repository(owner:$owner,name:$repo) { id label(name:$name) { id name } } }",
+      { owner, repo, name }, signal);
+    const repository = required(raw);
+    const label = obj(repository.label);
+    if (repository.id !== destination.repository.id || label?.name !== name || !str(label?.id)) throw new GithubError("Configured GitHub receipt label was not found or verified");
+    this.#labels.set(destination, { id: label.id, name });
+    return label.id;
+  }
+
+  async ensureLabel(destination: ReplyDestination, labelId: string, signal?: AbortSignal): Promise<void> {
+    const proof = this.#labels.get(destination);
+    if (!str(labelId) || proof?.id !== labelId) throw new GithubWriteRejected("GitHub receipt label is not verified");
+    const { labelable: raw } = await this.#mutation(labelMutation, { id: destination.rootId, label: labelId }, signal);
+    const node = required(raw);
+    const rootTarget = { contentId: destination.rootId, repository: destination.repository, thread: destination.thread, source: destination.thread.kind };
+    const labels = obj(node.labels)?.nodes;
+    if (!targetRoot(node, rootTarget) || !Array.isArray(labels) || !labels.some(item => obj(item)?.id === labelId && obj(item)?.name === proof.name)) {
+      throw new GithubError("GitHub receipt label outcome could not be verified");
+    }
+  }
+
+  async publishReply(destination: ReplyDestination, body: string, handle: string, account: GitHubIdentity, signal?: AbortSignal): Promise<PublishedReply> {
+    validateReplyBody(body, handle);
+    if (this.#destinations.get(destination) !== "reply" || !str(account.id)) throw new GithubWriteRejected("GitHub reply destination is not verified");
+    const discussion = destination.thread.kind === "discussion";
+    const replyTo = discussion && destination.destinationId !== destination.rootId ? destination.destinationId : undefined;
+    const result = await this.#mutation(discussion ? (replyTo ? discussionReplyMutation : discussionCommentMutation) : commentMutation,
+      { id: destination.rootId, body, ...(replyTo ? { replyTo } : {}) }, signal);
+    const node = required(discussion ? result.comment : obj(result.commentEdge)?.node);
+    const source = discussion ? "discussion_comment" : destination.thread.kind === "issue" ? "issue_comment" : "pull_request_comment";
+    const publishedAt = node.publishedAt === null ? node.createdAt : node.publishedAt;
+    if (!str(node.id) || !str(node.url) || node.body !== body || user(node.author)?.id !== account.id ||
+        !timestamp(publishedAt) || !timestamp(node.createdAt) || Date.parse(publishedAt) < Date.parse(node.createdAt) ||
+        targetRoot(node, { ...destination, source, contentId: node.id })?.id !== destination.rootId ||
+        (!discussion && obj(result.subject)?.id !== destination.rootId) ||
+        (discussion && (replyTo ? obj(node.replyTo)?.id !== replyTo : node.replyTo !== null))) {
+      throw new GithubError("GitHub publication outcome could not be verified");
+    }
+    if (!matchesReplyPermalink(node.url, destination.repository, destination.thread)) {
+      throw new GithubError("GitHub publication URL could not be verified");
+    }
+    return { contentId: node.id, source, url: node.url, publishedAt };
+  }
+
+  /** Up to sixteen homogeneous initial pages, or one independently resumed target. */
+  async reactionPages(requests: ReactionPageRequest[], signal?: AbortSignal): Promise<ReactionPageResult[]> {
+    const first = requests[0];
+    if (!first) return [];
+    if (requests.length > 16 || requests.some(({ target, floor, after, before }) =>
+      target.source !== first.target.source || !str(target.contentId) || !timestamp(floor) ||
+      (after !== undefined ? requests.length !== 1 || !str(after) || after.length > maxRestCursorLength || !timestamp(before) : before !== undefined)) ||
+      new Set(requests.map(({ target }) => target.contentId)).size !== requests.length) throw new GithubError("Invalid GitHub reaction page request");
+    const [type, fields] = sourceFields[first.target.source];
+    const read = async (batch: ReactionPageRequest[], width: number): Promise<ReactionPageResult[]> => {
+      const after = batch[0].after;
+      const query = "query($ids:[ID!]!" + (after ? ",$after:String!" : "") + ") { nodes(ids:$ids) { id __typename ... on " + type +
+        " { " + markdownFields + " " + fields + " " + edits + " reactions(first:" + width + (after ? ",after:$after" : "") +
+        ",orderBy:{field:CREATED_AT,direction:DESC}) { " + pageInfo +
+        " nodes { id content createdAt user { __typename id login } reactable { __typename id } } } } } }";
+      try {
+        const { nodes } = await this.#graphql(query, { ids: batch.map(({ target }) => target.contentId), ...(after ? { after } : {}) }, signal);
+        if (!Array.isArray(nodes) || nodes.length !== batch.length) throw new GithubError("Incomplete GitHub reaction target batch");
+        return batch.map((request, index) => {
+          try { return parseReactionPage(nodes[index], request, width); }
+          catch (error) {
+            if (!(error instanceof GithubError)) throw error;
+            return { target: request.target, status: "incomplete" };
+          }
+        });
+      } catch (error) {
+        const unavailable = error instanceof GithubError && error.retryAt === undefined && (error.status === 403 || error.status === 404);
+        if (!(error instanceof ResponseTooLarge) && !unavailable) throw error;
+        if (batch.length > 1) {
+          const mid = Math.floor(batch.length / 2);
+          return [...await read(batch.slice(0, mid), width), ...await read(batch.slice(mid), width)];
+        }
+        if (unavailable) return [{ target: batch[0].target, status: "unavailable" }];
+        if (width > 1) return read(batch, 1);
+        throw error;
+      }
+    };
+    return read(requests, 20);
   }
 
   async scan(repo: Repository, group: ScanGroup, options: ScanOptions): Promise<ScanResult> {
@@ -437,94 +910,38 @@ export class Github {
     const repo = { id, nameWithOwner };
     const { sources, signal, handle, since, labelSince = since } = options;
     const messages = new Map<string, IncomingMessage>();
+    const targets = new Map<string, ReactionTarget>();
+    const targetEpochs = new Map<string, number>();
+    const clock = paused?.clock ?? { epoch: 0 };
     const rejected = new Set<string>();
     const unverified = new Set<string>();
     const rejectedActions = new Set<string>();
     const ambiguousRevisions = new Set<string>();
     const result = (snapshot?: IncomingMessage[]): ScanResult => ({
+      ...(targets.size ? { targets: [...targets.values()].filter(target => !rejected.has(target.contentId) && !unverified.has(target.contentId)) } : {}),
       messages: (snapshot ? snapshot.flatMap(({ id }) => messages.get(id) ?? []) : [...messages.values()])
         .filter(message => !rejectedActions.has(message.id) && !rejected.has(message.contentId) && !unverified.has(message.contentId)), rejectedEdits: rejected.size + rejectedActions.size + ambiguousRevisions.size,
       ...(unverified.size ? { unverifiedPublications: unverified.size } : {}) });
     const addressed = (body: string, title?: string) => containsHandle(body, handle) ||
       (title !== undefined && containsHandle(title, handle));
     const reject = (contentId: string) => { rejected.add(contentId); return undefined; };
-    const normalize = (node: Obj, source: SourceKind, number: unknown) => {
+    const normalize = (node: Obj, source: SourceKind, number: unknown, epoch = clock.epoch) => {
       if (!sources.includes(source)) return;
-      const contentId = node.id;
-      if (typeof node.body !== "string" || !str(contentId)) throw new GithubError("Incomplete GitHub content response");
-      const root = source === "issue" || source === "pull_request";
-      if (root && typeof node.title !== "string") throw new GithubError("Incomplete GitHub title response");
-      const title = root && typeof node.title === "string" ? node.title : undefined;
-      if (!root && !addressed(node.body)) return;
-      let published = node.publishedAt === null ? node.createdAt : node.publishedAt;
-      if (source === "review") {
-        if (node.state === "PENDING" || node.submittedAt === null) return;
-        if (!str(node.state)) throw new GithubError("Incomplete GitHub review submission metadata");
-        published = node.submittedAt;
-      } else if (source === "review_comment") {
-        const review = obj(node.pullRequestReview);
-        if (node.state === "PENDING") return;
-        const submitted = review?.submittedAt;
-        const explicit = node.publishedAt;
-        // Never use creation time for inline comments.
-        if (node.state !== "SUBMITTED" || review?.state === "PENDING" || (!timestamp(explicit) && !timestamp(submitted))) {
-          unverified.add(contentId);
-          return;
-        }
-        published = timestamp(explicit) && (!timestamp(submitted) || Date.parse(explicit) >= Date.parse(submitted)) ? explicit : submitted;
+      if (!sources.includes(source) || (source !== "issue" && source !== "pull_request" &&
+          typeof node.body === "string" && !addressed(node.body))) return;
+      const verified = normalizeContent(node, source, number, repo, reject,
+        contentId => unverified.add(contentId), contentId => ambiguousRevisions.add(contentId));
+      if (!verified) return;
+      const { contentId, repository, thread } = verified.snapshot;
+      if (addressesTarget(verified.snapshot, handle)) {
+        targets.set(contentId, { contentId, repository, thread, source });
+        targetEpochs.set(contentId, epoch);
       }
-      if (!timestamp(published) || !timestamp(node.createdAt) || Date.parse(published) < Date.parse(node.createdAt) ||
-          !str(node.url) || !numberValid(number)) throw new GithubError("Incomplete GitHub publication metadata");
-      const publicationTime = Date.parse(published);
-      let revision: Pick<IncomingMessage, "sender" | "triggeredAt" | "trigger" | "id"> | undefined;
-      if (node.lastEditedAt !== null || node.editor !== null) {
-        const history = obj(node.userContentEdits)?.nodes;
-        const edit = Array.isArray(history) && history.length === 1 ? obj(history[0]) : undefined;
-        const sender = user(edit?.editor);
-        const editor = obj(node.editor);
-        if (!edit || !str(edit.id) || !timestamp(edit.editedAt) || edit.deletedAt !== null || !timestamp(node.lastEditedAt) ||
-            !sender || editor?.__typename !== "User" || editor.id !== sender.id ||
-            Date.parse(edit.editedAt) !== Date.parse(node.lastEditedAt) || Date.parse(edit.editedAt) < Date.parse(node.createdAt)) {
-          return reject(contentId);
-        }
-        const editTime = Date.parse(edit.editedAt);
-        // Equal-second submission and edits of previously unpublished text are ambiguous.
-        if (editTime === publicationTime && (source === "review" || source === "review_comment" || publicationTime > Date.parse(node.createdAt))) {
-          return reject(contentId);
-        }
-        if (editTime >= publicationTime) revision = { id: "edit:" + edit.id, sender, triggeredAt: edit.editedAt, trigger: { kind: "edited", editId: edit.id } };
+      else {
+        targets.delete(contentId);
+        verified.action = undefined;
       }
-      let revisionTime = revision && Date.parse(revision.triggeredAt);
-      let ambiguous = false;
-      if (root) {
-        const history = obj(node[source === "issue" ? "issueRenames" : "pullRenames"])?.nodes;
-        if (!Array.isArray(history) || history.length > 1) return reject(contentId);
-        if (history.length) {
-          const rename = obj(history[0]);
-          if (!rename || !str(rename.id) || !timestamp(rename.createdAt) || rename.currentTitle !== title ||
-              Date.parse(rename.createdAt) < publicationTime) return reject(contentId);
-          const renameTime = Date.parse(rename.createdAt);
-          // GitHub exposes no linkage distinguishing combined saves from independent
-          // writes at the same second. Matching actors do not supply that linkage.
-          if (renameTime === revisionTime) ambiguous = true;
-          if (revisionTime === undefined || renameTime > revisionTime) {
-            revisionTime = renameTime;
-            const sender = user(rename.actor);
-            if (!sender) ambiguous = true;
-            else revision = { id: "rename:" + rename.id, sender, triggeredAt: rename.createdAt, trigger: { kind: "renamed", eventId: rename.id } };
-          }
-          if (ambiguous) ambiguousRevisions.add(contentId);
-        }
-      }
-      const kind: IncomingMessage["thread"]["kind"] = source === "issue" || source === "issue_comment" ? "issue" : source.startsWith("discussion") ? "discussion" : "pull_request";
-      const snapshot = { contentId, repository: repo, source, thread: { repositoryId: id, kind, number },
-        url: node.url, body: node.body, ...(title !== undefined ? { title } : {}) };
-      const author = user(node.author);
-      const action: IncomingMessage | undefined = revision ? { ...snapshot, ...revision } : author ? {
-        ...snapshot, id: contentId, sender: author, triggeredAt: published, trigger: { kind: "published" },
-      } : undefined;
-      return { snapshot, action: !ambiguous && addressed(node.body, title) ? action : undefined, publicationTime,
-        revisionTime };
+      return verified;
     };
 
     function labelEndorses(event: LabelEvent, normalized: NonNullable<ReturnType<typeof normalize>>): boolean {
@@ -560,9 +977,30 @@ export class Github {
       return obj(repository)?.id === id && thread?.number === number;
     }
 
+    function* refreshLocators(): Generator<PageRequest, void, Obj> {
+      const stale = [...targets.values()].filter(target => (targetEpochs.get(target.contentId) ?? 0) < clock.epoch &&
+        !rejected.has(target.contentId) && !unverified.has(target.contentId));
+      for (const source of sources) {
+        const matching = stale.filter(target => target.source === source);
+        const [type, fields] = sourceFields[source];
+        for (let offset = 0; offset < matching.length; offset += 16) {
+          const batch = matching.slice(offset, offset + 16);
+          const { nodes }: Obj = yield () => ({ refresh: true, query: nodesQuery("... on " + type + " { " +
+            markdownFields + " " + edits + " " + fields + " }"), vars: { ids: batch.map(target => target.contentId) } });
+          if (!Array.isArray(nodes) || nodes.length !== batch.length) throw new GithubError("Incomplete GitHub target refresh");
+          for (const [index, target] of batch.entries()) {
+            targets.delete(target.contentId);
+            if (nodes[index] === null) continue;
+            const node = required(nodes[index]);
+            if (node.id !== target.contentId) throw new GithubError("GitHub target refresh identity mismatch");
+            if (targetRoot(node, target)) normalize(node, source, target.thread.number);
+          }
+        }
+      }
+    }
+
     if (group === "reviews" || group === "discussions") {
       if (group === "discussions" && !current.discussionsEnabled) return { messages: [], rejectedEdits: 0 };
-      const clock = paused?.clock ?? { epoch: 0 };
       const observed = new Map<string, number>();
       const tree = group === "reviews" ? reviewConnections(sources) : discussionConnections(sources);
       // Independent widths cap the ordinary query at 8 × 2 × 2 leaf objects.
@@ -600,7 +1038,7 @@ export class Github {
                   node.state !== "PENDING" && !(source === "review" && node.submittedAt === null)) {
                 // Query history only for edited candidates; the second query must
                 // describe the same body, timestamp and editor as the connection.
-                const [type, fields] = refreshFields[source as keyof typeof refreshFields];
+                const [type, fields] = sourceFields[source];
                 const page: Obj = yield () => ({ query: "query($id:ID!) { node(id:$id) { id __typename ... on " + type +
                   " { " + markdownFields + " " + fields + " " + edits + " } } }", vars: { id: node.id as string } });
                 const fresh = obj(page.node);
@@ -612,7 +1050,7 @@ export class Github {
                 }
               }
               if (!rejected.has(node.id)) {
-                const accepted = accept(node.id, normalize(candidate, source, number));
+                const accepted = accept(node.id, normalize(candidate, source, number, epoch));
                 if (accepted) observed.set(accepted.id, epoch);
               }
             }
@@ -637,9 +1075,9 @@ export class Github {
         const stale = snapshot.filter(message => (observed.get(message.id) ?? 0) < clock.epoch);
         // A shared response key must have the same GraphQL type even across
         // exclusive fragments (e.g. review and inline-comment state enums).
-        for (const source of Object.keys(refreshFields) as (keyof typeof refreshFields)[]) {
+        for (const source of nestedSources) {
           const matching = stale.filter(message => message.source === source);
-          const [type, fields] = refreshFields[source];
+          const [type, fields] = sourceFields[source];
           const fragment = "... on " + type + " { " + markdownFields + " " + edits + " " + fields + " }";
           for (let offset = 0; offset < matching.length; offset += 16) {
             const batch = matching.slice(offset, offset + 16);
@@ -652,28 +1090,27 @@ export class Github {
             if (!Array.isArray(nodes) || nodes.length !== batch.length) throw new GithubError("Incomplete GitHub provenance refresh");
             for (const [index, previous] of batch.entries()) {
               messages.delete(previous.id);
-              if (nodes[index] === null) continue; // Removed or no longer visible.
+              if (nodes[index] === null) { targets.delete(previous.contentId); continue; } // Removed or no longer visible.
               const node = required(nodes[index]);
               if (node.id !== previous.contentId) throw new GithubError("GitHub provenance refresh identity mismatch");
-              if (node.__typename !== type) continue;
-              if (!inThread(node, source, previous.thread.number)) continue;
+              if (node.__typename !== type || !inThread(node, source, previous.thread.number)) { targets.delete(previous.contentId); continue; }
               const fresh = normalize(node, source, previous.thread.number)?.action;
               if (fresh && sameAction(previous, fresh)) messages.set(previous.id, previous);
               else if (node.lastEditedAt !== null || node.editor !== null || node.body !== previous.body) reject(previous.contentId);
             }
           }
         }
+        yield* refreshLocators();
         return result(snapshot);
       }
       return this.#drive(paused?.iterator ?? sweep(), clock, signal, paused, key, scope);
     } else {
-      const clock = paused?.clock ?? { epoch: 0 };
       const checkpointAt = new Date().toISOString();
       const types = REST_TYPES[group];
       function* sweep(this: Github): Sweep {
         const path = group === "issues" ? "issues" : group === "issue_comments" ? "issues/comments" : "pulls/comments";
         const fragments = types.map(type => "... on " + type + " { " + markdownFields + " " + edits +
-          " repository { id } " + restFields[type] + " }").join(" ");
+          " " + sourceFields[restSources[type]][1] + " }").join(" ");
         const hydratedRows = new Set<string>();
         const observedLabels = new Map<string, Set<string>>();
         const labelProofs = new Map<string, LabelEvent>();
@@ -705,7 +1142,8 @@ export class Github {
               if (!numberValid(number) || typeof title !== "string") throw new GithubError("Incomplete GitHub REST root");
               // Current membership is not historical evidence. Even unaddressed roots
               // may have matching applications that were removed before this scan.
-              const { labels, unverifiable } = yield* this.#labelHistory(nameWithOwner, number, handle, labelSince);
+              const { labels, unverifiable } = isReceiptLabel(handle) ? { labels: [], unverifiable: false } :
+                yield* this.#labelHistory(nameWithOwner, number, handle, labelSince);
               pageEvents += labels.length;
               checkSize(pageEvents);
               if (unverifiable) rejected.add("label-history:" + node_id);
@@ -774,18 +1212,33 @@ export class Github {
           vars: { owner, repo: repoName } });
         if (repoInfo(final.repository).id !== id) throw new GithubError("GitHub repository identity changed");
         if (group === "issues" && clock.epoch) {
-          // Pack by unique GraphQL node IDs, not action count: labels sharing
-          // a target need only one copy of that target in the query.
-          const batches: { actions: IncomingMessage[]; ids: Set<string> }[] = [];
-          for (const action of result().messages) {
+          // Pack by unique GraphQL node IDs, including locators without actions.
+          // Keep the discovery candidates fixed across final-pass rewinds.
+          type Batch = { actions: IncomingMessage[]; roots: Map<string, ReactionTarget>; ids: Set<string> };
+          const batches: Batch[] = [];
+          const batchFor = (needed: string[]) => {
+            const last = batches.at(-1);
+            if (last && last.actions.length < 30 && last.ids.size + needed.filter(nodeId => !last.ids.has(nodeId)).length <= 30) return last;
+            const batch: Batch = { actions: [], roots: new Map(), ids: new Set() };
+            batches.push(batch);
+            return batch;
+          };
+          const snapshot = result();
+          const actionRoots = new Set<string>();
+          for (const action of snapshot.messages) {
             const event = labelProofs.get(action.id);
             const needed = event ? [action.contentId, event.nodeId] : [action.contentId];
-            const last = batches.at(-1);
-            const fits = last && last.actions.length < 30 && last.ids.size + needed.filter(nodeId => !last.ids.has(nodeId)).length <= 30;
-            const batch = fits ? last : { actions: [], ids: new Set<string>() };
-            if (!fits) batches.push(batch);
+            const batch = batchFor(needed);
             batch.actions.push(action);
+            batch.roots.set(action.contentId, action);
             for (const nodeId of needed) batch.ids.add(nodeId);
+            actionRoots.add(action.contentId);
+          }
+          for (const target of snapshot.targets ?? []) {
+            if (actionRoots.has(target.contentId)) continue;
+            const batch = batchFor([target.contentId]);
+            batch.ids.add(target.contentId);
+            batch.roots.set(target.contentId, target);
           }
           // A cooldown invalidates all earlier refresh batches, but not the
           // completed discovery. If this final pass never fits in one quota
@@ -803,17 +1256,22 @@ export class Github {
               }
               return { query: nodesQuery(fragments + " " + labelEventFields), vars: { ids: [...batches[offset].ids] } };
             };
-            const { actions: batch, ids: batchIds } = batches[offset];
+            const { actions, roots, ids: batchIds } = batches[offset];
             const ids = [...batchIds];
             if (!Array.isArray(nodes) || nodes.length !== ids.length) throw new GithubError("Incomplete GitHub issue refresh");
             const fresh = new Map(ids.map((nodeId, index) => [nodeId, nodes[index]]));
-            for (const action of batch) {
-              const raw = fresh.get(action.contentId);
+            const normalizedRoots = new Map<string, ReturnType<typeof normalize>>();
+            for (const [contentId, target] of roots) {
+              const raw = fresh.get(contentId);
               const node = obj(raw);
-              if (raw !== null && node?.id !== action.contentId) throw new GithubError("GitHub issue refresh identity mismatch");
+              if (raw !== null && (!node || !targetRoot(node, target))) throw new GithubError("GitHub issue refresh identity mismatch");
+              const normalized = node ? normalize(node, target.source, target.thread.number) : undefined;
+              normalizedRoots.set(contentId, normalized);
+              if (!normalized || !addressesTarget(normalized.snapshot, handle)) targets.delete(contentId);
+            }
+            for (const action of actions) {
+              const normalized = normalizedRoots.get(action.contentId);
               const type = action.source === "issue" ? "Issue" : "PullRequest";
-              const normalized = node && node.__typename === type && obj(node.repository)?.id === id &&
-                node.number === action.thread.number ? normalize(node, action.source, node.number) : undefined;
               const event = labelProofs.get(action.id);
               const matches = action.trigger.kind === "labeled" ? normalized && event && labelEndorses(event, normalized) &&
                 action.title === normalized.snapshot.title && action.body === normalized.snapshot.body && action.url === normalized.snapshot.url &&

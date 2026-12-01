@@ -3,8 +3,8 @@ import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile }
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, matches, matchesReception, receptionCutoff, receptionWindow } from "../extensions/inbox.ts";
-import type { BotState, IncomingMessage } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, matches, matchesDelivery, matchesReception, matchingOwnedReply, receiptLabelName, receptionCutoff, receptionWindow } from "../extensions/inbox.ts";
+import type { BotState, IncomingMessage, ReplyIntent } from "../extensions/inbox.ts";
 
 const cutoff = "2026-11-30T12:00:01.000Z";
 const message: IncomingMessage = {
@@ -27,12 +27,12 @@ async function fixture(t: TestContext) {
   const artifactPath = join(sessionDir, "artifacts", digest(message.id) + ".md");
   const sessionFile = join(dir, "session.jsonl");
   const state: BotState = {
-    version: 2, sessionId, sessionFile, account: message.sender, active: true,
+    version: 3, sessionId, sessionFile, account: message.sender, active: true,
     config: {
       handle: "@bot", sources: [message.source], repositories: [message.repository],
-      authors: [message.sender], pollIntervalSeconds: 30,
+      authors: [message.sender], pollIntervalSeconds: 30, writesEnabled: true,
     },
-    activatedAt: cutoff, addressingSince: cutoff, checkpoints: {}, messages: {},
+    activatedAt: cutoff, addressingSince: cutoff, reactionSince: cutoff, reactionTargets: {}, replies: {}, checkpoints: {}, messages: {},
   };
   return { dir, sessionId, sessionDir, statePath, artifactPath, sessionFile, state, inbox: new Inbox(dir, sessionId, sessionFile) };
 }
@@ -283,10 +283,10 @@ async function legacyFixture(t: TestContext) {
   const originals = [message, { ...message, id: "N2", contentId: "N2" }, { ...message, id: "N3", contentId: "N3" }];
   for (const original of originals) assert.equal(await f.inbox.accept(f.state, original), true);
   await rm(join(f.dir, "pi-bots", "files"), { recursive: true });
-  const { addressingSince: _, ...common } = f.state;
-  const { pollIntervalSeconds: __, ...scope } = f.state.config;
+  const { addressingSince: _, reactionSince: _reactionSince, reactionTargets: _targets, replies: _replies, config: _config, ...common } = f.state;
+  const { writesEnabled: _writes, pollIntervalSeconds, ...scope } = f.state.config;
   const legacy = {
-    ...common, version: 1, priorScopes: [{ scope, cutoff }],
+    ...common, version: 1, config: { ...scope, pollIntervalSeconds }, priorScopes: [{ scope, cutoff }],
     checkpoints: { previous: cutoff, future: "2099-01-01T00:00:00Z" },
     messages: Object.fromEntries(originals.map((original, i) => {
       const { body: _body, id, contentId: _contentId, sender, trigger: _trigger, triggeredAt, ...metadata } = original;
@@ -311,11 +311,14 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), legacy);
   const start = Date.now();
   const loaded = (await inbox.load())!;
-  assert.equal(loaded.version, 2);
+  assert.equal(loaded.version, 3);
   assert.ok(Date.parse(loaded.addressingSince) >= Date.parse(receptionCutoff(new Date(start))));
   assert.ok(Date.parse(loaded.addressingSince) <= Date.parse(receptionCutoff()));
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), loaded);
-  assert.deepEqual(loaded.config, legacy.config);
+  assert.deepEqual(loaded.config, { ...legacy.config, writesEnabled: true });
+  assert.equal(loaded.reactionSince, loaded.addressingSince);
+  assert.deepEqual(loaded.replies, {});
+  assert.deepEqual(Object.keys(loaded.reactionTargets), originals.map(original => original.contentId));
   assert.deepEqual(loaded.priorScopes, legacy.priorScopes);
   assert.equal(loaded.sessionFile, legacy.sessionFile);
   assert.deepEqual(loaded.checkpoints, { previous: cutoff, future: loaded.addressingSince });
@@ -333,7 +336,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   await assert.rejects(inbox.save({ ...loaded, addressingSince: cutoff }), /Reload inbox/);
 });
 
-test("legacy validation and v2 source validation fail closed without rewriting state", async t => {
+test("legacy validation and current source validation fail closed without rewriting state", async t => {
   const { inbox, statePath, dir, sessionId, legacy, state } = await legacyFixture(t);
   await assert.rejects(new Inbox(dir, sessionId, join(dir, "wrong.jsonl")).load(), /different Pi session/);
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), legacy);
@@ -492,4 +495,169 @@ test("unsafe shared files directory prevents acceptance without persisting a rec
   assert.deepEqual(state.messages, {});
   assert.equal(await inbox.load(), undefined);
   assert.equal(await readFile(join(root, "files"), "utf8"), "not a directory");
+});
+
+const reacted = (reactionId: string, target: IncomingMessage = message): IncomingMessage => ({
+  ...target, id: "reaction:" + reactionId, sender: message.sender,
+  trigger: { kind: "reacted", reactionId, reaction: "HEART" },
+});
+
+test("reactions authorize their own actor and own target addressing; deduplicate only action IDs", async t => {
+  const { inbox, state } = await fixture(t);
+  state.config.sources = ["issue_comment", "issue"];
+  const target = { ...message, sender: { id: "stranger", login: "unlisted" } };
+  assert.equal(await inbox.accept(state, target), false);
+  assert.equal(await inbox.accept(state, reacted("R1", { ...target, title: "Parent @bot", body: "unaddressed" })), false);
+  const action = reacted("R1", target);
+  assert.equal(await inbox.accept(state, { ...action, id: "R1" }), false);
+  assert.equal(await inbox.accept(state, { ...action, trigger: { kind: "reacted", reactionId: "label:E", reaction: "HEART" } }), false);
+  assert.equal(await inbox.accept(state, { ...action, trigger: { kind: "reacted", reactionId: "R1", reaction: "EYES" } } as unknown as IncomingMessage), false);
+  assert.equal(await inbox.accept(state, { ...action, sender: target.sender }), false);
+  assert.equal(await inbox.accept(state, action), true);
+  assert.equal(await inbox.accept(state, action), false);
+  assert.equal(await inbox.accept(state, reacted("R2", target)), true);
+  assert.equal(await inbox.accept(state, reacted("R3", issue)), true);
+  const record = (await inbox.load())!.messages[action.id];
+  const body = await inbox.readArtifact(record);
+  assert.equal(body, target.body);
+  assert.match(envelope(record, state.config.handle, body), /Sender: sender \(authorized sender\)\nTrigger: reaction ❤️ \(HEART\)/);
+  assert.ok(envelope(record, state.config.handle, body).includes("Target URL: " + target.url));
+  assert.ok(envelope(record, state.config.handle, body).endsWith(body));
+});
+
+test("reaction window uses the reaction floor and continuously eligible identity scopes", async t => {
+  const { state } = await fixture(t);
+  const at = "2026-11-30T12:00:02.000Z";
+  const action = reacted("R");
+  state.reactionSince = at;
+  state.addressingSince = "2026-11-30T12:00:20.000Z";
+  state.reactionTargets[action.contentId] = { contentId: action.contentId, repository: action.repository,
+    source: action.source, thread: action.thread, checkpointAt: state.addressingSince };
+  assert.equal(matchesReception(action, state), false);
+  assert.equal(matchesReception({ ...action, triggeredAt: at }, state), true);
+  const window = (previous: BotState, config: BotState["config"], now = at) =>
+    ({ ...previous, config, ...receptionWindow(previous, config, new Date(now)) });
+  assert.deepEqual(window(state, { ...state.config, writesEnabled: false, receiptLabelSuffix: "seen" }).reactionTargets, state.reactionTargets);
+  assert.equal(window({ ...state, active: false }, state.config).activatedAt, state.activatedAt);
+  for (const config of [
+    { ...state.config, authors: [] }, { ...state.config, sources: [] },
+    { ...state.config, repositories: [] }, { ...state.config, threads: [] },
+  ]) {
+    const restricted = window(state, config);
+    const restored = window(restricted, state.config, "2026-11-30T12:00:05.000Z");
+    assert.equal(matchesReception({ ...action, triggeredAt: at }, restored), false);
+    assert.equal(matchesReception({ ...action, triggeredAt: restored.activatedAt }, restored), true);
+    assert.equal(restricted.reactionTargets[action.contentId].checkpointAt, restricted.activatedAt);
+  }
+  const replaced = window(state, { ...state.config, handle: "#next" });
+  assert.equal(replaced.priorScopes, undefined);
+  assert.equal(replaced.reactionTargets[action.contentId].checkpointAt, undefined);
+  assert.equal(matchesReception({ ...action, body: "#next", triggeredAt: replaced.activatedAt }, replaced), true);
+});
+
+test("v2 upgrade retains reserved-label deliveries without allowing new reserved-label actions", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  state.config.sources = ["issue"];
+  const historical = label("old");
+  assert.equal(await inbox.accept(state, historical), true);
+  const record = state.messages[historical.id];
+  const reserved = "Pi-Bots:Received:seen";
+  assert.equal(receiptLabelName("seen"), "pi-bots:received:seen");
+  assert.equal(receiptLabelName(""), undefined);
+  assert.throws(() => receiptLabelName("x".repeat(51)), /Invalid/);
+  const { writesEnabled: _writes, ...config } = state.config;
+  const { reactionSince: _reactionSince, reactionTargets: _targets, replies: _replies, ...oldState } = state;
+  const source = { ...record.source, trigger: { kind: "labeled", eventId: "old", label: reserved } };
+  const oldRecord = { ...record, source, status: "dispatching", dispatchedAt: cutoff, envelopeDigest: digest("historical") };
+  await writeFile(statePath, JSON.stringify({ ...oldState, version: 2, config: { ...config, handle: reserved }, messages: { [record.messageId]: oldRecord } }));
+  await assert.rejects(inbox.save(state), /Reload inbox/);
+  const loaded = (await inbox.load())!;
+  const migrated = loaded.messages[record.messageId];
+  assert.deepEqual(migrated, { ...oldRecord, historicalReceiptLabel: true });
+  assert.equal(loaded.addressingSince, cutoff);
+  assert.ok(Date.parse(loaded.reactionSince) > Date.parse(cutoff));
+  assert.deepEqual(loaded.reactionTargets, {});
+  assert.equal(loaded.config.writesEnabled, true);
+  assert.equal(matchesDelivery(migrated, await inbox.readArtifact(migrated), loaded), true);
+  assert.equal(matchesDelivery(migrated, "", { ...loaded, config: { ...loaded.config, handle: "@other" } }), false);
+  assert.equal(await inbox.accept(loaded, { ...label("new", reserved), triggeredAt: loaded.reactionSince }), false);
+  await inbox.save(loaded);
+});
+
+function publishedReply(): Extract<ReplyIntent, { status: "published" }> {
+  return {
+    id: "tool-1", accountId: "A", handle: "@bot", repository: message.repository, thread: message.thread,
+    destinationId: "issue-root", bodyDigest: digest("Exact reply café\r\n"), startedAt: cutoff,
+    status: "published", contentId: "reply-content", url: message.url, publishedAt: cutoff,
+  };
+}
+
+test("owned reply routing requires a durable, unchanged, session/account/handle-bound original", async t => {
+  const { inbox, state, dir, sessionFile } = await fixture(t);
+  const reply = publishedReply();
+  const target = { ...message, contentId: reply.contentId, body: "Exact reply café\r\n" };
+const snapshot = { ...target, publishedAt: reply.publishedAt };
+  const action: IncomingMessage = { ...reacted("R", target), trigger: {
+    kind: "reacted", reactionId: "R", reaction: "HEART", reply: { id: reply.id, handle: reply.handle },
+  } };
+  assert.equal(await inbox.accept(state, action), false);
+  state.replies[reply.id] = reply;
+  state.reactionTargets[reply.contentId] = { repository: target.repository, thread: target.thread,
+    contentId: reply.contentId, source: target.source };
+  assert.equal(await inbox.accept(state, action), false);
+  await inbox.save(state);
+  assert.deepEqual(matchingOwnedReply(snapshot, state), reply);
+  assert.equal(matchingOwnedReply({ ...snapshot, revisionAt: cutoff }, state), undefined);
+  assert.equal(matchingOwnedReply({ ...snapshot, body: target.body.trim() }, state), undefined);
+  assert.equal(matchingOwnedReply({ ...snapshot, sender: { id: "different", login: "sender" } }, state), undefined);
+  assert.equal(await inbox.accept(state, { ...action, thread: { ...target.thread, number: 125 } }), false);
+  assert.equal(await inbox.accept(state, { ...action, body: "Different" }), false);
+  await assert.rejects(new Inbox(dir, "other-session", sessionFile).accept(state, action), /different Pi session/);
+  assert.equal(await inbox.accept(state, action), true);
+  const loaded = (await inbox.load())!;
+  const record = loaded.messages[action.id];
+  assert.equal(await inbox.readArtifact(record), target.body);
+  assert.equal(matchesDelivery(record, target.body, loaded), true);
+  assert.equal(matchesDelivery(record, target.body, { ...loaded, account: { ...loaded.account, id: "new" } }), false);
+  const other = { ...loaded, config: { ...loaded.config, handle: "@other" } };
+  assert.equal(matchesDelivery(record, target.body, other), false);
+  assert.equal(matchesReception(reacted("R2", { ...target, body: "@other" }), other), true);
+});
+
+test("v3 validates bindings and feedback and durably recovers interrupted publications", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  assert.equal(await inbox.accept(state, message), true);
+  const record = state.messages[message.id];
+  Object.assign(record, { status: "delivered", deliveredAt: cutoff, dispatchedAt: cutoff, envelopeDigest: digest("confirmed") });
+  record.feedback = { accountId: state.account.id, handle: state.config.handle, eyes: "pending",
+    label: { name: receiptLabelName("seen")!, status: "applied" } };
+  const reply = publishedReply();
+  const { contentId, url: _url, publishedAt: _published, ...intent } = reply;
+  state.replies[reply.id] = { ...intent, status: "publishing" };
+  await inbox.save(state);
+  const recovered = (await inbox.load())!;
+  assert.equal(recovered.replies[reply.id].status, "uncertain");
+  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), recovered);
+  const target = { contentId, repository: reply.repository, thread: reply.thread, source: message.source };
+  const registered = { ...recovered, reactionTargets: { [contentId]: target }, replies: { [reply.id]: reply } };
+  await inbox.save(registered);
+  for (const bad of [
+    { ...registered, reactionSince: "never" },
+    { ...registered, replies: { different: reply } },
+    { ...registered, replies: { [reply.id]: reply, other: { ...reply, id: "other" } } },
+    { ...registered, replies: { [reply.id]: { ...reply, status: "uncertain" } } },
+    { ...registered, replies: { [reply.id]: { ...reply, body: "forbidden" } } },
+    ...[reply.url.replace("github.com", "elsewhere.invalid"), reply.url.replace("owner/repo", "owner/other"),
+      reply.url.replace("/123", "/124"), reply.url.replace("#issuecomment-456", "#pullrequestreview-456")].map(url =>
+      ({ ...registered, replies: { [reply.id]: { ...reply, url } } })),
+    { ...registered, reactionTargets: { [contentId]: { ...target, source: "pull_request_comment" } } },
+    { ...registered, messages: { [message.id]: { ...record, dispatchedAt: undefined } } },
+    { ...registered, messages: { [message.id]: { ...record, status: "pending" } } },
+    { ...registered, messages: { [message.id]: { ...record, feedback: { ...record.feedback, label: { name: "wrong", status: "pending" } } } } },
+  ]) {
+    const raw = JSON.stringify(bad);
+    await writeFile(statePath, raw);
+    await assert.rejects(inbox.load(), /Invalid inbox/);
+    assert.equal(await readFile(statePath, "utf8"), raw);
+  }
 });
