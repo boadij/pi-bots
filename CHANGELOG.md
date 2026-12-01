@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.2.0](https://github.com/boadij/pi-bots/compare/v0.1.0...v0.2.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* rename project to Pi Bots ([#4](https://github.com/boadij/pi-bots/issues/4))
+
+### Code Refactoring
+
+* rename project to Pi Bots ([#4](https://github.com/boadij/pi-bots/issues/4)) ([42aedfb](https://github.com/boadij/pi-bots/commit/42aedfb81ebaa66f5d1521e23bf1e1f5e5ea8743))
+
 ## 0.1.0 (2026-11-30)
 
 
