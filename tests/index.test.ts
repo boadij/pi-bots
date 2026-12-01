@@ -27,7 +27,13 @@ async function waitFor<T>(check: () => T | Promise<T>): Promise<NonNullable<T>> 
   throw new Error("Timed out waiting for listener");
 }
 
-async function harness(t: TestContext, scan: Scan, identity = async () => account) {
+function gate<T>() {
+  let release!: (value: T) => void;
+  const promise = new Promise<T>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+async function harness(t: TestContext, scan: Scan, identity = async () => account, credential = () => "initial") {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-index-"));
   type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
   const handlers = new Map<string, Handler>();
@@ -39,14 +45,17 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     sendUserMessage: (text: string, options: unknown) => { sent.push({ text, options }); },
   } as unknown as ExtensionAPI;
   const github = {
-    pin: async () => ({ ...github, recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
-      if ((await identity()).id === expected.id) return "same";
-      fence();
-      return "changed";
-    } }),
+    pin: async () => {
+      const pinned = credential();
+      return { ...github, recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
+        if (credential() === pinned) return "same";
+        fence();
+        return (await identity()).id === expected.id ? "rotated" : "changed";
+      } };
+    },
     account: identity, repository: async () => repository, discover: async () => repository,
     author: async (login: string) => login === account.login ? account : { id: login, login },
-    preflight: async () => ({ discussionsEnabled: false, degraded: [] }), scan,
+    scan,
   } as unknown as Github;
   registerBot(api, () => dir, () => github);
   let latest: ExtensionContext | undefined;
@@ -63,12 +72,14 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     const confirmations: boolean[] = [];
     const edited: string[] = [];
     const notifications: string[] = [];
+    const statuses: (string | undefined)[] = [];
     let idle = true;
     const ctx = {
       cwd: dir, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
       sessionManager: { getSessionId: () => id, getSessionFile: () => file, getEntries: () => entries, getBranch: () => [] },
       ui: {
-        setStatus: () => {}, notify: (message: string) => { notifications.push(message); },
+        setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
+        notify: (message: string) => { notifications.push(message); },
         input: async () => inputs.shift(),
         select: async (_title: string, options: string[]) => {
           const choice = selections.shift();
@@ -78,7 +89,7 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
       },
     } as unknown as ExtensionContext;
     return {
-      file, inbox, entries, selections, inputs, confirmations, edited, notifications, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      file, inbox, entries, selections, inputs, confirmations, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       command: (arg: string) => command(arg, ctx),
@@ -98,6 +109,117 @@ function state(id: string, file: string, active: boolean): BotState {
 }
 
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("activation shows connecting before validation and completes while the first scan is blocked", async t => {
+  const validation = gate<typeof account>();
+  const firstScan = gate<void>();
+  let scanStarted = false;
+  let completed = false;
+  let checking = false;
+  let statusAtValidation: string | undefined;
+  const h = await harness(t, async (_repo, group) => {
+    scanStarted = true;
+    await firstScan.promise;
+    return group === "issue_comments" ? { ...noMessages, messages: [original("received")] } : noMessages;
+  }, () => {
+    if (!checking) statusAtValidation = s.statuses.at(-1);
+    checking = true;
+    return validation.promise;
+  });
+  const s = h.session("activation");
+  s.setIdle(false);
+  await s.start();
+  const command = s.command("@bot").then(() => { completed = true; });
+  try {
+    await waitFor(() => checking);
+    assert.equal(statusAtValidation, "● bot: connecting…");
+    assert.equal(await s.state(), undefined);
+    assert.equal(scanStarted, false);
+    validation.release(account);
+    await waitFor(() => scanStarted && completed);
+    assert.equal((await s.state())?.active, true);
+    assert.equal(s.statuses.at(-1), "● bot: @bot");
+    assert.match(s.notifications.at(-1) ?? "", /^Listening as @bot/);
+    firstScan.release();
+    await waitFor(async () => (await s.state())?.messages.received?.status === "pending");
+  } finally {
+    validation.release(account);
+    firstScan.release();
+    await command;
+  }
+});
+
+test("polling reports a forbidden source while later sources continue receiving", async t => {
+  const laterScan = gate<void>();
+  let laterStarted = false;
+  const h = await harness(t, async (_repo, group) => {
+    if (group === "issues") throw new GithubError("Forbidden", 403);
+    if (group !== "issue_comments") return noMessages;
+    laterStarted = true;
+    await laterScan.promise;
+    return { ...noMessages, messages: [original("permitted")] };
+  });
+  const s = h.session("source-coverage");
+  s.setIdle(false);
+  await s.start();
+  try {
+    await s.command("@bot");
+    assert.match(s.notifications.at(-1) ?? "", /^Listening as @bot/);
+    await waitFor(() => laterStarted);
+    assert.equal(s.statuses.at(-1), "● bot: degraded");
+    laterScan.release();
+    const updated = await waitFor(async () => {
+      const saved = await s.state();
+      return saved?.checkpoints[repository.id + ":issue_comments"] ? saved : undefined;
+    });
+    assert.equal(updated.active, true);
+    assert.equal(updated.checkpoints[repository.id + ":issues"], undefined);
+    assert.equal(updated.messages.permitted?.status, "pending");
+  } finally { laterScan.release(); }
+});
+
+test("cancelled configuration clears connecting and restores paused status", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("config-cancelled");
+  const saved = state("config-cancelled", s.file, false);
+  await s.inbox.save(saved);
+  await s.start();
+  await s.command("config"); // The first input returns undefined.
+  assert.deepEqual(s.statuses.slice(-2), ["● bot: connecting…", "○ bot: paused"]);
+  assert.deepEqual(await s.state(), saved);
+});
+
+for (const interruption of ["stop", "replacement"] as const) {
+  test("activation cannot publish stale state after " + interruption, async t => {
+    const validation = gate<typeof account>();
+    let checking = false;
+    let scans = 0;
+    const h = await harness(t, async () => { scans++; return noMessages; }, () => { checking = true; return validation.promise; });
+    const s = h.session("interrupted");
+    const saved = state("interrupted", s.file, false);
+    await s.inbox.save(saved);
+    await s.start();
+    const command = s.command("@new");
+    try {
+      await waitFor(() => checking);
+      assert.equal(s.statuses.at(-1), "● bot: connecting…");
+      const current = interruption === "replacement" ? h.session("replacement") : s;
+      if (interruption === "replacement") await current.start();
+      else await current.command("stop");
+      const statuses = [...current.statuses];
+      const previousStatusCount = s.statuses.length;
+      validation.release(account);
+      await command;
+      assert.deepEqual(await s.state(), saved);
+      assert.equal(scans, 0);
+      if (interruption === "replacement") {
+        assert.equal(s.statuses.length, previousStatusCount);
+        assert.deepEqual(current.statuses, statuses);
+        assert.equal(await current.state(), undefined);
+      } else assert.equal(s.statuses.at(-1), "○ bot: paused");
+    } finally { validation.release(account); await command; }
+  });
+}
 
 test("durably dispatches after native settlement and confirms exact receipt outside the active branch", async t => {
   const message = original("msg");
@@ -321,6 +443,30 @@ test("a rebound repository name cannot change kept scope without explicit resele
   assert.equal((await s.state())?.config.pollIntervalSeconds, 42);
 });
 
+for (const switchedAccount of [false, true]) {
+  test("configuration rejects a credential rotation " + (switchedAccount ? "to another account" : "for the same account"), async t => {
+    let credential = "initial";
+    const h = await harness(t, async () => noMessages, async () =>
+      switchedAccount && credential === "replacement" ? { id: "other", login: "other" } : account,
+    () => credential);
+    t.mock.method(h.github, "author", async () => {
+      credential = "replacement";
+      return { id: "proposed", login: "proposed" };
+    });
+    const s = h.session("config-credential-change");
+    const saved = state("config-credential-change", s.file, false);
+    await s.inbox.save(saved);
+    await s.start();
+    s.inputs.push("@new", "", "proposed", "42");
+    s.selections.push("Done", "Keep current thread filters");
+    await s.command("config");
+    assert.equal(credential, "replacement");
+    assert.deepEqual(await s.state(), saved);
+    assert.match(s.notifications.at(-1) ?? "", switchedAccount ? /authentication changed/i : /retry/i);
+    assert.notEqual(s.statuses.at(-1), "● bot: connecting…");
+  });
+}
+
 test("editing only poll interval can explicitly keep existing thread restrictions", async t => {
   const h = await harness(t, async () => noMessages);
   const s = h.session("thread-filters");
@@ -377,7 +523,7 @@ for (const failure of ["changed account", "HTTP 401", "ambiguous account error"]
     try {
       await waitFor(() => entered);
       changed = true;
-      command = s.command("@bot");
+      command = s.command("@new");
       await waitFor(() => checked);
       await delay(0); // Let the revalidation continuation reach the occupied mutation queue.
     } finally { release(); }
@@ -385,6 +531,7 @@ for (const failure of ["changed account", "HTTP 401", "ambiguous account error"]
     await waitFor(async () => (await s.state())?.messages.queued.status === "pending");
     assert.equal(h.sent.length, 0);
     assert.equal((await s.state())?.active, failure === "ambiguous account error");
+    assert.deepEqual((await s.state())?.config, saved.config);
   });
 }
 
@@ -432,7 +579,7 @@ test("an active account switch mid-scan discards results, preserves checkpoint, 
   const h = await harness(t, async (_repo, _group, { signal }) => {
     scanSignal = signal;
     return new Promise(resolve => { complete = resolve; });
-  }, async () => active);
+  }, async () => active, () => active.id);
   const s = h.session("account-switch");
   const saved = state("account-switch", s.file, true);
   saved.checkpoints[repository.id + ":issue_comments"] = "2026-01-02T00:00:00.000Z";

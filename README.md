@@ -31,7 +31,12 @@ unavailable while the source repository is private.
 
 Installation alone does not start monitoring. Activation discovers the
 current GitHub repository and authorizes only your authenticated GitHub account
-by default. It excludes historical content, using the next whole second as the
+by default. Activation validates the authenticated account and repository
+identity, saves the listener configuration, and starts monitoring. Initial
+source discovery continues after activation; polling reports unavailable
+sources in the bot's operational status.
+
+New listeners exclude historical content, using the next whole second as the
 reception cutoff. The default polling interval is 30 seconds; nested reviews
 and discussions target a five-minute scan interval.
 

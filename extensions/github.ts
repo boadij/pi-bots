@@ -260,21 +260,6 @@ export class Github {
     return current;
   }
 
-  async preflight(repo: Repository, sources: SourceKind[], signal?: AbortSignal): Promise<{ discussionsEnabled: boolean; degraded: string[] }> {
-    await this.account(signal);
-    const current = await this.#verify(repo, signal);
-    const degraded: string[] = [];
-    for (const group of Object.keys(GROUPS) as ScanGroup[]) {
-      if (!GROUPS[group].some(source => sources.includes(source)) || (group === "discussions" && !current.discussionsEnabled)) continue;
-      try { await this.#scan(current, group, { sources, signal }, true); }
-      catch (error) {
-        if (!(error instanceof GithubError) || error.retryAt !== undefined || (error.status !== 403 && error.status !== 404 && error.status !== 410)) throw error;
-        degraded.push(group + " unavailable (HTTP " + error.status + ")");
-      }
-    }
-    return { discussionsEnabled: current.discussionsEnabled, degraded };
-  }
-
   async scan(repo: Repository, group: ScanGroup, options: ScanOptions): Promise<ScanResult> {
     const { signal, sources } = options;
     signal?.throwIfAborted();
@@ -293,16 +278,16 @@ export class Github {
         return { messages: [], rejectedEdits: 0 };
       }
       paused?.clear();
-      return await this.#scan(current, group, options, false, paused, key, scope);
+      return await this.#scan(current, group, options, paused, key, scope);
     } catch (error) {
       if (!(error instanceof GithubError) || error.retryAt === undefined) paused?.clear();
       throw error;
     }
   }
 
-  async #drive(iterator: Sweep, clock: SweepClock, probe: boolean, signal?: AbortSignal, paused?: PausedSweep, key?: string, scope?: string): Promise<ScanResult> {
+  async #drive(iterator: Sweep, clock: SweepClock, signal?: AbortSignal, paused?: PausedSweep, key?: string, scope?: string): Promise<ScanResult> {
     let next: IteratorResult<PageRequest, ScanResult> = paused ? { done: false, value: paused.request } : iterator.next();
-    let narrow = paused?.narrow ?? probe;
+    let narrow = paused?.narrow ?? false;
     while (!next.done) {
       signal?.throwIfAborted();
       const request = next.value;
@@ -334,7 +319,7 @@ export class Github {
     return next.value;
   }
 
-  async #scan(current: Repository & { discussionsEnabled: boolean }, group: ScanGroup, options: ScanOptions, probe = false, paused?: PausedSweep, key?: string, scope?: string): Promise<ScanResult> {
+  async #scan(current: Repository & { discussionsEnabled: boolean }, group: ScanGroup, options: ScanOptions, paused?: PausedSweep, key?: string, scope?: string): Promise<ScanResult> {
     const { id, nameWithOwner } = current;
     const repo = { id, nameWithOwner };
     const { sources, signal, candidate, since } = options;
@@ -425,7 +410,7 @@ export class Github {
               yield* walk(node.id, spec.next, number, node, epoch);
             }
           }
-          if (!info.hasNextPage || probe) break;
+          if (!info.hasNextPage) break;
           if (!str(info.endCursor) || cursors.has(info.endCursor)) throw new GithubError("GitHub pagination cursor did not advance");
           after = info.endCursor;
           cursors.add(after);
@@ -476,14 +461,14 @@ export class Github {
         }
         return result(snapshot);
       }
-      return this.#drive(paused?.iterator ?? sweep(), clock, probe, signal, paused, key, scope);
+      return this.#drive(paused?.iterator ?? sweep(), clock, signal, paused, key, scope);
     } else {
       const path = group === "issues" ? "issues" : group === "issue_comments" ? "issues/comments" : "pulls/comments";
       const types = REST_TYPES[group];
       const fragments = types.map(type => "... on " + type + " { " + markdownFields + " repository { id } " + restFields[type] + " }").join(" ");
       for (let page = 1; ; page++) {
         const args = ["--method", "GET", "repos/" + nameWithOwner + "/" + path, "-f", "page=" + page,
-          "-f", "per_page=" + (probe ? 1 : 30), "-f", "sort=updated", "-f", "direction=asc"];
+          "-f", "per_page=30", "-f", "sort=updated", "-f", "direction=asc"];
         if (group === "issues") args.push("-f", "state=all");
         if (since) args.push("-f", "since=" + since);
         const { value, headers } = await this.#api(args, signal);
@@ -514,10 +499,10 @@ export class Github {
             }
           }
         }
-        if (probe || !/;\s*rel="next"/i.test(headers.get("link") ?? "")) break;
+        if (!/;\s*rel="next"/i.test(headers.get("link") ?? "")) break;
       }
       // REST addresses a mutable name, including pages with no hydrated candidates.
-      if (!probe) await this.#verify(repo, signal);
+      await this.#verify(repo, signal);
     }
     signal?.throwIfAborted();
     return result();
