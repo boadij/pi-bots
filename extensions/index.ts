@@ -43,6 +43,7 @@ function csv(input: string): string[] {
 }
 
 function validateHandle(handle: string): void {
+  // oxlint-disable-next-line no-control-regex -- Literal handles intentionally reject ASCII control characters and DEL.
   if (!handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new Error("Invalid literal handle.");
 }
 

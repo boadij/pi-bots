@@ -288,7 +288,8 @@ async function legacyFixture(t: TestContext) {
   const legacy = {
     ...common, version: 1, priorScopes: [{ scope, cutoff }],
     checkpoints: { previous: cutoff, future: "2099-01-01T00:00:00Z" },
-    messages: Object.fromEntries(originals.map(({ body, id, contentId: _, sender, trigger: __, triggeredAt, ...metadata }, i) => {
+    messages: Object.fromEntries(originals.map((original, i) => {
+      const { body: _body, id, contentId: _contentId, sender, trigger: _trigger, triggeredAt, ...metadata } = original;
       const { fileName: ___, ...record } = f.state.messages[id];
       return [id, {
         ...record, status: ["pending", "delivered", "dispatching"][i],
@@ -319,7 +320,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   assert.equal(loaded.sessionFile, legacy.sessionFile);
   assert.deepEqual(loaded.checkpoints, { previous: cutoff, future: loaded.addressingSince });
   for (const [i, { body, ...source }] of originals.entries()) {
-    const { source: oldSource, ...oldRecord } = legacy.messages[source.id];
+    const oldRecord = legacy.messages[source.id];
     const record = loaded.messages[source.id];
     assert.deepEqual(record, { ...oldRecord, source });
     assert.equal(inbox.exposedPath(record), record.artifactPath);
