@@ -895,6 +895,7 @@ test("Discussion root destinations submit a complete top-level comment mutation"
 test("feedback verifies exact reaction subject and same-repository existing label IDs", async t => {
   const { target, fields } = reactionCases[4];
   const name = "pi-bots:received:bot";
+  const labeledRoot = { ...pullRoot, labels: { nodes: [{ id: "L", name }] } };
   const payload = { subject: { id: target.contentId }, reaction: reaction("eyes", pullRoot.id, later, { user: { __typename: "User", ...actor }, content: "EYES" }) };
   const gh = await (await fixture(t, [authToken, verified(), gql({ node: content(target.contentId, fields) }),
     { ...mockMutation(payload, { id: target.contentId }), queryDocument: `
@@ -905,13 +906,14 @@ test("feedback verifies exact reaction subject and same-repository existing labe
     mockMutation({ ...payload, subject: { id: pullRoot.id } }, { id: target.contentId }, "operation:addReaction"),
     gql({ repository: { id: "other-repo", label: { id: "L", name } } }, "name=" + name),
     gql({ repository: { id: repo.id, label: { id: "L", name } } }, "name=" + name),
-    { ...mockMutation({ labelable: { ...pullRoot, labels: { nodes: [{ id: "L", name }] } } }, { id: pullRoot.id, label: "L" }), queryDocument: `
+    { ...mockMutation({ labelable: labeledRoot }, { id: pullRoot.id, label: "L" }), queryDocument: `
       mutation($id:ID!,$label:ID!) { operation:addLabelsToLabelable(input:{labelableId:$id,labelIds:[$label]}) {
-        labelable { id __typename ... on Issue { number repository { id } labels(first:100) { nodes { id name } } }
-          ... on PullRequest { number repository { id } labels(first:100) { nodes { id name } } }
+        labelable { __typename ... on Issue { id number repository { id } labels(first:100) { nodes { id name } } }
+          ... on PullRequest { id number repository { id } labels(first:100) { nodes { id name } } }
         } } }
     ` },
     mockMutation({ labelable: { ...pullRoot, labels: { nodes: [{ id: "other" }] } } }, { id: pullRoot.id, label: "L" }, "operation:addLabelsToLabelable"),
+    mockMutation({ labelable: { ...labeledRoot, id: "other-root" } }, { id: pullRoot.id, label: "L" }, "operation:addLabelsToLabelable"),
   ])).pin();
   const dest = await gh.verifyTarget(target);
   await gh.ensureEyes(dest, actor);
@@ -920,6 +922,7 @@ test("feedback verifies exact reaction subject and same-repository existing labe
   await assert.rejects(gh.ensureLabel(dest, "L"), GithubWriteRejected);
   const label = await gh.resolveReceiptLabel(dest, name);
   await gh.ensureLabel(dest, label);
+  await assert.rejects(gh.ensureLabel(dest, label), /outcome could not be verified/);
   await assert.rejects(gh.ensureLabel(dest, label), /outcome could not be verified/);
 });
 

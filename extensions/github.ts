@@ -398,8 +398,8 @@ function destination(repo: Repository, thread: ThreadFilter, rootId: string, des
 const eyesMutation = "mutation($id:ID!) { operation:addReaction(input:{subjectId:$id,content:EYES}) { subject { id } " +
   "reaction { id content user { __typename id login } reactable { id } } } }";
 const labelMutation = "mutation($id:ID!,$label:ID!) { operation:addLabelsToLabelable(input:{labelableId:$id,labelIds:[$label]}) { " +
-  "labelable { id __typename ... on Issue { number repository { id } labels(first:100) { nodes { id name } } } " +
-  "... on PullRequest { number repository { id } labels(first:100) { nodes { id name } } } } } }";
+  "labelable { __typename ... on Issue { id number repository { id } labels(first:100) { nodes { id name } } } " +
+  "... on PullRequest { id number repository { id } labels(first:100) { nodes { id name } } } } } }";
 const commentEvidence = "id __typename body url createdAt publishedAt author { __typename ... on User { id login } } ";
 const commentMutation = "mutation($id:ID!,$body:String!) { operation:addComment(input:{subjectId:$id,body:$body}) { " +
   "subject { id } commentEdge { node { " + commentEvidence + sourceFields.issue_comment[1] + " } } } }";
