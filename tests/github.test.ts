@@ -171,15 +171,6 @@ test("rejects a repository name rebound to a different ID and foreign hydrated c
   await assert.rejects(gh.scan(repo, "issues", { sources: ["issue"] }), /candidate repository identity mismatch/i);
 });
 
-test("preflight probes enabled groups and distinguishes disabled discussions from permission failures", async t => {
-  const gh = await fixture(t, [
-    { args: ["user"], value: { login: "sender" } }, gql({ viewer: { login: "sender", id: "U_sender" } }),
-    gql({ repository: { ...repository, hasDiscussionsEnabled: false } }),
-    { args: ["repos/example/project/issues", "per_page=1"], value: {}, status: 403, exit: 1 },
-  ]);
-  assert.deepEqual(await gh.preflight(repo, ["issue", "discussion"]), { discussionsEnabled: false, degraded: ["issues unavailable (HTTP 403)"] });
-});
-
 test("stalled nested cursors and aborted scans cannot return successful empty results", async t => {
   const stalled = { node: { id: repo.id, discussions: conn([], "same-cursor") } };
   const gh = await fixture(t, [verified(), gql(stalled), gql(stalled, "after=same-cursor")]);

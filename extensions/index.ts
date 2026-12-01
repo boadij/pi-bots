@@ -132,6 +132,7 @@ type Binding = {
   pollTimer?: ReturnType<typeof setTimeout>;
   pumpTimer?: ReturnType<typeof setTimeout>;
   command?: AbortController;
+  activation?: AbortController;
   blocked: boolean;
   verified: boolean;
   authEpoch: number;
@@ -145,7 +146,7 @@ type Binding = {
 export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGithub = (cwd: string) => new Github(cwd)) {
   let current: Binding | undefined;
   let tail = Promise.resolve();
-  // Network and dialogs run outside this queue. Only fenced mutations enter it.
+  // Dialogs and initial validation run outside this queue. Commits recheck credentials inside it.
   function serialized<T>(work: () => Promise<T>): Promise<T> {
     const result = tail.then(work);
     tail = result.then(() => undefined, () => undefined);
@@ -171,7 +172,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const attention = b.problem || b.holds.size || records.some(r => r.status === "uncertain");
     const degraded = [...b.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
       [...b.rejected.values(), ...b.unverifiedPublications.values()].some(Boolean);
-    b.ctx.ui.setStatus("bot", attention ? "● bot: attention required" : !s ? undefined : !s.active ? "○ bot: paused" :
+    const connecting = b.activation !== undefined && !b.activation.signal.aborted;
+    b.ctx.ui.setStatus("bot", attention ? "● bot: attention required" : connecting ? "● bot: connecting…" :
+      !s ? undefined : !s.active ? "○ bot: paused" :
       degraded ? "● bot: degraded" : "● bot: " + s.config.handle + (pending ? " · " + pending + " pending" : ""));
   }
 
@@ -385,14 +388,16 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             if (mustStopCycle(error)) throw error;
             degraded = true;
             b.coverage.set(repoKey, repo.nameWithOwner + ": repository unavailable");
+            status(b);
             continue;
           }
           if (!live()) return;
           if (resolved.id !== repo.id) {
             b.coverage.set(repoKey, repo.nameWithOwner + ": repository identity no longer matches");
+            status(b);
             continue;
           }
-          b.coverage.delete(repoKey);
+          if (b.coverage.delete(repoKey)) status(b);
           for (const [group, kinds, nested] of groups) {
             if (!nested && !regular) continue;
             const sources = kinds.filter(kind => config.sources.includes(kind));
@@ -400,6 +405,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const key = repo.id + ":" + group;
             if (group === "discussions" && !resolved.discussionsEnabled) {
               b.coverage.set(key, repo.nameWithOwner + ": Discussions disabled");
+              status(b);
               continue;
             }
             const started = Date.now();
@@ -416,6 +422,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               if (mustStopCycle(error)) throw error;
               degraded = true;
               b.coverage.set(key, repo.nameWithOwner + ": " + group + " unavailable");
+              status(b);
               continue;
             }
             if (!live()) return;
@@ -442,9 +449,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             b.unverifiedPublications.set(key, result.unverifiedPublications ?? 0);
             if (nested && Date.now() - started > nestedInterval) b.coverage.set(key, repo.nameWithOwner + ": " + group + " sweep exceeded five minutes");
             else b.coverage.delete(key);
+            status(b);
             schedulePump(b);
           }
-          if (regular) b.coverage.delete(repo.id + ":preflight");
         }
         if (regular) regularDue = Date.now() + primary;
         if (nestedEnabled) wait = Math.min(wait, Math.max(1, regularDue - Date.now()));
@@ -571,6 +578,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           "\nSources: " + config.sources.join(", ") + "\nThreads: " + (config.threads?.map(t =>
             (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
           "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
+          "\nSource availability is determined during polling. Initial source discovery continues after activation." +
           "\nDelivery: Markdown + message; current scope window starts " + state.activatedAt + " (unchanged scope keeps its earlier window)" +
           (rejected ? "\nMatching candidates rejected for edit provenance in latest scans: " + rejected : "") +
           (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +
@@ -602,94 +610,116 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const command = new AbortController();
       b.command = command;
       const { signal } = command;
-      let fenced = false;
+      const live = () => bound(b) && b.command === command && !signal.aborted;
       const fenceRevalidation = () => {
-        if (fenced || !bound(b) || signal.aborted) return;
-        fenced = true;
+        if (!live()) return;
         b.verified = false;
         b.authEpoch++;
-      };
-      const revalidateAccount = async () => {
-        try { return await b.gh.account(signal); }
-        catch (error) {
-          fenceRevalidation();
-          throw error;
-        }
       };
       try {
         if (arg === "inbox") { await inspectInbox(b, ctx, signal); return; }
         const configure = arg === "config";
         if (!configure) validateHandle(arg);
         if (configure && !ctx.hasUI) { ctx.ui.notify("Configuration requires interactive Pi.", "warning"); return; }
-        const account = await revalidateAccount();
-        if (!bound(b) || signal.aborted) return;
+        b.activation = command;
+        status(b);
+        let operation: Github;
+        let account: GitHubIdentity;
+        try {
+          operation = await b.gh.pin(signal);
+          account = await operation.account(signal);
+        } catch (error) {
+          fenceRevalidation();
+          throw error;
+        }
+        if (!live()) return;
         if (s?.active && s.account.id !== account.id) { await pauseAuth(b); return; }
         let config: BotConfig;
         if (configure) {
-          const proposed = await editConfig(ctx, b.gh, s?.config, account, signal);
-          if (!proposed || !bound(b) || signal.aborted) return;
+          const proposed = await editConfig(ctx, operation, s?.config, account, signal);
+          if (!proposed || !live()) return;
           config = proposed;
         } else if (s) {
           config = { ...s.config, handle: arg };
         } else {
           let discovered;
-          try { discovered = await b.gh.discover(signal); }
+          try { discovered = await operation.discover(signal); }
           catch (error) {
             if (error instanceof GithubError && (error.status === 401 || error.status === 429 || error.retryAt !== undefined)) throw error;
-            if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to discover a GitHub repository. Use /bot config to select one explicitly.", "warning");
+            if (live()) ctx.ui.notify("Unable to discover a GitHub repository. Use /bot config to select one explicitly.", "warning");
             return;
           }
           config = { handle: arg, repositories: [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }], authors: [account], sources: [...SOURCE_KINDS], pollIntervalSeconds: 30 };
         }
         const coverage = new Map<string, string>();
         for (const repository of config.repositories) {
-          if (!bound(b) || signal.aborted) return;
-          const checked = await b.gh.repository(repository.nameWithOwner, signal);
-          if (!bound(b) || signal.aborted) return;
+          if (!live()) return;
+          const checked = await operation.repository(repository.nameWithOwner, signal);
+          if (!live()) return;
           if (checked.id !== repository.id) {
             ctx.ui.notify("Repository identity changed. Explicitly reselect the repository in /bot config; previous configuration was kept.", "error");
             return;
           }
-          const { discussionsEnabled, degraded } = await b.gh.preflight(checked, config.sources, signal);
-          if (degraded.length) coverage.set(repository.id + ":preflight", repository.nameWithOwner + ": " + degraded.join(", "));
-          if (!discussionsEnabled && config.sources.some(kind => kind === "discussion" || kind === "discussion_comment")) {
+          if (!checked.discussionsEnabled && config.sources.some(kind => kind === "discussion" || kind === "discussion_comment")) {
             coverage.set(repository.id + ":discussions", repository.nameWithOwner + ": Discussions disabled");
           }
         }
-        // Reconfirm after dialogs/preflight; do not bind a listener validated
-        // using a mixture of two authenticated accounts.
-        if (!bound(b) || signal.aborted) return;
-        const verified = await revalidateAccount();
-        if (!bound(b) || signal.aborted) return;
-        if (account.id !== verified.id) { await pauseAuth(b); return; }
-        await serialized(async () => {
-          if (!bound(b) || signal.aborted || b.blocked) return;
+        const recheckCredential = async () => {
+          if (!live() || b.blocked) return;
+          let result;
+          try {
+            result = await operation.recheck(account, signal, fenceRevalidation);
+          } catch (error) {
+            fenceRevalidation();
+            throw error;
+          }
+          if (!live() || b.blocked) return;
+          if (result !== "same") {
+            fenceRevalidation();
+            if (result === "changed") stopPoll(b);
+          }
+          return result;
+        };
+        // Fence a dispatch already waiting on storage without waiting for its queue slot.
+        const beforeQueue = await recheckCredential();
+        const outcome = beforeQueue !== "same" ? beforeQueue : await serialized(async () => {
+          // The credential can still change while waiting for the configuration commit.
+          const result = await recheckCredential();
+          if (!live() || b.blocked || result !== "same") return result;
           const previous = b.state;
           const active = !configure || (previous?.active ?? true);
           stopPoll(b);
           if (!await commit(b, {
             version: 1, sessionId: b.id, sessionFile: b.file, account, active, config,
             ...receptionWindow(previous, config), messages: previous?.messages ?? {},
-          }) || !bound(b) || signal.aborted) return;
+          }) || !live()) return;
           b.coverage = coverage;
           b.holds.clear();
           b.rejected.clear();
           b.unverifiedPublications.clear();
           b.problem = undefined;
+          if (b.activation === command) b.activation = undefined;
           status(b);
-          if (active) startPoll(b);
           ctx.ui.notify(describe(b.state!), "info");
+          if (active) startPoll(b);
         });
+        if (!live()) return;
+        // pauseAuth queues a mutation of its own.
+        if (outcome === "changed") await pauseAuth(b);
+        if (outcome === "rotated") ctx.ui.notify("GitHub credential rotated during activation. Retry /bot; previous configuration was kept.", "warning");
       } catch (error) {
-        if (!bound(b) || signal.aborted) return;
-        // Preflight can fail inside its own account check. An opaque GitHub
-        // validation failure must not leave the previous verification usable.
+        if (!live()) return;
+        // An opaque GitHub validation failure must not leave the previous verification usable.
         if (error instanceof GithubError) fenceRevalidation();
         if (error instanceof GithubError && error.status === 401 && b.state?.active) {
           await pauseAuth(b);
         }
         else ctx.ui.notify(error instanceof GithubError ? "GitHub validation failed. Check gh authentication and repository access." : "Bot command failed validation; previous configuration was kept.", "error");
       } finally {
+        if (b.activation === command) {
+          b.activation = undefined;
+          status(b);
+        }
         if (b.command === command) b.command = undefined;
       }
     },
