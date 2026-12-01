@@ -1869,3 +1869,71 @@ test("opaque live validation error fences dispatch before recheck and polling ve
   assert.ok(identities > beforeRetry);
   assert.equal(h.sent.length, 1);
 });
+
+for (const differentAccount of [true, false]) {
+  test("a replacement poll takes over feedback blocked before submission: " + (differentAccount ? "new account" : "same account"), async t => {
+    const named = { id: differentAccount ? "named-id" : account.id, login: "named" };
+    const releaseOld = gate<void>();
+    const releaseNew = gate<void>();
+    const calls: string[] = [];
+    let gateReached = false;
+    let transitionAction: unknown;
+    let credentialChecks = 0;
+    let verificationStarted = false;
+    const save = Inbox.prototype.save;
+    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+      if (next.accountLogin === named.login && transitionAction === undefined) {
+        transitionAction = next.messages.confirmed.feedback?.eyes;
+      }
+      return save.call(this, next);
+    });
+    const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account,
+      undefined, undefined, {
+        ...feedbackTransport,
+        async verifyTarget(...args) {
+          verificationStarted = true;
+          return feedbackTransport.verifyTarget(...args);
+        },
+        async ensureEyes(_destination, owner) {
+          calls.push(owner.login);
+          await releaseNew.promise;
+        },
+      });
+    const pin = h.github.pin;
+    t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+      const operation = await pin(signal, login);
+      if (login === undefined) {
+        const recheck = operation.recheck;
+        operation.recheck = async (...args) => {
+          if (verificationStarted && ++credentialChecks === 2) {
+            gateReached = true;
+            // Deliberately ignore cancellation until the replacement invokes.
+            await releaseOld.promise;
+          }
+          return recheck(...args);
+        };
+      }
+      return operation;
+    });
+    const s = h.session("feedback-before-submit");
+    const saved = state("feedback-before-submit", s.file, true);
+    await confirmOnDisk(s, saved, original("confirmed"));
+    await s.inbox.save(saved);
+    await s.start();
+    try {
+      await waitFor(() => gateReached);
+      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "attempted", accountId: account.id });
+      assert.deepEqual(calls, []);
+      await s.configure({ accountEdited: true, account: { kind: "named", login: named.login } });
+      assert.deepEqual(transitionAction, { status: "queued" });
+      await waitFor(() => calls.length);
+      assert.deepEqual(calls, [named.login]);
+      releaseOld.release();
+      await nextTurn();
+      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "attempted", accountId: named.id });
+    } finally { releaseOld.release(); releaseNew.release(); }
+    await waitFor(async () => (await s.state())?.messages.confirmed.feedback?.eyes.status === "applied");
+    assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "applied", accountId: named.id });
+    assert.deepEqual(calls, [named.login]);
+  });
+}

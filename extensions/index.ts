@@ -148,6 +148,24 @@ async function resolveConfig(gh: Github, draft: SettingsDraft, previous: BotStat
     repositories, authors, threads, receiptLabelSuffix }, coverage };
 }
 
+type FeedbackReservation = {
+  record: InboxRecord;
+  kind: "eyes" | "label";
+  action: FeedbackAction;
+};
+
+function exactFeedbackRecord(messages: BotState["messages"], { record, kind, action }: FeedbackReservation) {
+  const latest = messages[record.messageId];
+  if (latest?.status === "delivered" && latest.deliveryId === record.deliveryId &&
+      latest.feedback?.handle === record.feedback?.handle && latest.feedback?.[kind] === action) return latest;
+}
+
+function queuedFeedback(previous: InboxRecord, kind: FeedbackReservation["kind"]): InboxRecord {
+  const feedback = previous.feedback!;
+  return { ...previous, feedback: { ...feedback, [kind]: kind === "eyes" ?
+    { status: "queued" } : { status: "queued", name: feedback.label!.name } } };
+}
+
 type Binding = {
   ctx: ExtensionContext;
   id: string;
@@ -168,6 +186,7 @@ type Binding = {
   coverage: Map<string, string>;
   reactionCoverage?: string;
   feedbackProblem?: string;
+  feedbackReservations: Map<string, FeedbackReservation>;
   rejected: Map<string, number>;
   unverifiedPublications: Map<string, number>;
   holds: Map<string, string>;
@@ -713,22 +732,21 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const intent = r.feedback!;
         const action = intent[work.kind]!;
         if (action.status === "applied") { feedbackQueue.delete(key); continue; }
-        const exactRecord = (expected: FeedbackAction) => {
-          const latest = b.state!.messages[r.messageId];
-          if (latest?.status === "delivered" && latest.deliveryId === r.deliveryId &&
-              latest.feedback?.handle === intent.handle && latest.feedback[work.kind] === expected) return latest;
-        };
+        const reservationKey = work.kind + ":" + r.deliveryId;
+        const exactRecord = (expected: FeedbackAction) =>
+          exactFeedbackRecord(b.state!.messages, { record: r, kind: work.kind, action: expected });
         const update = (expected: FeedbackAction, next: FeedbackAction, requireLive: boolean) => serialized(async () => {
           if (!authority.sameSession() || (requireLive && !authority.live())) return;
           const latest = exactRecord(expected);
           const feedback = latest?.feedback;
           if (!feedback) return;
           const replacement = work.kind === "eyes" ? next : { ...next, name: intent.label!.name };
-          if (await patchRecord(b, { ...latest, feedback: { ...feedback, [work.kind]: replacement } })) return replacement;
+          if (!await patchRecord(b, { ...latest, feedback: { ...feedback, [work.kind]: replacement } })) return;
+          if (next.status === "attempted") b.feedbackReservations.set(reservationKey, { record: r, kind: work.kind, action: replacement });
+          return replacement;
         });
         let attempted = action;
-        let marked = false;
-        let submitting = false;
+        let reserved = false;
         try {
           const body = await b.inbox.readArtifact(r);
           authority.assertLive();
@@ -742,23 +760,35 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const saved = await update(action, { status: "attempted", accountId: account.id }, true);
             if (!saved) continue;
             attempted = saved;
-            marked = true;
+            reserved = true;
           } else if (!await serialized(async () => authority.live() && exactRecord(action))) {
             continue;
           }
           await authority.checkCredential(gh, destination);
           authority.assertLive(destination);
           if (!exactRecord(attempted)) continue;
-          submitting = true;
+          // Once invoked, even a throwing mutation may have reached GitHub.
+          // Release the known-unsent reservation synchronously, before invocation.
+          if (reserved) {
+            if (b.feedbackReservations.get(reservationKey)?.action !== attempted) continue;
+            b.feedbackReservations.delete(reservationKey);
+            reserved = false;
+          }
           if (labelId === undefined) await gh.ensureEyes(destination, account, signal);
           else await gh.ensureLabel(destination, labelId, signal);
           if (await update(attempted, { status: "applied", accountId: account.id }, false)) status(b);
           feedbackQueue.delete(key);
         } catch (error) {
-          if (marked && !submitting) await update(attempted, { status: "queued" }, true);
           if (mustStopCycle(error) && live()) throw error;
           if (!authority.live()) break;
           work.due = Date.now() + Math.min(900_000, Math.max(primary, 60_000) * 2 ** Math.min(work.failures++, 5));
+        } finally {
+          if (reserved) await serialized(async () => {
+            if (!authority.sameSession() || b.feedbackReservations.get(reservationKey)?.action !== attempted) return;
+            const latest = exactRecord(attempted);
+            if (latest) await patchRecord(b, queuedFeedback(latest, work.kind));
+            b.feedbackReservations.delete(reservationKey);
+          });
         }
       }
       report();
@@ -1008,6 +1038,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const b: Binding = {
       ctx, id, file, inbox: new Inbox(agentDir(), id, file), gh: createGithub(ctx.cwd), life: new AbortController(),
       blocked: false, verified: false, authEpoch: 0, coverage: new Map(), rejected: new Map(), unverifiedPublications: new Map(), holds: new Map(),
+      feedbackReservations: new Map(),
     };
     current = b;
     await serialized(async () => {
@@ -1233,10 +1264,18 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             }
             stopPoll(b);
             b.authEpoch++;
+            // Fold known-unsent attempts from this binding into the config
+            // commit before any replacement generation can retry them.
+            const messages = { ...previous?.messages };
+            for (const reservation of b.feedbackReservations.values()) {
+              const record = exactFeedbackRecord(messages, reservation);
+              if (record) messages[record.messageId] = queuedFeedback(record, reservation.kind);
+            }
             if (!await commit(b, {
               version: 4, sessionId: b.id, sessionFile: b.file, accountLogin, account, active, config,
-              ...window, messages: previous?.messages ?? {}, replies: previous?.replies ?? {},
+              ...window, messages, replies: previous?.replies ?? {},
             })) return;
+            b.feedbackReservations.clear();
             suspended = false;
             if (!live()) return;
             b.coverage = coverage;
