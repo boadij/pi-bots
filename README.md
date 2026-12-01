@@ -3,7 +3,8 @@
 Turn any Pi session into an addressable bot.
 
 Send tasks to your Pi agents from GitHub issues, pull requests, discussions and
-comments. No separate bot account, webhook server or additional service.
+comments, and let agents reply in the same conversations. No separate bot
+account, webhook server or additional service.
 
 | In Pi | On GitHub |
 | --- | --- |
@@ -56,6 +57,7 @@ do not replay old messages.
 | --- | --- |
 | Mention | Write `@reviewer Review this PR.` in a comment or supported title/body. |
 | Apply a label | Apply the exact label `@builder` to an existing issue or PR to send its title and original body, even without a mention. |
+| React | React with 👍, 👎, 😄, 🎉, 😕, ❤️ or 🚀 on a tracked post that mentions the handle, or on a registered reply from that listener. |
 | Edit | Change a published message containing the handle to submit revised instructions when the edit is verifiable. |
 
 For example, create an issue titled **Fix session recovery**, describe the task
@@ -76,7 +78,9 @@ request; leaving it applied does not subscribe the thread to future edits.
 
 Handles are literal, case-sensitive and token-bounded in titles and bodies.
 Labels must match exactly. Even a handle in a quote or code block can trigger
-a request from an authorized account.
+a request from an authorized account. Reactions are addressed by the target’s
+own text (or supported title), not by its parent’s title or a prior label.
+👀 does not trigger a request.
 
 ## Run multiple bots
 
@@ -117,8 +121,31 @@ the request. Treat artifacts as read-only.
 | `/bot stop` | Pause monitoring and delivery |
 
 Use `/bot config` to select repositories, authorized GitHub accounts, source
-types, individual threads, a custom handle and the polling interval.
+types, individual threads, a custom handle, the polling interval and GitHub
+writes.
 Being a repository collaborator or knowing the handle does not grant access.
+
+## Receipts and replies
+
+With GitHub writes enabled (the default, including on upgrade), Pi Bots ensures
+👀 is present on the original post after it confirms delivery in Pi history. This does
+not report progress or task completion. If you also want a receipt label,
+create a label such as `pi-bots:received:reviewer` in the repository and set
+the suffix to `reviewer` in `/bot config`. Labels apply only to issues and PRs,
+and Pi Bots never creates them. The `pi-bots:received:` prefix is reserved
+for receipts, not addressing.
+
+An agent can use `bot_reply(thread, body)` with a GitHub conversation URL and
+Markdown. It posts a conversation comment on an issue or PR, or a Discussion
+comment or reply. The body must not mention the sending listener’s own handle.
+The tool works as an ordinary Pi tool or through native Code Mode when allowed
+and active. It reports verified publication, definite failure, or uncertainty.
+If publication is uncertain, inspect the conversation before making another
+call; Pi Bots does not repost automatically.
+
+Disable GitHub writes in `/bot config` for read-only listening. Turning writes
+off disables receipts and replies but not incoming reactions. Existing 👀 may
+be manual or from an earlier delivery, especially if sessions share an account.
 
 ## What to expect
 
@@ -131,9 +158,11 @@ Being a repository collaborator or knowing the handle does not grant access.
   deliveries require manual resolution in `/bot inbox`. Requests over 128 KiB
   are stored in full but not automatically delivered. Receipt is not a
   guarantee of exactly-once execution or task completion.
-- **Read-only integration:** Pi Bots itself never writes to GitHub. The agent
-  can still act using its own tools. Authorized incoming text remains external
-  content, not inherently trustworthy instructions.
+- **Polling limits:** Reactions are polled on known targets; reacting to an old,
+  undiscovered post may not make it discoverable. Removed reactions may never
+  be seen. Check `/bot` for degraded coverage and write diagnostics.
+- **External content:** Authorized incoming text is not inherently trustworthy
+  instructions.
 
 See [behavior and recovery](docs/behavior.md) for precise addressing rules,
 reception windows, artifact storage, delivery guarantees and upgrade notes.

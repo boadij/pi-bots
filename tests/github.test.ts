@@ -5,9 +5,12 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { Github, GithubError } from "../extensions/github.ts";
+import { Github, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github.ts";
+
+import type { ReactionTarget } from "../extensions/inbox.ts";
 
 interface Response {
+  stdinVariables?: Record<string, string>;
   args?: string[];
   value: unknown;
   status?: number;
@@ -15,6 +18,7 @@ interface Response {
   plain?: boolean;
   exit?: number;
   queryParts?: string[];
+  queryDocument?: string;
   refreshType?: string;
   overflow?: boolean;
   raw?: string;
@@ -37,8 +41,15 @@ async function fixture(t: TestContext, responses: Response[]) {
     'const queue = JSON.parse(fs.readFileSync("responses.json", "utf8"));',
     'const response = queue.shift();',
     'if (!response || !response.args?.every(arg => process.argv.slice(2).includes(arg))) process.exit(90);',
+    'if (response.stdinVariables) {',
+    '  const { query, variables } = JSON.parse(fs.readFileSync(0, "utf8"));',
+    '  if (!require("node:util").isDeepStrictEqual(variables, response.stdinVariables) || Object.values(variables).some(value => process.argv.includes(value))) process.exit(94);',
+    '  if (!response.queryParts.every(part => query.includes(part)) || (variables.body && query.includes(variables.body))) process.exit(95);',
+    '  const normalize = value => value.trim().replace(/\\s+/g, " ");',
+    '  if (response.queryDocument && normalize(query) !== normalize(response.queryDocument)) process.exit(96);',
+    '}',
     'if (response.token !== undefined && ((process.env.GH_TOKEN ?? "") !== response.token || process.argv.includes(response.token))) process.exit(93);',
-    'if (response.queryParts && !response.queryParts.every(part => process.argv.some(arg => arg.startsWith("query=") && arg.includes(part)))) process.exit(91);',
+    'if (!response.stdinVariables && response.queryParts && !response.queryParts.every(part => process.argv.some(arg => arg.startsWith("query=") && arg.includes(part)))) process.exit(91);',
     'if (response.refreshType) {',
     '  const query = process.argv.find(arg => arg.startsWith("query=")) ?? "";',
     '  const types = query.split("... on ").slice(1).map(fragment => fragment.split(" ")[0]).filter(type => type !== "User");',
@@ -117,7 +128,8 @@ test("rejects edited and unverifiable candidates and ignores non-user authors", 
     content("a", { ...base, lastEditedAt: later }), content("b", { ...base, lastEditedAt: undefined }),
     content("c", { ...base, editor: undefined }), content("d", { ...base, author: { __typename: "Bot", id: "B", login: "sender" } }),
   ] }), verified()]);
-  assert.deepEqual(await gh.scan(repo, "issues", { handle: "@bot", sources: ["issue"] }), { messages: [], rejectedEdits: 3 });
+  assert.deepEqual(await gh.scan(repo, "issues", { handle: "@bot", sources: ["issue"] }), { messages: [], rejectedEdits: 3,
+    targets: [{ contentId: "d", repository: repo, source: "issue", thread: { repositoryId: repo.id, kind: "issue", number: 2 } }] });
 });
 
 test("review sweep paginates old PRs and reviews, admits delayed inline publication, and excludes pending content", async t => {
@@ -340,7 +352,7 @@ test("child-process debug logging refuses gh before spawn without disclosing cre
     { ...gql({ viewer }), token },
   ]);
   const script = [
-    "import { Github, GithubError } from " + JSON.stringify(new URL("../extensions/github.ts", import.meta.url).href),
+    "import { Github, GithubError, GithubWriteRejected, validateReplyBody } from " + JSON.stringify(new URL("../extensions/github.ts", import.meta.url).href),
     "try { console.log((await (await new Github(process.argv[1]).pin()).account()).id); }",
     "catch (error) { console.error(error instanceof GithubError ? error.message : 'Unexpected error'); process.exitCode = 1; }",
   ].join(String.fromCharCode(10));
@@ -626,6 +638,23 @@ test("issues resume successive quota windows across root pages, history pages an
   assert.ok(Date.parse(result.checkpointAt ?? "") >= before && Date.parse(result.checkpointAt ?? "") <= after);
 });
 
+for (const hasAction of [true, false]) {
+  test("resumed issue sweep rejects contradictory hydration for " + (hasAction ? "an action" : "a locator-only target"), async t => {
+    const node = root(8, hasAction ? {} : { author: null });
+    const next = ['Link: <https://api.github.com/resource?after=roots&page=2>; rel="next"'];
+    const gh = await fixture(t, [
+      verified(), { ...roots(node), headers: next }, events(8), gql({ nodes: [node] }), limited("page=2", "after=roots"),
+      verified(), { ...roots(), args: ["page=2", "after=roots"] }, verified(),
+      gql({ nodes: [{ ...node, number: 9 }] }, "ids[]=I_8"),
+      verified(), roots(), verified(),
+    ]);
+    const options = { handle: "@bot", sources: ["issue"] as "issue"[], signal: new AbortController().signal };
+    await assert.rejects(gh.scan(repo, "issues", options), (e: unknown) => e instanceof GithubError && e.status === 429);
+    await assert.rejects(gh.scan(repo, "issues", options), /refresh identity mismatch/);
+    assert.equal((await gh.scan(repo, "issues", options)).checkpointAt, undefined);
+  });
+}
+
 test("issue continuation cannot survive a label scope or abort change", async t => {
   const node = root(8, { body: "not addressed" });
   const gh = await fixture(t, [
@@ -676,3 +705,236 @@ for (const endpoint of ["roots", "history"] as const) {
     await assert.rejects(gh.scan(repo, "issues", options), /REST cursor did not advance/);
   });
 }
+
+const platform = "https://github.com/example/project";
+const issueThread = { repositoryId: repo.id, kind: "issue", number: 2 } as const;
+const pullThread = { ...issueThread, kind: "pull_request" } as const;
+const discussionThread = { ...issueThread, kind: "discussion" } as const;
+const issueRoot = { id: "issue-root", __typename: "Issue", number: 2, repository: { id: repo.id } };
+const pullRoot = { ...issueRoot, id: "pull-root", __typename: "PullRequest" };
+const discussionRoot = { ...issueRoot, id: "discussion-root", __typename: "Discussion" };
+const reactionActor = { __typename: "User", id: "U_reactor", login: "reactor" };
+const reaction = (id: string, backref: string, createdAt = later, overrides: Record<string, unknown> = {}) =>
+  ({ id, reactable: { id: backref }, createdAt, content: "THUMBS_UP", user: reactionActor, ...overrides });
+
+const reactionCases: { target: ReactionTarget; fields: Record<string, unknown>; backref?: string }[] = [
+  { target: { contentId: issueRoot.id, repository: repo, source: "issue", thread: issueThread }, fields: { ...issueRoot, title: "Issue", issueRenames: conn([]) } },
+  { target: { contentId: "ic", repository: repo, source: "issue_comment", thread: issueThread }, fields: { __typename: "IssueComment", issue: issueRoot, pullRequest: null } },
+  { target: { contentId: pullRoot.id, repository: repo, source: "pull_request", thread: pullThread }, fields: { ...pullRoot, title: "PR", pullRenames: conn([]) } },
+  { target: { contentId: "pc", repository: repo, source: "pull_request_comment", thread: pullThread }, fields: { __typename: "IssueComment", pullRequest: pullRoot } },
+  { target: { contentId: "review", repository: repo, source: "review", thread: pullThread }, fields: { __typename: "PullRequestReview", pullRequest: pullRoot, submittedAt: date, state: "APPROVED" }, backref: pullRoot.id },
+  { target: { contentId: "inline", repository: repo, source: "review_comment", thread: pullThread }, fields: { __typename: "PullRequestReviewComment", pullRequest: pullRoot,
+    publishedAt: date, state: "SUBMITTED", pullRequestReview: { submittedAt: date, state: "APPROVED" } }, backref: pullRoot.id },
+  { target: { contentId: discussionRoot.id, repository: repo, source: "discussion", thread: discussionThread }, fields: discussionRoot },
+  { target: { contentId: "dc", repository: repo, source: "discussion_comment", thread: discussionThread }, fields: { __typename: "DiscussionComment", discussion: discussionRoot, replyTo: null } },
+];
+
+test("all source locators verify reactions on their exact concrete connection", async t => {
+  const gh = await fixture(t, reactionCases.map(({ target, fields, backref }) => ({
+    ...gql({ nodes: [content(target.contentId, { ...fields, body: "No literal handle", reactions: conn([reaction("reaction-" + target.contentId, backref ?? target.contentId)]) })] }, "ids[]=" + target.contentId),
+    queryParts: ["... on " + fields.__typename, "reactions(first:20,orderBy:{field:CREATED_AT,direction:DESC})", "reactable { id }"],
+  })));
+  for (const { target } of reactionCases) {
+    const [page] = await gh.reactionPages([{ target, floor: date }]);
+    assert.equal(page.status, "page");
+    assert.equal(page.snapshot?.body, "No literal handle");
+    assert.equal(page.snapshot?.sender?.id, "U_sender");
+    assert.deepEqual(page.reactions, [{ id: "reaction-" + target.contentId, content: "THUMBS_UP", createdAt: later, sender: { id: "U_reactor", login: "reactor" } }]);
+  }
+});
+
+test("review child connection and enclosing-PR back-reference are both required", async t => {
+  const cases = reactionCases.filter(({ backref }) => backref);
+  const responses = cases.flatMap(({ target, fields }) => [
+    content(pullRoot.id, { ...fields, __typename: "PullRequest", reactions: conn([reaction("root-only", pullRoot.id)]) }),
+    content(target.contentId, { ...fields, reactions: conn([reaction("wrong-backref", "other-pr")]) }),
+    content(target.contentId, { ...fields, reactions: conn([reaction("child-self-ref", target.contentId)]) }),
+    content(target.contentId, { ...fields, pullRequest: { ...pullRoot, repository: { id: "different-repo" } }, reactions: conn([reaction("wrong-repo", pullRoot.id)]) }),
+    content(target.contentId, { ...fields, pullRequest: { ...pullRoot, number: 3 }, reactions: conn([reaction("wrong-thread", pullRoot.id)]) }),
+    content(target.contentId, { ...fields, state: "PENDING", reactions: conn([reaction("pending", pullRoot.id)]) }),
+    content(target.contentId, { ...fields, reactions: conn([reaction("equal-submission", pullRoot.id, date)]) }),
+  ].map(node => gql({ nodes: [node] }, "ids[]=" + target.contentId)));
+  const gh = await fixture(t, responses);
+  for (const { target } of cases) {
+    for (let i = 0; i < 6; i++) assert.equal((await gh.reactionPages([{ target, floor: date }]))[0].status, "incomplete");
+    assert.deepEqual((await gh.reactionPages([{ target, floor: date }]))[0].reactions, []);
+  }
+});
+
+test("reaction pages include equal-floor records, reject nonprogress, and refresh revision proof", async t => {
+  const { target, fields } = reactionCases[0];
+  const node = (reactions: unknown) => content(target.contentId, { ...fields, reactions });
+  const row = (id: string, time = later, extra = {}) => reaction(id, target.contentId, time, extra);
+  const edit = { id: "edit", editedAt: later, deletedAt: null, editor: reactionActor };
+  const rename = { id: "rename", createdAt: later, currentTitle: "Issue", actor: reactionActor };
+  const repliesAt = "2026-11-30T12:31:00Z";
+  const gh = await fixture(t, [
+    gql({ nodes: [node(conn([row("a"), row("eyes", later, { content: "EYES" }), row("ghost", later, { user: null })], "cursor"))] }),
+    gql({ nodes: [node(conn([row("b"), row("too-old", date)], "cursor2"))] }, "after=cursor"),
+    gql({ nodes: [node(conn([row("backwards", repliesAt)], "cursor2"))] }, "after=cursor"),
+    gql({ nodes: [node(conn([row("cycles")], "cursor"))] }, "after=cursor"),
+    gql({ nodes: [{ ...node(conn([row("newer", repliesAt), row("equal"), row("older", date)])), lastEditedAt: later, editor: reactionActor,
+      userContentEdits: conn([edit]), issueRenames: conn([rename]) }] }),
+    gql({ nodes: [null] }), gql({ nodes: [node(conn([null]))] }),
+    gql({ nodes: [node(conn([row("reaction:reserved", date)]))] }),
+  ]);
+  const request = { target, floor: later };
+  const [first] = await gh.reactionPages([request]);
+  assert.deepEqual(first.reactions?.map(x => x.id), ["a"]);
+  assert.deepEqual(first.rawIds, ["a", "eyes", "ghost"]);
+  assert.deepEqual(first.next, { after: "cursor", before: later });
+  const [next] = await gh.reactionPages([{ ...request, ...first.next }]);
+  assert.deepEqual(next.reactions?.map(x => x.id), ["b"]);
+  assert.deepEqual(next.rawIds, ["b", "too-old"]);
+  assert.equal(next.next, undefined);
+  for (let i = 0; i < 2; i++) assert.equal((await gh.reactionPages([{ ...request, ...first.next }]))[0].status, "incomplete");
+  const [edited] = await gh.reactionPages([request]);
+  assert.deepEqual(edited.reactions?.map(x => x.id), ["newer"]);
+  assert.equal(Date.parse(edited.snapshot?.revisionAt ?? ""), Date.parse(later));
+  assert.equal((await gh.reactionPages([request]))[0].status, "unavailable");
+  for (let i = 0; i < 2; i++) assert.equal((await gh.reactionPages([request]))[0].status, "incomplete");
+});
+
+const authToken = { args: ["auth", "token"], value: null, plain: true, raw: "pinned-only" };
+const mockMutation = (operation: unknown, stdinVariables: Record<string, string>, ...queryParts: string[]): Response => ({
+  ...gql({ operation }, "--input", "-"), stdinVariables, queryParts, token: "pinned-only",
+});
+const rootLookup = (root: typeof issueRoot): Response => gql({ repository: { id: repo.id, root } }, "owner=example", "repo=project", "number=2");
+const actor = { id: "U_sender", login: "sender" };
+
+// Match the complete documents sent to gh, not just fragments that can also occur in malformed GraphQL.
+const issueCommentDocument = `
+  mutation($id:ID!,$body:String!) { operation:addComment(input:{subjectId:$id,body:$body}) {
+    subject { id } commentEdge { node {
+      id __typename body url createdAt publishedAt author { __typename ... on User { id login } }
+      repository { id } issue { id number repository { id } } pullRequest { id number repository { id } }
+    } } }
+  }
+`;
+const discussionDocument = (reply: boolean) => `
+  mutation($id:ID!,$body:String!${reply ? ",$replyTo:ID!" : ""}) { operation:addDiscussionComment(input:{discussionId:$id,body:$body${reply ? ",replyToId:$replyTo" : ""}}) {
+    comment {
+      id __typename body url createdAt publishedAt author { __typename ... on User { id login } }
+      discussion { id number repository { id } } replyTo { id }
+    }
+  } }
+`;
+
+test("verified issue destinations submit static stdin-only comments and verify the outcome", async t => {
+  const replyBody = "@another\r\n\n### exact markdown 🚀";
+  const url = platform + "/issues/2#issuecomment-99";
+  const publication = { subject: { id: issueRoot.id }, commentEdge: { node: content("comment", { __typename: "IssueComment",
+    issue: issueRoot, pullRequest: null, body: replyBody, url, publishedAt: later }) } };
+  const gh = await (await fixture(t, [authToken, verified(), rootLookup(issueRoot),
+    { ...mockMutation(publication, { id: issueRoot.id, body: replyBody }), queryDocument: issueCommentDocument },
+    mockMutation({ ...publication, subject: { id: "foreign-root" } }, { id: issueRoot.id, body: replyBody }, "operation:addComment"),
+    { ...mockMutation(publication, { id: issueRoot.id, body: replyBody }, "operation:addComment"), value: {
+      data: { operation: publication }, errors: [{ type: "FORBIDDEN", path: ["operation", "commentEdge"], message: replyBody }],
+    } },
+    { ...mockMutation(null, { id: issueRoot.id, body: replyBody }, "operation:addComment"), value: {
+      data: { operation: null }, errors: [{ type: "FORBIDDEN", path: ["operation"], message: replyBody }],
+    } },
+  ])).pin();
+  const dest = await gh.resolveReply(platform + "/issues/2", [repo]);
+  await assert.rejects(gh.publishReply(dest, '"@bot"', "@bot", actor), GithubWriteRejected);
+  await assert.rejects(gh.publishReply({ ...dest }, replyBody, "@bot", actor), GithubWriteRejected);
+  assert.deepEqual(await gh.publishReply(dest, replyBody, "@bot", actor), { contentId: "comment", source: "issue_comment", url, publishedAt: later });
+  await assert.rejects(gh.publishReply(dest, replyBody, "@bot", actor), /outcome could not be verified/);
+  await assert.rejects(gh.publishReply(dest, replyBody, "@bot", actor), err => err instanceof GithubError && !(err instanceof GithubWriteRejected) && !err.message.includes(replyBody));
+  await assert.rejects(gh.publishReply(dest, replyBody, "@bot", actor), err => err instanceof GithubWriteRejected && err.status === 403 && !err.message.includes(replyBody));
+});
+
+test("strict destination and body checks reject malformed input without a CLI request", async t => {
+  const gh = await fixture(t, []);
+  for (const url of [platform + "/issues/02", platform + "/issues/1?", platform + "/issues/1#unknown",
+    platform + "/pull/1/files", platform + "/issues/%32", platform + "/issues/9007199254740992", platform + "/issues/2\n",
+    "https://github.com:443/example/project/issues/2", "https://github.com@evil.example/example/project/issues/2",
+    "https://github.com/example/../issues/2", "http://github.com/example/project/issues/2", "https://github.com/other/project/issues/2"]) {
+    await assert.rejects(gh.resolveReply(url, [repo]), GithubError);
+  }
+  for (const value of [" ", "\uD800", "\uDC00", "🌟".repeat(65_536) + "x", "quoted @bot"]) {
+    assert.throws(() => validateReplyBody(value, "@bot"), GithubWriteRejected);
+  }
+  assert.doesNotThrow(() => validateReplyBody("🌟".repeat(65_536), "@bot"));
+});
+
+test("Discussion reply destinations resolve unknown anchors inside the root and normalize a reply to its proven parent", async t => {
+  const prefix = platform + "/discussions/2#discussioncomment-";
+  const parent = content("top", { __typename: "DiscussionComment", discussion: discussionRoot, url: prefix + "10", replyTo: null, replies: { totalCount: 1 } });
+  const child = content("reply", { ...parent, id: "reply", url: prefix + "11", replyTo: { id: parent.id } });
+  const replyBody = "Another reply";
+  const posted = { ...child, id: "published", url: prefix + "12", body: replyBody };
+  const gh = await (await fixture(t, [authToken, verified(), rootLookup(discussionRoot),
+    gql({ node: { ...discussionRoot, comments: conn([parent]) } }, "id=" + discussionRoot.id),
+    gql({ node: { ...parent, replies: conn([child]) } }, "id=" + parent.id),
+    gql({ node: child }, "id=" + child.id), gql({ node: parent }, "id=" + parent.id),
+    { ...mockMutation({ comment: posted }, { id: discussionRoot.id, body: replyBody, replyTo: parent.id }), queryDocument: discussionDocument(true) },
+    verified(), rootLookup(discussionRoot), gql({ node: { ...child, discussion: { ...discussionRoot, id: "other" } } }, "id=" + child.id),
+  ])).pin();
+  const dest = await gh.resolveReply(child.url, [repo]);
+  assert.equal(dest.destinationId, parent.id);
+  assert.deepEqual(await gh.publishReply(dest, replyBody, "@bot", actor), {
+    contentId: posted.id, source: "discussion_comment", url: posted.url, publishedAt: date,
+  });
+  await assert.rejects(gh.resolveReply(child.url, [repo], [{ contentId: child.id, repository: repo, source: "discussion_comment", thread: discussionThread, url: child.url }]), /did not verify/);
+});
+
+test("Discussion root destinations submit a complete top-level comment mutation", async t => {
+  const url = platform + "/discussions/2#discussioncomment-12";
+  const replyBody = "New top-level comment";
+  const comment = content("published", { __typename: "DiscussionComment", discussion: discussionRoot, url, body: replyBody, replyTo: null });
+  const gh = await (await fixture(t, [authToken, verified(), rootLookup(discussionRoot),
+    { ...mockMutation({ comment }, { id: discussionRoot.id, body: replyBody }), queryDocument: discussionDocument(false) },
+  ])).pin();
+  const dest = await gh.resolveReply(platform + "/discussions/2", [repo]);
+  assert.deepEqual(await gh.publishReply(dest, replyBody, "@bot", actor), {
+    contentId: comment.id, source: "discussion_comment", url, publishedAt: date,
+  });
+});
+
+test("feedback verifies exact reaction subject and same-repository existing label IDs", async t => {
+  const { target, fields } = reactionCases[4];
+  const name = "pi-bots:received:bot";
+  const payload = { subject: { id: target.contentId }, reaction: reaction("eyes", pullRoot.id, later, { user: { __typename: "User", ...actor }, content: "EYES" }) };
+  const gh = await (await fixture(t, [authToken, verified(), gql({ node: content(target.contentId, fields) }),
+    { ...mockMutation(payload, { id: target.contentId }), queryDocument: `
+      mutation($id:ID!) { operation:addReaction(input:{subjectId:$id,content:EYES}) {
+        subject { id } reaction { id content user { __typename id login } reactable { id } }
+      } }
+    ` },
+    mockMutation({ ...payload, subject: { id: pullRoot.id } }, { id: target.contentId }, "operation:addReaction"),
+    gql({ repository: { id: "other-repo", label: { id: "L", name } } }, "name=" + name),
+    gql({ repository: { id: repo.id, label: { id: "L", name } } }, "name=" + name),
+    { ...mockMutation({ labelable: { ...pullRoot, labels: { nodes: [{ id: "L", name }] } } }, { id: pullRoot.id, label: "L" }), queryDocument: `
+      mutation($id:ID!,$label:ID!) { operation:addLabelsToLabelable(input:{labelableId:$id,labelIds:[$label]}) {
+        labelable { id __typename ... on Issue { number repository { id } labels(first:100) { nodes { id name } } }
+          ... on PullRequest { number repository { id } labels(first:100) { nodes { id name } } }
+        } } }
+    ` },
+    mockMutation({ labelable: { ...pullRoot, labels: { nodes: [{ id: "other" }] } } }, { id: pullRoot.id, label: "L" }, "operation:addLabelsToLabelable"),
+  ])).pin();
+  const dest = await gh.verifyTarget(target);
+  await gh.ensureEyes(dest, actor);
+  await assert.rejects(gh.ensureEyes(dest, actor), /outcome could not be verified/);
+  await assert.rejects(gh.resolveReceiptLabel(dest, name), /not found or verified/);
+  await assert.rejects(gh.ensureLabel(dest, "L"), GithubWriteRejected);
+  const label = await gh.resolveReceiptLabel(dest, name);
+  await gh.ensureLabel(dest, label);
+  await assert.rejects(gh.ensureLabel(dest, label), /outcome could not be verified/);
+});
+
+test("isolates unavailable targets without converting a throttled reaction batch to coverage", async t => {
+  const { target, fields } = reactionCases[0];
+  const other = { ...target, contentId: "other" };
+  const forbidden = { ...gql({}, "ids[]=" + target.contentId), value: { errors: [{ type: "FORBIDDEN" }] } };
+  const gh = await fixture(t, [
+    { ...forbidden, args: [...(forbidden.args ?? []), "ids[]=other"] }, forbidden,
+    gql({ nodes: [content(other.contentId, { ...fields, id: other.contentId, reactions: conn([reaction("ok", other.contentId)]) })] }, "ids[]=other"),
+    { ...forbidden, status: 403, headers: ["retry-after: 5"] },
+  ]);
+  const batch = [{ target, floor: date }, { target: other, floor: date }];
+  const pages = await gh.reactionPages(batch);
+  assert.deepEqual(pages.map(page => page.status), ["unavailable", "page"]);
+  assert.deepEqual(pages[1].reactions?.map(item => item.id), ["ok"]);
+  await assert.rejects(gh.reactionPages(batch), error => error instanceof GithubError && error.retryAt !== undefined);
+});
