@@ -146,7 +146,7 @@ type Binding = {
 export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGithub = (cwd: string) => new Github(cwd)) {
   let current: Binding | undefined;
   let tail = Promise.resolve();
-  // Dialogs and initial validation run outside this queue. Credential rechecks fence mutations inside it.
+  // Dialogs and initial validation run outside this queue. Commits recheck credentials inside it.
   function serialized<T>(work: () => Promise<T>): Promise<T> {
     const result = tail.then(work);
     tail = result.then(() => undefined, () => undefined);
@@ -664,10 +664,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             coverage.set(repository.id + ":discussions", repository.nameWithOwner + ": Discussions disabled");
           }
         }
-        const outcome = await serialized(async () => {
+        const recheckCredential = async () => {
           if (!live() || b.blocked) return;
-          // Recheck after waiting for the queue, before committing values resolved
-          // with the pinned credential.
           let result;
           try {
             result = await operation.recheck(account, signal, fenceRevalidation);
@@ -679,8 +677,15 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (result !== "same") {
             fenceRevalidation();
             if (result === "changed") stopPoll(b);
-            return result;
           }
+          return result;
+        };
+        // Fence a dispatch already waiting on storage without waiting for its queue slot.
+        const beforeQueue = await recheckCredential();
+        const outcome = beforeQueue !== "same" ? beforeQueue : await serialized(async () => {
+          // The credential can still change while waiting for the configuration commit.
+          const result = await recheckCredential();
+          if (!live() || b.blocked || result !== "same") return result;
           const previous = b.state;
           const active = !configure || (previous?.active ?? true);
           stopPoll(b);

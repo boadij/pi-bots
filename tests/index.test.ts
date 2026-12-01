@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { appendFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GithubError, type Github } from "../extensions/github.ts";
@@ -534,6 +534,47 @@ for (const failure of ["changed account", "HTTP 401", "ambiguous account error"]
     assert.deepEqual((await s.state())?.config, saved.config);
   });
 }
+
+test("credential change after initial config validation fences an in-flight dispatch save", async t => {
+  let credential = "initial";
+  let saving = false;
+  const resumeSave = gate<void>();
+  const save = Inbox.prototype.save;
+  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    if (next.messages.queued?.status === "dispatching") {
+      saving = true;
+      await resumeSave.promise;
+    }
+    return save.call(this, next);
+  });
+  const h = await harness(t, async () => noMessages, async () =>
+    credential === "initial" ? account : { id: "other", login: "other" }, () => credential);
+  t.mock.method(h.github, "author", async () => {
+    credential = "replacement";
+    return { id: "proposed", login: "proposed" };
+  });
+  const s = h.session("config-revalidation");
+  const saved = state("config-revalidation", s.file, true);
+  await s.inbox.accept(saved, original("queued"));
+  await s.start();
+  let command: Promise<void> | undefined;
+  try {
+    await waitFor(() => saving);
+    s.inputs.push("@new", "", "proposed", "42");
+    s.selections.push("Done", "Keep current thread filters");
+    command = s.command("config");
+    await waitFor(() => credential === "replacement");
+    await nextTurn(); // Let mocked validation finish while the mutation queue is still held.
+  } finally {
+    resumeSave.release();
+    await command;
+  }
+  assert.equal(h.sent.length, 0);
+  const after = await s.state();
+  assert.equal(after?.messages.queued.status, "pending");
+  assert.equal(after?.active, false);
+  assert.deepEqual(after?.config, saved.config);
+});
 
 test("a scan quota cooldown does not fence same-generation verified delivery", async t => {
   let limited = false;
