@@ -1,4 +1,4 @@
-# pi-bot
+# Pi Bots
 
 Turn any Pi session into an addressable bot.
 
@@ -9,17 +9,17 @@ authenticated to `github.com`. During private development, your Git credentials
 also need read access to the private repository:
 
 ```sh
-pi install git:github.com/boadij/pi-bot
+pi install git:github.com/boadij/pi-bots
 ```
 
-After publication on npm:
+Pi Bots is also available on npm:
 
 ```sh
-pi install npm:pi-bot
+pi install npm:pi-bots
 ```
 
-npm publication is disabled initially. The private GitHub repository does
-not make the unscoped npm package private. Public npm publication requires
+Automated npm publication is disabled by default. The private GitHub repository
+does not make the unscoped npm package private. Public npm publication requires
 explicit authorization and separate publishing setup; public provenance is
 unavailable while the source repository is private.
 
@@ -61,18 +61,21 @@ choose explicitly whether to keep, replace, or clear existing thread filters.
 
 ## Inbox and recovery
 
+Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
+listeners must be configured again. Previously stored artifacts are not deleted.
+
 Accepted Markdown is stored verbatim under
-`<agent-dir>/pi-bot/sessions/<session-id>/artifacts/` in the active Pi profile.
+`<agent-dir>/pi-bots/sessions/<session-id>/artifacts/` in the active Pi profile.
 Pi receives source metadata, the absolute artifact path, and the original
 body. Forward the artifact itself when delegating. Messages over 128 KiB are
 preserved in full. Use `/bot inbox` to inspect the full Markdown or discard the
-pending delivery; Pi Bot does not send oversized messages automatically or
+pending delivery; Pi Bots does not send oversized messages automatically or
 offer file-only delivery. Discarding keeps the artifact and deduplication record.
 
 Busy sessions queue messages without interruption. Resuming the exact saved
 session restores its listener; forks start inactive. Independent sessions can
 listen in the same directory, but opening the same transcript in multiple
-processes is unsupported. Pi Bot cannot restart a terminated Pi process or
+processes is unsupported. Pi Bots cannot restart a terminated Pi process or
 restore a listener whose session was never saved.
 
 Use `/bot inbox` to inspect or discard held messages and resolve uncertain
@@ -83,7 +86,7 @@ Pi history entry exists; it does not mean the agent completed the request.
 
 ## Limits
 
-- Handles only match in configured repositories, not platform-wide. Pi Bot
+- Handles only match in configured repositories, not platform-wide. Pi Bots
   does not create a GitHub bot account and never writes to GitHub.
 - Title-only mentions are not recognized. Edited content or content with
   unverifiable edit provenance is excluded from automatic dispatch.

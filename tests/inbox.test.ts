@@ -19,10 +19,10 @@ const message: IncomingMessage = {
 };
 
 async function fixture(t: TestContext) {
-  const dir = await mkdtemp(join(tmpdir(), "pi-bot-inbox-"));
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-inbox-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const sessionId = "session-1";
-  const sessionDir = join(dir, "pi-bot", "sessions", sessionId);
+  const sessionDir = join(dir, "pi-bots", "sessions", sessionId);
   const statePath = join(sessionDir, "state.json");
   const artifactPath = join(sessionDir, "artifacts", digest(message.id) + ".md");
   const sessionFile = join(dir, "session.jsonl");

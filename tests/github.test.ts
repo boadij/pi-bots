@@ -22,7 +22,7 @@ interface Response {
   token?: string;
 }
 async function fixture(t: TestContext, responses: Response[]) {
-  const dir = await mkdtemp(join(tmpdir(), "pi-bot-gh-"));
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-gh-"));
   const previous = process.env.PATH;
   process.env.PATH = dir + delimiter + previous;
   t.after(async () => {
