@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/boadij/pi-bots/compare/v0.3.0...v0.4.0) (2026-12-01)
+
+
+### Features
+
+* add native bot settings and GitHub account selection ([#22](https://github.com/boadij/pi-bots/issues/22)) ([9e6c61f](https://github.com/boadij/pi-bots/commit/9e6c61f507befa5e548cf384570c034837204e49)), closes [#21](https://github.com/boadij/pi-bots/issues/21)
+* support bidirectional bot communication ([#18](https://github.com/boadij/pi-bots/issues/18)) ([8dd46b1](https://github.com/boadij/pi-bots/commit/8dd46b1b20abd504a0280e42209dd1bb24a1d559)), closes [#14](https://github.com/boadij/pi-bots/issues/14)
+
+
+### Bug Fixes
+
+* declare host-provided dependencies as peers ([#20](https://github.com/boadij/pi-bots/issues/20)) ([617eab4](https://github.com/boadij/pi-bots/commit/617eab465d6792329b55112ece09d2f10fb6f586))
+
 ## [0.3.0](https://github.com/boadij/pi-bots/compare/v0.2.0...v0.3.0) (2026-12-01)
 
 
