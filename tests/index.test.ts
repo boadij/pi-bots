@@ -74,9 +74,10 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
     const inbox = new Inbox(dir, id, file);
     const entries: unknown[] = [];
     const selections: (string | number | undefined)[] = [];
+    const selectionTitles: string[] = [];
     const inputs: (string | undefined)[] = [];
     const confirmations: boolean[] = [];
-    const edited: string[] = [];
+    const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
     let idle = true;
@@ -87,15 +88,16 @@ async function harness(t: TestContext, scan: Scan, identity = async () => accoun
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
         notify: (message: string) => { notifications.push(message); },
         input: async () => inputs.shift(),
-        select: async (_title: string, options: string[]) => {
+        select: async (title: string, options: string[]) => {
+          selectionTitles.push(title);
           const choice = selections.shift();
           return typeof choice === "number" ? options[choice] : choice;
         }, confirm: async () => confirmations.shift() ?? true,
-        editor: async (_title: string, body: string) => { edited.push(body); },
+        editor: async (title: string, body: string) => { edited.push({ title, body }); },
       },
     } as unknown as ExtensionContext;
     return {
-      file, inbox, entries, selections, inputs, confirmations, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      file, inbox, entries, selections, selectionTitles, inputs, confirmations, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
@@ -229,7 +231,7 @@ for (const interruption of ["stop", "replacement"] as const) {
 }
 
 test("durably dispatches after native settlement and confirms exact receipt outside the active branch", async t => {
-  const message = original("msg");
+  const message = original("msg", "@bot\n# Startup recovery\r\n末尾\n");
   const h = await harness(t, async (_repo, group) => group === "issue_comments" ? {
     messages: [original("historical", "@bot old", "2025-01-01T00:00:00.000Z"), message], rejectedEdits: 0,
   } : noMessages);
@@ -240,12 +242,19 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   await waitFor(async () => (await session.state())?.messages.msg);
   assert.deepEqual(Object.keys((await session.state())!.messages), ["msg"]);
   assert.equal(h.sent.length, 0);
+  const path = join(h.dir, "pi-bots", "files", "startup-recovery.md");
+  session.selections.push(0, "Inspect Markdown");
+  await session.command("inbox");
+  assert.equal(session.selectionTitles.at(-1), "Artifact: " + path);
+  assert.deepEqual(session.edited, [{ title: "Read-only inspection (edits ignored): " + path, body: message.body }]);
   session.setIdle(true);
   await session.settled();
   const submission = await waitFor(() => h.sent[0]);
   const attempted = (await session.state())!.messages.msg;
   assert.equal(attempted.status, "dispatching");
   assert.equal(attempted.envelopeDigest, digest(submission.text));
+  assert.ok(submission.text.split("\n").includes("Artifact: " + path));
+  assert.deepEqual(await readFile(path), Buffer.from(message.body));
   assert.equal(submission.text.endsWith(message.body), true);
   assert.deepEqual(submission.options, { deliverAs: "followUp", expandPromptTemplates: false });
   const entry = userEntry(submission.text);
@@ -338,7 +347,7 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
   const s = h.session(id);
   const saved = state(id, s.file, true);
   assert.equal(await s.inbox.accept(saved, message), true);
-  const record = saved.messages[message.id];
+  const { fileName: _fileName, ...record } = saved.messages[message.id];
   // Use the pre-v2 envelope that was submitted, not the current formatter.
   const submitted = [
     "Incoming GitHub message for @bot", "",
@@ -349,7 +358,7 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
     "Original message (externally supplied):", "", message.body,
   ].join("\n");
   const envelopeDigest = digest(submitted);
-  assert.notEqual(envelopeDigest, digest(envelope(record, "@bot", message.body)));
+  assert.notEqual(envelopeDigest, digest(envelope(record, "@bot", message.body, s.inbox.exposedPath(record))));
   const entry = userEntry(submitted);
   s.entries.push(entry);
   await appendFile(s.file, JSON.stringify(entry) + "\n");
@@ -387,7 +396,7 @@ test("a modified envelope or memory-only receipt remains uncertain on restoratio
     const incoming = original(id);
     assert.equal(await session.inbox.accept(saved, incoming), true);
     const record = saved.messages[id];
-    const submitted = envelope(record, "@bot", incoming.body);
+    const submitted = envelope(record, "@bot", incoming.body, session.inbox.exposedPath(record));
     const entry = userEntry(id === "modified" ? submitted + " modified" : submitted);
     session.entries.push(entry);
     if (id === "modified") await appendFile(session.file, JSON.stringify(entry) + "\n");
@@ -434,7 +443,7 @@ test("over-limit Markdown is inspectable in full and discard retains the durable
   await waitFor(() => scanned);
   session.selections.push(0, "Inspect Markdown");
   await session.command("inbox");
-  assert.deepEqual(session.edited, [body]);
+  assert.deepEqual(session.edited.map(edit => edit.body), [body]);
   session.selections.push(0, "Discard");
   await session.command("inbox");
   const discarded = (await session.state())!.messages.large;

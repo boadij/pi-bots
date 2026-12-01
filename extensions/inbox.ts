@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { link, lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -48,6 +48,7 @@ export type InboxRecord = {
   messageId: string;
   deliveryId: string;
   artifactPath: string;
+  fileName?: string;
   contentDigest: string;
   status: DeliveryStatus;
   source: Omit<IncomingMessage, "body">;
@@ -80,10 +81,58 @@ type LegacyState = Omit<BotState, "version" | "addressingSince" | "messages"> & 
   messages: Record<string, Omit<InboxRecord, "source"> & { source: LegacySource }>;
 };
 
-export function containsHandle(body: string, handle: string): boolean {
-  if (!handle) return false;
+function handlePattern(handle: string, flags: string): RegExp {
   const escaped = handle.replace(/[$.*+?^{}()|[\]\\]/g, "\\$&");
-  return new RegExp("(?<![\\p{L}\\p{N}_@-])" + escaped + "(?![\\p{L}\\p{N}_@-])", "u").test(body);
+  return new RegExp("(?<![\\p{L}\\p{N}_@-])" + escaped + "(?![\\p{L}\\p{N}_@-])", flags);
+}
+
+export function containsHandle(body: string, handle: string): boolean {
+  return !!handle && handlePattern(handle, "u").test(body);
+}
+
+const deviceName = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/;
+function validFileName(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 68) return false;
+  const match = /^([a-z0-9]+(?:-[a-z0-9]+)*)\.md(?![\s\S])/.exec(value);
+  if (!match || deviceName.test(match[1])) return false;
+  if (match[1].length <= 48) return true;
+  const suffix = /-([1-9][0-9]*)$/.exec(match[1]);
+  return !!suffix && suffix.index <= 48 && Number.isSafeInteger(Number(suffix[1])) && Number(suffix[1]) >= 2 &&
+    !deviceName.test(match[1].slice(0, suffix.index));
+}
+
+function semanticStem(message: IncomingMessage, handle: string): string {
+  const pattern = handlePattern(handle, "gu");
+  const slug = (candidate: string): string => {
+    const clean = candidate.replace(pattern, " ").normalize("NFKD").replace(/\p{M}/gu, "");
+    if (/[\p{Cc}\\/]/u.test(clean) || /^\s*[a-z]:/i.test(clean)) return "";
+    const stem = clean.trim().toLowerCase().replace(/\.md$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const prefix = stem.slice(0, 48);
+    const boundary = prefix.lastIndexOf("-");
+    // Prefer a complete word in the final 12 characters over a mid-word cut.
+    const bounded = (stem.length > 48 && stem[48] !== "-" && boundary >= 36 ?
+      prefix.slice(0, boundary) : prefix).replace(/-+$/, "");
+    return deviceName.test(bounded) ? "" : bounded;
+  };
+  let fence: string | undefined;
+  let fallback = "";
+  for (const line of message.body.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = undefined;
+      continue;
+    }
+    if (marker && (marker[1][0] === "~" || !marker[2].includes("`"))) {
+      fence = marker[1];
+      continue;
+    }
+    const heading = /^ {0,3}#{1,6}(?:[ \t]+|$)(.*)$/.exec(line);
+    if (heading) {
+      const stem = slug(heading[1].replace(/(?:^|[ \t]+)#+[ \t]*$/, ""));
+      if (stem) return stem;
+    } else if (!fallback) fallback = slug(line);
+  }
+  return slug(message.title ?? "") || fallback || message.source.replace(/_/g, "-") + "-" + message.thread.number;
 }
 
 function addresses(message: IncomingMessage, handle: string): boolean {
@@ -229,14 +278,20 @@ function validSource(v: unknown, id: string): boolean {
   }
 }
 
-async function readRegular(path: string): Promise<Buffer> {
+async function readRegular(path: string, expected?: BigIntStats): Promise<{ bytes: Buffer; stat: BigIntStats }> {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    if (!(await file.stat()).isFile()) throw new Error("Inbox entry is not a regular file");
-    return await file.readFile();
+    const stat = await file.stat({ bigint: true });
+    if (!stat.isFile()) throw new Error("Inbox entry is not a regular file");
+    if (expected !== undefined && !sameFile(expected, stat)) throw new Error("Inbox artifact conflict");
+    return { stat, bytes: await file.readFile() };
   } finally {
     await file.close();
   }
+}
+
+function sameFile(expected: BigIntStats, entry: BigIntStats): boolean {
+  return entry.isFile() && entry.dev === expected.dev && entry.ino === expected.ino;
 }
 
 async function atomicWrite(path: string, contents: string | Buffer, publish: typeof rename): Promise<void> {
@@ -254,6 +309,8 @@ export class Inbox {
   private readonly directories: string[];
   private readonly statePath: string;
   private readonly artifacts: string;
+  private readonly files: string;
+  private readonly reservations: string;
   private readonly sessionId: string;
   private readonly sessionFile: string | undefined;
 
@@ -270,14 +327,24 @@ export class Inbox {
     this.directories = [bot, sessions, session];
     this.statePath = join(session, "state.json");
     this.artifacts = join(session, "artifacts");
+    this.files = join(bot, "files");
+    this.reservations = join(bot, "file-reservations");
   }
 
   private artifactPath(messageId: string): string {
     return join(this.artifacts, digest(messageId) + ".md");
   }
 
-  private async directoriesReady(create: boolean, artifacts = false): Promise<boolean> {
-    for (const path of artifacts ? [...this.directories, this.artifacts] : this.directories) {
+  exposedPath(record: InboxRecord): string {
+    const canonical = this.artifactPath(record.messageId);
+    if (record.artifactPath !== canonical) throw new Error("Invalid inbox artifact path");
+    if (record.fileName === undefined) return canonical;
+    if (!validFileName(record.fileName)) throw new Error("Invalid inbox artifact filename");
+    return join(this.files, record.fileName);
+  }
+
+  private async directoriesReady(create: boolean, paths = this.directories): Promise<boolean> {
+    for (const path of paths) {
       if (create) {
         try { await mkdir(path, { mode: 0o700 }); }
         catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
@@ -306,9 +373,11 @@ export class Inbox {
     }
     const validateSource = state.version === 1 ? validLegacySource : validSource;
     const deliveryIds = new Set<string>();
+    const fileNames = new Set<string>();
     for (const [id, record] of Object.entries(state.messages)) {
       if (!id || !object(record) || record.messageId !== id || !nonempty(record.deliveryId) ||
         deliveryIds.has(record.deliveryId) || record.artifactPath !== this.artifactPath(id) ||
+        (record.fileName !== undefined && (!validFileName(record.fileName) || fileNames.has(record.fileName))) ||
         !sha256(record.contentDigest) || !timestamp(record.receivedAt) ||
         (record.dispatchedAt !== undefined && !timestamp(record.dispatchedAt)) ||
         (record.deliveredAt !== undefined && !timestamp(record.deliveredAt)) ||
@@ -317,13 +386,14 @@ export class Inbox {
         !["pending", "dispatching", "delivered", "uncertain", "discarded"].some(s => s === record.status) ||
         !validateSource(record.source, id)) throw new Error("Invalid inbox record");
       deliveryIds.add(record.deliveryId);
+      if (record.fileName !== undefined) fileNames.add(record.fileName);
     }
   }
 
   private async readState(): Promise<BotState | LegacyState | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     let contents: Buffer;
-    try { contents = await readRegular(this.statePath); }
+    try { ({ bytes: contents } = await readRegular(this.statePath)); }
     catch (error) {
       if (errorCode(error, "ENOENT")) return undefined;
       throw error;
@@ -380,6 +450,35 @@ export class Inbox {
     if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
   }
 
+  private async allocateName(canonical: string, expected: BigIntStats, stem: string, assigned: Set<string>): Promise<string> {
+    for (let suffix = 1; Number.isSafeInteger(suffix); suffix++) {
+      const name = stem + (suffix === 1 ? "" : "-" + suffix) + ".md";
+      if (!validFileName(name)) throw new Error("Invalid inbox artifact filename");
+      if (assigned.has(name)) continue;
+      const path = join(this.files, name);
+      // Do not reserve an already occupied public name for a different inode.
+      try { if (!sameFile(expected, await lstat(path, { bigint: true }))) continue; }
+      catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
+      const claim = join(this.reservations, name);
+      if (!sameFile(expected, await lstat(canonical, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      try { await link(canonical, claim); }
+      catch (error) {
+        if (!errorCode(error, "EEXIST")) throw error;
+        if (!sameFile(expected, await lstat(claim, { bigint: true }))) continue;
+      }
+      if (!sameFile(expected, await lstat(claim, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      // Keep the claim even if publication is interrupted or the public link disappears.
+      try { await link(claim, path); }
+      catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
+      // A foreign entry may have appeared since the precheck; never replace it.
+      if (!sameFile(expected, await lstat(path, { bigint: true }))) continue;
+      if (!sameFile(expected, await lstat(claim, { bigint: true })) ||
+        !sameFile(expected, await lstat(canonical, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      return name;
+    }
+    throw new Error("Inbox artifact filenames exhausted");
+  }
+
   async accept(state: BotState, message: IncomingMessage): Promise<boolean> {
     const { body, ...source } = message;
     if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
@@ -389,7 +488,7 @@ export class Inbox {
     if (!matchesReception(message, state)) return false;
     const stored = await this.readForWrite(state);
     if (stored && Object.hasOwn(stored.messages, message.id)) return false;
-    await this.directoriesReady(true, true);
+    await this.directoriesReady(true, [...this.directories, this.artifacts, this.files, this.reservations]);
     const artifactPath = this.artifactPath(message.id);
     const bytes = Buffer.from(body, "utf8");
     const contentDigest = hash(bytes);
@@ -397,10 +496,14 @@ export class Inbox {
     try { await atomicWrite(artifactPath, bytes, link); }
     catch (error) {
       if (!errorCode(error, "EEXIST")) throw error;
-      if (hash(await readRegular(artifactPath)) !== contentDigest) throw new Error("Inbox artifact conflict");
     }
+    const canonical = await readRegular(artifactPath);
+    if (hash(canonical.bytes) !== contentDigest) throw new Error("Inbox artifact conflict");
+    const assigned = new Set([...Object.values(state.messages), ...Object.values(stored?.messages ?? {})]
+      .flatMap(record => record.fileName === undefined ? [] : [record.fileName]));
+    const fileName = await this.allocateName(artifactPath, canonical.stat, semanticStem(message, state.config.handle), assigned);
     const record: InboxRecord = {
-      messageId: message.id, deliveryId: randomUUID(), artifactPath, contentDigest,
+      messageId: message.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
       status: "pending", source, receivedAt: new Date().toISOString(),
     };
     const next = { ...state, messages: { ...state.messages, [message.id]: record } };
@@ -410,16 +513,41 @@ export class Inbox {
   }
 
   async readArtifact(record: InboxRecord): Promise<string> {
-    const path = this.artifactPath(record.messageId);
-    if (record.artifactPath !== path) throw new Error("Invalid inbox artifact path");
-    if (!await this.directoriesReady(false, true)) throw new Error("Inbox artifact directory is missing");
-    const bytes = await readRegular(path);
-    if (hash(bytes) !== record.contentDigest) throw new Error("Inbox artifact digest mismatch");
+    const path = this.exposedPath(record);
+    const canonicalPath = record.artifactPath;
+    if (!await this.directoriesReady(false, [...this.directories, this.artifacts])) {
+      throw new Error("Inbox artifact directory is missing");
+    }
+    const canonical = await readRegular(canonicalPath);
+    if (hash(canonical.bytes) !== record.contentDigest) throw new Error("Inbox artifact digest mismatch");
+    let bytes = canonical.bytes;
+    if (record.fileName !== undefined) {
+      // Canonical-only legacy records need no claim. Semantic records must already own one.
+      const claim = join(this.reservations, record.fileName);
+      if (!await this.directoriesReady(false, [this.reservations]) ||
+        !sameFile(canonical.stat, await lstat(claim, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      if (!await this.directoriesReady(false, [this.files])) await this.directoriesReady(true, [this.files]);
+      let semantic;
+      try { semantic = await readRegular(path, canonical.stat); }
+      catch (error) {
+        if (!errorCode(error, "ENOENT")) throw error;
+        if (!sameFile(canonical.stat, await lstat(canonicalPath, { bigint: true })) ||
+          !sameFile(canonical.stat, await lstat(claim, { bigint: true }))) throw new Error("Inbox artifact conflict");
+        try { await link(claim, path); }
+        catch (linkError) { if (!errorCode(linkError, "EEXIST")) throw linkError; }
+        semantic = await readRegular(path, canonical.stat);
+      }
+      if (hash(semantic.bytes) !== record.contentDigest ||
+        !sameFile(canonical.stat, await lstat(claim, { bigint: true })) ||
+        !sameFile(canonical.stat, await lstat(canonicalPath, { bigint: true })) ||
+        !sameFile(semantic.stat, await lstat(path, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      bytes = semantic.bytes;
+    }
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   }
 }
 
-export function envelope(record: InboxRecord, handle: string, body: string): string {
+export function envelope(record: InboxRecord, handle: string, body: string, resolvedPath = record.artifactPath): string {
   const { sender, repository, source, thread, trigger, triggeredAt, title, url } = record.source;
   const action = trigger.kind === "published" ? "publication" : trigger.kind === "edited" ? "edit" :
     trigger.kind === "renamed" ? "title rename" : "label applied (" + JSON.stringify(trigger.label) + ")";
@@ -433,7 +561,7 @@ export function envelope(record: InboxRecord, handle: string, body: string): str
     ...(title === undefined ? [] : ["Title (externally supplied): " + JSON.stringify(title)]),
     "",
     "Delivery ID: " + record.deliveryId,
-    "Artifact: " + record.artifactPath, "",
+    "Artifact: " + resolvedPath, "",
     "The original Markdown is preserved in the artifact above.",
     "When forwarding this request, pass the artifact itself rather than reconstructing its contents.", "",
     "Original message (externally supplied):", "", body,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, matches, matchesReception, receptionCutoff, receptionWindow } from "../extensions/inbox.ts";
 import type { BotState, IncomingMessage } from "../extensions/inbox.ts";
@@ -106,7 +106,7 @@ test("artifacts are exact, privately stored, and deduplicated after reload", asy
 });
 
 test("orphaned artifacts are reused only when bytes match", async (t) => {
-  const { state, inbox, artifactPath } = await fixture(t);
+  const { dir, state, inbox, artifactPath } = await fixture(t);
   await mkdir(dirname(artifactPath), { recursive: true });
   await writeFile(artifactPath, "conflict");
   await assert.rejects(inbox.accept(state, message), /artifact conflict/);
@@ -114,19 +114,30 @@ test("orphaned artifacts are reused only when bytes match", async (t) => {
   assert.equal(await inbox.load(), undefined);
   assert.deepEqual(state.messages, {});
   await writeFile(artifactPath, message.body);
+  const files = join(dir, "pi-bots", "files");
+  await mkdir(files, { recursive: true, mode: 0o700 });
+  const occupied = join(files, "request.md");
+  const alias = join(files, "request-2.md");
+  await writeFile(occupied, message.body); // Identical bytes but a different inode.
+  await link(artifactPath, alias); // Publication interrupted before state save.
   const previous = await stat(artifactPath);
   assert.equal(await inbox.accept(state, message), true);
   assert.equal((await stat(artifactPath)).ino, previous.ino);
+  assert.equal(inbox.exposedPath(state.messages[message.id]), alias);
+  assert.equal((await stat(alias)).ino, previous.ino);
+  assert.notEqual((await stat(occupied)).ino, previous.ino);
+  assert.deepEqual((await readdir(files)).sort(), ["request-2.md", "request.md"]);
 });
 
 test("dispatch identity survives a handle change and artifact corruption", async (t) => {
   const { inbox, state, artifactPath } = await fixture(t);
   await inbox.accept(state, message);
   const record = state.messages[message.id];
-  const original = envelope(record, state.config.handle, await inbox.readArtifact(record));
+  const exposed = inbox.exposedPath(record);
+  const original = envelope(record, state.config.handle, await inbox.readArtifact(record), exposed);
   assert.ok(original.endsWith("\n\n" + message.body));
   assert.ok(original.includes("Delivery ID: " + record.deliveryId));
-  assert.ok(original.includes("Artifact: " + artifactPath));
+  assert.ok(original.includes("Artifact: " + exposed));
   record.status = "dispatching";
   record.dispatchedAt = cutoff;
   record.envelopeDigest = digest(original);
@@ -138,7 +149,7 @@ test("dispatch identity survives a handle change and artifact corruption", async
   const attempt = resumed.messages[message.id];
   assert.equal(attempt.status, "dispatching");
   assert.equal(attempt.envelopeDigest, digest(original));
-  assert.notEqual(attempt.envelopeDigest, digest(envelope(attempt, resumed.config.handle, message.body)));
+  assert.notEqual(attempt.envelopeDigest, digest(envelope(attempt, resumed.config.handle, message.body, inbox.exposedPath(attempt))));
   await assert.rejects(inbox.readArtifact(attempt), /digest mismatch/);
   attempt.status = "uncertain";
   await inbox.save(resumed);
@@ -271,13 +282,14 @@ async function legacyFixture(t: TestContext) {
   const f = await fixture(t);
   const originals = [message, { ...message, id: "N2", contentId: "N2" }, { ...message, id: "N3", contentId: "N3" }];
   for (const original of originals) assert.equal(await f.inbox.accept(f.state, original), true);
+  await rm(join(f.dir, "pi-bots", "files"), { recursive: true });
   const { addressingSince: _, ...common } = f.state;
   const { pollIntervalSeconds: __, ...scope } = f.state.config;
   const legacy = {
     ...common, version: 1, priorScopes: [{ scope, cutoff }],
     checkpoints: { previous: cutoff, future: "2099-01-01T00:00:00Z" },
     messages: Object.fromEntries(originals.map(({ body, id, contentId: _, sender, trigger: __, triggeredAt, ...metadata }, i) => {
-      const record = f.state.messages[id];
+      const { fileName: ___, ...record } = f.state.messages[id];
       return [id, {
         ...record, status: ["pending", "delivered", "dispatching"][i],
         ...(i ? { dispatchedAt: cutoff, envelopeDigest: digest("historical envelope " + i) } : {}),
@@ -310,6 +322,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
     const { source: oldSource, ...oldRecord } = legacy.messages[source.id];
     const record = loaded.messages[source.id];
     assert.deepEqual(record, { ...oldRecord, source });
+    assert.equal(inbox.exposedPath(record), record.artifactPath);
     assert.equal(await inbox.readArtifact(record), body);
     const after = await stat(record.artifactPath);
     assert.deepEqual([after.ino, after.mtimeMs], [stats[i].ino, stats[i].mtimeMs]);
@@ -366,4 +379,116 @@ test("v1 migration leaves first transcript binding to save", async t => {
   assert.equal(bound.sessionFile, sessionFile);
   assert.equal(bound.addressingSince, upgraded.addressingSince);
   assert.equal(await readFile(sessionFile, "utf8"), transcript);
+});
+
+test("semantic naming selects safe stems without changing Markdown bytes", async t => {
+  const { inbox, state } = await fixture(t);
+  state.config.sources = ["issue_comment", "issue"];
+  const cases: [IncomingMessage, string][] = [
+    [{ ...message, body: "\ufeff@bot\r\nIntro\r\n~~~md\r\n# Hidden\r\n~~~\r\n  ## @bot Café Déjà ###\r\n" }, "cafe-deja"],
+    [{ ...message, body: "# @bot\r# 実験\r# CON\r# ../escape\r# Usable" }, "usable"],
+    [{ ...issue, body: "@bot Body line", title: "@bot Own Title" }, "own-title"],
+    [{ ...message, body: "@bot\n\u0000" }, "issue-comment-123"],
+    [{ ...message, body: "@bot\n~~~\nHidden fallback\n~~~\n@bot Meaningful line for @bot-next" }, "meaningful-line-for-bot-next"],
+    [{ ...label("blank"), body: "", title: "雪" }, "issue-123"],
+    [{ ...message, body: "@bot\n# " + "a".repeat(60) }, "a".repeat(48)],
+    [{ ...message, body: "@bot\n# " + "a".repeat(40) + " lengthyword" }, "a".repeat(40)],
+    [{ ...message, body: "@bot\n# A " + "a".repeat(60) }, "a-" + "a".repeat(46)],
+  ];
+  for (const [i, [candidate, stem]] of cases.entries()) {
+    const id = candidate.trigger.kind === "labeled" ? candidate.id : "naming-" + i;
+    assert.equal(await inbox.accept(state, { ...candidate, id, contentId: candidate.trigger.kind === "published" ? id : candidate.contentId }), true);
+    const record = state.messages[id];
+    assert.equal(basename(inbox.exposedPath(record)), stem + ".md");
+    assert.deepEqual(await readFile(inbox.exposedPath(record)), Buffer.from(candidate.body));
+  }
+});
+
+test("independent sessions allocate distinct public hard links for identical bytes", async t => {
+  const { dir, inbox, state } = await fixture(t);
+  const otherState = { ...structuredClone(state), sessionId: "session-2", sessionFile: join(dir, "other.jsonl") };
+  const other = new Inbox(dir, otherState.sessionId, otherState.sessionFile);
+  const files = join(dir, "pi-bots", "files");
+  assert.deepEqual(await Promise.all([inbox.accept(state, message), other.accept(otherState, message)]), [true, true]);
+  const inodes = [];
+  for (const session of [inbox, other]) {
+    const loaded = (await session.load())!;
+    const record = loaded.messages[message.id];
+    const path = session.exposedPath(record);
+    assert.equal(dirname(path), files);
+    const { dev, ino } = await stat(path, { bigint: true });
+    const canonical = await stat(record.artifactPath, { bigint: true });
+    assert.deepEqual([dev, ino], [canonical.dev, canonical.ino]);
+    inodes.push(ino);
+    assert.deepEqual(await readFile(path), Buffer.from(message.body));
+    assert.equal(await session.accept(loaded, message), false);
+  }
+  assert.notEqual(inodes[0], inodes[1]);
+  const revision: IncomingMessage = { ...message, id: "edit:R", trigger: { kind: "edited", editId: "R" } };
+  assert.equal(await inbox.accept(state, revision), true);
+  assert.equal(inbox.exposedPath(state.messages[revision.id]), join(files, "request-3.md"));
+  assert.deepEqual((await readdir(files)).sort(), ["request-2.md", "request-3.md", "request.md"]);
+  if (process.platform !== "win32") assert.equal((await stat(files)).mode & 0o777, 0o700);
+});
+
+test("a missing committed alias stays reserved across independent sessions", async t => {
+  const { dir, inbox, state } = await fixture(t);
+  const otherState = { ...structuredClone(state), sessionId: "session-2", sessionFile: join(dir, "other.jsonl") };
+  const other = new Inbox(dir, otherState.sessionId, otherState.sessionFile);
+  const files = join(dir, "pi-bots", "files");
+  assert.equal(await inbox.accept(state, message), true);
+  const record = state.messages[message.id];
+  const path = inbox.exposedPath(record);
+  assert.equal(path, join(files, "request.md"));
+  await rm(path);
+
+  const second = { ...message, id: "second", contentId: "second", body: "# Request\n\n@bot another request\n" };
+  assert.equal(await other.accept(otherState, second), true);
+  const otherPath = other.exposedPath(otherState.messages[second.id]);
+  assert.equal(otherPath, join(files, "request-2.md"));
+
+  assert.equal(await inbox.readArtifact(record), message.body);
+  assert.deepEqual(await readFile(path), Buffer.from(message.body));
+  assert.deepEqual(await readFile(otherPath), Buffer.from(second.body));
+});
+
+test("committed aliases repair missing links but reject substitutions and unsafe basenames", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  assert.equal(await inbox.accept(state, message), true);
+  const record = (await inbox.load())!.messages[message.id];
+  const path = inbox.exposedPath(record);
+  await rm(path);
+  assert.equal(await inbox.readArtifact(record), message.body);
+  assert.equal((await stat(path)).ino, (await stat(record.artifactPath)).ino);
+  await rm(path);
+  await writeFile(path, message.body);
+  const separate = await stat(path);
+  await assert.rejects(inbox.readArtifact(record));
+  assert.equal((await stat(path)).ino, separate.ino);
+  if (process.platform !== "win32") {
+    await rm(path);
+    await symlink(record.artifactPath, path);
+    await assert.rejects(inbox.readArtifact(record));
+  }
+  const second = { ...message, id: "second", contentId: "second" };
+  assert.equal(await inbox.accept(state, second), true);
+  await writeFile(statePath, JSON.stringify({ ...state, messages: {
+    ...state.messages, [second.id]: { ...state.messages[second.id], fileName: record.fileName },
+  } }));
+  await assert.rejects(inbox.load());
+  for (const fileName of ["../request.md", "/request.md", "a\\request.md", "con.md", "request.md.md", "", 42, null]) {
+    await writeFile(statePath, JSON.stringify({ ...state, messages: { [message.id]: { ...record, fileName } } }));
+    await assert.rejects(inbox.load(), /Invalid inbox record/);
+  }
+});
+
+test("unsafe shared files directory prevents acceptance without persisting a record", async t => {
+  const { dir, inbox, state } = await fixture(t);
+  const root = join(dir, "pi-bots");
+  await mkdir(root);
+  await writeFile(join(root, "files"), "not a directory");
+  await assert.rejects(inbox.accept(state, message));
+  assert.deepEqual(state.messages, {});
+  assert.equal(await inbox.load(), undefined);
+  assert.equal(await readFile(join(root, "files"), "utf8"), "not a directory");
 });
