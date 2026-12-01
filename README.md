@@ -1,4 +1,4 @@
-# Pi Bots
+# Pi Bots 🤖
 
 Turn any Pi session into an addressable bot.
 
