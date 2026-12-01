@@ -22,7 +22,8 @@
   ],
   "scripts": {
     "test": "node --experimental-strip-types --test",
-    "check": "tsc --noEmit && npm test"
+    "lint": "oxlint",
+    "check": "tsc --noEmit && npm run lint -- --deny-warnings && npm test"
   },
   "pi": {
     "extensions": [
@@ -35,6 +36,7 @@
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@types/node": "^24.19.2",
+    "oxlint": "1.96.0",
     "typescript": "^5.9.3"
   }
 }

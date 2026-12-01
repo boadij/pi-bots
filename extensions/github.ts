@@ -669,9 +669,8 @@ export class Github {
     } else {
       const clock = paused?.clock ?? { epoch: 0 };
       const checkpointAt = new Date().toISOString();
-      const github = this;
       const types = REST_TYPES[group];
-      function* sweep(): Sweep {
+      function* sweep(this: Github): Sweep {
         const path = group === "issues" ? "issues" : group === "issue_comments" ? "issues/comments" : "pulls/comments";
         const fragments = types.map(type => "... on " + type + " { " + markdownFields + " " + edits +
           " repository { id } " + restFields[type] + " }").join(" ");
@@ -706,7 +705,7 @@ export class Github {
               if (!numberValid(number) || typeof title !== "string") throw new GithubError("Incomplete GitHub REST root");
               // Current membership is not historical evidence. Even unaddressed roots
               // may have matching applications that were removed before this scan.
-              const { labels, unverifiable } = yield* github.#labelHistory(nameWithOwner, number, handle, labelSince);
+              const { labels, unverifiable } = yield* this.#labelHistory(nameWithOwner, number, handle, labelSince);
               pageEvents += labels.length;
               checkSize(pageEvents);
               if (unverifiable) rejected.add("label-history:" + node_id);
@@ -739,7 +738,7 @@ export class Github {
                     rejectedActions.add(event.id);
                     return false;
                   });
-                  const actors = yield* github.#labelActors(valid, snapshot.contentId, node.__typename, id);
+                  const actors = yield* this.#labelActors(valid, snapshot.contentId, node.__typename, id);
                   for (const event of valid) {
                     const sender = actors.get(event.id);
                     if (!sender) { rejectedActions.add(event.id); continue; }
@@ -818,7 +817,7 @@ export class Github {
               const event = labelProofs.get(action.id);
               const matches = action.trigger.kind === "labeled" ? normalized && event && labelEndorses(event, normalized) &&
                 action.title === normalized.snapshot.title && action.body === normalized.snapshot.body && action.url === normalized.snapshot.url &&
-                github.#labelActor(fresh.get(event.nodeId), event, action.contentId, type, id)?.id === action.sender.id :
+                this.#labelActor(fresh.get(event.nodeId), event, action.contentId, type, id)?.id === action.sender.id :
                 normalized?.action && sameAction(normalized.action, action);
               if (!matches) invalid.add(action.id);
             }
@@ -827,7 +826,7 @@ export class Github {
         }
         return group === "issues" && clock.epoch ? { ...result(), checkpointAt } : result();
       }
-      return this.#drive(paused?.iterator ?? sweep(), clock, signal, paused, group === "issues" ? key : undefined, scope);
+      return this.#drive(paused?.iterator ?? sweep.call(this), clock, signal, paused, group === "issues" ? key : undefined, scope);
     }
   }
 }
