@@ -716,6 +716,8 @@ const discussionRoot = { ...issueRoot, id: "discussion-root", __typename: "Discu
 const reactionActor = { __typename: "User", id: "U_reactor", login: "reactor" };
 const reaction = (id: string, backref: string, createdAt = later, overrides: Record<string, unknown> = {}) =>
   ({ id, reactable: { id: backref }, createdAt, content: "THUMBS_UP", user: reactionActor, ...overrides });
+const pullReaction = (id: string, backref = pullRoot.id, createdAt = later) =>
+  reaction(id, backref, createdAt, { reactable: { __typename: "PullRequest", id: backref } });
 
 const reactionCases: { target: ReactionTarget; fields: Record<string, unknown>; backref?: string }[] = [
   { target: { contentId: issueRoot.id, repository: repo, source: "issue", thread: issueThread }, fields: { ...issueRoot, title: "Issue", issueRenames: conn([]) } },
@@ -731,8 +733,9 @@ const reactionCases: { target: ReactionTarget; fields: Record<string, unknown>; 
 
 test("all source locators verify reactions on their exact concrete connection", async t => {
   const gh = await fixture(t, reactionCases.map(({ target, fields, backref }) => ({
-    ...gql({ nodes: [content(target.contentId, { ...fields, body: "No literal handle", reactions: conn([reaction("reaction-" + target.contentId, backref ?? target.contentId)]) })] }, "ids[]=" + target.contentId),
-    queryParts: ["... on " + fields.__typename, "reactions(first:20,orderBy:{field:CREATED_AT,direction:DESC})", "reactable { id }"],
+    ...gql({ nodes: [content(target.contentId, { ...fields, body: "No literal handle", reactions: conn([backref
+      ? pullReaction("reaction-" + target.contentId, backref) : reaction("reaction-" + target.contentId, target.contentId)]) })] }, "ids[]=" + target.contentId),
+    queryParts: ["... on " + fields.__typename, "reactions(first:20,orderBy:{field:CREATED_AT,direction:DESC})", "reactable { __typename id }"],
   })));
   for (const { target } of reactionCases) {
     const [page] = await gh.reactionPages([{ target, floor: date }]);
@@ -743,23 +746,32 @@ test("all source locators verify reactions on their exact concrete connection", 
   }
 });
 
-test("review child connection and enclosing-PR back-reference are both required", async t => {
-  const cases = reactionCases.filter(({ backref }) => backref);
-  const responses = cases.flatMap(({ target, fields }) => [
-    content(pullRoot.id, { ...fields, __typename: "PullRequest", reactions: conn([reaction("root-only", pullRoot.id)]) }),
-    content(target.contentId, { ...fields, reactions: conn([reaction("wrong-backref", "other-pr")]) }),
-    content(target.contentId, { ...fields, reactions: conn([reaction("child-self-ref", target.contentId)]) }),
-    content(target.contentId, { ...fields, pullRequest: { ...pullRoot, repository: { id: "different-repo" } }, reactions: conn([reaction("wrong-repo", pullRoot.id)]) }),
-    content(target.contentId, { ...fields, pullRequest: { ...pullRoot, number: 3 }, reactions: conn([reaction("wrong-thread", pullRoot.id)]) }),
-    content(target.contentId, { ...fields, state: "PENDING", reactions: conn([reaction("pending", pullRoot.id)]) }),
-    content(target.contentId, { ...fields, reactions: conn([reaction("equal-submission", pullRoot.id, date)]) }),
-  ].map(node => gql({ nodes: [node] }, "ids[]=" + target.contentId)));
-  const gh = await fixture(t, responses);
-  for (const { target } of cases) {
-    for (let i = 0; i < 6; i++) assert.equal((await gh.reactionPages([{ target, floor: date }]))[0].status, "incomplete");
+for (const { target, fields } of reactionCases.filter(({ backref }) => backref)) {
+  test(target.source + " reaction pages require exact child identity and typed PR back-reference", async t => {
+    const wrongChild = reactionCases[target.source === "review" ? 5 : 4].fields;
+    const rejected = {
+      "wrong child type with expected ID": content(target.contentId, { ...wrongChild, reactions: conn([pullReaction("wrong-child")]) }),
+      "sibling connection on the same PR": content("sibling", { ...fields, reactions: conn([pullReaction("sibling")]) }),
+      "root connection": content(pullRoot.id, { ...reactionCases[2].fields, reactions: conn([pullReaction("root-only")]) }),
+      "wrong type with exact parent ID": content(target.contentId, { ...fields, reactions: conn([
+        reaction("wrong-type", pullRoot.id, later, { reactable: { __typename: "Issue", id: pullRoot.id } }),
+      ]) }),
+      "missing back-reference type": content(target.contentId, { ...fields, reactions: conn([reaction("untyped", pullRoot.id)]) }),
+      "wrong parent ID": content(target.contentId, { ...fields, reactions: conn([pullReaction("wrong-backref", "other-pr")]) }),
+      "child back-reference": content(target.contentId, { ...fields, reactions: conn([pullReaction("child-self-ref", target.contentId)]) }),
+      "wrong repository": content(target.contentId, { ...fields, pullRequest: { ...pullRoot, repository: { id: "different-repo" } }, reactions: conn([pullReaction("wrong-repo")]) }),
+      "wrong thread": content(target.contentId, { ...fields, pullRequest: { ...pullRoot, number: 3 }, reactions: conn([pullReaction("wrong-thread")]) }),
+      "pending child": content(target.contentId, { ...fields, state: "PENDING", reactions: conn([pullReaction("pending")]) }),
+    };
+    const gh = await fixture(t, [...Object.values(rejected),
+      content(target.contentId, { ...fields, reactions: conn([pullReaction("equal-submission", pullRoot.id, date)]) }),
+    ].map(node => gql({ nodes: [node] }, "ids[]=" + target.contentId)));
+    for (const reason of Object.keys(rejected)) {
+      assert.equal((await gh.reactionPages([{ target, floor: date }]))[0].status, "incomplete", reason);
+    }
     assert.deepEqual((await gh.reactionPages([{ target, floor: date }]))[0].reactions, []);
-  }
-});
+  });
+}
 
 test("reaction pages include equal-floor records, reject nonprogress, and refresh revision proof", async t => {
   const { target, fields } = reactionCases[0];
@@ -892,15 +904,56 @@ test("Discussion root destinations submit a complete top-level comment mutation"
   });
 });
 
+for (const { target, fields } of reactionCases.filter(({ backref }) => backref)) {
+  test(target.source + " EYES rejects wrong subjects and invalid enclosing PR back-references", async t => {
+    const eyes = { ...pullReaction("eyes"), user: { __typename: "User", ...actor }, content: "EYES" };
+    const payload = { subject: { id: target.contentId }, reaction: eyes };
+    const rejected = {
+      "sibling subject": { ...payload, subject: { id: "sibling" } },
+      "root subject": { ...payload, subject: { id: pullRoot.id } },
+      "wrong type with exact parent ID": { ...payload, reaction: { ...eyes, reactable: { __typename: "Issue", id: pullRoot.id } } },
+      "missing back-reference type": { ...payload, reaction: { ...eyes, reactable: { id: pullRoot.id } } },
+      "wrong parent ID": { ...payload, reaction: { ...eyes, reactable: { ...eyes.reactable, id: "other-pr" } } },
+    };
+    const mutation = (operation: unknown) => mockMutation(operation, { id: target.contentId }, "operation:addReaction", "reactable { __typename id }");
+    const gh = await (await fixture(t, [authToken, verified(), gql({ node: content(target.contentId, fields) }),
+      mutation(payload), ...Object.values(rejected).map(mutation),
+    ])).pin();
+    const dest = await gh.verifyTarget(target);
+    await gh.ensureEyes(dest, actor);
+    for (const reason of Object.keys(rejected)) {
+      await assert.rejects(gh.ensureEyes(dest, actor), /outcome could not be verified/, reason);
+    }
+  });
+}
+
+test("PR conversation comment reactions still require the exact comment ID, not the PR ID", async t => {
+  const { target, fields } = reactionCases[3];
+  const node = content(target.contentId, fields);
+  const eyes = { ...reaction("eyes", target.contentId, later, { reactable: { __typename: "IssueComment", id: target.contentId } }),
+    user: { __typename: "User", ...actor }, content: "EYES" };
+  const subject = { id: target.contentId };
+  const gh = await (await fixture(t, [authToken,
+    gql({ nodes: [{ ...node, reactions: conn([pullReaction("root-only")]) }] }, "ids[]=" + target.contentId),
+    verified(), gql({ node }, "id=" + target.contentId),
+    mockMutation({ subject, reaction: eyes }, { id: target.contentId }, "operation:addReaction"),
+    mockMutation({ subject, reaction: { ...eyes, reactable: pullReaction("root-only").reactable } }, { id: target.contentId }, "operation:addReaction"),
+  ])).pin();
+  assert.equal((await gh.reactionPages([{ target, floor: date }]))[0].status, "incomplete");
+  const dest = await gh.verifyTarget(target);
+  await gh.ensureEyes(dest, actor);
+  await assert.rejects(gh.ensureEyes(dest, actor), /outcome could not be verified/);
+});
+
 test("feedback verifies exact reaction subject and same-repository existing label IDs", async t => {
   const { target, fields } = reactionCases[4];
   const name = "pi-bots:received:bot";
   const labeledRoot = { ...pullRoot, labels: { nodes: [{ id: "L", name }] } };
-  const payload = { subject: { id: target.contentId }, reaction: reaction("eyes", pullRoot.id, later, { user: { __typename: "User", ...actor }, content: "EYES" }) };
+  const payload = { subject: { id: target.contentId }, reaction: { ...pullReaction("eyes"), user: { __typename: "User", ...actor }, content: "EYES" } };
   const gh = await (await fixture(t, [authToken, verified(), gql({ node: content(target.contentId, fields) }),
     { ...mockMutation(payload, { id: target.contentId }), queryDocument: `
       mutation($id:ID!) { operation:addReaction(input:{subjectId:$id,content:EYES}) {
-        subject { id } reaction { id content user { __typename id login } reactable { id } }
+        subject { id } reaction { id content user { __typename id login } reactable { __typename id } }
       } }
     ` },
     mockMutation({ ...payload, subject: { id: pullRoot.id } }, { id: target.contentId }, "operation:addReaction"),

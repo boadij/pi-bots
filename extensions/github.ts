@@ -301,6 +301,13 @@ function targetRoot(node: Obj, target: ReactionTarget): Obj | undefined {
   if (node.id === contentId && node.__typename === sourceFields[source][0] && remoteRepo?.id === repository.id &&
       thread.repositoryId === repository.id && thread.kind === threadKind(source) && root?.number === thread.number && str(root?.id) && obj(root.repository)?.id === repository.id) return root;
 }
+function matchesReactionBackref(reactable: unknown, source: SourceKind, targetId: string, rootId: unknown): boolean {
+  const ref = obj(reactable);
+  if (source === "review" || source === "review_comment") {
+    return str(rootId) && ref?.__typename === "PullRequest" && ref.id === rootId;
+  }
+  return ref?.id === targetId;
+}
 function parseReactionPage(raw: unknown, request: ReactionPageRequest, width: number): ReactionPageResult {
   const { target, floor, after, before } = request;
   const incomplete = { target, status: "incomplete" } as const;
@@ -320,15 +327,18 @@ function parseReactionPage(raw: unknown, request: ReactionPageRequest, width: nu
   const reactions = [];
   const seen = new Set<string>();
   const floorTime = Date.parse(floor);
-  // For these children GitHub points reactions back to the enclosing PR.
-  // The queried connection belongs to the exact child; the back-reference alone proves nothing.
+  // Live GitHub returned disjoint exact reaction connections on the tested PR,
+  // reviews and inline comments, but review/inline reactions point back to the PR.
+  // Validate the connection's owning node and the typed PR back-reference; a row
+  // grafted from a different connection on the same PR cannot be detected from
+  // those fields alone.
   const submitted = target.source === "review" || target.source === "review_comment";
-  const backref = submitted ? root.id : target.contentId;
   let last = before;
   for (const value of nodes) {
     const row = obj(value);
     if (!row || !canonicalId(row.id) || seen.has(row.id) || !serverTimestamp(row.createdAt) ||
-        (!validReactionContent(row.content) && row.content !== "EYES") || obj(row.reactable)?.id !== backref ||
+        (!validReactionContent(row.content) && row.content !== "EYES") ||
+        !matchesReactionBackref(row.reactable, target.source, target.contentId, root.id) ||
         (last !== undefined && Date.parse(row.createdAt) > Date.parse(last))) return incomplete;
     const sender = user(row.user);
     if (row.user !== null && (!obj(row.user) || !str(obj(row.user)?.__typename) ||
@@ -396,7 +406,7 @@ function destination(repo: Repository, thread: ThreadFilter, rootId: string, des
 }
 
 const eyesMutation = "mutation($id:ID!) { operation:addReaction(input:{subjectId:$id,content:EYES}) { subject { id } " +
-  "reaction { id content user { __typename id login } reactable { id } } } }";
+  "reaction { id content user { __typename id login } reactable { __typename id } } } }";
 const labelMutation = "mutation($id:ID!,$label:ID!) { operation:addLabelsToLabelable(input:{labelableId:$id,labelIds:[$label]}) { " +
   "labelable { __typename ... on Issue { id number repository { id } labels(first:100) { nodes { id name } } } " +
   "... on PullRequest { id number repository { id } labels(first:100) { nodes { id name } } } } } }";
@@ -671,8 +681,8 @@ export class Github {
     if (this.#destinations.get(destination) !== "feedback" || !str(account.id)) throw new GithubWriteRejected("GitHub feedback target is not verified");
     const { subject, reaction: raw } = await this.#mutation(eyesMutation, { id: destination.destinationId }, signal);
     const reaction = required(raw);
-    const backref = destination.source === "review" || destination.source === "review_comment" ? destination.rootId : destination.destinationId;
-    if (obj(subject)?.id !== destination.destinationId || obj(reaction.reactable)?.id !== backref ||
+    if (obj(subject)?.id !== destination.destinationId ||
+        !matchesReactionBackref(reaction.reactable, destination.source, destination.destinationId, destination.rootId) ||
         !str(reaction.id) || reaction.content !== "EYES" || user(reaction.user)?.id !== account.id) {
       throw new GithubError("GitHub reaction outcome could not be verified");
     }
@@ -743,7 +753,7 @@ export class Github {
       const query = "query($ids:[ID!]!" + (after ? ",$after:String!" : "") + ") { nodes(ids:$ids) { id __typename ... on " + type +
         " { " + markdownFields + " " + fields + " " + edits + " reactions(first:" + width + (after ? ",after:$after" : "") +
         ",orderBy:{field:CREATED_AT,direction:DESC}) { " + pageInfo +
-        " nodes { id content createdAt user { __typename id login } reactable { id } } } } } }";
+        " nodes { id content createdAt user { __typename id login } reactable { __typename id } } } } } }";
       try {
         const { nodes } = await this.#graphql(query, { ids: batch.map(({ target }) => target.contentId), ...(after ? { after } : {}) }, signal);
         if (!Array.isArray(nodes) || nodes.length !== batch.length) throw new GithubError("Incomplete GitHub reaction target batch");
