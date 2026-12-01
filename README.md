@@ -2,154 +2,141 @@
 
 Turn any Pi session into an addressable bot.
 
-## Install
+Send tasks to your Pi agents from GitHub issues, pull requests, discussions and
+comments. No separate bot account, webhook server or additional service.
 
-Requires Pi 1.7.0 or later, Node.js (Node 24 in CI), and GitHub CLI (`gh`)
-authenticated to `github.com`. During private development, your Git credentials
-also need read access to the private repository:
+| In Pi | On GitHub |
+| --- | --- |
+| `/bot @reviewer` | `@reviewer Review this pull request.` |
 
-```sh
-pi install git:github.com/boadij/pi-bots
-```
+Pi receives the request automatically when the session is idle.
 
-Pi Bots is also available on npm:
+## Quick start
+
+Requires Pi 1.7+, Node.js (24 used in CI), and GitHub CLI (`gh`) authenticated to
+`github.com` with access to the repositories you want to monitor.
+
+**1. Install the extension**
 
 ```sh
 pi install npm:pi-bots
 ```
 
-Automated npm publication is disabled by default. The private GitHub repository
-does not make the unscoped npm package private. Public npm publication requires
-explicit authorization and separate publishing setup; public provenance is
-unavailable while the source repository is private.
+Alternatively, install from GitHub if your Git credentials have access:
 
-## Listen from a Pi session
-
-```text
-/bot @herdsman
+```sh
+pi install git:github.com/boadij/pi-bots
 ```
 
-Installation alone does not start monitoring. Activation discovers the
-current GitHub repository and authorizes only your authenticated GitHub account
-by default. Activation validates the authenticated account and repository
-identity, saves the listener configuration, and starts monitoring. Initial
-source discovery continues after activation; polling reports unavailable
-sources in the bot's operational status.
+**2. Activate a bot**
 
-New listeners exclude historical content, using the next whole second as the
-reception cutoff. The default polling interval is 30 seconds; nested reviews
-and discussions target a five-minute scan interval.
+Open Pi in a GitHub repository and run:
 
-### Address the bot on GitHub
+```text
+/bot @reviewer
+```
 
-- **Publish:** Put the handle in the title or Markdown body of an issue or PR,
-  or in the body of an issue or PR conversation comment, submitted PR review,
-  published inline review comment, Discussion, Discussion comment, or reply.
-  For example, write `@herdsman summarize the tradeoffs.` A publication with a
-  match in both fields is one request. Comments and reviews do not inherit
-  their parent’s title. Discussion titles are not used for addressing or sent
-  as title metadata.
-- **Edit:** A verifiable edit to published content (including an issue or PR
-  title rename) can run as a new request if the resulting title or body
-  matches. The handle need not be newly added: fixing a typo while leaving the
-  handle in place can run the request again. A verified revision is one request,
-  not one per matching field. Pending review edits are not separate requests.
-- **Apply a label:** Apply a label named exactly like the handle (for example,
-  `@herdsman`) to an issue or PR. This addresses the thread’s own title and
-  exact Markdown body, even if neither mentions the handle. Each application
-  is a separate request, including reapplying after removal. Removing a label
-  neither triggers nor cancels a request, and leaving it applied does not
-  subscribe the thread to future updates. Publication and label application
-  can each deliver for the same thread. Discussion labels are not supported.
+The session starts listening in the current repository, accepting requests
+only from your authenticated GitHub account by default.
 
-Use `/bot` to view status and `/bot config` to change the handle,
-repositories, authorized authors, source types, thread filters, or polling
-interval. Repositories and senders are matched by stable GitHub IDs. The sender
-is the actor who published, edited, renamed, or applied the label, not
-necessarily the original author. Being a collaborator or knowing the handle is
-not authorization. Handles can be any nonempty literal string (for example,
-`!review`). Title and body matching is case-sensitive and token-bounded,
-including inside Markdown quotes and code blocks. Label names must match the
-entire handle exactly, including case. If you publish or edit content from an
-authorized account and include your own listener’s handle literally, even in a
-quote or code block, it can retrigger that listener.
+**3. Send a task from GitHub**
 
-`/bot stop` pauses monitoring and delivery without deleting the backlog.
-Running `/bot @herdsman` again with unchanged configuration catches up on
-surviving, verifiable requests. Continuously eligible scope keeps its original
-reception window. A newly included or re-added sender, repository, source, or thread
-only admits newly discovered actions taken from that change onward.
-Changing the handle starts a new discovery window for the entire listener.
-Already accepted pending items remain inspectable and can be delivered when
-they match the current filters again. In configuration,
-choose explicitly whether to keep, replace, or clear existing thread filters.
+Publish a pull request comment:
 
-## Inbox and recovery
+```text
+@reviewer Review the proposed changes for correctness and security.
+```
 
-Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
-listeners must be configured again. Previously stored artifacts are not deleted.
+Keep Pi running. New listeners receive requests made after activation; they
+do not replay old messages.
 
-Within that directory, upgrading a valid version 1 inbox to version 2 preserves
-the listener configuration, accepted messages, artifacts, and delivery
-receipts. Title-only publications, edits (including renames), and label
-applications are eligible for discovery only from the upgrade cutoff onward;
-existing body-based publication eligibility is unchanged. Older versions that
-only understand version 1 cannot read the upgraded inbox. Downgrading the
-extension does not convert the inbox back.
+## Address your bots
 
-Accepted Markdown is stored verbatim under
-`<agent-dir>/pi-bots/sessions/<session-id>/artifacts/` in the active Pi profile.
-New requests are exposed as short absolute paths such as
-`<agent-dir>/pi-bots/files/startup-recovery.md`. Names come from the first
-usable Markdown heading, the request's verified title, or the body text, with
-a source/thread fallback and numeric suffixes for collisions. These names
-are hard links to the same file, so both directories must be on the same
-filesystem. A private, persistent hard-link reservation in the Pi profile
-prevents another artifact from reusing a public name even if the public link
-is removed. Treat received artifacts as read-only: editing either name changes
-the same file. Paths are stable across worktrees, listener restarts, pause,
-reconfiguration, delivery, and discard. Older artifacts keep their original paths.
-Pi receives source metadata (including the sender, trigger, and verified title
-when available), the absolute artifact path, and the original body. Forward
-the artifact itself when delegating. Messages over 128 KiB are
-preserved in full. Use `/bot inbox` to inspect the full Markdown or discard the
-pending delivery; Pi Bots does not send oversized messages automatically or
-offer file-only delivery. Discarding keeps the artifact and deduplication record.
+| Action | Example |
+| --- | --- |
+| Mention | Write `@reviewer Review this PR.` in a comment or supported title/body. |
+| Apply a label | Apply the exact label `@builder` to an existing issue or PR to send its title and original body, even without a mention. |
+| Edit | Change a published message containing the handle to submit revised instructions when the edit is verifiable. |
 
-Busy sessions queue messages without interruption. Resuming the exact saved
-session restores its listener; forks start inactive. Independent sessions can
-listen in the same directory, but opening the same transcript in multiple
-processes is unsupported. Pi Bots cannot restart a terminated Pi process or
-restore a listener whose session was never saved.
+For example, create an issue titled **Fix session recovery**, describe the task
+in its body, and apply the `@builder` label when it is ready.
 
-Use `/bot inbox` to inspect or discard held messages and resolve uncertain
-delivery. A retry can execute a message that already ran, so retries require
-explicit confirmation. Persistent reception and conservative duplicate
-prevention are not exactly-once execution. Confirmed receipt means a matching
-Pi history entry exists; it does not mean the agent completed the request.
+Editing a message that still contains the handle or removing and reapplying a
+matching label can send another request. Removing a label does not cancel a
+request; leaving it applied does not subscribe the thread to future edits.
 
-## Limits
+### Supported GitHub sources
 
-- Handles only match in configured repositories, not platform-wide. Pi Bots
-  does not create a GitHub bot account and never writes to GitHub.
-- An action only authorizes the snapshot at the time it was taken, never a
-  later revision. Pi Bots skips actions if it cannot verify who acted and which
-  content they addressed. For example, if a title rename and a body edit have
-  the same second and their relationship or order cannot be verified, the
-  edit does not trigger a request. The same actor and timestamp do not prove a
-  combined edit. A label applied strictly after both changes can independently
-  address that snapshot, but will not deliver a later title or body revision.
-- Polling can coalesce multiple edits into the latest verifiable revision.
-  There is no guarantee of historical replay: deleted or overwritten content
-  may be unrecoverable. Nested review and discussion discovery can take longer
-  than ordinary comments.
-- Issue and PR discovery can resume across rate limits while the listener
-  keeps running, but final verification after a cooldown must fit in one
-  quota window. If it does not, that sweep returns no requests and does not
-  advance its checkpoint. The next attempt retries final verification rather
-  than reusing results checked before cooldown.
-- Authorization identifies the sender, not the trustworthiness of quoted
-  instructions or links in the incoming message.
+| Source | Body | Title | Label |
+| --- | :---: | :---: | :---: |
+| Issues and pull requests | ✓ | ✓ | ✓ |
+| Issue and PR conversation comments | ✓ | | |
+| Submitted PR reviews and published inline review comments | ✓ | | |
+| Discussions, comments and replies | ✓ | | |
+
+Handles are literal, case-sensitive and token-bounded in titles and bodies.
+Labels must match exactly. Even a handle in a quote or code block can trigger
+a request from an authorized account.
+
+## Run multiple bots
+
+Give independent Pi sessions different handles, then address each session
+from GitHub:
+
+| Pi session | Example GitHub request |
+| --- | --- |
+| `/bot @planner` | `@planner Design the authentication flow.` |
+| `/bot @builder` | `@builder Implement the approved design.` |
+| `/bot @reviewer` | `@reviewer Review the implementation.` |
+
+Each session has its own context, listener configuration and inbox.
+A handle addresses an existing agent; it does not change its model, tools,
+permissions or instructions.
+
+## Forward original requests
+
+Pi receives the source information, original Markdown and a stable absolute
+artifact path, for example:
+
+```text
+/home/user/.pi/agent/pi-bots/files/authentication-flow.md
+```
+
+The filename reflects the request's content. Forward the artifact itself
+through your existing delegation mechanism instead of copying or reconstructing
+the request. Treat artifacts as read-only.
+
+## Commands
+
+| Command | Action |
+| --- | --- |
+| `/bot @handle` | Activate or resume a listener |
+| `/bot` | Show status and configuration |
+| `/bot config` | Configure listening scope |
+| `/bot inbox` | Inspect and manage unresolved requests |
+| `/bot stop` | Pause monitoring and delivery |
+
+Use `/bot config` to select repositories, authorized GitHub accounts, source
+types, individual threads, a custom handle and the polling interval.
+Being a repository collaborator or knowing the handle does not grant access.
+
+## What to expect
+
+- **Non-blocking:** Requests queue while Pi is busy. Polling defaults to 30
+  seconds; nested reviews and discussions target five-minute scans.
+- **Persistent:** Accepted Markdown and inbox state survive restarts. Resume
+  the same saved Pi session to restore its listener. Forks start inactive.
+  Pausing preserves the backlog; resuming can catch up on verifiable requests.
+- **Conservative delivery:** Unverifiable actions are skipped; uncertain
+  deliveries require manual resolution in `/bot inbox`. Requests over 128 KiB
+  are stored in full but not automatically delivered. Receipt is not a
+  guarantee of exactly-once execution or task completion.
+- **Read-only integration:** Pi Bots itself never writes to GitHub. The agent
+  can still act using its own tools. Authorized incoming text remains external
+  content, not inherently trustworthy instructions.
+
+See [behavior and recovery](docs/behavior.md) for precise addressing rules,
+reception windows, artifact storage, delivery guarantees and upgrade notes.
 
 ## Develop
 
