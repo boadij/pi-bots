@@ -638,6 +638,34 @@ test("issues resume successive quota windows across root pages, history pages an
   assert.ok(Date.parse(result.checkpointAt ?? "") >= before && Date.parse(result.checkpointAt ?? "") <= after);
 });
 
+test("resumed issue sweep rewinds final verification when locator-only hydration is throttled", async t => {
+  const a = root(8);
+  const b = root(9);
+  const locator = root(10, { author: null });
+  const changed = root(8, { body: "handle removed", ...edited("E8", newest) });
+  const labels = Array.from({ length: 28 }, (_, i) => labeled(20 + i, later));
+  const next = ['Link: <https://api.github.com/resource?after=roots&page=2>; rel="next"'];
+  const gh = await fixture(t, [
+    verified(), { ...roots(a, b, locator), headers: next }, events(8), events(9, labels), events(10),
+    gql({ nodes: [a, b, locator] }), labelNodes(b, ...labels), limited("page=2", "after=roots"),
+    verified(), { ...roots(), args: ["page=2", "after=roots"] }, verified(),
+    gql({ nodes: [a, b, ...labels.map(event => labelNode(b, event))] }, "ids[]=I_8", "ids[]=I_9", "ids[]=LE_20"),
+    limited("ids[]=I_10"),
+    // Retry must not replay REST or release A's action from the previous epoch.
+    verified(), gql({ nodes: [changed, b, ...labels.map(event => labelNode(b, event))] }, "ids[]=I_8", "ids[]=I_9", "ids[]=LE_20"),
+    gql({ nodes: [locator] }, "ids[]=I_10"),
+  ]);
+  const options = { handle: "@bot", sources: ["issue"] as "issue"[], signal: new AbortController().signal };
+  const before = Date.now();
+  await assert.rejects(gh.scan(repo, "issues", options), (e: unknown) => e instanceof GithubError && e.status === 429);
+  const after = Date.now();
+  await assert.rejects(gh.scan(repo, "issues", options), (e: unknown) => e instanceof GithubError && e.status === 429);
+  const result = await gh.scan(repo, "issues", options);
+  assert.deepEqual(result.messages.map(m => m.id), ["I_9", ...labels.map(event => "label:" + event.id)]);
+  assert.deepEqual(result.targets?.map(target => target.contentId), ["I_9", "I_10"]);
+  assert.ok(Date.parse(result.checkpointAt ?? "") >= before && Date.parse(result.checkpointAt ?? "") <= after);
+});
+
 for (const hasAction of [true, false]) {
   test("resumed issue sweep rejects contradictory hydration for " + (hasAction ? "an action" : "a locator-only target"), async t => {
     const node = root(8, hasAction ? {} : { author: null });

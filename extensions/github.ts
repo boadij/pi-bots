@@ -994,7 +994,6 @@ export class Github {
             const node = required(nodes[index]);
             if (node.id !== target.contentId) throw new GithubError("GitHub target refresh identity mismatch");
             if (targetRoot(node, target)) normalize(node, source, target.thread.number);
-            else if (group === "issues") throw new GithubError("GitHub target refresh identity mismatch");
           }
         }
       }
@@ -1213,18 +1212,33 @@ export class Github {
           vars: { owner, repo: repoName } });
         if (repoInfo(final.repository).id !== id) throw new GithubError("GitHub repository identity changed");
         if (group === "issues" && clock.epoch) {
-          // Pack by unique GraphQL node IDs, not action count: labels sharing
-          // a target need only one copy of that target in the query.
-          const batches: { actions: IncomingMessage[]; ids: Set<string> }[] = [];
-          for (const action of result().messages) {
+          // Pack by unique GraphQL node IDs, including locators without actions.
+          // Keep the discovery candidates fixed across final-pass rewinds.
+          type Batch = { actions: IncomingMessage[]; roots: Map<string, ReactionTarget>; ids: Set<string> };
+          const batches: Batch[] = [];
+          const batchFor = (needed: string[]) => {
+            const last = batches.at(-1);
+            if (last && last.actions.length < 30 && last.ids.size + needed.filter(nodeId => !last.ids.has(nodeId)).length <= 30) return last;
+            const batch: Batch = { actions: [], roots: new Map(), ids: new Set() };
+            batches.push(batch);
+            return batch;
+          };
+          const snapshot = result();
+          const actionRoots = new Set<string>();
+          for (const action of snapshot.messages) {
             const event = labelProofs.get(action.id);
             const needed = event ? [action.contentId, event.nodeId] : [action.contentId];
-            const last = batches.at(-1);
-            const fits = last && last.actions.length < 30 && last.ids.size + needed.filter(nodeId => !last.ids.has(nodeId)).length <= 30;
-            const batch = fits ? last : { actions: [], ids: new Set<string>() };
-            if (!fits) batches.push(batch);
+            const batch = batchFor(needed);
             batch.actions.push(action);
+            batch.roots.set(action.contentId, action);
             for (const nodeId of needed) batch.ids.add(nodeId);
+            actionRoots.add(action.contentId);
+          }
+          for (const target of snapshot.targets ?? []) {
+            if (actionRoots.has(target.contentId)) continue;
+            const batch = batchFor([target.contentId]);
+            batch.ids.add(target.contentId);
+            batch.roots.set(target.contentId, target);
           }
           // A cooldown invalidates all earlier refresh batches, but not the
           // completed discovery. If this final pass never fits in one quota
@@ -1242,28 +1256,32 @@ export class Github {
               }
               return { query: nodesQuery(fragments + " " + labelEventFields), vars: { ids: [...batches[offset].ids] } };
             };
-            const { actions: batch, ids: batchIds } = batches[offset];
+            const { actions, roots, ids: batchIds } = batches[offset];
             const ids = [...batchIds];
             if (!Array.isArray(nodes) || nodes.length !== ids.length) throw new GithubError("Incomplete GitHub issue refresh");
             const fresh = new Map(ids.map((nodeId, index) => [nodeId, nodes[index]]));
-            for (const action of batch) {
-              const raw = fresh.get(action.contentId);
+            const normalizedRoots = new Map<string, ReturnType<typeof normalize>>();
+            for (const [contentId, target] of roots) {
+              const raw = fresh.get(contentId);
               const node = obj(raw);
-              if (raw !== null && (!node || !targetRoot(node, action))) throw new GithubError("GitHub issue refresh identity mismatch");
+              if (raw !== null && (!node || !targetRoot(node, target))) throw new GithubError("GitHub issue refresh identity mismatch");
+              const normalized = node ? normalize(node, target.source, target.thread.number) : undefined;
+              normalizedRoots.set(contentId, normalized);
+              if (!normalized || !addressesTarget(normalized.snapshot, handle)) targets.delete(contentId);
+            }
+            for (const action of actions) {
+              const normalized = normalizedRoots.get(action.contentId);
               const type = action.source === "issue" ? "Issue" : "PullRequest";
-              const normalized = node && normalize(node, action.source, action.thread.number);
               const event = labelProofs.get(action.id);
               const matches = action.trigger.kind === "labeled" ? normalized && event && labelEndorses(event, normalized) &&
                 action.title === normalized.snapshot.title && action.body === normalized.snapshot.body && action.url === normalized.snapshot.url &&
                 this.#labelActor(fresh.get(event.nodeId), event, action.contentId, type, id)?.id === action.sender.id :
                 normalized?.action && sameAction(normalized.action, action);
               if (!matches) invalid.add(action.id);
-              if (!normalized || !addressesTarget(normalized.snapshot, handle)) targets.delete(action.contentId);
             }
           }
           for (const actionId of invalid) rejectedActions.add(actionId);
         }
-        if (clock.epoch) yield* refreshLocators();
         return group === "issues" && clock.epoch ? { ...result(), checkpointAt } : result();
       }
       return this.#drive(paused?.iterator ?? sweep.call(this), clock, signal, paused, group === "issues" ? key : undefined, scope);
