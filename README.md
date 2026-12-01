@@ -14,9 +14,15 @@ Pi receives the request automatically when the session is idle.
 ## Quick start
 
 Requires Pi 1.7+, Node.js (24 used in CI), and GitHub CLI (`gh`) authenticated to
-`github.com`. Your Git credentials need access to the repository.
+`github.com` with access to the repositories you want to monitor.
 
 **1. Install the extension**
+
+```sh
+pi install npm:pi-bots
+```
+
+Alternatively, install from GitHub if your Git credentials have access:
 
 ```sh
 pi install git:github.com/boadij/pi-bots
