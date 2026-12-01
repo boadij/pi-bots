@@ -715,6 +715,7 @@ test("a scan quota cooldown does not fence same-generation verified delivery", a
   await s.inbox.accept(state("quota", s.file, true), original("queued"));
   await s.start();
   await waitFor(() => limited);
+  assert.deepEqual((await s.state())?.checkpoints, {});
   s.setIdle(true);
   await s.settled();
   await waitFor(() => h.sent[0]);
@@ -796,4 +797,19 @@ test("coordinator uses a durable label floor but admission still rejects old-sco
   });
   assert.equal(updated.messages["label:continuous"]?.status, "pending");
   assert.equal(updated.messages["label:new-scope"], undefined);
+});
+
+test("issue continuation commits original sweep start, not the resume tick", async t => {
+  const checkpointAt = "2026-01-05T00:00:00.000Z";
+  const h = await harness(t, async (_repo, group) => {
+    assert.equal(group, "issues");
+    return { ...noMessages, checkpointAt };
+  });
+  const s = h.session("issue-resume-checkpoint");
+  const saved = state("issue-resume-checkpoint", s.file, true);
+  saved.config.sources = ["issue"];
+  await s.inbox.save(saved);
+  await s.start();
+  const key = repository.id + ":issues";
+  assert.equal(await waitFor(async () => (await s.state())?.checkpoints[key]), checkpointAt);
 });

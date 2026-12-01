@@ -15,7 +15,13 @@ export interface ScanOptions {
   signal?: AbortSignal;
   handle: string;
 }
-export interface ScanResult { messages: IncomingMessage[]; rejectedEdits: number; unverifiedPublications?: number }
+export interface ScanResult {
+  messages: IncomingMessage[];
+  rejectedEdits: number;
+  unverifiedPublications?: number;
+  /** Original discovery start of a completed, resumed issues sweep. */
+  checkpointAt?: string;
+}
 
 export class GithubError extends Error {
   readonly status?: number;
@@ -84,8 +90,16 @@ function repoInfo(value: unknown): Repository & { discussionsEnabled: boolean } 
   nameParts(nameWithOwner);
   return { id, nameWithOwner, discussionsEnabled: hasDiscussionsEnabled };
 }
+const labelEventFields = "... on LabeledEvent { id labelAt:createdAt actor { __typename ... on User { id login databaseId } } " +
+  "labelable { __typename ... on Issue { id repository { id } } ... on PullRequest { id repository { id } } } }";
+const nodesQuery = (fragments: string) => "query($ids:[ID!]!) { nodes(ids:$ids) { __typename " + fragments + " } }";
+const maxIssueCandidates = 20_000;
+const maxIssueBytes = 64 * 1024 * 1024;
+const issueBufferExceeded = () => new GithubError("GitHub issue sweep candidate buffer exceeded limit");
 interface LabelEvent { id: string; eventId: string; at: string; nodeId: string; actorId?: number }
-function nextRestPage(headers: Map<string, string>, page: number): { after?: string } | undefined {
+const maxRestCursors = 20_000;
+const maxRestCursorLength = 2_048;
+function nextRestPage(headers: Map<string, string>, page: number, cursors: Set<string>): { after?: string } | undefined {
   const link = headers.get("link") ?? "";
   if (!/;\s*rel="next"/i.test(link)) return;
   const next = /<([^>]+)>;\s*rel="next"/i.exec(link)?.[1];
@@ -93,7 +107,15 @@ function nextRestPage(headers: Map<string, string>, page: number): { after?: str
   if (params?.get("page") !== String(page + 1)) {
     throw new GithubError("GitHub REST pagination did not advance");
   }
-  return { after: params.get("after") ?? undefined };
+  const after = params.get("after") ?? undefined;
+  if ((cursors.size && !after) || (after !== undefined && (!after || cursors.has(after)))) {
+    throw new GithubError("GitHub REST cursor did not advance");
+  }
+  if (after) {
+    if (after.length > maxRestCursorLength || cursors.size >= maxRestCursors) throw new GithubError("GitHub REST cursor buffer exceeded limit");
+    cursors.add(after);
+  }
+  return { after };
 }
 
 function retryTime(headers: Map<string, string>, rateLimited: boolean): number | undefined {
@@ -142,7 +164,7 @@ const refreshFields = {
   review: ["PullRequestReview", "pullRequest { number } repository { id } submittedAt state"],
   review_comment: ["PullRequestReviewComment", "pullRequest { number } repository { id } " + inlineFields],
 } as const;
-type PageRequest = (narrow: boolean) => { query: string; vars: Record<string, string | string[]>; refresh?: true };
+type PageRequest = (narrow: boolean) => { query: string; vars: Record<string, string | string[]>; refresh?: true } | { args: string[] };
 type SweepClock = { epoch: number };
 type Sweep = Generator<PageRequest, ScanResult, Obj>;
 interface PausedSweep {
@@ -317,12 +339,13 @@ export class Github {
     while (!next.done) {
       signal?.throwIfAborted();
       const request = next.value;
-      const { query, vars, refresh } = request(narrow);
+      const req = request(narrow);
+      const refresh = "refresh" in req && req.refresh;
       let page: Obj;
       try {
-        page = await this.#graphql(query, vars, signal);
+        page = "args" in req ? await this.#api(req.args, signal) : await this.#graphql(req.query, req.vars, signal);
       } catch (error) {
-        if (!refresh && error instanceof ResponseTooLarge && !narrow) {
+        if ("query" in req && !refresh && error instanceof ResponseTooLarge && !narrow) {
           narrow = true;
           continue; // Same cursor; no part of the oversized response was processed.
         }
@@ -345,14 +368,15 @@ export class Github {
     return next.value;
   }
 
-  async #labelHistory(name: string, number: number, handle: string, since?: string, signal?: AbortSignal) {
+  *#labelHistory(name: string, number: number, handle: string, since?: string): Generator<PageRequest, { labels: LabelEvent[]; unverifiable: boolean }, Obj> {
     const matching = new Map<string, LabelEvent>();
     const floor = since === undefined ? -Infinity : Date.parse(since);
     let unverifiable = false;
     let after: string | undefined;
+    const cursors = new Set<string>();
     for (let page = 1; ; page++) {
-      const { value, headers } = await this.#api(["--method", "GET", "repos/" + name + "/issues/" + number + "/events",
-        "-f", "page=" + page, "-f", "per_page=100", ...(after ? ["-f", "after=" + after] : [])], signal);
+      const { value, headers }: Obj = yield () => ({ args: ["--method", "GET", "repos/" + name + "/issues/" + number + "/events",
+        "-f", "page=" + page, "-f", "per_page=100", ...(after ? ["-f", "after=" + after] : [])] });
       if (!Array.isArray(value)) throw new GithubError("Invalid GitHub issue events page");
       for (const raw of value) {
         const row = required(raw);
@@ -373,35 +397,36 @@ export class Github {
         const previous = matching.get(id);
         if (previous && (previous.at !== row.created_at || previous.actorId !== actorId || previous.nodeId !== row.node_id)) throw new GithubError("Conflicting GitHub label event");
         matching.set(id, { id, eventId, at: row.created_at, nodeId: row.node_id, actorId });
+        if (matching.size > maxIssueCandidates) throw issueBufferExceeded();
       }
-      const next = nextRestPage(headers, page);
+      const next = nextRestPage(headers as Map<string, string>, page, cursors);
       if (!next) return { labels: [...matching.values()], unverifiable };
-      if (after && (!next.after || after === next.after)) throw new GithubError("GitHub REST cursor did not advance");
       after = next.after;
     }
   }
 
-  async #labelActors(events: LabelEvent[], contentId: string, type: "Issue" | "PullRequest", repoId: string, signal?: AbortSignal) {
+  #labelActor(raw: unknown, event: LabelEvent, contentId: string, type: "Issue" | "PullRequest", repoId: string) {
+    const node = obj(raw);
+    const target = obj(node?.labelable);
+    const sender = user(node?.actor);
+    // REST is authoritative for the historical name. Bind that exact event to
+    // the canonical target; owner/repo + number can be rebound during polling.
+    if (node?.__typename === "LabeledEvent" && str(node.id) && timestamp(node.labelAt) &&
+        Date.parse(node.labelAt) === Date.parse(event.at) && sender && obj(node.actor)?.databaseId === event.actorId &&
+        target?.__typename === type && target.id === contentId && obj(target.repository)?.id === repoId) return sender;
+  }
+
+  *#labelActors(events: LabelEvent[], contentId: string, type: "Issue" | "PullRequest", repoId: string): Generator<PageRequest, Map<string, GitHubIdentity>, Obj> {
     const actors = new Map<string, GitHubIdentity>();
-    const query = "query($ids:[ID!]!) { nodes(ids:$ids) { __typename ... on LabeledEvent { id createdAt " +
-      "actor { __typename ... on User { id login databaseId } } labelable { __typename " +
-      "... on Issue { id repository { id } } ... on PullRequest { id repository { id } } } } } }";
+    const query = nodesQuery(labelEventFields);
     for (let offset = 0; offset < events.length; offset += 30) {
       const batch = events.slice(offset, offset + 30);
-      const { nodes } = await this.#graphql(query, { ids: batch.map(event => event.nodeId) }, signal);
+      const { nodes }: Obj = yield () => ({ query, vars: { ids: batch.map(event => event.nodeId) } });
       if (!Array.isArray(nodes) || nodes.length !== batch.length) throw new GithubError("Incomplete GitHub label event hydration");
       for (const [index, raw] of nodes.entries()) {
         const event = batch[index];
-        const node = obj(raw);
-        const target = obj(node?.labelable);
-        const sender = user(node?.actor);
-        // REST is authoritative for the historical name. Bind that exact event to
-        // the canonical target; owner/repo + number can be rebound during polling.
-        if (node?.__typename === "LabeledEvent" && str(node.id) && timestamp(node.createdAt) &&
-            Date.parse(node.createdAt) === Date.parse(event.at) && sender && obj(node.actor)?.databaseId === event.actorId &&
-            target?.__typename === type && target.id === contentId && obj(target.repository)?.id === repoId) {
-          actors.set(event.id, sender);
-        }
+        const sender = this.#labelActor(raw, event, contentId, type, repoId);
+        if (sender) actors.set(event.id, sender);
       }
     }
     return actors;
@@ -414,13 +439,15 @@ export class Github {
     const messages = new Map<string, IncomingMessage>();
     const rejected = new Set<string>();
     const unverified = new Set<string>();
+    const rejectedActions = new Set<string>();
+    const ambiguousRevisions = new Set<string>();
     const result = (snapshot?: IncomingMessage[]): ScanResult => ({
       messages: (snapshot ? snapshot.flatMap(({ id }) => messages.get(id) ?? []) : [...messages.values()])
-        .filter(message => !rejected.has(message.id) && !rejected.has(message.contentId) && !unverified.has(message.contentId)), rejectedEdits: rejected.size,
+        .filter(message => !rejectedActions.has(message.id) && !rejected.has(message.contentId) && !unverified.has(message.contentId)), rejectedEdits: rejected.size + rejectedActions.size + ambiguousRevisions.size,
       ...(unverified.size ? { unverifiedPublications: unverified.size } : {}) });
     const addressed = (body: string, title?: string) => containsHandle(body, handle) ||
       (title !== undefined && containsHandle(title, handle));
-    const reject = (contentId: string) => { rejected.add(contentId); };
+    const reject = (contentId: string) => { rejected.add(contentId); return undefined; };
     const normalize = (node: Obj, source: SourceKind, number: unknown) => {
       if (!sources.includes(source)) return;
       const contentId = node.id;
@@ -467,6 +494,8 @@ export class Github {
         }
         if (editTime >= publicationTime) revision = { id: "edit:" + edit.id, sender, triggeredAt: edit.editedAt, trigger: { kind: "edited", editId: edit.id } };
       }
+      let revisionTime = revision && Date.parse(revision.triggeredAt);
+      let ambiguous = false;
       if (root) {
         const history = obj(node[source === "issue" ? "issueRenames" : "pullRenames"])?.nodes;
         if (!Array.isArray(history) || history.length > 1) return reject(contentId);
@@ -477,12 +506,14 @@ export class Github {
           const renameTime = Date.parse(rename.createdAt);
           // GitHub exposes no linkage distinguishing combined saves from independent
           // writes at the same second. Matching actors do not supply that linkage.
-          if (revision && renameTime === Date.parse(revision.triggeredAt)) return reject(contentId);
-          if (!revision || renameTime > Date.parse(revision.triggeredAt)) {
+          if (renameTime === revisionTime) ambiguous = true;
+          if (revisionTime === undefined || renameTime > revisionTime) {
+            revisionTime = renameTime;
             const sender = user(rename.actor);
-            if (!sender) return reject(contentId);
-            revision = { id: "rename:" + rename.id, sender, triggeredAt: rename.createdAt, trigger: { kind: "renamed", eventId: rename.id } };
+            if (!sender) ambiguous = true;
+            else revision = { id: "rename:" + rename.id, sender, triggeredAt: rename.createdAt, trigger: { kind: "renamed", eventId: rename.id } };
           }
+          if (ambiguous) ambiguousRevisions.add(contentId);
         }
       }
       const kind: IncomingMessage["thread"]["kind"] = source === "issue" || source === "issue_comment" ? "issue" : source.startsWith("discussion") ? "discussion" : "pull_request";
@@ -492,9 +523,15 @@ export class Github {
       const action: IncomingMessage | undefined = revision ? { ...snapshot, ...revision } : author ? {
         ...snapshot, id: contentId, sender: author, triggeredAt: published, trigger: { kind: "published" },
       } : undefined;
-      return { snapshot, action: addressed(node.body, title) ? action : undefined, publicationTime,
-        revisionTime: revision && Date.parse(revision.triggeredAt) };
+      return { snapshot, action: !ambiguous && addressed(node.body, title) ? action : undefined, publicationTime,
+        revisionTime };
     };
+
+    function labelEndorses(event: LabelEvent, normalized: NonNullable<ReturnType<typeof normalize>>): boolean {
+      const at = Date.parse(event.at);
+      return event.actorId !== undefined && at >= normalized.publicationTime &&
+        (normalized.revisionTime === undefined || at > normalized.revisionTime);
+    }
 
     const observedActions = new Map<string, IncomingMessage>();
     const accept = (contentId: unknown, normalized: ReturnType<typeof normalize>) => {
@@ -503,7 +540,7 @@ export class Github {
       const previous = observedActions.get(contentId);
       if (previous && (!action || !sameAction(previous, action))) {
         messages.delete(previous.id);
-        reject(contentId);
+        rejectedActions.add(previous.id);
         return;
       }
       if (!action || rejected.has(contentId) || unverified.has(contentId)) return;
@@ -630,96 +667,167 @@ export class Github {
       }
       return this.#drive(paused?.iterator ?? sweep(), clock, signal, paused, key, scope);
     } else {
-      const path = group === "issues" ? "issues" : group === "issue_comments" ? "issues/comments" : "pulls/comments";
+      const clock = paused?.clock ?? { epoch: 0 };
+      const checkpointAt = new Date().toISOString();
+      const github = this;
       const types = REST_TYPES[group];
-      const fragments = types.map(type => "... on " + type + " { " + markdownFields + " " + edits +
-        " repository { id } " + restFields[type] + " }").join(" ");
-      const hydratedRows = new Set<string>();
-      const observedLabels = new Map<string, Set<string>>();
-      let after: string | undefined;
-      for (let page = 1; ; page++) {
-        const args = ["--method", "GET", "repos/" + nameWithOwner + "/" + path, "-f", "page=" + page,
-          "-f", "per_page=30", "-f", "sort=updated", "-f", "direction=" + (group === "issues" ? "desc" : "asc")];
-        // Prefer GitHub's updated-sort cursor when advertised. With newest first,
-        // an update moves toward the front, not past unseen older rows even
-        // when GitHub only offers an offset. Updates are inside the next overlap.
-        if (group === "issues") args.push("-f", "state=all");
-        if (since) args.push("-f", "since=" + since);
-        if (after) args.push("-f", "after=" + after);
-        const { value, headers } = await this.#api(args, signal);
-        if (!Array.isArray(value)) throw new GithubError("Invalid GitHub REST page");
-        const candidates = new Map<string, { root?: "Issue" | "PullRequest"; number?: number; labels?: LabelEvent[] }>();
-        for (const raw of value) {
-          const { node_id, body, title, number, pull_request } = required(raw);
-          if (!str(node_id) || (typeof body !== "string" && body !== null)) throw new GithubError("Incomplete GitHub REST candidate");
-          if (group === "issues") {
-            if (!sources.includes(pull_request ? "pull_request" : "issue")) continue;
-            if (!numberValid(number) || typeof title !== "string") throw new GithubError("Incomplete GitHub REST root");
-            // Current membership is not historical evidence. Even unaddressed roots
-            // may have matching applications that were removed before this scan.
-            const { labels, unverifiable } = await this.#labelHistory(nameWithOwner, number, handle, labelSince, signal);
-            if (unverifiable) rejected.add("label-history:" + node_id);
-            if (addressed(body ?? "", title) || labels.length || hydratedRows.has(node_id)) candidates.set(node_id, { root: pull_request ? "PullRequest" : "Issue", number, labels });
-          } else if ((body !== null && addressed(body)) || hydratedRows.has(node_id)) candidates.set(node_id, {});
-        }
-        if (candidates.size) {
-          const { nodes } = await this.#graphql("query($ids:[ID!]!) { nodes(ids:$ids) { __typename " + fragments + " } }", { ids: [...candidates.keys()] }, signal);
-          if (!Array.isArray(nodes) || nodes.length !== candidates.size) throw new GithubError("Incomplete GitHub candidate hydration");
-          for (const [index, [rowId, candidate]] of [...candidates.entries()].entries()) {
-            hydratedRows.add(rowId);
-            const node = required(nodes[index]);
-            if (obj(node.repository)?.id !== id) throw new GithubError("GitHub candidate repository identity mismatch");
-            if (candidate.root && (node.__typename !== candidate.root || node.number !== candidate.number)) {
-              throw new GithubError("GitHub root thread identity mismatch");
-            }
-            switch (node.__typename) {
-              case "Issue": case "PullRequest": {
-                const normalized = normalize(node, node.__typename === "Issue" ? "issue" : "pull_request", node.number);
-                accept(node.id, normalized);
-                if (!normalized) break;
-                const prior = observedLabels.get(normalized.snapshot.contentId);
-                const confirmed = new Set<string>();
-                observedLabels.set(normalized.snapshot.contentId, confirmed);
-                const { snapshot, publicationTime, revisionTime } = normalized;
-                const valid = (candidate.labels ?? []).filter(event => {
-                  const at = Date.parse(event.at);
-                  if (event.actorId && at >= publicationTime && (revisionTime === undefined || at > revisionTime)) return true;
-                  rejected.add(event.id);
-                  return false;
-                });
-                const actors = await this.#labelActors(valid, snapshot.contentId, node.__typename, id, signal);
-                for (const event of valid) {
-                  const sender = actors.get(event.id);
-                  if (!sender) { rejected.add(event.id); continue; }
-                  const action: IncomingMessage = { ...snapshot, id: event.id, sender, triggeredAt: event.at,
-                    trigger: { kind: "labeled", eventId: event.eventId, label: handle } };
-                  const previous = messages.get(event.id);
-                  if (previous && !sameAction(previous, action)) { rejected.add(event.id); continue; }
-                  confirmed.add(event.id);
-                  messages.set(event.id, action);
+      function* sweep(): Sweep {
+        const path = group === "issues" ? "issues" : group === "issue_comments" ? "issues/comments" : "pulls/comments";
+        const fragments = types.map(type => "... on " + type + " { " + markdownFields + " " + edits +
+          " repository { id } " + restFields[type] + " }").join(" ");
+        const hydratedRows = new Set<string>();
+        const observedLabels = new Map<string, Set<string>>();
+        const labelProofs = new Map<string, LabelEvent>();
+        let snapshotBytes = 0;
+        const checkSize = (pageEvents = 0) => {
+          if (group === "issues" && (hydratedRows.size + labelProofs.size + rejected.size + rejectedActions.size +
+              ambiguousRevisions.size + pageEvents > maxIssueCandidates || snapshotBytes > maxIssueBytes)) throw issueBufferExceeded();
+        };
+        let after: string | undefined;
+        const cursors = new Set<string>();
+        for (let page = 1; ; page++) {
+          const args = ["--method", "GET", "repos/" + nameWithOwner + "/" + path, "-f", "page=" + page,
+            "-f", "per_page=30", "-f", "sort=updated", "-f", "direction=" + (group === "issues" ? "desc" : "asc")];
+          // Prefer GitHub's updated-sort cursor when advertised. With newest first,
+          // an update moves toward the front, not past unseen older rows even
+          // when GitHub only offers an offset. Updates are inside the next overlap.
+          if (group === "issues") args.push("-f", "state=all");
+          if (since) args.push("-f", "since=" + since);
+          if (after) args.push("-f", "after=" + after);
+          const { value, headers }: Obj = yield () => ({ args });
+          if (!Array.isArray(value)) throw new GithubError("Invalid GitHub REST page");
+          const candidates = new Map<string, { root?: "Issue" | "PullRequest"; number?: number; labels?: LabelEvent[] }>();
+          let pageEvents = 0;
+          for (const raw of value) {
+            const { node_id, body, title, number, pull_request } = required(raw);
+            if (!str(node_id) || (typeof body !== "string" && body !== null)) throw new GithubError("Incomplete GitHub REST candidate");
+            if (group === "issues") {
+              if (!sources.includes(pull_request ? "pull_request" : "issue")) continue;
+              if (!numberValid(number) || typeof title !== "string") throw new GithubError("Incomplete GitHub REST root");
+              // Current membership is not historical evidence. Even unaddressed roots
+              // may have matching applications that were removed before this scan.
+              const { labels, unverifiable } = yield* github.#labelHistory(nameWithOwner, number, handle, labelSince);
+              pageEvents += labels.length;
+              checkSize(pageEvents);
+              if (unverifiable) rejected.add("label-history:" + node_id);
+              if (addressed(body ?? "", title) || labels.length || hydratedRows.has(node_id)) candidates.set(node_id, { root: pull_request ? "PullRequest" : "Issue", number, labels });
+            } else if ((body !== null && addressed(body)) || hydratedRows.has(node_id)) candidates.set(node_id, {});
+          }
+          if (candidates.size) {
+            const { nodes }: Obj = yield () => ({ query: nodesQuery(fragments), vars: { ids: [...candidates.keys()] } });
+            if (!Array.isArray(nodes) || nodes.length !== candidates.size) throw new GithubError("Incomplete GitHub candidate hydration");
+            for (const [index, [rowId, candidate]] of [...candidates.entries()].entries()) {
+              hydratedRows.add(rowId);
+              const node = required(nodes[index]);
+              if (obj(node.repository)?.id !== id) throw new GithubError("GitHub candidate repository identity mismatch");
+              if (candidate.root && (node.__typename !== candidate.root || node.number !== candidate.number)) {
+                throw new GithubError("GitHub root thread identity mismatch");
+              }
+              switch (node.__typename) {
+                case "Issue": case "PullRequest": {
+                  const normalized = normalize(node, node.__typename === "Issue" ? "issue" : "pull_request", node.number);
+                  accept(node.id, normalized);
+                  if (!normalized) break;
+                  const prior = observedLabels.get(normalized.snapshot.contentId);
+                  const confirmed = new Set<string>();
+                  observedLabels.set(normalized.snapshot.contentId, confirmed);
+                  const { snapshot } = normalized;
+                  snapshotBytes += 2 * (snapshot.body.length + (snapshot.title?.length ?? 0));
+                  checkSize();
+                  const valid = (candidate.labels ?? []).filter(event => {
+                    if (labelEndorses(event, normalized)) return true;
+                    rejectedActions.add(event.id);
+                    return false;
+                  });
+                  const actors = yield* github.#labelActors(valid, snapshot.contentId, node.__typename, id);
+                  for (const event of valid) {
+                    const sender = actors.get(event.id);
+                    if (!sender) { rejectedActions.add(event.id); continue; }
+                    const action: IncomingMessage = { ...snapshot, id: event.id, sender, triggeredAt: event.at,
+                      trigger: { kind: "labeled", eventId: event.eventId, label: handle } };
+                    const previous = messages.get(event.id);
+                    if (previous && !sameAction(previous, action)) { rejectedActions.add(event.id); continue; }
+                    confirmed.add(event.id);
+                    labelProofs.set(event.id, event);
+                    messages.set(event.id, action);
+                  }
+                  for (const actionId of prior ?? []) if (!confirmed.has(actionId)) rejectedActions.add(actionId);
+                  break;
                 }
-                for (const actionId of prior ?? []) if (!confirmed.has(actionId)) rejected.add(actionId);
-                break;
+                case "IssueComment": {
+                  const pr = node.pullRequest === null ? null : required(node.pullRequest);
+                  accept(node.id, normalize(node, pr ? "pull_request_comment" : "issue_comment", (pr ?? required(node.issue)).number));
+                  break;
+                }
+                case "PullRequestReviewComment": accept(node.id, normalize(node, "review_comment", obj(node.pullRequest)?.number)); break;
+                default: throw new GithubError("Unexpected GitHub candidate type");
               }
-              case "IssueComment": {
-                const pr = node.pullRequest === null ? null : required(node.pullRequest);
-                accept(node.id, normalize(node, pr ? "pull_request_comment" : "issue_comment", (pr ?? required(node.issue)).number));
-                break;
-              }
-              case "PullRequestReviewComment": accept(node.id, normalize(node, "review_comment", obj(node.pullRequest)?.number)); break;
-              default: throw new GithubError("Unexpected GitHub candidate type");
             }
           }
+          checkSize();
+          const next = nextRestPage(headers as Map<string, string>, page, cursors);
+          if (!next) break;
+          after = next.after;
         }
-        const next = nextRestPage(headers, page);
-        if (!next) break;
-        if (after && (!next.after || after === next.after)) throw new GithubError("GitHub REST cursor did not advance");
-        after = next.after;
+        // REST addresses a mutable name, including pages with no hydrated candidates.
+        const [owner, repoName] = nameParts(nameWithOwner);
+        const final: Obj = yield () => ({ query: "query($owner:String!,$repo:String!) { repository(owner:$owner,name:$repo) { " + repositoryFields + " } }",
+          vars: { owner, repo: repoName } });
+        if (repoInfo(final.repository).id !== id) throw new GithubError("GitHub repository identity changed");
+        if (group === "issues" && clock.epoch) {
+          // Pack by unique GraphQL node IDs, not action count: labels sharing
+          // a target need only one copy of that target in the query.
+          const batches: { actions: IncomingMessage[]; ids: Set<string> }[] = [];
+          for (const action of result().messages) {
+            const event = labelProofs.get(action.id);
+            const needed = event ? [action.contentId, event.nodeId] : [action.contentId];
+            const last = batches.at(-1);
+            const fits = last && last.actions.length < 30 && last.ids.size + needed.filter(nodeId => !last.ids.has(nodeId)).length <= 30;
+            const batch = fits ? last : { actions: [], ids: new Set<string>() };
+            if (!fits) batches.push(batch);
+            batch.actions.push(action);
+            for (const nodeId of needed) batch.ids.add(nodeId);
+          }
+          // A cooldown invalidates all earlier refresh batches, but not the
+          // completed discovery. If this final pass never fits in one quota
+          // window, each interruption fails closed without results/checkpoint.
+          let epoch = clock.epoch;
+          const invalid = new Set<string>();
+          for (let offset = 0; offset < batches.length; offset++) {
+            // The driver calls this again when resuming the interrupted request.
+            // Rewind before issuing it, so no old-epoch batch can authorize delivery.
+            const { nodes }: Obj = yield () => {
+              if (epoch !== clock.epoch) {
+                epoch = clock.epoch;
+                offset = 0;
+                invalid.clear();
+              }
+              return { query: nodesQuery(fragments + " " + labelEventFields), vars: { ids: [...batches[offset].ids] } };
+            };
+            const { actions: batch, ids: batchIds } = batches[offset];
+            const ids = [...batchIds];
+            if (!Array.isArray(nodes) || nodes.length !== ids.length) throw new GithubError("Incomplete GitHub issue refresh");
+            const fresh = new Map(ids.map((nodeId, index) => [nodeId, nodes[index]]));
+            for (const action of batch) {
+              const raw = fresh.get(action.contentId);
+              const node = obj(raw);
+              if (raw !== null && node?.id !== action.contentId) throw new GithubError("GitHub issue refresh identity mismatch");
+              const type = action.source === "issue" ? "Issue" : "PullRequest";
+              const normalized = node && node.__typename === type && obj(node.repository)?.id === id &&
+                node.number === action.thread.number ? normalize(node, action.source, node.number) : undefined;
+              const event = labelProofs.get(action.id);
+              const matches = action.trigger.kind === "labeled" ? normalized && event && labelEndorses(event, normalized) &&
+                action.title === normalized.snapshot.title && action.body === normalized.snapshot.body && action.url === normalized.snapshot.url &&
+                github.#labelActor(fresh.get(event.nodeId), event, action.contentId, type, id)?.id === action.sender.id :
+                normalized?.action && sameAction(normalized.action, action);
+              if (!matches) invalid.add(action.id);
+            }
+          }
+          for (const actionId of invalid) rejectedActions.add(actionId);
+        }
+        return group === "issues" && clock.epoch ? { ...result(), checkpointAt } : result();
       }
-      // REST addresses a mutable name, including pages with no hydrated candidates.
-      await this.#verify(repo, signal);
+      return this.#drive(paused?.iterator ?? sweep(), clock, signal, paused, group === "issues" ? key : undefined, scope);
     }
-    signal?.throwIfAborted();
-    return result();
   }
 }

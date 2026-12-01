@@ -443,7 +443,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
                 return false;
               }
               if (!live()) return false;
-              return nested || await commit(b, { ...b.state!, checkpoints: { ...b.state!.checkpoints, [key]: new Date(started).toISOString() } });
+              return nested || await commit(b, { ...b.state!, checkpoints: { ...b.state!.checkpoints, [key]: result.checkpointAt ?? new Date(started).toISOString() } });
             });
             if (!committed || !live()) return;
             if (nested) due.set(key, started + nestedInterval);

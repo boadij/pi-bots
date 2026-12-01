@@ -126,13 +126,18 @@ Pi history entry exists; it does not mean the agent completed the request.
   later revision. Pi Bots skips actions if it cannot verify who acted and which
   content they addressed. For example, if a title rename and a body edit have
   the same second and their relationship or order cannot be verified, the
-  resulting snapshot is not dispatched. The same actor and timestamp do not
-  prove a combined edit. A label application will not deliver a later title or
-  body revision.
+  edit does not trigger a request. The same actor and timestamp do not prove a
+  combined edit. A label applied strictly after both changes can independently
+  address that snapshot, but will not deliver a later title or body revision.
 - Polling can coalesce multiple edits into the latest verifiable revision.
   There is no guarantee of historical replay: deleted or overwritten content
   may be unrecoverable. Nested review and discussion discovery can take longer
   than ordinary comments.
+- Issue and PR discovery can resume across rate limits while the listener
+  keeps running, but final verification after a cooldown must fit in one
+  quota window. If it does not, that sweep returns no requests and does not
+  advance its checkpoint. The next attempt retries final verification rather
+  than reusing results checked before cooldown.
 - Authorization identifies the sender, not the trustworthiness of quoted
   instructions or links in the incoming message.
 

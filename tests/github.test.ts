@@ -396,11 +396,13 @@ const labeled = (id: number, at: string, name = "@bot", type = "User") => ({
   actor: { id: 36, node_id: "legacy-labeler", type },
 });
 const newest = "2026-11-30T12:45:00Z";
+const labelNode = (target: ReturnType<typeof root>, event: ReturnType<typeof labeled>) => ({
+  __typename: "LabeledEvent", id: "LE_canonical_" + event.id,
+  labelAt: event.created_at, actor: { ...labeler, databaseId: event.actor.id },
+  labelable: { __typename: target.__typename, id: target.id, repository: target.repository },
+});
 const labelNodes = (target: ReturnType<typeof root>, ...events: ReturnType<typeof labeled>[]) => ({
-  ...gql({ nodes: events.map(event => ({ __typename: "LabeledEvent", id: "LE_canonical_" + event.id,
-    createdAt: event.created_at, actor: { ...labeler, databaseId: event.actor.id },
-    labelable: { __typename: target.__typename, id: target.id, repository: target.repository },
-  })) }, ...events.map(event => "ids[]=" + event.node_id)),
+  ...gql({ nodes: events.map(event => labelNode(target, event)) }, ...events.map(event => "ids[]=" + event.node_id)),
   queryParts: ["... on LabeledEvent", "labelable", "databaseId"],
 });
 
@@ -416,15 +418,18 @@ test("root snapshots select latest ordered change, support empty bodies and reje
     root(7, { title, issueRenames: renamed("R7", "stale title") }),
     root(8, { title, __typename: "PullRequest", pullRenames: renamed("R8", title), body: "" }),
   ];
-  const gh = await fixture(t, [verified(), roots(...nodes), ...nodes.map(node => events(node.number)),
-    { ...gql({ nodes }), queryParts: ["userContentEdits(first:1)", "issueRenames:timelineItems(last:1", "pullRenames:timelineItems(last:1"] }, verified()]);
+  const laterLabel = labeled(5, newest);
+  const gh = await fixture(t, [verified(), roots(...nodes), ...nodes.map(node =>
+    events(node.number, node.number === 5 ? [labeled(4, later), laterLabel] : [])),
+    { ...gql({ nodes }), queryParts: ["userContentEdits(first:1)", "issueRenames:timelineItems(last:1", "pullRenames:timelineItems(last:1"] },
+    labelNodes(nodes[4], laterLabel), verified()]);
   const result = await gh.scan(repo, "issues", { handle: "@bot", sources: ["issue", "pull_request"] });
   assert.deepEqual(result.messages.map(m => [m.id, m.sender.id, m.title, m.body, m.trigger.kind]), [
     ["I_1", "U_sender", title, "", "published"], ["rename:R2", editor.id, title, "", "renamed"],
     ["edit:E3", editor.id, title, body, "edited"], ["rename:R4", editor.id, title, body, "renamed"],
-    ["rename:R8", editor.id, title, "", "renamed"],
+    ["label:5", labeler.id, title, body, "labeled"], ["rename:R8", editor.id, title, "", "renamed"],
   ]);
-  assert.equal(result.rejectedEdits, 3);
+  assert.equal(result.rejectedEdits, 4);
 });
 
 test("complete REST event history discovers historical exact labels without current membership", async t => {
@@ -586,3 +591,88 @@ test("rediscovered root can recover a label older than the updated-root lookback
   assert.deepEqual(recovered.messages.map(m => m.id), ["label:11"]);
   assert.equal(recovered.rejectedEdits, 1);
 });
+
+test("issues resume successive quota windows across root pages, history pages and exact refresh", async t => {
+  const a = root(8, { body: "label only" });
+  const b = root(9);
+  const changed = root(8, { body: a.body, ...edited("E8", newest) });
+  const c = root(10, { body: "not addressed" });
+  const keep = Array.from({ length: 29 }, (_, i) => labeled(20 + i, later));
+  const retained = labeled(50, later);
+  const next = ['Link: <https://api.github.com/resource?after=roots&page=2>; rel="next"'];
+  const gh = await fixture(t, [
+    verified(), { ...roots(a, b), headers: next }, events(8, keep, 1, true), limited("repos/example/project/issues/8/events", "page=2"),
+    verified(), events(8, [{ ...keep[0], event: "unlabeled" }], 2), events(9, [retained]),
+    gql({ nodes: [a, b] }), labelNodes(a, ...keep), labelNodes(b, retained), limited("page=2", "after=roots"),
+    verified(), { ...roots(c), args: ["page=2", "after=roots"] }, events(10), verified(), limited("ids[]=I_8", "ids[]=LE_20"),
+    verified(), { ...gql({ nodes: [a, ...keep.map(event => labelNode(a, event))] }, "ids[]=I_8", "ids[]=LE_20"),
+      queryParts: ["labelAt:createdAt", "issueRenames:timelineItems"] }, limited("ids[]=I_9", "ids[]=LE_50"),
+    // Batch one was validated in the previous epoch, but its root was edited during cooldown.
+    verified(), gql({ nodes: [changed, ...keep.map(event => labelNode(a, event))] }, "ids[]=I_8", "ids[]=LE_20"),
+    limited("ids[]=I_9", "ids[]=LE_50"),
+    verified(), gql({ nodes: [changed, ...keep.map(event => labelNode(a, event))] }, "ids[]=I_8", "ids[]=LE_20"),
+    gql({ nodes: [b, labelNode(b, retained)] }, "ids[]=I_9", "ids[]=LE_50"),
+  ]);
+  const options = { handle: "@bot", sources: ["issue"] as "issue"[], signal: new AbortController().signal };
+  const before = Date.now();
+  await assert.rejects(gh.scan(repo, "issues", options), (e: unknown) => e instanceof GithubError && e.status === 429);
+  const after = Date.now();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await assert.rejects(gh.scan(repo, "issues", options), (e: unknown) => e instanceof GithubError && e.status === 429);
+  }
+  const result = await gh.scan(repo, "issues", options);
+  assert.deepEqual(result.messages.map(m => m.id), ["I_9", "label:50"]);
+  assert.equal(result.rejectedEdits, keep.length);
+  assert.ok(Date.parse(result.checkpointAt ?? "") >= before && Date.parse(result.checkpointAt ?? "") <= after);
+});
+
+test("issue continuation cannot survive a label scope or abort change", async t => {
+  const node = root(8, { body: "not addressed" });
+  const gh = await fixture(t, [
+    verified(), roots(node), events(8, [], 1, true), limited("page=2"),
+    verified(), roots(node), events(8, [], 1, true), limited("page=2"),
+    verified(), roots(), verified(),
+  ]);
+  const controller = new AbortController();
+  const options = { handle: "@bot", sources: ["issue"] as "issue"[], since: date, signal: controller.signal };
+  await assert.rejects(gh.scan(repo, "issues", options), GithubError);
+  const changed = { ...options, labelSince: later };
+  await assert.rejects(gh.scan(repo, "issues", changed), GithubError);
+  controller.abort(new Error("poll stopped"));
+  await assert.rejects(gh.scan(repo, "issues", changed), /poll stopped/);
+  assert.deepEqual((await gh.scan(repo, "issues", { ...changed, signal: new AbortController().signal })).messages, []);
+});
+
+test("issue continuation cannot resume under another pinned credential", async t => {
+  const node = root(8, { body: "not addressed" });
+  const auth = (token: string): Response => ({ args: ["auth", "token"], value: null, plain: true, raw: token });
+  const gh = await fixture(t, [
+    auth("synthetic-A"), { ...verified(), token: "synthetic-A" }, { ...roots(node), token: "synthetic-A" },
+    { ...events(8, [], 1, true), token: "synthetic-A" }, { ...limited("page=2"), token: "synthetic-A" },
+    auth("synthetic-B"), { ...verified(), token: "synthetic-B" }, { ...roots(), token: "synthetic-B" },
+    { ...verified(), token: "synthetic-B" },
+  ]);
+  const options = { handle: "@bot", sources: ["issue"] as "issue"[], signal: new AbortController().signal };
+  await assert.rejects((await gh.pin()).scan(repo, "issues", options), GithubError);
+  const result = await (await gh.pin()).scan(repo, "issues", options);
+  assert.deepEqual(result, { messages: [], rejectedEdits: 0 });
+});
+
+for (const endpoint of ["roots", "history"] as const) {
+  test("rejects a nonadjacent REST cursor cycle in " + endpoint + " across cooldown", async t => {
+    const node = root(8, { body: "not addressed" });
+    const cursorPage = (page: number, after: string, next: string): Response => ({
+      ...(endpoint === "roots" ? roots() : events(8)),
+      args: [endpoint === "roots" ? "repos/example/project/issues" : "repos/example/project/issues/8/events", "page=" + page,
+        ...(after ? ["after=" + after] : [])],
+      headers: ['Link: <https://api.github.com/resource?after=' + next + '&page=' + (page + 1) + '>; rel="next"'],
+    });
+    const gh = await fixture(t, [verified(), ...(endpoint === "history" ? [roots(node)] : []),
+      cursorPage(1, "", "A"), cursorPage(2, "A", "B"), limited("page=3", "after=B"),
+      verified(), cursorPage(3, "B", "A"),
+    ]);
+    const options = { handle: "@bot", sources: ["issue"] as "issue"[], signal: new AbortController().signal };
+    await assert.rejects(gh.scan(repo, "issues", options), (e: unknown) => e instanceof GithubError && e.status === 429);
+    await assert.rejects(gh.scan(repo, "issues", options), /REST cursor did not advance/);
+  });
+}
