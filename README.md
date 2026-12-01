@@ -104,7 +104,9 @@ New requests are exposed as short absolute paths such as
 usable Markdown heading, the request's verified title, or the body text, with
 a source/thread fallback and numeric suffixes for collisions. These names
 are hard links to the same file, so both directories must be on the same
-filesystem. Treat received artifacts as read-only: editing either name changes
+filesystem. A private, persistent hard-link reservation in the Pi profile
+prevents another artifact from reusing a public name even if the public link
+is removed. Treat received artifacts as read-only: editing either name changes
 the same file. Paths are stable across worktrees, listener restarts, pause,
 reconfiguration, delivery, and discard. Older artifacts keep their original paths.
 Pi receives source metadata (including the sender, trigger, and verified title

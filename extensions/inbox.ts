@@ -310,6 +310,7 @@ export class Inbox {
   private readonly statePath: string;
   private readonly artifacts: string;
   private readonly files: string;
+  private readonly reservations: string;
   private readonly sessionId: string;
   private readonly sessionFile: string | undefined;
 
@@ -327,6 +328,7 @@ export class Inbox {
     this.statePath = join(session, "state.json");
     this.artifacts = join(session, "artifacts");
     this.files = join(bot, "files");
+    this.reservations = join(bot, "file-reservations");
   }
 
   private artifactPath(messageId: string): string {
@@ -448,34 +450,31 @@ export class Inbox {
     if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
   }
 
-  private async allocateName(canonical: string, contentDigest: string, stem: string, assigned: Set<string>): Promise<string> {
-    for (let suffix = 1; Number.isSafeInteger(suffix);) {
+  private async allocateName(canonical: string, expected: BigIntStats, stem: string, assigned: Set<string>): Promise<string> {
+    for (let suffix = 1; Number.isSafeInteger(suffix); suffix++) {
       const name = stem + (suffix === 1 ? "" : "-" + suffix) + ".md";
       if (!validFileName(name)) throw new Error("Invalid inbox artifact filename");
-      if (!assigned.has(name)) {
-        const path = join(this.files, name);
-        try { await link(canonical, path); return name; }
-        catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
-        let entry: BigIntStats;
-        try { entry = await lstat(path, { bigint: true }); }
-        catch (error) {
-          if (errorCode(error, "ENOENT")) continue;
-          throw error;
-        }
-        const current = await lstat(canonical, { bigint: true });
-        if (!current.isFile()) throw new Error("Inbox entry is not a regular file");
-        if (sameFile(current, entry)) {
-          const verified = await readRegular(canonical);
-          if (!sameFile(current, verified.stat) || hash(verified.bytes) !== contentDigest) throw new Error("Inbox artifact conflict");
-          try {
-            if (sameFile(verified.stat, await lstat(path, { bigint: true }))) return name;
-          } catch (error) {
-            if (errorCode(error, "ENOENT")) continue;
-            throw error;
-          }
-        }
+      if (assigned.has(name)) continue;
+      const path = join(this.files, name);
+      // Do not reserve an already occupied public name for a different inode.
+      try { if (!sameFile(expected, await lstat(path, { bigint: true }))) continue; }
+      catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
+      const claim = join(this.reservations, name);
+      if (!sameFile(expected, await lstat(canonical, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      try { await link(canonical, claim); }
+      catch (error) {
+        if (!errorCode(error, "EEXIST")) throw error;
+        if (!sameFile(expected, await lstat(claim, { bigint: true }))) continue;
       }
-      suffix++;
+      if (!sameFile(expected, await lstat(claim, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      // Keep the claim even if publication is interrupted or the public link disappears.
+      try { await link(claim, path); }
+      catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
+      // A foreign entry may have appeared since the precheck; never replace it.
+      if (!sameFile(expected, await lstat(path, { bigint: true }))) continue;
+      if (!sameFile(expected, await lstat(claim, { bigint: true })) ||
+        !sameFile(expected, await lstat(canonical, { bigint: true }))) throw new Error("Inbox artifact conflict");
+      return name;
     }
     throw new Error("Inbox artifact filenames exhausted");
   }
@@ -489,7 +488,7 @@ export class Inbox {
     if (!matchesReception(message, state)) return false;
     const stored = await this.readForWrite(state);
     if (stored && Object.hasOwn(stored.messages, message.id)) return false;
-    await this.directoriesReady(true, [...this.directories, this.artifacts, this.files]);
+    await this.directoriesReady(true, [...this.directories, this.artifacts, this.files, this.reservations]);
     const artifactPath = this.artifactPath(message.id);
     const bytes = Buffer.from(body, "utf8");
     const contentDigest = hash(bytes);
@@ -497,11 +496,12 @@ export class Inbox {
     try { await atomicWrite(artifactPath, bytes, link); }
     catch (error) {
       if (!errorCode(error, "EEXIST")) throw error;
-      if (hash((await readRegular(artifactPath)).bytes) !== contentDigest) throw new Error("Inbox artifact conflict");
     }
+    const canonical = await readRegular(artifactPath);
+    if (hash(canonical.bytes) !== contentDigest) throw new Error("Inbox artifact conflict");
     const assigned = new Set([...Object.values(state.messages), ...Object.values(stored?.messages ?? {})]
       .flatMap(record => record.fileName === undefined ? [] : [record.fileName]));
-    const fileName = await this.allocateName(artifactPath, contentDigest, semanticStem(message, state.config.handle), assigned);
+    const fileName = await this.allocateName(artifactPath, canonical.stat, semanticStem(message, state.config.handle), assigned);
     const record: InboxRecord = {
       messageId: message.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
       status: "pending", source, receivedAt: new Date().toISOString(),
@@ -522,17 +522,23 @@ export class Inbox {
     if (hash(canonical.bytes) !== record.contentDigest) throw new Error("Inbox artifact digest mismatch");
     let bytes = canonical.bytes;
     if (record.fileName !== undefined) {
+      // Canonical-only legacy records need no claim. Semantic records must already own one.
+      const claim = join(this.reservations, record.fileName);
+      if (!await this.directoriesReady(false, [this.reservations]) ||
+        !sameFile(canonical.stat, await lstat(claim, { bigint: true }))) throw new Error("Inbox artifact conflict");
       if (!await this.directoriesReady(false, [this.files])) await this.directoriesReady(true, [this.files]);
       let semantic;
       try { semantic = await readRegular(path, canonical.stat); }
       catch (error) {
         if (!errorCode(error, "ENOENT")) throw error;
-        if (!sameFile(canonical.stat, await lstat(canonicalPath, { bigint: true }))) throw new Error("Inbox artifact conflict");
-        try { await link(canonicalPath, path); }
+        if (!sameFile(canonical.stat, await lstat(canonicalPath, { bigint: true })) ||
+          !sameFile(canonical.stat, await lstat(claim, { bigint: true }))) throw new Error("Inbox artifact conflict");
+        try { await link(claim, path); }
         catch (linkError) { if (!errorCode(linkError, "EEXIST")) throw linkError; }
         semantic = await readRegular(path, canonical.stat);
       }
       if (hash(semantic.bytes) !== record.contentDigest ||
+        !sameFile(canonical.stat, await lstat(claim, { bigint: true })) ||
         !sameFile(canonical.stat, await lstat(canonicalPath, { bigint: true })) ||
         !sameFile(semantic.stat, await lstat(path, { bigint: true }))) throw new Error("Inbox artifact conflict");
       bytes = semantic.bytes;

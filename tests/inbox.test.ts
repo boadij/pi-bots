@@ -431,6 +431,27 @@ test("independent sessions allocate distinct public hard links for identical byt
   if (process.platform !== "win32") assert.equal((await stat(files)).mode & 0o777, 0o700);
 });
 
+test("a missing committed alias stays reserved across independent sessions", async t => {
+  const { dir, inbox, state } = await fixture(t);
+  const otherState = { ...structuredClone(state), sessionId: "session-2", sessionFile: join(dir, "other.jsonl") };
+  const other = new Inbox(dir, otherState.sessionId, otherState.sessionFile);
+  const files = join(dir, "pi-bots", "files");
+  assert.equal(await inbox.accept(state, message), true);
+  const record = state.messages[message.id];
+  const path = inbox.exposedPath(record);
+  assert.equal(path, join(files, "request.md"));
+  await rm(path);
+
+  const second = { ...message, id: "second", contentId: "second", body: "# Request\n\n@bot another request\n" };
+  assert.equal(await other.accept(otherState, second), true);
+  const otherPath = other.exposedPath(otherState.messages[second.id]);
+  assert.equal(otherPath, join(files, "request-2.md"));
+
+  assert.equal(await inbox.readArtifact(record), message.body);
+  assert.deepEqual(await readFile(path), Buffer.from(message.body));
+  assert.deepEqual(await readFile(otherPath), Buffer.from(second.body));
+});
+
 test("committed aliases repair missing links but reject substitutions and unsafe basenames", async t => {
   const { inbox, state, statePath } = await fixture(t);
   assert.equal(await inbox.accept(state, message), true);
