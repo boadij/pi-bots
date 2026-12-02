@@ -57,6 +57,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   let reply!: ToolDefinition;
   const sent: { text: string; options: unknown }[] = [];
   let pinCalls = 0;
+  let repositoryCalls = 0;
   const api = {
     on: (name: string, handler: Handler) => handlers.set(name, handler),
     registerCommand: (name: string, options: { handler: (args: string, ctx: ExtensionContext) => Promise<void>; description: string }) => {
@@ -77,7 +78,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         return (await identity(login)).id === expected.id ? "rotated" : "changed";
       } };
     },
-    account: () => identity(), repository: async () => repository, discover: async () => repository,
+    account: () => identity(), repository: async () => { repositoryCalls++; return repository; }, discover: async () => repository,
     author: async (login: string) => login === account.login ? account : { id: login, login },
     scan, reactionPages, ...feedback, ...replyTransport,
   } as unknown as Github;
@@ -150,7 +151,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         reply.execute(id, { thread, body }, signal, undefined, ctx),
     };
   };
-  return { session, sent, github, dir, reply, pinCalls: () => pinCalls };
+  return { session, sent, github, dir, reply, pinCalls: () => pinCalls, repositoryCalls: () => repositoryCalls };
 }
 
 const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
@@ -1313,22 +1314,28 @@ function pollClock(t: TestContext) {
 test("durable discovery, fair reaction slices and same-credential quota continuation", async t => {
   const clock = pollClock(t);
   const hot = target("hot"), missing = target("missing"), other = target("other", "issue"), excluded = target("excluded", "issue_comment", 2);
+  const fillers = Array.from({ length: 13 }, (_, i) => target("filler-" + i));
+  let retryAt = 0;
+  let sweepStart = "";
   let scanCount = 0;
   const calls: ReactionPageRequest[][] = [];
   const h = await harness(t, async (_repo, group) => {
     scanCount++;
-    return { ...noMessages, targets: group === "issues" ? [other] : [hot, missing, excluded] };
+    return { ...noMessages, targets: group === "issues" ? [other] : [hot, missing, ...fillers, excluded] };
   }, undefined, undefined, async requests => {
     calls.push(requests);
-    const [request] = requests;
-    if (request.after && calls.length === 3) throw new GithubError("Quota", 429, Date.now() + 30_000);
-    return requests.map(({ target }) => target.contentId === missing.contentId ? { target, status: "unavailable" } :
-      target.contentId === hot.contentId ? page(target, request.after ? ["second"] : ["first"], request.after ? undefined : "older") : page(target, []));
+    if (calls.length === 1) sweepStart = new Date(Date.now()).toISOString();
+    if (calls.length === 2) {
+      retryAt = Date.now() + (2 ** 31 - 1) + 90_000;
+      throw new GithubError("Quota", 429, retryAt);
+    }
+    return requests.map(({ target, after }) => target.contentId === missing.contentId ? { target, status: "unavailable" } :
+      target.contentId === hot.contentId ? page(target, after ? ["second"] : ["first"], after ? undefined : "older") : page(target, []));
   });
   const s = h.session("fair");
   s.setIdle(false);
   const saved = state("fair", s.file, true);
-  // Insert the hot target first so the first slice batches it with missing.
+  // Fill the first turn's budget so quota can interrupt a later continuation.
   saved.reactionTargets = { hot };
   saved.config.sources.push("issue");
   saved.config.threads = [hot.thread];
@@ -1336,32 +1343,160 @@ test("durable discovery, fair reaction slices and same-credential quota continua
   await s.start();
   await clock.scheduled();
   const partial = (await s.state())!;
-  assert.deepEqual(Object.keys(partial.reactionTargets), ["hot", "other", "missing"]);
+  assert.deepEqual(Object.keys(partial.reactionTargets), ["hot", "other", "missing", ...fillers.map(t => t.contentId)]);
   assert.ok(partial.checkpoints[repository.id + ":issue_comments"]);
   assert.ok(partial.messages["reaction:first"]);
   assert.equal(partial.reactionTargets.hot.checkpointAt, undefined);
-  assert.deepEqual(calls[0].map(r => r.target.contentId), ["hot", "missing"]);
+  assert.deepEqual(calls[0].map(r => r.target.contentId), Object.keys(partial.reactionTargets));
+  assert.equal(partial.reactionTargets.other.checkpointAt, sweepStart);
   assert.equal(calls[0][0].floor, saved.reactionSince);
   await clock.tick();
   await clock.scheduled();
-  assert.equal(calls[1][0].target.contentId, "other");
-  await clock.tick();
-  await clock.scheduled();
-  assert.equal(calls[2][0].after, "older");
+  assert.equal(calls[1].length, 1);
+  assert.equal(calls[1][0].after, "older");
+  assert.equal(scanCount, 2);
   assert.equal((await s.state())!.reactionTargets.hot.checkpointAt, undefined);
   await clock.tick();
   await clock.scheduled();
-  const continued = calls.find((r, i) => i > 2 && r[0].after === "older");
-  if (!continued) { await clock.tick(); await clock.scheduled(); }
-  assert.equal(calls.at(-1)![0].after, "older");
+  assert.equal(Date.now(), retryAt - 90_000);
+  assert.equal(calls.length, 2);
+  assert.equal(scanCount, 2);
+  await clock.tick();
+  await clock.scheduled();
+  assert.equal(Date.now(), retryAt);
+  assert.deepEqual(calls.find((r, i) => i > 1 && r[0].after === "older"), calls[1]);
   const finished = (await s.state())!;
   assert.ok(finished.reactionTargets.other.checkpointAt);
-  assert.ok(finished.reactionTargets.hot.checkpointAt! < finished.reactionTargets.other.checkpointAt!);
+  assert.equal(finished.reactionTargets.hot.checkpointAt, sweepStart);
   assert.equal(finished.reactionTargets.missing.checkpointAt, undefined);
   assert.ok(scanCount > 2);
+  assert.deepEqual(Object.keys(finished.messages), ["reaction:first", "reaction:second"]);
   assert.equal(await s.inbox.readArtifact(finished.messages["reaction:second"]), reactionBody);
   await s.command("bot-status");
   assert.match(s.notifications.at(-1)!, /Reaction coverage degraded: 1 unavailable/);
+});
+
+for (const count of [9, 40]) {
+  test(count + " mixed reaction targets progress at their own deadlines", async t => {
+    const clock = pollClock(t);
+    const calls: ReactionPageRequest[][] = [];
+    let scans = 0;
+    const feedback: string[] = [];
+    const h = await harness(t, async () => { scans++; return noMessages; }, undefined, undefined, async requests => {
+      calls.push(requests);
+      return requests.map(({ target, after }) => {
+        const n = Number(after ?? 0);
+        return page(target, [], count === 40 && target.contentId === "target-0" && !target.checkpointAt && n < 9 ? String(n + 1) : undefined);
+      });
+    }, { ...feedbackTransport, async ensureEyes(destination) { feedback.push(destination.destinationId); } });
+    const s = h.session("backlog-" + count);
+    const saved = state("backlog-" + count, s.file, true);
+    saved.config.sources.push("issue", "pull_request");
+    const sources = saved.config.sources;
+    for (let i = 0; i < count; i++) {
+      const locator = target("target-" + i, sources[i % sources.length]);
+      if (locator.source === "pull_request") locator.thread.kind = "pull_request";
+      saved.reactionTargets[locator.contentId] = locator;
+    }
+    for (let i = 0; i < 5; i++) await confirmOnDisk(s, saved, original("feedback-" + i));
+    await s.inbox.save(saved);
+    await s.start();
+    await clock.scheduled();
+    const start = Date.now();
+    assert.equal(h.repositoryCalls(), 1);
+    assert.equal(scans, 2);
+    assert.equal(feedback.length, 4);
+    assert.deepEqual(calls.map(batch => batch.length), [Math.min(count, 16)]);
+    assert.deepEqual(new Set(calls[0].map(({ target }) => target.source)), new Set(sources));
+    if (count > 16) {
+      let seen = calls.length;
+      for (const sizes of [[16], [8, ...Array<number>(8).fill(1)], [1]]) {
+        await clock.tick();
+        await clock.scheduled();
+        assert.ok(Date.now() - start < 30_000);
+        assert.deepEqual(calls.slice(seen).map(batch => batch.length), sizes);
+        seen = calls.length;
+        assert.equal(h.repositoryCalls(), 1);
+        assert.equal(scans, 2);
+        assert.equal(feedback.length, 4);
+        if (sizes[0] === 8) {
+          const current = (await s.state())!;
+          assert.equal(current.reactionTargets["target-0"].checkpointAt, undefined);
+          assert.ok(Object.values(current.reactionTargets).slice(1).every(target => target.checkpointAt));
+        }
+      }
+      const continuations = calls.flat().filter(({ after }) => after !== undefined);
+      assert.deepEqual(continuations.map(({ after }) => after), ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+      assert.ok(continuations.every(({ target }) => target.contentId === "target-0"));
+    }
+    for (let interval = 0; interval < 3; interval++) {
+      const current = (await s.state())!;
+      assert.equal(Object.keys(current.reactionTargets).length, count);
+      assert.ok(Object.values(current.reactionTargets).every(target =>
+        target.checkpointAt && Date.now() - Date.parse(target.checkpointAt) < 30_000));
+      await s.command("bot-status");
+      assert.doesNotMatch(s.notifications.at(-1)!, /Reaction coverage degraded/);
+      await clock.tick();
+      await clock.scheduled();
+    }
+    assert.equal(feedback.length, 5);
+    assert.ok(scans >= 4);
+  });
+}
+
+test("a local discovery failure backs off independently of healthy discovery and reactions", async t => {
+  const clock = pollClock(t);
+  const locator = target("healthy", "issue");
+  let failures = 0, healthy = 0, pages = 0;
+  const h = await harness(t, async (_repo, group) => {
+    if (group === "issue_comments" && ++failures === 1) throw new GithubError("Not found", 404);
+    if (group === "issues") healthy++;
+    return noMessages;
+  }, undefined, undefined, async () => { pages++; return [page(locator, [])]; });
+  const s = h.session("local-discovery-retry");
+  const saved = state("local-discovery-retry", s.file, true);
+  saved.config.sources.push("issue");
+  saved.reactionTargets.healthy = locator;
+  await s.inbox.save(saved);
+  await s.start();
+  await clock.scheduled();
+  const start = Date.now();
+  assert.deepEqual([failures, healthy, pages], [1, 1, 1]);
+  await clock.tick();
+  await clock.scheduled();
+  assert.equal(Date.now() - start, 30_000);
+  assert.deepEqual([failures, healthy, pages], [1, 2, 2]);
+  await s.command("bot-status");
+  assert.match(s.notifications.at(-1)!, /issue_comments unavailable/);
+  await clock.tick();
+  await clock.scheduled();
+  assert.deepEqual([failures, healthy, pages], [2, 3, 3]);
+  await s.command("bot-status");
+  assert.doesNotMatch(s.notifications.at(-1)!, /issue_comments unavailable/);
+});
+
+test("disabled Discussions wait for their own deadline while idle maintenance verifies credentials", async t => {
+  const clock = pollClock(t);
+  let checks = 0, scans = 0;
+  const h = await harness(t, async () => { scans++; return noMessages; }, async () => { checks++; return account; });
+  const s = h.session("idle-maintenance");
+  const saved = state("idle-maintenance", s.file, true);
+  saved.config.sources = ["discussion"];
+  saved.config.writesEnabled = false;
+  await s.inbox.save(saved);
+  await s.start();
+  await clock.scheduled();
+  const start = Date.now(), initialChecks = checks;
+  for (let i = 1; i <= 10; i++) {
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(Date.now() - start, i * 30_000);
+    assert.equal(checks, initialChecks + i);
+    assert.equal(h.repositoryCalls(), i === 10 ? 2 : 1);
+    assert.equal(scans, 0);
+  }
+  await s.command("bot-status");
+  assert.match(s.notifications.at(-1)!, /Discussions disabled/);
 });
 
 test("cross-page repeats of filtered reaction IDs invalidate coverage without losing the admitted page", async t => {
@@ -1375,8 +1510,6 @@ test("cross-page repeats of filtered reaction IDs invalidate coverage without lo
   s.setIdle(false);
   await s.inbox.save(state("repeated-raw-id", s.file, true));
   await s.start();
-  await clock.scheduled();
-  await clock.tick();
   await clock.scheduled();
   const result = (await s.state())!;
   assert.deepEqual(Object.keys(result.messages), ["reaction:admitted"]);
@@ -1435,7 +1568,6 @@ test("rotation while a reaction page is in flight discards it and restarts the a
   s.setIdle(false);
   await s.inbox.save(state("reaction-rotation", s.file, true));
   await s.start();
-  await clock.tick();
   assert.equal((await request.promise).after, "after-prior");
   token = "rotated";
   stale.release([page(locator, ["stale"])]);
@@ -1448,6 +1580,250 @@ test("rotation while a reaction page is in flight discards it and restarts the a
   assert.deepEqual(Object.keys(result.messages), ["reaction:prior", "reaction:fresh"]);
   assert.ok(result.reactionTargets.rotation.checkpointAt);
 });
+
+test("an in-flight reaction slice cannot continue the turn after a reply fences its credential", async t => {
+  const clock = pollClock(t);
+  let token = "initial", rotate = false;
+  const locator = target("reply-fence");
+  const entered = gate<void>();
+  const response = gate<ReactionPageResult[]>();
+  const cursors: (string | undefined)[] = [];
+  const h = await harness(t, async () => ({ ...noMessages, targets: [locator] }), async () => {
+    if (rotate) token = "rotated";
+    return account;
+  }, () => token, async ([request]) => {
+    cursors.push(request.after);
+    if (cursors.length === 2) { entered.release(); return response.promise; }
+    return [page(locator, [])];
+  }, undefined, {
+    resolveReply: async () => assert.fail("Fenced reply must not resolve a destination"),
+    publishReply: async () => assert.fail("Fenced reply must not publish"),
+  });
+  const s = h.session("reaction-reply-fence");
+  await s.inbox.save(state("reaction-reply-fence", s.file, true));
+  await s.start();
+  await clock.scheduled();
+  const first = (await s.state())!.reactionTargets[locator.contentId].checkpointAt;
+  assert.ok(first);
+  await clock.tick();
+  await entered.promise;
+  rotate = true;
+  try {
+    assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+  } finally { response.release([page(locator, ["stale"], "stale-cursor")]); }
+  await clock.scheduled();
+  assert.deepEqual(cursors, [undefined, undefined]);
+  assert.equal(h.repositoryCalls(), 1, "no due discovery under the fenced pin");
+  assert.deepEqual((await s.state())!.messages, {});
+  assert.equal((await s.state())!.reactionTargets[locator.contentId].checkpointAt, first);
+  await clock.tick();
+  await clock.scheduled();
+  assert.deepEqual(cursors, [undefined, undefined, undefined]);
+  assert.equal(h.repositoryCalls(), 2);
+});
+
+for (const phase of ["reaction after reply fence", "scan after reply fence", "reaction before recheck"] as const) {
+  test("poll quota keeps its deadline: " + phase, async t => {
+    const clock = pollClock(t);
+    const isScan = phase.startsWith("scan");
+    const replyFences = phase.endsWith("reply fence");
+    let token = "initial", rotateInReply = false, retryAt = 0;
+    const locator = target("quota-fence");
+    const entered = gate<void>(), response = gate<void>();
+    const cursors: (string | undefined)[] = [];
+    const verified: { token: string; at: number }[] = [];
+    let scans = 0;
+    const quota = async () => {
+      entered.release();
+      await response.promise;
+      retryAt = Date.now() + (2 ** 31 - 1) + 120_000;
+      throw new GithubError("Quota", isScan ? 403 : 429, retryAt);
+    };
+    const h = await harness(t, async () => {
+      scans++;
+      if (isScan && scans === 1) await quota();
+      return noMessages;
+    }, async () => {
+      if (rotateInReply) token = "rotated";
+      verified.push({ token, at: Date.now() });
+      return account;
+    }, () => token, async ([request]) => {
+      cursors.push(request.after);
+      if (!isScan && cursors.length === 2) await quota();
+      return [!isScan && cursors.length === 1 ? page(locator, ["prior"], "after-prior") : page(locator, ["fresh"])];
+    }, undefined, {
+      resolveReply: async () => assert.fail("Fenced reply must not resolve a destination"),
+      publishReply: async () => assert.fail("Fenced reply must not publish"),
+    });
+    const id = "poll-quota-fence";
+    const s = h.session(id);
+    s.setIdle(false);
+    const saved = state(id, s.file, true);
+    saved.reactionTargets[locator.contentId] = locator;
+    await s.inbox.save(saved);
+    await s.start();
+    await entered.promise;
+    try {
+      assert.deepEqual(cursors, isScan ? [] : [undefined, "after-prior"]);
+      if (replyFences) {
+        rotateInReply = true;
+        assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+      } else token = "rotated"; // A post-error recheck would fence this still-current epoch.
+    } finally { response.release(); }
+    await clock.scheduled();
+    const verifyCount = verified.length;
+    assert.equal(verifyCount, replyFences ? 3 : 1, "no post-quota credential recheck");
+    assert.equal(scans, 1);
+    assert.equal(h.repositoryCalls(), 1);
+    const partial = (await s.state())!;
+    assert.equal(partial.active, true);
+    assert.equal(partial.reactionTargets[locator.contentId].checkpointAt, undefined);
+    if (isScan) assert.deepEqual(partial.checkpoints, {});
+    assert.deepEqual(Object.keys(partial.messages), isScan ? [] : ["reaction:prior"]);
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(Date.now(), retryAt - 120_000);
+    assert.equal(verified.length, verifyCount);
+    assert.equal(h.repositoryCalls(), 1);
+    assert.equal(scans, 1);
+    assert.deepEqual(cursors, isScan ? [] : [undefined, "after-prior"]);
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(Date.now(), retryAt);
+    assert.deepEqual(verified.slice(verifyCount), [{ token: "rotated", at: retryAt }]);
+    if (!replyFences) {
+      // A still-pinned turn detects rotation at the deadline, then retries with a new pin.
+      assert.equal(h.repositoryCalls(), 1);
+      assert.deepEqual(cursors, [undefined, "after-prior"]);
+      await clock.tick();
+      await clock.scheduled();
+      assert.deepEqual(verified.slice(verifyCount + 1), [{ token: "rotated", at: Date.now() }]);
+    }
+    assert.equal(h.repositoryCalls(), 2);
+    assert.equal(scans, 2);
+    assert.deepEqual(cursors, isScan ? [undefined] : [undefined, "after-prior", undefined]);
+    const recovered = (await s.state())!;
+    assert.equal(recovered.active, true);
+    assert.ok(recovered.checkpoints[repository.id + ":issue_comments"]);
+    assert.ok(recovered.reactionTargets[locator.contentId].checkpointAt);
+    assert.deepEqual(Object.keys(recovered.messages), isScan ? ["reaction:fresh"] : ["reaction:prior", "reaction:fresh"]);
+  });
+}
+
+test("a stale feedback 401 cannot pause polling after a reply fences the credential", async t => {
+  const clock = pollClock(t);
+  const entered = gate<void>();
+  const response = gate<void>();
+  let token = "initial", rotate = false;
+  let verifications = 0, writes = 0;
+  const h = await harness(t, async () => noMessages, async () => {
+    if (rotate) token = "rotated";
+    return account;
+  }, () => token, undefined, {
+    ...feedbackTransport,
+    async verifyTarget(target, signal) {
+      if (++verifications === 1) {
+        entered.release();
+        await response.promise;
+        throw new GithubError("Unauthenticated", 401);
+      }
+      return feedbackTransport.verifyTarget(target, signal);
+    },
+    async ensureEyes() { writes++; },
+  }, {
+    resolveReply: async () => assert.fail("Fenced reply must not resolve a destination"),
+    publishReply: async () => assert.fail("Fenced reply must not publish"),
+  });
+  const s = h.session("feedback-reply-fence");
+  const saved = state("feedback-reply-fence", s.file, true);
+  await confirmOnDisk(s, saved, original("confirmed"));
+  await s.inbox.save(saved);
+  await s.start();
+  await entered.promise;
+  rotate = true;
+  try {
+    assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+  } finally { response.release(); }
+  await clock.scheduled();
+  assert.equal((await s.state())!.active, true);
+  assert.equal((await s.state())!.messages.confirmed.feedback?.eyes.status, "queued");
+  assert.equal(h.repositoryCalls(), 0);
+  await clock.tick();
+  await clock.scheduled();
+  assert.equal(writes, 1);
+  assert.equal((await s.state())!.messages.confirmed.feedback?.eyes.status, "applied");
+});
+
+for (const stale of [false, true]) {
+  test((stale ? "superseded" : "current") + " account lookup 401 during poll verification", async t => {
+    const clock = pollClock(t);
+    const accountEntered = gate<void>(), accountResponse = gate<void>();
+    const replyEntered = gate<void>(), replyRecheck = gate<void>();
+    let token = "initial", blockAccount = false, blockReply = false;
+    const h = await harness(t, async () => noMessages, undefined, () => token, undefined, undefined, {
+      resolveReply: async () => assert.fail("Fenced reply must not resolve a destination"),
+      publishReply: async () => assert.fail("Fenced reply must not publish"),
+    });
+    const pin = h.github.pin;
+    t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+      const operation = await pin(signal, login);
+      if (blockReply) {
+        const recheck = operation.recheck;
+        operation.recheck = async (...args) => {
+          replyEntered.release();
+          await replyRecheck.promise;
+          return recheck(...args);
+        };
+      } else if (h.pinCalls() === 1) {
+        const identity = operation.account;
+        operation.account = async (...args) => {
+          if (!blockAccount) return identity(...args);
+          accountEntered.release();
+          await accountResponse.promise;
+          throw new GithubError("Unauthenticated", 401);
+        };
+      }
+      return operation;
+    });
+    const s = h.session("poll-account-401");
+    await s.inbox.save(state("poll-account-401", s.file, true));
+    await s.start();
+    await clock.scheduled();
+    const repositories = h.repositoryCalls();
+    let reply: ReturnType<typeof s.reply> | undefined;
+    try {
+      if (stale) {
+        blockReply = true;
+        reply = s.reply("parent/1");
+        await Promise.race([replyEntered.promise, reply.then(() => assert.fail("Reply did not reach its recheck"))]);
+        blockReply = false;
+      }
+      blockAccount = true;
+      await clock.tick();
+      await accountEntered.promise;
+      if (reply) {
+        token = "rotated";
+        replyRecheck.release();
+        assert.deepEqual((await reply).structuredContent, { status: "failed" });
+      }
+    } finally {
+      replyRecheck.release();
+      accountResponse.release();
+    }
+    if (stale) {
+      await clock.scheduled();
+      assert.equal((await s.state())!.active, true);
+      assert.equal(h.repositoryCalls(), repositories);
+      await clock.tick();
+      await clock.scheduled();
+      assert.equal(h.pinCalls(), 3); // Original poll, concurrent reply, recovered poll.
+      assert.equal(h.repositoryCalls(), repositories + 1);
+    } else {
+      await waitFor(async () => (await s.state())?.active === false);
+      assert.equal(h.repositoryCalls(), repositories);
+    }
+  });
+}
 
 test("a failed target discovery commit cannot advance the scan checkpoint", async t => {
   const locator = target("lost-discovery");
