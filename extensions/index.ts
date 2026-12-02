@@ -84,7 +84,7 @@ function settingsDraft(state?: BotState, defaultAccount?: string): SettingsDraft
   return {
     botDirty: false, globalDirty: false, defaultAccount, accountEdited: false, defaultSenderPending: !state,
     account: state ? state.accountLogin ? { kind: "named", login: state.accountLogin } : { kind: "cli" } : { kind: "global" },
-    handle: config?.handle ?? "@herdsman", repositories: [...(config?.repositories ?? [])],
+    handle: config?.handle, repositories: [...(config?.repositories ?? [])],
     authors: [...(config?.authors ?? [])], sources: [...(config?.sources ?? SOURCE_KINDS)], threads: config?.threads,
     pollIntervalSeconds: String(config?.pollIntervalSeconds ?? 30), writesEnabled: config?.writesEnabled ?? DEFAULT_WRITES_ENABLED,
     receiptLabelSuffix: config?.receiptLabelSuffix,
@@ -93,6 +93,7 @@ function settingsDraft(state?: BotState, defaultAccount?: string): SettingsDraft
 
 async function resolveConfig(gh: Github, draft: SettingsDraft, previous: BotState | undefined, signal: AbortSignal) {
   const { handle, sources, writesEnabled } = draft;
+  if (handle === undefined) throw new ConfigError("Bot handle is required.");
   validateHandle(handle, previous?.config.handle);
   if (!sources.length || sources.some(kind => !SOURCE_KINDS.includes(kind))) throw new ConfigError("Enable at least one valid source.");
   const pollIntervalSeconds = Number(draft.pollIntervalSeconds);
@@ -109,7 +110,7 @@ async function resolveConfig(gh: Github, draft: SettingsDraft, previous: BotStat
   for (const saved of requested) {
     signal.throwIfAborted();
     const checked = await gh.repository(saved.nameWithOwner, signal);
-    if (saved.id !== undefined && checked.id !== saved.id) throw new ConfigError("Repository identity changed. Explicitly reselect the repository in /bot config.");
+    if (saved.id !== undefined && checked.id !== saved.id) throw new ConfigError("Repository identity changed. Explicitly reselect the repository in /bot-config.");
     const { id, nameWithOwner } = saved.id === undefined ? checked : saved;
     repositoryIds.set(saved.nameWithOwner, id);
     if (!repositories.some(repo => repo.id === id)) repositories.push({ id, nameWithOwner });
@@ -274,19 +275,35 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     b.pumpTimer = undefined;
   }
 
-  function status(b: Binding) {
-    if (!bound(b)) return;
+  function statusClass(b: Binding): "attention required" | "degraded" | undefined {
     const s = b.state;
     const records = Object.values(s?.messages ?? {});
-    const pending = records.filter(r => r.status === "pending" || r.status === "dispatching").length;
     const attention = b.problem || b.holds.size || records.some(r => r.status === "uncertain") ||
       Object.values(s?.replies ?? {}).some(reply => reply.status === "uncertain");
     const degraded = b.feedbackProblem || (s && heldFeedback(s)) || b.reactionCoverage || [...b.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
       [...b.rejected.values(), ...b.unverifiedPublications.values()].some(Boolean);
-    const connecting = b.activation !== undefined && !b.activation.signal.aborted;
-    b.ctx.ui.setStatus("bot", attention ? "● bot: attention required" : connecting ? "● bot: connecting…" :
-      !s ? undefined : !s.active ? "○ bot: paused" :
-      degraded ? "● bot: degraded" : "● bot: " + s.config.handle + (pending ? " · " + pending + " pending" : ""));
+    return attention ? "attention required" : degraded ? "degraded" : undefined;
+  }
+
+  function statusLabel(b: Binding): string | undefined {
+    const condition = statusClass(b);
+    if (condition === "attention required") return condition;
+    if (b.activation && !b.activation.signal.aborted) return "connecting…";
+    const s = b.state;
+    if (!s) return undefined;
+    if (!s.active) return "paused";
+    if (condition) return condition;
+    const pending = Object.values(s.messages).filter(r => r.status === "pending" || r.status === "dispatching").length;
+    return pending ? pending + " pending" : undefined;
+  }
+
+  function status(b: Binding) {
+    if (!bound(b)) return;
+    const s = b.state;
+    const handle = s?.config.handle;
+    const text = statusLabel(b);
+    b.ctx.ui.setStatus("bot", text ? (text === "paused" ? "○" : "●") + " bot: " + (handle ? handle + " · " : "") + text :
+      s?.active ? "● bot: " + s.config.handle : undefined);
   }
 
   function failStorage(b: Binding) {
@@ -469,7 +486,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       changed = true;
     }
     if (changed && await commit(b, { ...s, messages }) && newlyUncertain && bound(b)) {
-      b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot inbox; it will not be replayed automatically.", "warning");
+      b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-inbox; it will not be replayed automatically.", "warning");
     }
   }
 
@@ -551,7 +568,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (b.command !== keepCommand) b.command?.abort();
     return serialized(async () => {
       if (b.state && await commit(b, { ...b.state, active: false }) && bound(b)) {
-        b.problem = "GitHub authentication changed or expired. Use /bot with your handle to revalidate, or /bot config to select an account.";
+        b.problem = "GitHub authentication changed or expired. Use /bot to revalidate, or /bot-config to select an account.";
         b.ctx.ui.notify(b.problem, "warning");
         status(b);
       }
@@ -1075,9 +1092,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     });
   });
 
-  pi.registerCommand("bot", {
-    description: "Activate, configure, stop or inspect the GitHub listener (mentions, issue/PR labels and reactions)",
-    handler: async (args, ctx) => {
+  type BotOperation = "activate" | "config" | "inbox" | "status" | "stop";
+  async function execute(op: BotOperation, args: string, ctx: ExtensionContext): Promise<void> {
       const b = current;
       if (!b || !bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
       const arg = args.trim();
@@ -1101,22 +1117,29 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           (b.feedbackProblem ? "\n" + b.feedbackProblem : "") +
           (held ? "\n" + held + " feedback operations held: attempted by another GitHub account." : "") +
           "\nGitHub writes: " + (config.writesEnabled ? "enabled" : "disabled") + "; receipt label: " + (receiptLabelName(config.receiptLabelSuffix) ?? "off") +
+          "\nInbox: " + Object.values(state.messages).filter(r => r.status === "pending").length + " pending, " +
+          Object.values(state.messages).filter(r => r.status === "dispatching").length + " dispatching, " +
+          Object.values(state.messages).filter(r => r.status === "delivered").length + " delivered, " +
+          Object.values(state.messages).filter(r => r.status === "uncertain").length + " uncertain" +
           "\nReplies: " + replyCount("published") + " published, " + replyCount("publishing") + " publishing, " +
           replyCount("failed") + " failed, " + replyCount("uncertain") + " uncertain" +
           "\nSource availability is determined during polling. Initial source discovery continues after activation." +
-          "\nAddressing: literal handle in supported titles or bodies, or an exact issue/PR label. Verified edits can run again; polling can coalesce revisions. Quoted self-mentions can retrigger the same account." +
           (isReceiptLabel(config.handle) ? "\nThis saved handle uses the reserved receipt prefix and cannot receive new label-addressed requests." : "") +
-          "\nDelivery: Markdown + message; current scope window starts " + state.activatedAt + " (unchanged scope keeps its earlier window)" +
+          "\nScope window starts " + state.activatedAt + " (unchanged scope keeps its earlier window)" +
           (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
           (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +
           [...b.coverage.values(), ...new Set(b.holds.values()), b.problem].filter(Boolean).map(item => "\n" + item).join("");
       };
-      if (!arg) {
-        ctx.ui.notify(s ? describe(s) : b.problem ?? "Inactive. Use /bot @handle or /bot config.", "info");
+      if (op === "status") {
+        if (arg) { ctx.ui.notify("Usage: /bot-status", "warning"); return; }
+        ctx.ui.notify(s ? "Runtime status: " + (statusLabel(b) ?? "active") + "\n" + describe(s) :
+          statusLabel(b) ? "Runtime status: " + statusLabel(b) + "; checking GitHub credentials." :
+            b.problem ?? "Inactive. Use /bot to activate or /bot-config to configure.", "info");
         return;
       }
+      if (op !== "activate" && arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }
       if (b.blocked) { ctx.ui.notify(b.problem ?? "Inbox storage is blocked.", "error"); return; }
-      if (arg === "stop") {
+      if (op === "stop") {
         b.command?.abort();
         stopPoll(b);
         await serialized(async () => {
@@ -1130,6 +1153,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         });
         return;
       }
+      if (op === "activate" && ["config", "inbox", "stop"].includes(arg)) {
+        ctx.ui.notify("Use /bot-" + arg + " instead.", "warning");
+        return;
+      }
+      if (op === "activate" && !b.command && s?.active && b.poll && !b.poll.signal.aborted && (!arg || arg === s.config.handle)) {
+        ctx.ui.notify("Already active as " + s.config.handle + " · " + (statusLabel(b) ?? "active") + "; see /bot-status.", "info");
+        return;
+      }
       if (b.command && !b.command.signal.aborted) {
         ctx.ui.notify("A bot command is already in progress.", "warning");
         return;
@@ -1140,7 +1171,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const live = () => bound(b) && b.command === command && !signal.aborted;
       const guard = () => {
         signal.throwIfAborted();
-        if (!live() || b.blocked) throw new ConfigError("The bot session changed; reopen /bot config.");
+        if (!live() || b.blocked) throw new ConfigError("The bot session changed; reopen /bot-config.");
       };
       const diagnostic = (error: unknown) => error instanceof ConfigError ? error.message : error instanceof GithubError ?
         "GitHub validation failed. Check gh authentication and repository access." : "Bot command failed. Check Pi Bots storage and retry.";
@@ -1198,15 +1229,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             }
           }
           guard();
-          if (quick && !original) {
-            let discovered;
-            try { discovered = await operation.discover(signal); }
-            catch (error) {
-              if (error instanceof GithubError && (error.status === 401 || error.status === 429 || error.retryAt !== undefined)) throw error;
-              throw new ConfigError("Unable to discover a GitHub repository. Use /bot config to select one explicitly.");
-            }
-            draft.repositories = [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }];
-          }
           const recheck = async () => {
             guard();
             try {
@@ -1223,13 +1245,25 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           };
           let resolved;
           let proposed = draft;
+          if (!original) {
+            proposed = { ...draft, handle: draft.handle ?? `@${account.login}` };
+            if (draft.repositoryNames === undefined && draft.repositories.length === 0) {
+              let discovered;
+              try { discovered = await operation.discover(signal); }
+              catch (error) {
+                if (error instanceof GithubError && (error.status === 401 || error.status === 429 || error.retryAt !== undefined)) throw error;
+                throw new ConfigError("Unable to discover a GitHub repository. Use /bot-config to select one explicitly.");
+              }
+              proposed.repositories = [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }];
+            }
+          }
           if (!original && draft.authorLogins === undefined && !draft.authors.length) {
             // Opening the menu and saving profile preferences do not need a
             // sender lookup. Only a new bot without explicit senders does.
             let sender;
             try { sender = accountLogin === undefined ? account : (await pinIdentity()).account; }
-            catch { guard(); throw new ConfigError("Cannot verify a default authorized sender. Choose one explicitly in /bot config."); }
-            proposed = { ...draft, authors: [sender] };
+            catch { guard(); throw new ConfigError("Cannot verify a default authorized sender. Choose one explicitly in /bot-config."); }
+            proposed = { ...proposed, authors: [sender] };
           }
           try { resolved = await resolveConfig(operation, proposed, original, signal); }
           catch (error) {
@@ -1299,13 +1333,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
       }
       try {
-        if (arg === "inbox") { await inspectInbox(b, ctx, signal); return; }
-        if (arg !== "config") {
-          validateHandle(arg, s?.config.handle);
+        if (op === "inbox") { await inspectInbox(b, ctx, signal); return; }
+        if (op === "activate") {
+          if (arg) validateHandle(arg, s?.config.handle);
           const draft = settingsDraft(s, s ? undefined : (await readGlobalSettings(agentDir())).defaultAccount);
-          draft.handle = arg;
+          if (arg) draft.handle = arg;
           await apply(b, draft, true);
-          if (live()) ctx.ui.notify(describe(b.state!), "info");
+          if (live()) ctx.ui.notify("Activated as " + b.state!.config.handle + " · " + b.state!.config.repositories.map(repo => repo.nameWithOwner).join(", ") + " · GitHub account: " + b.state!.account.login + " (source discovery continues)", "info");
           return;
         }
         if (!ctx.hasUI) { ctx.ui.notify("Configuration requires interactive Pi.", "warning"); return; }
@@ -1350,7 +1384,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
                 guard();
                 draft.globalDirty = false;
               }
-              if (botApplied) ctx.ui.notify(describe(b.state!), "info");
+              if (botApplied) ctx.ui.notify("Bot configuration saved and " + (b.state!.active ? "active." : "paused."), "info");
               return undefined;
             } catch (error) {
               guard();
@@ -1367,8 +1401,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         if (b.command === command) b.command = undefined;
       }
-    },
-  });
+  }
+  const commands: [string, BotOperation, string][] = [
+    ["bot", "activate", "Activate or resume a bot [handle]"],
+    ["bot-config", "config", "Configure bot settings"],
+    ["bot-inbox", "inbox", "Inspect and manage the inbox"],
+    ["bot-status", "status", "Show bot status and diagnostics"],
+    ["bot-stop", "stop", "Pause the bot"],
+  ];
+  for (const [name, op, description] of commands) {
+    pi.registerCommand(name, { description, handler: (args, ctx) => execute(op, args, ctx) });
+  }
 }
 
 export default function (pi: ExtensionAPI) {
