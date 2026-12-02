@@ -145,10 +145,18 @@ A locator is not permission to deliver: the reacting user, current scope and
 continuous eligibility at the action time must all qualify. There is no separate
 historical scan, and reactions need not change GitHub’s `updatedAt`.
 
-The listener interleaves bounded reaction pages with ordinary polling. Each page
-rechecks the target’s publication, identity, repository and thread. For reviews
-and inline review comments, it verifies the exact child’s reaction connection
-and its enclosing PR; the PR back-reference alone does not identify the child.
+One serial poll loop checks discovery groups, reactions, and periodic feedback on
+their own deadlines. A turn requests up to 16 reaction pages: initial pages for
+different source types can share a GraphQL operation, while each cursor
+continuation is requested alone. Remaining due work can resume after a short
+yield without repeating discovery or feedback that is not due. A local scan
+failure delays that group; a repository lookup or identity failure delays its
+groups, and a GitHub quota cooldown takes precedence over all polling deadlines.
+
+Each page rechecks the target’s publication, identity, repository and thread.
+For reviews and inline review comments, it verifies the exact child’s reaction
+connection and its enclosing PR; the PR back-reference alone does not identify
+the child.
 Pending reviews and unpublished inline comments are not eligible. The reaction
 must address the verified published snapshot and be strictly later than any
 post-publication revision. Ambiguous same-second revisions do not qualify.
@@ -159,9 +167,10 @@ checkpoint to that sweep’s start. Same-credential cooldowns can preserve in-me
 continuations; changing poll generation or credentials discards them. Restart
 resumes from durable coverage with overlap and deduplication. Pagination is not
 atomic: deleted reactions can be missed, and new reactions can be found on a later
-sweep. Old undiscovered posts may stay undiscovered. As targets accumulate or
-quota is constrained, coverage can fall behind; `/bot-status` reports unavailable,
-incomplete or overdue coverage rather than promising a fixed delivery interval.
+sweep. Old undiscovered posts may stay undiscovered. Long discovery sweeps, a
+growing target backlog, or limited quota can still put coverage behind;
+`/bot-status` reports unavailable, incomplete or overdue coverage rather than
+promising a fixed delivery interval.
 
 ## Confirmed-delivery feedback
 

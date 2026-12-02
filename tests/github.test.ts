@@ -835,6 +835,43 @@ test("all source locators verify reactions on their exact concrete connection", 
   }
 });
 
+test("batches all source kinds by concrete type and restores request order", async t => {
+  const node = (index: number) => {
+    const { target, fields, backref } = reactionCases[index];
+    const id = "reaction-" + target.contentId;
+    return content(target.contentId, { ...fields, reactions: conn([backref ? pullReaction(id, backref) : reaction(id, target.contentId)]) });
+  };
+  const data = { nodes6: [node(7)], nodes5: [node(6)], nodes4: [node(5)], nodes3: [node(4)],
+    nodes2: [node(2)], nodes1: [node(1), node(3)], nodes: [node(0)] };
+  const wire = gql(data, "ids[]=issue-root", "ids1[]=ic", "ids1[]=pc", "ids2[]=pull-root",
+    "ids3[]=review", "ids4[]=inline", "ids5[]=discussion-root", "ids6[]=dc");
+  const gh = await fixture(t, [
+    { ...wire, queryParts: [
+      "query($ids:[ID!]!,$ids1:[ID!]!,$ids2:[ID!]!,$ids3:[ID!]!,$ids4:[ID!]!,$ids5:[ID!]!,$ids6:[ID!]!)",
+      "{ nodes(ids:$ids) { id __typename ... on Issue {",
+      "nodes1:nodes(ids:$ids1) { id __typename ... on IssueComment {",
+      "nodes2:nodes(ids:$ids2) { id __typename ... on PullRequest {",
+      "nodes3:nodes(ids:$ids3) { id __typename ... on PullRequestReview {",
+      "nodes4:nodes(ids:$ids4) { id __typename ... on PullRequestReviewComment {",
+      "nodes5:nodes(ids:$ids5) { id __typename ... on Discussion {",
+      "nodes6:nodes(ids:$ids6) { id __typename ... on DiscussionComment {",
+      "issue { id number repository { id } } pullRequest { id number repository { id } }",
+      "repository { id } submittedAt state userContentEdits",
+      "state pullRequestReview { submittedAt state } userContentEdits",
+      "reactable { __typename id }",
+    ] },
+    { ...wire, value: { data: { ...data, nodes1: [node(3)] } } },
+    { ...wire, value: { data: { ...data, nodes1: [node(3), null] } } },
+  ]);
+  const batch = reactionCases.map(({ target }) => ({ target, floor: date }));
+  const pages = await gh.reactionPages(batch);
+  assert.deepEqual(pages.map(page => page.target), batch.map(({ target }) => target));
+  assert.deepEqual(pages.map(page => page.reactions?.[0]?.id), batch.map(({ target }) => "reaction-" + target.contentId));
+  await assert.rejects(gh.reactionPages(batch), /Incomplete GitHub reaction target batch/);
+  assert.deepEqual((await gh.reactionPages(batch)).map(page => page.status),
+    ["page", "incomplete", "page", "unavailable", "page", "page", "page", "page"]);
+});
+
 for (const { target, fields } of reactionCases.filter(({ backref }) => backref)) {
   test(target.source + " reaction pages require exact child identity and typed PR back-reference", async t => {
     const wrongChild = reactionCases[target.source === "review" ? 5 : 4].fields;
@@ -1069,13 +1106,14 @@ test("feedback verifies exact reaction subject and same-repository existing labe
 });
 
 test("isolates unavailable targets without converting a throttled reaction batch to coverage", async t => {
-  const { target, fields } = reactionCases[0];
-  const other = { ...target, contentId: "other" };
+  const { target } = reactionCases[0];
+  const { target: other, fields } = reactionCases[1];
   const forbidden = { ...gql({}, "ids[]=" + target.contentId), value: { errors: [{ type: "FORBIDDEN" }] } };
+  const mixed = { ...forbidden, args: [...(forbidden.args ?? []), "ids1[]=" + other.contentId] };
   const gh = await fixture(t, [
-    { ...forbidden, args: [...(forbidden.args ?? []), "ids[]=other"] }, forbidden,
-    gql({ nodes: [content(other.contentId, { ...fields, id: other.contentId, reactions: conn([reaction("ok", other.contentId)]) })] }, "ids[]=other"),
-    { ...forbidden, status: 403, headers: ["retry-after: 5"] },
+    mixed, forbidden,
+    gql({ nodes: [content(other.contentId, { ...fields, reactions: conn([reaction("ok", other.contentId)]) })] }, "ids[]=ic"),
+    { ...mixed, status: 403, headers: ["retry-after: 5"] },
   ]);
   const batch = [{ target, floor: date }, { target: other, floor: date }];
   const pages = await gh.reactionPages(batch);

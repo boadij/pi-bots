@@ -777,24 +777,52 @@ export class Github {
     return { contentId: node.id, source, url: node.url, publishedAt };
   }
 
-  /** Up to sixteen homogeneous initial pages, or one independently resumed target. */
+  /** Up to sixteen mixed initial pages, or one independently resumed target. */
   async reactionPages(requests: ReactionPageRequest[], signal?: AbortSignal): Promise<ReactionPageResult[]> {
-    const first = requests[0];
-    if (!first) return [];
+    if (!requests.length) return [];
     if (requests.length > 16 || requests.some(({ target, floor, after, before }) =>
-      target.source !== first.target.source || !str(target.contentId) || !timestamp(floor) ||
+      !str(target.contentId) || !timestamp(floor) ||
       (after !== undefined ? requests.length !== 1 || !str(after) || after.length > maxRestCursorLength || !timestamp(before) : before !== undefined)) ||
       new Set(requests.map(({ target }) => target.contentId)).size !== requests.length) throw new GithubError("Invalid GitHub reaction page request");
-    const [type, fields] = sourceFields[first.target.source];
     const read = async (batch: ReactionPageRequest[], width: number): Promise<ReactionPageResult[]> => {
+      const groups = new Map<string, { fields: string; indices: number[] }>();
+      for (const [index, { target }] of batch.entries()) {
+        const [type, fields] = sourceFields[target.source];
+        const group = groups.get(type);
+        if (group) group.indices.push(index);
+        else groups.set(type, { fields, indices: [index] });
+      }
       const after = batch[0].after;
-      const query = "query($ids:[ID!]!" + (after ? ",$after:String!" : "") + ") { nodes(ids:$ids) { id __typename ... on " + type +
-        " { " + markdownFields + " " + fields + " " + edits + " reactions(first:" + width + (after ? ",after:$after" : "") +
-        ",orderBy:{field:CREATED_AT,direction:DESC}) { " + pageInfo +
-        " nodes { id content createdAt user { __typename id login } reactable { __typename id } } } } } }";
+      const vars: Record<string, string | string[]> = {};
+      const declarations: string[] = [];
+      const selections: string[] = [];
+      const envelopes: { key: string; indices: number[] }[] = [];
+      // Separate roots avoid merging incompatible enum fields on different GraphQL types.
+      for (const [index, [type, { fields, indices }]] of [...groups].entries()) {
+        const suffix = index ? String(index) : "";
+        const key = "nodes" + suffix;
+        const variable = "ids" + suffix;
+        envelopes.push({ key, indices });
+        declarations.push("$" + variable + ":[ID!]!");
+        vars[variable] = indices.map(i => batch[i].target.contentId);
+        selections.push((index ? key + ":" : "") + "nodes(ids:$" + variable + ") { id __typename ... on " + type +
+          " { " + markdownFields + " " + fields + " " + edits + " reactions(first:" + width + (after ? ",after:$after" : "") +
+          ",orderBy:{field:CREATED_AT,direction:DESC}) { " + pageInfo +
+          " nodes { id content createdAt user { __typename id login } reactable { __typename id } } } } }");
+      }
+      if (after !== undefined) {
+        declarations.push("$after:String!");
+        vars.after = after;
+      }
+      const query = "query(" + declarations.join(",") + ") { " + selections.join(" ") + " }";
       try {
-        const { nodes } = await this.#graphql(query, { ids: batch.map(({ target }) => target.contentId), ...(after ? { after } : {}) }, signal);
-        if (!Array.isArray(nodes) || nodes.length !== batch.length) throw new GithubError("Incomplete GitHub reaction target batch");
+        const data = await this.#graphql(query, vars, signal);
+        const nodes: unknown[] = [];
+        for (const { key, indices } of envelopes) {
+          const group = data[key];
+          if (!Array.isArray(group) || group.length !== indices.length) throw new GithubError("Incomplete GitHub reaction target batch");
+          indices.forEach((index, i) => { nodes[index] = group[i]; });
+        }
         return batch.map((request, index) => {
           try { return parseReactionPage(nodes[index], request, width); }
           catch (error) {

@@ -226,23 +226,26 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           !matchesThreadScope(destination.thread, config)))) throw new GithubWriteRejected("GitHub write is no longer authorized");
     };
     const fence = () => {
-      if (!sameGeneration() || b.authEpoch !== authEpoch) return;
+      if (!sameGeneration() || b.authEpoch !== authEpoch) return false;
       b.verified = false;
       b.authEpoch++;
+      return true;
     };
     async function checkCredential(gh: Github, destination?: ReplyDestination) {
       assertLive(destination);
+      let fencedHere = false;
+      const fenceHere = () => { if (fence()) fencedHere = true; };
       let result;
-      try { result = await gh.recheck(account, signal, fence); }
+      try { result = await gh.recheck(account, signal, fenceHere); }
       catch (error) {
         if (signal.aborted && b.authEpoch === authEpoch) throw error;
-        fence();
-        if (error instanceof GithubError && error.status === 401 && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
+        fenceHere();
+        if (error instanceof GithubError && error.status === 401 && fencedHere && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
         throw error;
       }
       if (result !== "same") {
-        fence();
-        if (result === "changed" && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
+        fenceHere();
+        if (result === "changed" && fencedHere && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
         throw new GithubWriteRejected("GitHub credential changed before submission");
       }
       assertLive(destination);
@@ -588,7 +591,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const live = () => bound(b) && !signal.aborted && !b.blocked && Boolean(b.state?.active);
     const due = new Map<string, number>();
     let failures = 0;
-    let regularDue = 0;
+    let maintenanceDue = 0;
+    let cooldownUntil = 0;
+    const { config } = b.state!;
+    const primary = config.pollIntervalSeconds * 1000;
+    const discovery = config.repositories.map(repo => ({ repo, entries: groups.flatMap(([group, kinds, nested]) => {
+      const sources = kinds.filter(kind => config.sources.includes(kind));
+      return sources.length ? [{ group, sources, nested, key: repo.id + ":" + group }] : [];
+    }) }));
+    const groupDue = (key: string) => due.get(key) ?? 0;
+    function otherDeadline() {
+      let next = maintenanceDue;
+      for (const { entries } of discovery) for (const { key } of entries) next = Math.min(next, groupDue(key));
+      return next;
+    }
     let pinned: Github | undefined;
     let pinnedEpoch: number | undefined;
     let reactionsFirst = false;
@@ -601,13 +617,25 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const mustStopCycle = (error: unknown) => error instanceof GithubError &&
       (error.status === 401 || error.status === 429 || error.retryAt !== undefined);
 
-    function updateReactionCoverage(config: BotConfig, primary: number) {
-      let unavailable = 0, incomplete = 0, overdue = 0;
+    function queuedTarget(id: string) {
+      const target = b.state!.reactionTargets[id];
+      return target && matchesScope(target, config) ? target : undefined;
+    }
+
+    function syncReactionQueue() {
       const now = Date.now();
       for (const [id, target] of Object.entries(b.state!.reactionTargets)) {
-        if (!matchesScope(target, config)) continue;
-        if (!queue.has(id)) queue.set(id, { due: target.checkpointAt ? Date.parse(target.checkpointAt) + primary : now });
-        const work = queue.get(id)!;
+        if (!queue.has(id) && matchesScope(target, config)) {
+          queue.set(id, { due: target.checkpointAt ? Date.parse(target.checkpointAt) + primary : now });
+        }
+      }
+    }
+
+    function updateReactionCoverage() {
+      let unavailable = 0, incomplete = 0, overdue = 0;
+      const now = Date.now();
+      for (const [id, work] of queue) {
+        if (!queuedTarget(id)) continue;
         if (work.issue === "unavailable") unavailable++;
         else if (work.issue === "incomplete") incomplete++;
         else if (now - (work.sweep?.started ?? work.due) >= primary) overdue++;
@@ -616,21 +644,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         "Reaction coverage degraded: " + unavailable + " unavailable, " + incomplete + " incomplete, " + overdue + " behind polling cadence." : undefined;
     }
 
-    async function pollReactions(operation: Github, recheck: () => Promise<void>, config: BotConfig, primary: number, floor: number, authEpoch: number) {
+    async function pollReactions(operation: Github, recheck: () => Promise<void>, floor: number, authEpoch: number, budget: number) {
       const authorized = () => live() && b.authEpoch === authEpoch;
-      updateReactionCoverage(config, primary);
+      syncReactionQueue();
       const started = Date.now();
       const requests: ReactionPageRequest[] = [];
       for (const [id, work] of queue) {
-        const target = b.state!.reactionTargets[id];
-        if (!target || !matchesScope(target, config) || work.due > started) continue;
-        const first = requests[0];
-        if (first && (work.sweep || target.source !== first.target.source)) continue;
+        const target = queuedTarget(id);
+        if (!target || work.due > started) continue;
+        if (requests.length && work.sweep) continue;
         const since = Math.max(floor, target.checkpointAt ? Date.parse(target.checkpointAt) - overlap : floor);
         requests.push({ target, floor: work.sweep?.floor ?? new Date(since).toISOString(), ...work.sweep?.next });
-        if (work.sweep || requests.length === reactionBatch) break;
+        if (work.sweep || requests.length === budget) break;
       }
-      if (!requests.length) return false;
+      if (!requests.length) return 0;
       for (const { target: { contentId } } of requests) {
         const work = queue.get(contentId)!;
         queue.delete(contentId);
@@ -645,16 +672,15 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       try {
         results = await operation.reactionPages(requests, signal);
       } catch (error) {
-        if (!live()) return true;
+        if (!authorized()) return requests.length;
         if (!(error instanceof GithubError && error.status === 401)) await recheck();
-        if (!live()) return true;
+        if (!authorized()) return requests.length;
         if (mustStopCycle(error)) throw error; // Cooldown retains same-authority continuations.
         for (const { target } of requests) retry(queue.get(target.contentId)!, "incomplete");
-        updateReactionCoverage(config, primary);
-        return true;
+        return requests.length;
       }
       for (const [index, request] of requests.entries()) {
-        if (!authorized()) return true;
+        if (!authorized()) return requests.length;
         const { target } = request;
         const work = queue.get(target.contentId)!;
         const result = results[index];
@@ -706,11 +732,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           work.issue = undefined;
           return true;
         });
-        if (!committed || !authorized()) return true;
+        if (!committed || !authorized()) return requests.length;
         schedulePump(b);
       }
-      updateReactionCoverage(config, primary);
-      return true;
+      return requests.length;
     }
 
     type FeedbackWork = { messageId: string; kind: "eyes" | "label"; due: number; failures: number };
@@ -800,7 +825,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (await update(attempted, { status: "applied", accountId: account.id }, false)) status(b);
           feedbackQueue.delete(key);
         } catch (error) {
-          if (mustStopCycle(error) && live()) throw error;
+          // A stale 401 cannot pause the new credential. Quota errors still cool
+          // down the live generation, including when recheck itself fenced it.
+          const stale401 = error instanceof GithubError && error.status === 401 && !authority.live();
+          if (!stale401 && mustStopCycle(error) && live()) throw error;
           if (!authority.live()) break;
           work.due = Date.now() + Math.min(900_000, Math.max(primary, 60_000) * 2 ** Math.min(work.failures++, 5));
         } finally {
@@ -815,9 +843,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       report();
     }
 
+    function arm(deadline: number) {
+      const wait = Math.min(Math.max(1000, deadline - Date.now()), 2 ** 31 - 1);
+      b.pollTimer = setTimeout(() => void tick(), wait);
+      b.pollTimer.unref();
+    }
+
     async function tick() {
       if (!live()) return;
-      const { config, account, accountLogin, activatedAt, addressingSince, priorScopes, reactionSince } = b.state!;
+      if (Date.now() < cooldownUntil) { arm(cooldownUntil); return; }
+      syncReactionQueue();
+      const { account, accountLogin, activatedAt, addressingSince, priorScopes, reactionSince } = b.state!;
       // REST's since is exclusive; admission still applies the inclusive cutoff.
       const scopeFloor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt);
       const floor = scopeFloor - 1000;
@@ -825,19 +861,23 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       // Its application can predate the root's newer updated_at (e.g. unlabeling).
       const labelSince = new Date(Math.max(scopeFloor, Date.parse(addressingSince))).toISOString();
       const reactionFloor = Math.max(scopeFloor, Date.parse(reactionSince));
-      const primary = config.pollIntervalSeconds * 1000;
-      const regular = Date.now() >= regularDue;
-      const nestedEnabled = groups.some(([, kinds, nested]) => nested && kinds.some(kind => config.sources.includes(kind)));
-      let wait = nestedEnabled ? Math.min(primary, nestedInterval) : primary;
       try {
         b.verified = false;
         const authEpoch = b.authEpoch;
+        const authorized = () => live() && b.authEpoch === authEpoch;
+        const checkTurn = () => {
+          if (live() && !authorized()) throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+          return live();
+        };
         if (pinnedEpoch !== authEpoch) {
           pinned = undefined;
           for (const work of queue.values()) work.sweep = undefined;
         }
-        const operation = pinned ?? await b.gh.pin(signal, accountLogin);
-        if (!live()) return;
+        // Check the epoch on rejection as well: a stale 401 must not pause the session.
+        let operation: Github;
+        try { operation = pinned ?? await b.gh.pin(signal, accountLogin); }
+        catch (error) { checkTurn(); throw error; }
+        if (!checkTurn()) return;
         let fenced = false;
         const fence = () => {
           if (fenced || !live() || b.authEpoch !== authEpoch) return;
@@ -855,17 +895,22 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
             }
           } catch (error) {
+            // A recheck may fence its own epoch before verifying the new token.
+            // A fence from another operation cannot authorize this recheck's 401.
+            if (live() && b.authEpoch !== authEpoch + Number(fenced) && error instanceof GithubError && error.status === 401) checkTurn();
             fence();
             throw error;
           }
         };
         if (pinned) await recheck(); // Check continuity before reusing a credential or cursor.
-        if (!live()) return;
-        const identity = await operation.account(signal);
-        if (!live()) return;
+        if (!checkTurn()) return;
+        let identity: Awaited<ReturnType<Github["account"]>>;
+        try { identity = await operation.account(signal); }
+        catch (error) { checkTurn(); throw error; }
+        if (!checkTurn()) return;
         if (identity.id !== account.id) { await pauseAuth(b); return; }
         await recheck();
-        if (!live()) return;
+        if (!checkTurn()) return;
         pinned = operation;
         pinnedEpoch = authEpoch;
         b.verified = authEpoch === b.authEpoch;
@@ -874,68 +919,83 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           status(b);
         }
         schedulePump(b);
+        const maintenance = Date.now() >= maintenanceDue;
         const runFeedbackFirst = feedbackFirst;
         feedbackFirst = !feedbackFirst;
-        if (runFeedbackFirst) await pollFeedback(operation, primary);
-        if (!live()) return;
-        if (!b.verified) throw new GithubError("GitHub credential could not be verified");
-        let degraded = false;
         // Alternate ordering so a sweep that exhausts this tick's quota does not always go first.
-        const first = reactionsFirst;
+        const runReactionsFirst = reactionsFirst;
         reactionsFirst = !reactionsFirst;
-        const ranReactions = first && await pollReactions(operation, recheck, config, primary, reactionFloor, authEpoch);
-        if (!live()) return;
-        for (const repo of config.repositories) {
+        const maintain = async () => {
+          await pollFeedback(operation, primary);
+          if (checkTurn()) maintenanceDue = Date.now() + primary;
+        };
+        // ponytail: bounded serial reaction slices; long discovery sweeps may delay coverage.
+        let budget = reactionBatch;
+        const react = async () => {
+          if (!checkTurn()) return false;
+          const attempted = await pollReactions(operation, recheck, reactionFloor, authEpoch, budget);
+          budget -= attempted;
+          return checkTurn() && attempted > 0;
+        };
+        if (maintenance && runFeedbackFirst) await maintain();
+        if (!checkTurn()) return;
+        if (runReactionsFirst) await react();
+        if (!checkTurn()) return;
+        for (const { repo, entries } of discovery) {
+          const now = Date.now();
+          const ready = entries.filter(({ key }) => groupDue(key) <= now);
+          if (!ready.length) continue;
+          const postponeRepo = () => {
+            const retry = Date.now() + Math.max(primary, 60_000);
+            for (const { key } of entries) due.set(key, Math.max(groupDue(key), retry));
+          };
           let resolved: Awaited<ReturnType<Github["repository"]>>;
           const repoKey = repo.id + ":repository";
           try {
             resolved = await operation.repository(repo.nameWithOwner, signal);
           } catch (error) {
-            if (!live()) return;
+            if (!checkTurn()) return;
             if (!(error instanceof GithubError && error.status === 401)) await recheck();
-            if (!live()) return;
+            if (!checkTurn()) return;
             if (mustStopCycle(error)) throw error;
-            degraded = true;
+            postponeRepo();
             b.coverage.set(repoKey, repo.nameWithOwner + ": repository unavailable");
             status(b);
             continue;
           }
-          if (!live()) return;
+          if (!checkTurn()) return;
           if (resolved.id !== repo.id) {
+            postponeRepo();
             b.coverage.set(repoKey, repo.nameWithOwner + ": repository identity no longer matches");
             status(b);
             continue;
           }
           if (b.coverage.delete(repoKey)) status(b);
-          for (const [group, kinds, nested] of groups) {
-            if (!nested && !regular) continue;
-            const sources = kinds.filter(kind => config.sources.includes(kind));
-            if (!sources.length) continue;
-            const key = repo.id + ":" + group;
+          for (const { group, sources, nested, key } of ready) {
+            if (!checkTurn()) return;
             if (group === "discussions" && !resolved.discussionsEnabled) {
+              due.set(key, Date.now() + nestedInterval);
               b.coverage.set(key, repo.nameWithOwner + ": Discussions disabled");
               status(b);
               continue;
             }
             const started = Date.now();
-            if (nested && started < (due.get(key) ?? 0)) continue;
             const checkpoint = b.state!.checkpoints[key];
             const since = nested ? undefined : new Date(Math.max(floor, checkpoint ? Date.parse(checkpoint) - overlap : floor)).toISOString();
             let result: Awaited<ReturnType<Github["scan"]>>;
             try {
               result = await operation.scan(resolved, group, { since, sources, signal, handle: config.handle, ...(group === "issues" ? { labelSince } : {}) });
             } catch (error) {
-              if (!live()) return;
+              if (!checkTurn()) return;
               if (!(error instanceof GithubError && error.status === 401)) await recheck();
-              if (!live()) return;
+              if (!checkTurn()) return;
               if (mustStopCycle(error)) throw error;
-              degraded = true;
+              due.set(key, Date.now() + Math.max(nested ? nestedInterval : primary, 60_000));
               b.coverage.set(key, repo.nameWithOwner + ": " + group + " unavailable");
               status(b);
               continue;
             }
-            if (!live()) return;
-            const authorized = () => live() && b.authEpoch === authEpoch;
+            if (!checkTurn()) return;
             const committed = await serialized(async () => {
               if (!authorized()) return false;
               // Check at the admission boundary, not before waiting for other inbox work.
@@ -960,10 +1020,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
                 reactionTargets: { ...state.reactionTargets, ...Object.fromEntries(discovered.map(target => [target.contentId, target])) },
               });
             });
-            if (!live()) return;
-            if (!committed && !authorized()) throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
-            if (!committed) return;
-            if (nested) due.set(key, started + nestedInterval);
+            if (!checkTurn() || !committed) return;
+            due.set(key, nested ? started + nestedInterval : Date.now() + primary);
             b.rejected.set(key, result.rejectedEdits);
             b.unverifiedPublications.set(key, result.unverifiedPublications ?? 0);
             if (nested && Date.now() - started > nestedInterval) b.coverage.set(key, repo.nameWithOwner + ": " + group + " sweep exceeded five minutes");
@@ -972,17 +1030,15 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             schedulePump(b);
           }
         }
-        if (regular) regularDue = Date.now() + primary;
-        if (!live()) return;
-        if (!ranReactions) await pollReactions(operation, recheck, config, primary, reactionFloor, authEpoch);
-        else updateReactionCoverage(config, primary);
-        if (!runFeedbackFirst && live()) await pollFeedback(operation, primary);
-        if (!live()) return;
-        if (!b.verified) throw new GithubError("GitHub credential could not be verified");
-        if (nestedEnabled) wait = Math.min(wait, Math.max(1, regularDue - Date.now()));
+        if (maintenance && !runFeedbackFirst) await maintain();
+        if (!checkTurn()) return;
+        while (budget > 0 && (budget === reactionBatch || otherDeadline() > Date.now())) {
+          if (!await react()) break;
+        }
+        if (!checkTurn()) return;
         failures = 0;
+        cooldownUntil = 0;
         b.problem = undefined;
-        if (degraded) wait = Math.max(wait, 60_000);
       } catch (error) {
         if (!live()) return;
         if (error instanceof GithubError && error.status === 401) {
@@ -992,12 +1048,15 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const rateLimited = error instanceof GithubError && (error.status === 429 || error.retryAt !== undefined);
         b.problem = rateLimited ? "GitHub rate limit; waiting to retry." : "GitHub polling failed; incomplete scans will retry from their checkpoint.";
         const retryAt = error instanceof GithubError ? error.retryAt : undefined;
-        wait = Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5), (retryAt ?? 0) - Date.now());
+        cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0);
       }
       if (!live()) return;
+      syncReactionQueue();
+      updateReactionCoverage();
       status(b);
-      b.pollTimer = setTimeout(() => void tick(), Math.min(wait, 2 ** 31 - 1));
-      b.pollTimer.unref();
+      let next = otherDeadline();
+      for (const [id, work] of queue) if (queuedTarget(id)) next = Math.min(next, work.due);
+      arm(cooldownUntil || next);
     }
     void tick();
   }
