@@ -1622,6 +1622,94 @@ test("an in-flight reaction slice cannot continue the turn after a reply fences 
   assert.equal(h.repositoryCalls(), 2);
 });
 
+for (const phase of ["reaction after reply fence", "scan after reply fence", "reaction before recheck"] as const) {
+  test("poll quota keeps its deadline: " + phase, async t => {
+    const clock = pollClock(t);
+    const isScan = phase.startsWith("scan");
+    const replyFences = phase.endsWith("reply fence");
+    let token = "initial", rotateInReply = false, retryAt = 0;
+    const locator = target("quota-fence");
+    const entered = gate<void>(), response = gate<void>();
+    const cursors: (string | undefined)[] = [];
+    const verified: { token: string; at: number }[] = [];
+    let scans = 0;
+    const quota = async () => {
+      entered.release();
+      await response.promise;
+      retryAt = Date.now() + (2 ** 31 - 1) + 120_000;
+      throw new GithubError("Quota", isScan ? 403 : 429, retryAt);
+    };
+    const h = await harness(t, async () => {
+      scans++;
+      if (isScan && scans === 1) await quota();
+      return noMessages;
+    }, async () => {
+      if (rotateInReply) token = "rotated";
+      verified.push({ token, at: Date.now() });
+      return account;
+    }, () => token, async ([request]) => {
+      cursors.push(request.after);
+      if (!isScan && cursors.length === 2) await quota();
+      return [!isScan && cursors.length === 1 ? page(locator, ["prior"], "after-prior") : page(locator, ["fresh"])];
+    }, undefined, {
+      resolveReply: async () => assert.fail("Fenced reply must not resolve a destination"),
+      publishReply: async () => assert.fail("Fenced reply must not publish"),
+    });
+    const id = "poll-quota-fence";
+    const s = h.session(id);
+    s.setIdle(false);
+    const saved = state(id, s.file, true);
+    saved.reactionTargets[locator.contentId] = locator;
+    await s.inbox.save(saved);
+    await s.start();
+    await entered.promise;
+    try {
+      assert.deepEqual(cursors, isScan ? [] : [undefined, "after-prior"]);
+      if (replyFences) {
+        rotateInReply = true;
+        assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+      } else token = "rotated"; // A post-error recheck would fence this still-current epoch.
+    } finally { response.release(); }
+    await clock.scheduled();
+    const verifyCount = verified.length;
+    assert.equal(verifyCount, replyFences ? 3 : 1, "no post-quota credential recheck");
+    assert.equal(scans, 1);
+    assert.equal(h.repositoryCalls(), 1);
+    const partial = (await s.state())!;
+    assert.equal(partial.active, true);
+    assert.equal(partial.reactionTargets[locator.contentId].checkpointAt, undefined);
+    if (isScan) assert.deepEqual(partial.checkpoints, {});
+    assert.deepEqual(Object.keys(partial.messages), isScan ? [] : ["reaction:prior"]);
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(Date.now(), retryAt - 120_000);
+    assert.equal(verified.length, verifyCount);
+    assert.equal(h.repositoryCalls(), 1);
+    assert.equal(scans, 1);
+    assert.deepEqual(cursors, isScan ? [] : [undefined, "after-prior"]);
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(Date.now(), retryAt);
+    assert.deepEqual(verified.slice(verifyCount), [{ token: "rotated", at: retryAt }]);
+    if (!replyFences) {
+      // A still-pinned turn detects rotation at the deadline, then retries with a new pin.
+      assert.equal(h.repositoryCalls(), 1);
+      assert.deepEqual(cursors, [undefined, "after-prior"]);
+      await clock.tick();
+      await clock.scheduled();
+      assert.deepEqual(verified.slice(verifyCount + 1), [{ token: "rotated", at: Date.now() }]);
+    }
+    assert.equal(h.repositoryCalls(), 2);
+    assert.equal(scans, 2);
+    assert.deepEqual(cursors, isScan ? [undefined] : [undefined, "after-prior", undefined]);
+    const recovered = (await s.state())!;
+    assert.equal(recovered.active, true);
+    assert.ok(recovered.checkpoints[repository.id + ":issue_comments"]);
+    assert.ok(recovered.reactionTargets[locator.contentId].checkpointAt);
+    assert.deepEqual(Object.keys(recovered.messages), isScan ? ["reaction:fresh"] : ["reaction:prior", "reaction:fresh"]);
+  });
+}
+
 test("a stale feedback 401 cannot pause polling after a reply fences the credential", async t => {
   const clock = pollClock(t);
   const entered = gate<void>();

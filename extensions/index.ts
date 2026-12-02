@@ -614,8 +614,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     type Sweep = { started: number; floor: string; next: { after: string; before: string }; cursors: Set<string>; ids: Set<string> };
     type Work = { due: number; sweep?: Sweep; issue?: "unavailable" | "incomplete" };
     const queue = new Map<string, Work>();
-    const mustStopCycle = (error: unknown) => error instanceof GithubError &&
-      (error.status === 401 || error.status === 429 || error.retryAt !== undefined);
+    const isQuotaError = (error: unknown) => error instanceof GithubError &&
+      (error.status === 429 || error.retryAt !== undefined);
 
     function queuedTarget(id: string) {
       const target = b.state!.reactionTargets[id];
@@ -672,10 +672,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       try {
         results = await operation.reactionPages(requests, signal);
       } catch (error) {
+        // Quota applies to the live generation even when this credential was fenced.
+        if (live() && isQuotaError(error)) throw error;
         if (!authorized()) return requests.length;
-        if (!(error instanceof GithubError && error.status === 401)) await recheck();
+        if (error instanceof GithubError && error.status === 401) throw error;
+        await recheck();
         if (!authorized()) return requests.length;
-        if (mustStopCycle(error)) throw error; // Cooldown retains same-authority continuations.
         for (const { target } of requests) retry(queue.get(target.contentId)!, "incomplete");
         return requests.length;
       }
@@ -827,8 +829,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         } catch (error) {
           // A stale 401 cannot pause the new credential. Quota errors still cool
           // down the live generation, including when recheck itself fenced it.
-          const stale401 = error instanceof GithubError && error.status === 401 && !authority.live();
-          if (!stale401 && mustStopCycle(error) && live()) throw error;
+          if (live() && (isQuotaError(error) ||
+            (error instanceof GithubError && error.status === 401 && authority.live()))) throw error;
           if (!authority.live()) break;
           work.due = Date.now() + Math.min(900_000, Math.max(primary, 60_000) * 2 ** Math.min(work.failures++, 5));
         } finally {
@@ -876,7 +878,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         // Check the epoch on rejection as well: a stale 401 must not pause the session.
         let operation: Github;
         try { operation = pinned ?? await b.gh.pin(signal, accountLogin); }
-        catch (error) { checkTurn(); throw error; }
+        catch (error) {
+          if (!isQuotaError(error)) checkTurn();
+          throw error;
+        }
         if (!checkTurn()) return;
         let fenced = false;
         const fence = () => {
@@ -897,7 +902,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           } catch (error) {
             // A recheck may fence its own epoch before verifying the new token.
             // A fence from another operation cannot authorize this recheck's 401.
-            if (live() && b.authEpoch !== authEpoch + Number(fenced) && error instanceof GithubError && error.status === 401) checkTurn();
+            if (live() && b.authEpoch !== authEpoch + Number(fenced) && error instanceof GithubError && error.status === 401 && !isQuotaError(error)) checkTurn();
             fence();
             throw error;
           }
@@ -906,7 +911,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!checkTurn()) return;
         let identity: Awaited<ReturnType<Github["account"]>>;
         try { identity = await operation.account(signal); }
-        catch (error) { checkTurn(); throw error; }
+        catch (error) {
+          if (!isQuotaError(error)) checkTurn();
+          throw error;
+        }
         if (!checkTurn()) return;
         if (identity.id !== account.id) { await pauseAuth(b); return; }
         await recheck();
@@ -954,10 +962,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           try {
             resolved = await operation.repository(repo.nameWithOwner, signal);
           } catch (error) {
+            if (live() && isQuotaError(error)) throw error;
             if (!checkTurn()) return;
-            if (!(error instanceof GithubError && error.status === 401)) await recheck();
+            if (error instanceof GithubError && error.status === 401) throw error;
+            await recheck();
             if (!checkTurn()) return;
-            if (mustStopCycle(error)) throw error;
             postponeRepo();
             b.coverage.set(repoKey, repo.nameWithOwner + ": repository unavailable");
             status(b);
@@ -986,10 +995,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             try {
               result = await operation.scan(resolved, group, { since, sources, signal, handle: config.handle, ...(group === "issues" ? { labelSince } : {}) });
             } catch (error) {
+              if (live() && isQuotaError(error)) throw error;
               if (!checkTurn()) return;
-              if (!(error instanceof GithubError && error.status === 401)) await recheck();
+              if (error instanceof GithubError && error.status === 401) throw error;
+              await recheck();
               if (!checkTurn()) return;
-              if (mustStopCycle(error)) throw error;
               due.set(key, Date.now() + Math.max(nested ? nestedInterval : primary, 60_000));
               b.coverage.set(key, repo.nameWithOwner + ": " + group + " unavailable");
               status(b);
@@ -1041,11 +1051,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         b.problem = undefined;
       } catch (error) {
         if (!live()) return;
-        if (error instanceof GithubError && error.status === 401) {
+        const rateLimited = isQuotaError(error);
+        if (!rateLimited && error instanceof GithubError && error.status === 401) {
           await pauseAuth(b);
           return;
         }
-        const rateLimited = error instanceof GithubError && (error.status === 429 || error.retryAt !== undefined);
         b.problem = rateLimited ? "GitHub rate limit; waiting to retry." : "GitHub polling failed; incomplete scans will retry from their checkpoint.";
         const retryAt = error instanceof GithubError ? error.retryAt : undefined;
         cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0);
