@@ -11,7 +11,7 @@ export type SettingsDraft = {
   defaultAccount?: string;
   account: Account;
   accountEdited: boolean;
-  handle: string;
+  handle?: string;
   repositories: BotConfig["repositories"];
   repositoryNames?: string;
   authors: BotConfig["authors"];
@@ -163,7 +163,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       case "account": return accountField(false);
       case "defaultAccount": return accountField(true);
       case "handle": {
-        const value = await input("Literal bot handle", draft.handle);
+        const value = await input("Literal bot handle", draft.handle ?? "");
         if (value !== undefined) draft.handle = value;
         break;
       }
@@ -241,14 +241,14 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
       const items = [
-        field("handle", "Handle", draft.handle, "Literal address recognized in GitHub messages."),
+        field("handle", "Handle", draft.handle === undefined ? "Automatic (GitHub login)" : draft.handle, "Literal address recognized in GitHub messages."),
         field("account", "GitHub account", accountLabel(draft.account, draft.defaultAccount), "Credential for this bot only. Does not change authorized senders."),
-        field("repositories", "Repositories", summary(csv(repoNames()), "None"), "Repositories the bot listens to. Enter explicitly replaces saved identities."),
+        field("repositories", "Repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories the bot listens to. Enter explicitly replaces saved identities."),
         field("authors", "Authorized senders", senderPending ? "Verified normal CLI identity, if available" : summary(csv(authorLogins()), "None"),
           senderPending ? "On save, use the verified normal CLI identity if available. Enter to choose senders instead."
             : "Separate from the bot account. Enter explicitly replaces saved senders."),
         field("sources", "Listening sources", draft.sources.length === SOURCE_KINDS.length ? "All" : summary(draft.sources, "None"), "GitHub content types monitored in this session."),
-        field("threads", "Thread filters", threads === undefined ? "All threads" : threads + " restricted", "Restrict by repository and thread kind. Clear explicitly to listen to all threads."),
+        field("threads", "Thread filters", threads === undefined ? "All threads" : threads + " restricted", "Restrict by repository and thread kind. Explicitly select repositories before saving replacement filters if discovery has not happened."),
         field("interval", "Polling interval", draft.pollIntervalSeconds + "s", "Primary polling interval in seconds (1–86400)."),
         { id: "writes", label: "GitHub writes", currentValue: draft.writesEnabled ? "Enabled" : "Disabled",
           values: ["Enabled", "Disabled"], description: "Allow replies and delivery feedback on GitHub." },

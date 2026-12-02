@@ -4,12 +4,16 @@ For installation, examples and commands, see the [README](../README.md).
 
 ## Activation and polling
 
-Installation alone does not start monitoring. Activation discovers the
-current GitHub repository and authorizes only your normal CLI identity
-by default, even when the bot uses a named account. Activation validates the
-bot account and repository identity, saves the configuration, and starts
-monitoring. Initial source discovery continues after activation; polling
-reports unavailable sources in the bot's operational status.
+Installation alone does not start monitoring. Run `/bot` in a repository to
+activate: it verifies the selected bot account, derives an initial handle from
+that verified login, discovers the current repository, and authorizes the
+verified normal CLI identity by default. These defaults are resolved only for
+initialization and saved concretely on successful activation or first settings
+save; choosing a named bot account does not change the default sender.
+Explicitly supplied handle, repository or sender values are used as supplied.
+If normal CLI identity verification is unavailable, choose senders explicitly
+in `/bot-config`. Initial source discovery continues after activation; polling
+reports unavailable sources in `/bot-status`.
 
 New listeners exclude historical content, using the next whole second as the
 reception cutoff. The default polling interval is 30 seconds; nested reviews
@@ -51,7 +55,7 @@ accepts whole seconds from 1 to 86,400.
 
 ## Configuration and reception windows
 
-Use `/bot` to view status and `/bot config` to change the handle,
+Use `/bot-status` to view status and `/bot-config` to change the handle,
 repositories, authorized authors, source types, thread filters, or polling
 interval. Repositories and senders are matched by stable GitHub IDs. The sender
 is the actor who published, edited, renamed, applied the label, or reacted, not
@@ -62,11 +66,18 @@ start with the case-insensitive reserved `pi-bots:received:` prefix. Title and b
 including inside Markdown quotes and code blocks. Label names must match the
 entire handle exactly, including case. If you publish or edit content from an
 authorized account and include your own listener’s handle literally, even in a
-quote or code block, it can retrigger that listener.
+quote or code block, it can retrigger that listener. The verified login used
+as a default handle may also identify a real GitHub user; identical handles
+in overlapping scopes can each receive a matching authorized request.
 
-`/bot stop` pauses monitoring and delivery without deleting the backlog.
-Running `/bot @herdsman` again with unchanged configuration catches up on
-surviving, verifiable requests. Continuously eligible scope keeps its original
+`/bot-stop` pauses monitoring and delivery without deleting the backlog.
+Running `/bot` again with unchanged configuration resumes and catches up on
+surviving, verifiable requests. An already-active listener with a live poll
+generation and unchanged handle is a no-op. Bare `/bot` uses the saved handle
+when configured and the verified bot account login on first setup. Use
+`/bot-status` for inspection; bare `/bot` is no longer a status command.
+Former `/bot config`, `/bot inbox` and `/bot stop` arguments are rejected
+with directions to `/bot-config`, `/bot-inbox` and `/bot-stop`. Continuously eligible scope keeps its original
 reception window. A newly included or re-added sender, repository, source, or thread
 only admits newly discovered actions taken from that change onward.
 Changing the handle starts a new discovery window for the entire listener.
@@ -76,7 +87,7 @@ choose explicitly whether to keep, replace, or clear existing thread filters.
 
 GitHub write settings do not reset reception windows. Writes default to on
 for new and upgraded bots;
-turn them off in `/bot config` to disable receipt feedback and `bot_reply`
+turn them off in `/bot-config` to disable receipt feedback and `bot_reply`
 without disabling reaction reception. This does not change the agent's
 independent tools or GitHub permissions.
 
@@ -149,7 +160,7 @@ continuations; changing poll generation or credentials discards them. Restart
 resumes from durable coverage with overlap and deduplication. Pagination is not
 atomic: deleted reactions can be missed, and new reactions can be found on a later
 sweep. Old undiscovered posts may stay undiscovered. As targets accumulate or
-quota is constrained, coverage can fall behind; `/bot` reports unavailable,
+quota is constrained, coverage can fall behind; `/bot-status` reports unavailable,
 incomplete or overdue coverage rather than promising a fixed delivery interval.
 
 ## Confirmed-delivery feedback
@@ -157,7 +168,7 @@ incomplete or overdue coverage rather than promising a fixed delivery interval.
 When Pi history confirms delivery, Pi Bots records the receipt and, if writes are
 enabled, saves a feedback intent in the same commit. It then ensures 👀 is present
 on the original content, including the target of an incoming reaction. An optional
-suffix in `/bot config` selects an existing `pi-bots:received:<suffix>` label
+suffix in `/bot-config` selects an existing `pi-bots:received:<suffix>` label
 on the containing issue or PR. Blank disables labeling. The complete label name must be at most 50 characters and contain no control
 characters. Pi Bots never creates or removes labels and does not apply them
 to Discussions. The prefix is reserved case-insensitively:
@@ -169,7 +180,7 @@ action is durably marked attempted under the sending account before submission.
 Queued actions can follow a switch if still eligible under the current handle,
 scope and sender authorization. Attempted actions can retry only under their
 original account; actions owned by another account are held and reported in
-`/bot`. A crash between recording an attempt and submission can therefore hold
+`/bot-status`. A crash between recording an attempt and submission can therefore hold
 an action even if nothing was sent. Applied actions do not repeat. Changing or
 clearing the suffix does not retarget a pending label. Manual removal after
 verified application does not cause automatic reapplication. There is no backfill for old deliveries or for
@@ -228,7 +239,7 @@ Writes use a pinned credential and recheck the account, repository, thread,
 active session and write authority before submission. Stop, reconfiguration,
 credential changes and cancellation fence pending work; none can revoke an
 already submitted GitHub mutation. Late outcomes must not modify another
-session. `/bot` reports uncertain publications and write diagnostics separately
+session. `/bot-status` reports uncertain publications and write diagnostics separately
 from inbound coverage.
 
 ## Inbox and recovery
@@ -266,7 +277,7 @@ reconfiguration, delivery, and discard. Older artifacts keep their original path
 Pi receives source metadata (including the sender, trigger, and verified title
 when available), the absolute artifact path, and the original body. Forward
 the artifact itself when delegating. Messages over 128 KiB are
-preserved in full. Use `/bot inbox` to inspect the full Markdown or discard the
+preserved in full. Use `/bot-inbox` to inspect the full Markdown or discard the
 pending delivery; Pi Bots does not send oversized messages automatically or
 offer file-only delivery. Discarding keeps the artifact and deduplication record.
 
@@ -276,7 +287,7 @@ listen in the same directory, but opening the same transcript in multiple
 processes is unsupported. Pi Bots cannot restart a terminated Pi process or
 restore a listener whose session was never saved.
 
-Use `/bot inbox` to inspect or discard held messages and resolve uncertain
+Use `/bot-inbox` to inspect or discard held messages and resolve uncertain
 delivery. A retry can execute a message that already ran, so retries require
 explicit confirmation. Persistent reception and conservative duplicate
 prevention are not exactly-once execution. Confirmed receipt means a matching
@@ -309,25 +320,27 @@ Pi history entry exists; it does not mean the agent completed the request.
 
 ## Status and troubleshooting
 
-Use `/bot` to inspect the configured account, repositories, authorized senders,
+Use `/bot-status` to inspect the configured account, repositories, authorized senders,
 source and thread scope, polling coverage, pending feedback and reply outcomes.
 
 | Status indicator | Meaning |
 | --- | --- |
 | `● bot: @reviewer` | Active, without a currently reported problem |
 | `● bot: @reviewer · 2 pending` | Active, with two pending or dispatching requests |
-| `● bot: connecting…` | Activation or validation in progress |
-| `● bot: degraded` | Incomplete coverage, rejected/unverified actions or write diagnostics |
-| `● bot: attention required` | A reported problem, held message or uncertain delivery/reply |
-| `○ bot: paused` | Monitoring and delivery paused |
+| `● bot: @reviewer · connecting…` | Activation or initial verification in progress |
+| `● bot: @reviewer · degraded` | Incomplete coverage, rejected/unverified actions or write diagnostics |
+| `● bot: @reviewer · attention required` | A reported problem, held message or uncertain delivery/reply |
+| `○ bot: @reviewer · paused` | Monitoring and delivery paused |
+
+The handle is omitted when it is not yet known, for example during first activation.
 
 | Symptom | First action |
 | --- | --- |
 | No incoming request | Check activation, handle, repository, authorized sender, source and thread scope. Allow for polling; see addressing rules for historical and unverifiable content. |
 | Named accounts unavailable | Check that `gh auth status --json hosts` is supported and the desired account is stored. |
-| Credential changed | Revalidate with `/bot @handle` using the saved handle, or intentionally select another account in settings. |
-| Degraded coverage or missing receipt | Check `/bot` for source, reaction and write diagnostics, account permissions and held feedback. |
-| Uncertain delivery | Inspect `/bot inbox`; retrying may execute the request again. |
+| Credential changed | Revalidate with `/bot` using the saved handle, or intentionally select another account in settings. |
+| Degraded coverage or missing receipt | Check `/bot-status` for source, reaction and write diagnostics, account permissions and held feedback. |
+| Uncertain delivery | Inspect `/bot-inbox`; retrying may execute the request again. |
 | Uncertain reply | Inspect the actual GitHub conversation before issuing a new call. |
 | Inbox storage error | Check the saved state and reload. Do not reset storage to bypass the error. |
 

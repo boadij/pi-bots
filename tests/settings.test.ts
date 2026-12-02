@@ -132,3 +132,37 @@ test("pending sender default is presentation only, and explicit input (even blan
     assert.equal(draft.botDirty, false);
   }
 });
+
+test("unresolved handle is labeled automatic, and Esc preserves it while Enter can set explicit blank", async () => {
+  const { ctx, draft, controller } = fixture([
+    component => {
+      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Handle"));
+      assert.ok(row?.includes("Automatic (GitHub login)"));
+      keys(enter)(component);
+    },
+    keys(esc),
+    component => {
+      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Handle"));
+      assert.ok(row?.includes("Automatic (GitHub login)"));
+      keys(enter)(component);
+    },
+    keys(enter),
+    component => {
+      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Handle"));
+      assert.doesNotMatch(row ?? "", /Automatic/);
+      keys(save)(component);
+    },
+    keys(esc),
+  ]);
+  draft.handle = undefined;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: () => assert.fail("opening settings must not query accounts"),
+    save: candidate => {
+      assert.equal(candidate.handle, "");
+      candidate.botDirty = false;
+      return Promise.resolve(undefined);
+    },
+  });
+  assert.equal(draft.handle, "");
+  assert.equal(draft.botDirty, false);
+});

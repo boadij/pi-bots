@@ -13,8 +13,8 @@ comments. Send tasks, receive replies and respond with reactions.
 | **You** | 👍 |
 | **Pi** | Receives your reaction and the agent's original reply. |
 
-Illustrative conversation with an authorized sender and a registered agent
-reply. No separate bot account, webhook server or orchestration framework.
+Illustrative conversation after `/bot @reviewer`, with an authorized sender
+and a registered agent reply. No separate bot account, webhook server or orchestration framework.
 
 ## Quick start
 
@@ -34,20 +34,25 @@ Alternatively: `pi install git:github.com/boadij/pi-bots`.
 Open Pi in a GitHub repository and run:
 
 ```text
-/bot @reviewer
+/bot
 ```
 
-By default, the session listens in the current repository and accepts requests
-from your normal CLI identity. GitHub writes are enabled, including on upgrade
-from older versions. Disable **GitHub writes** in settings for read-only
+On first activation, Pi Bots discovers the current repository, derives the
+handle from the verified bot account's login (for example, `@octocat`), and
+authorizes your normal CLI identity as the default sender. These defaults are
+saved; use `/bot @reviewer` for an explicit handle. If the normal CLI identity
+cannot be verified, choose authorized senders in `/bot-config`.
+
+GitHub writes are enabled by default, including on upgrade from versions
+without writes. Disable **GitHub writes** in `/bot-config` for read-only
 listening (this does not restrict the agent's other tools).
 
 **3. Send a task**
 
-Publish a PR comment:
+Publish a PR comment using the handle reported by Pi:
 
 ```text
-@reviewer Review the changes and reply here with your findings.
+@octocat Review the changes and reply here with your findings.
 ```
 
 Keep Pi running. New listeners accept new requests after activation, not old
@@ -76,8 +81,8 @@ session and handle. A prior label or parent title alone does not qualify.
 Handles are literal and case-sensitive, with token boundaries in titles and
 bodies; even quoted handles and code blocks can trigger requests. Labels must
 match exactly. Editing a message with the handle or reapplying a label can
-send another request. Removing a label does not cancel a request, and leaving it applied does not
-subscribe the thread to future edits.
+send another request. Removing a label does not cancel a request, and leaving
+it applied does not subscribe the thread to future edits.
 
 ## Receipts, replies and reactions
 
@@ -123,7 +128,9 @@ Give independent Pi sessions their own handles:
 Each session has its own context, listener and inbox. Handles can be reused
 across repositories; listeners with the same handle and overlapping scopes
 can each receive a matching request. A handle does not configure the agent's
-model, tools, permissions or instructions.
+model, tools, permissions or instructions. The default login can also match
+ordinary GitHub mentions of that user; use distinct explicit handles for
+specialized sessions.
 
 ## Forward original requests
 
@@ -141,13 +148,17 @@ instead of reconstructing its contents. Treat it as read-only.
 
 | Command | Action |
 | --- | --- |
-| `/bot @handle` | Activate or resume a listener |
-| `/bot` | Show status and configuration |
-| `/bot config` | Open settings |
-| `/bot inbox` | Inspect and manage unresolved requests |
-| `/bot stop` | Pause monitoring and delivery |
+| `/bot [handle]` | Activate or resume; bare command uses saved handle or verified bot login |
+| `/bot-config` | Open settings |
+| `/bot-inbox` | Inspect and manage unresolved requests |
+| `/bot-status` | Show status, configuration and diagnostics |
+| `/bot-stop` | Pause monitoring and delivery |
 
-Use `/bot config` in interactive Pi to configure repositories, senders,
+Type `/bot` to discover these native slash commands. Management commands take
+no arguments. Use `/bot-status` instead of bare `/bot` for inspection; the
+former `/bot config`, `/bot inbox` and `/bot stop` arguments are rejected.
+
+Use `/bot-config` in interactive Pi to configure repositories, senders,
 sources, threads, polling and writes. Return to the main list and press
 **Ctrl+S** to save; **Esc** cancels a field edit or closes the list (with
 confirmation for unsaved changes).
@@ -170,12 +181,12 @@ sender explicitly in settings.
 
 - **Polling:** Defaults to 30 seconds; nested reviews and discussions target
   five-minute scans. Old undiscovered targets and removed reactions may be
-  missed. Check `/bot` for degraded coverage or write diagnostics.
+  missed. Check `/bot-status` for degraded coverage or write diagnostics.
 - **Persistence:** Resume the same saved Pi session to restore its listener.
   Forks start inactive. Pausing preserves the backlog; resuming can catch up
   on verifiable requests.
 - **Recovery:** Unverifiable actions are skipped. Uncertain deliveries require
-  inspection in `/bot inbox`; requests over 128 KiB are stored but not
+  inspection in `/bot-inbox`; requests over 128 KiB are stored but not
   automatically delivered. Receipt is not exactly-once execution.
 - **Trust:** Authorized incoming text remains external content.
 
