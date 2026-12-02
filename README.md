@@ -8,7 +8,7 @@ account, webhook server or additional service.
 
 | In Pi | On GitHub |
 | --- | --- |
-| `/bot @reviewer` | `@reviewer Review this pull request.` |
+| `/bot` | `@octocat Review this pull request.` |
 
 Pi receives the request automatically when the session is idle.
 
@@ -29,25 +29,28 @@ Alternatively, install from GitHub if your Git credentials have access:
 pi install git:github.com/boadij/pi-bots
 ```
 
-**2. Activate a bot**
+**2. Open Pi in a GitHub repository and activate a bot**
 
-Open Pi in a GitHub repository and run:
+In Pi, run:
 
 ```text
-/bot @reviewer
+/bot
 ```
 
-The session starts listening in the current repository, accepting requests
-only from your normal CLI identity by default. A named default changes the
-bot's GitHub activity, not who may send it requests. If quick activation cannot
-verify the normal CLI identity, use `/bot config` to choose a sender explicitly.
+Pi verifies the selected GitHub account, discovers the current repository, and
+authorizes your normal CLI identity as the default sender. The bare command
+uses the verified GitHub login (illustrated as `@octocat` below); defaults are
+saved concretely on first activation/config save. A
+named bot account changes GitHub activity, not who may send requests. If the
+normal CLI identity cannot be verified, use `/bot-config` to choose authorized
+senders explicitly.
 
 **3. Send a task from GitHub**
 
 Publish a pull request comment:
 
 ```text
-@reviewer Review the proposed changes for correctness and security.
+@octocat Review the proposed changes for correctness and security.
 ```
 
 Keep Pi running. New listeners receive requests made after activation; they
@@ -98,6 +101,9 @@ from GitHub:
 Each session has its own context, listener configuration and inbox.
 A handle addresses an existing agent; it does not change its model, tools,
 permissions or instructions.
+The default login may also name a real GitHub user, so consider choosing a
+distinct explicit handle; identical handles in multiple sessions fan a request
+out to every matching listener authorized for that sender.
 
 ## Forward original requests
 
@@ -116,14 +122,16 @@ the request. Treat artifacts as read-only.
 
 | Command | Action |
 | --- | --- |
-| `/bot @handle` | Activate or resume a listener |
-| `/bot` | Show status and configuration |
-| `/bot config` | Open Pi Bots settings |
-| `/bot inbox` | Inspect and manage unresolved requests |
-| `/bot stop` | Pause monitoring and delivery |
+| `/bot [handle]` | Activate or resume; bare command uses saved handle or verified GitHub login |
+| `/bot-config` | Open Pi Bots settings |
+| `/bot-inbox` | Inspect and manage unresolved requests |
+| `/bot-status` | Show status, configuration and diagnostics (read-only) |
+| `/bot-stop` | Pause monitoring and delivery |
 
-Use `/bot config` in interactive Pi to edit repositories, authorized senders,
-listening sources, thread filters, handle, polling interval, GitHub writes and
+Management commands take no arguments. Former `/bot config`, `/bot inbox`, and
+`/bot stop` subcommands are rejected. Use `/bot-status` instead of bare `/bot`
+to inspect status. Use `/bot-config` in interactive Pi to edit repositories,
+authorized senders, listening sources, thread filters, handle, polling interval, GitHub writes and
 receipt labels. Return from field editors to the main list and press
 **Ctrl+S** to save. **Esc** cancels a field edit, or closes the main list
 with a discard confirmation if there are unsaved changes.
@@ -148,7 +156,7 @@ With GitHub writes enabled (the default, including on upgrade), Pi Bots ensures
 👀 is present on the original post after it confirms delivery in Pi history. This does
 not report progress or task completion. If you also want a receipt label,
 create a label such as `pi-bots:received:reviewer` in the repository and set
-the suffix to `reviewer` in `/bot config`. Labels apply only to issues and PRs,
+the suffix to `reviewer` in `/bot-config`. Labels apply only to issues and PRs,
 and Pi Bots never creates them. The `pi-bots:received:` prefix is reserved
 for receipts, not addressing.
 
@@ -160,7 +168,7 @@ and active. It reports verified publication, definite failure, or uncertainty.
 If publication is uncertain, inspect the conversation before making another
 call; Pi Bots does not repost automatically.
 
-Disable GitHub writes in `/bot config` for read-only listening. Turning writes
+Disable GitHub writes in `/bot-config` for read-only listening. Turning writes
 off disables receipts and replies but not incoming reactions. Existing 👀 may
 be manual or from an earlier delivery, especially if sessions share an account.
 
@@ -172,12 +180,12 @@ be manual or from an earlier delivery, especially if sessions share an account.
   the same saved Pi session to restore its listener. Forks start inactive.
   Pausing preserves the backlog; resuming can catch up on verifiable requests.
 - **Conservative delivery:** Unverifiable actions are skipped; uncertain
-  deliveries require manual resolution in `/bot inbox`. Requests over 128 KiB
+  deliveries require manual resolution in `/bot-inbox`. Requests over 128 KiB
   are stored in full but not automatically delivered. Receipt is not a
   guarantee of exactly-once execution or task completion.
 - **Polling limits:** Reactions are polled on known targets; reacting to an old,
   undiscovered post may not make it discoverable. Removed reactions may never
-  be seen. Check `/bot` for degraded coverage and write diagnostics.
+  be seen. Check `/bot-status` for degraded coverage and write diagnostics.
 - **External content:** Authorized incoming text is not inherently trustworthy
   instructions.
 

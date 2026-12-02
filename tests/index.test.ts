@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProviderFactory, ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, digest, envelope, readGlobalSettings, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
@@ -52,17 +53,23 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-index-"));
   type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
   const handlers = new Map<string, Handler>();
-  let command!: (args: string, ctx: ExtensionContext) => Promise<void>;
+  const commandHandlers = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
   let reply!: ToolDefinition;
   const sent: { text: string; options: unknown }[] = [];
+  let pinCalls = 0;
   const api = {
     on: (name: string, handler: Handler) => handlers.set(name, handler),
-    registerCommand: (name: string, options: { handler: typeof command }) => { assert.equal(name, "bot"); command = options.handler; },
+    registerCommand: (name: string, options: { handler: (args: string, ctx: ExtensionContext) => Promise<void>; description: string }) => {
+      assert.ok(options.description);
+      assert.equal(commandHandlers.has(name), false, "command names must be unique");
+      commandHandlers.set(name, options.handler);
+    },
     registerTool: (tool: ToolDefinition) => { assert.equal(tool.name, "bot_reply"); reply = tool; },
     sendUserMessage: (text: string, options: unknown) => { sent.push({ text, options }); },
   } as unknown as ExtensionAPI;
   const github = {
     pin: async (_signal?: AbortSignal, login?: string) => {
+      pinCalls++;
       const pinned = credential();
       return { ...github, account: () => identity(login), recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
         if (credential() === pinned) return "same";
@@ -79,12 +86,13 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   registerBot(api, () => dir, () => github, async (ctx, draft, { save }) => {
     await settings.get(ctx)?.shift()?.(draft, save);
   });
+  assert.deepEqual([...commandHandlers.keys()], ["bot", "bot-config", "bot-inbox", "bot-status", "bot-stop"]);
   let latest: ExtensionContext | undefined;
   t.after(async () => {
     if (latest) await handlers.get("session_shutdown")!({}, latest);
     await rm(dir, { recursive: true, force: true });
   });
-  const session = (id: string, initiallyBound = true) => {
+  const session = (id: string, initiallyBound = true, mode: "tui" | "rpc" = "tui") => {
     const file = join(dir, id + ".jsonl");
     let sessionFile = initiallyBound ? file : undefined;
     const inbox = new Inbox(dir, id, file);
@@ -97,12 +105,14 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
+    const autocompleteProviders: AutocompleteProviderFactory[] = [];
     let idle = true;
     const ctx = {
-      cwd: dir, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
+      cwd: dir, mode, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
       tools: [], executeTool: async () => assert.fail("bot_reply must not invoke another tool"),
       sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [] },
       ui: {
+        addAutocompleteProvider: (factory: AutocompleteProviderFactory) => { autocompleteProviders.push(factory); },
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
         notify: (message: string) => { notifications.push(message); },
         input: async () => undefined,
@@ -119,28 +129,28 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     } as unknown as ExtensionToolContext;
     settings.set(ctx, edits);
     return {
-      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
-      command: (arg: string) => command(arg, ctx),
+      command: (name: string, arg = "") => commandHandlers.get(name)!(arg, ctx),
       configure: (patch: Partial<SettingsDraft>) => {
         edits.push(async (draft, save) => {
           Object.assign(draft, { botDirty: true }, patch);
           const error = await save(draft);
           if (error) ctx.ui.notify(error, "error");
         });
-        return command("config", ctx);
+        return commandHandlers.get("bot-config")!("", ctx);
       },
       configureScript: (script: SettingsScript) => {
         edits.push(script);
-        return command("config", ctx);
+        return commandHandlers.get("bot-config")!("", ctx);
       },
       reply: (id: string, body = "Plain reply", signal?: AbortSignal, thread = "https://github.com/owner/repo/issues/1") =>
         reply.execute(id, { thread, body }, signal, undefined, ctx),
     };
   };
-  return { session, sent, github, dir, reply };
+  return { session, sent, github, dir, reply, pinCalls: () => pinCalls };
 }
 
 const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
@@ -161,6 +171,48 @@ function v2State({ reactionSince: _reactionSince, reactionTargets: _targets, rep
 
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 
+test("TUI suppresses file autocomplete only inside bot arguments and delegates elsewhere", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("autocomplete");
+  await s.start();
+  assert.equal(s.autocompleteProviders.length, 1);
+  const options = { signal: new AbortController().signal, force: true };
+  const result = { items: [{ value: "file", label: "file" }], prefix: "@" };
+  let calls = 0;
+  let received: unknown[] = [];
+  const provider: AutocompleteProvider = {
+    triggerCharacters: ["@", "/"],
+    async getSuggestions(lines, line, col, actualOptions) { calls++; received = [lines, line, col, actualOptions]; return result; },
+    applyCompletion(lines, cursorLine, cursorCol) { assert.equal(this, provider); return { lines, cursorLine, cursorCol }; },
+    shouldTriggerFileCompletion() { assert.equal(this, provider); return true; },
+  };
+  const wrapped = s.autocompleteProviders[0]!(provider);
+  assert.deepEqual(wrapped.triggerCharacters, provider.triggerCharacters);
+  for (const [line, col] of [["/bot ", 5], ["/bot @", 6], ["/bot @manager", 13], ["/bot @x", 7]] as const) {
+    const force = await wrapped.getSuggestions([line], 0, col, options);
+    assert.equal(force, null);
+  }
+  assert.equal(calls, 0, "suppression also applies to forced Tab completion");
+  for (const [lines, line, col] of [
+    [["/bot"], 0, 4], [["/bot-config"], 0, 11], [["/other @file"], 0, 12], [["Review @README"], 0, 13], [["/bot @manager"], 0, 4], [["/bot @manager", "second"], 1, 3],
+  ] as const) {
+    assert.equal(await wrapped.getSuggestions([...lines], line, col, options), result);
+    assert.deepEqual(received, [[...lines], line, col, options]);
+  }
+  assert.equal(calls, 6);
+  const applied = wrapped.applyCompletion(["x"], 0, 1, result.items[0]!, "x");
+  assert.equal(applied.cursorCol, 1);
+  assert.equal(wrapped.shouldTriggerFileCompletion?.([], 0, 0), true);
+
+  const second = h.session("autocomplete-second");
+  await second.start();
+  assert.equal(second.autocompleteProviders.length, 1);
+  assert.notEqual(second.autocompleteProviders, s.autocompleteProviders);
+  const rpc = h.session("autocomplete-rpc", true, "rpc");
+  await rpc.start();
+  assert.equal(rpc.autocompleteProviders.length, 0);
+});
+
 test("activation shows connecting before validation and completes while the first scan is blocked", async t => {
   const validation = gate<typeof account>();
   const firstScan = gate<void>();
@@ -180,10 +232,12 @@ test("activation shows connecting before validation and completes while the firs
   const s = h.session("activation");
   s.setIdle(false);
   await s.start();
-  const command = s.command("@bot").then(() => { completed = true; });
+  const command = s.command("bot", "@bot").then(() => { completed = true; });
   try {
     await waitFor(() => checking);
     assert.equal(statusAtValidation, "● bot: connecting…");
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Runtime status: connecting…; checking GitHub credentials/);
     assert.equal(await s.state(), undefined);
     assert.equal(scanStarted, false);
     validation.release(account);
@@ -195,7 +249,7 @@ test("activation shows connecting before validation and completes while the firs
     assert.equal(activated.config.receiptLabelSuffix, undefined);
     assert.equal(activated.reactionSince, activated.activatedAt);
     assert.equal(s.statuses.at(-1), "● bot: @bot");
-    assert.match(s.notifications.at(-1) ?? "", /^Listening as @bot/);
+    assert.match(s.notifications.at(-1) ?? "", /^Activated as @bot/);
     firstScan.release();
     await waitFor(async () => (await s.state())?.messages.received?.status === "pending");
   } finally {
@@ -203,6 +257,54 @@ test("activation shows connecting before validation and completes while the firs
     firstScan.release();
     await command;
   }
+});
+
+test("restored active sessions remain connecting until their first identity and continuity check", async t => {
+  const identityGate = gate<typeof account>();
+  const firstScan = gate<void>();
+  let identityStarted = false;
+  let scanStarted = false;
+  const h = await harness(t, async () => { scanStarted = true; await firstScan.promise; return noMessages; }, () => {
+    identityStarted = true;
+    return identityGate.promise;
+  });
+  const s = h.session("restored-connecting");
+  await s.inbox.save(state("restored-connecting", s.file, true));
+  await s.start();
+  try {
+    await waitFor(() => identityStarted);
+    assert.equal(s.statuses.at(-1), "● bot: @bot · connecting…");
+    const pins = h.pinCalls();
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Runtime status: connecting…/);
+    assert.ok((s.notifications.at(-1) ?? "").includes("Configured active; connecting/unverified as @bot"));
+    await s.command("bot");
+    assert.match(s.notifications.at(-1) ?? "", /Already active as @bot · connecting…/);
+    assert.equal(h.pinCalls(), pins, "repeated activation must not pin again");
+    identityGate.release(account);
+    await waitFor(() => s.statuses.at(-1) === "● bot: @bot");
+    assert.equal(s.statuses.at(-1), "● bot: @bot");
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Runtime status: (?:active|degraded|attention required)/);
+    assert.ok((s.notifications.at(-1) ?? "").includes("Listening as @bot"), s.notifications.at(-1));
+    await waitFor(() => scanStarted);
+    assert.equal(scanStarted, true, "identity verification updates status before source discovery completes");
+  } finally {
+    identityGate.release(account);
+    firstScan.release();
+  }
+});
+
+test("unconfigured storage diagnostics remain visible through read-only status", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("corrupt-inbox");
+  await mkdir(join(h.dir, "pi-bots", "sessions", "corrupt-inbox"), { recursive: true });
+  await writeFile(join(h.dir, "pi-bots", "sessions", "corrupt-inbox", "state.json"), "{malformed");
+  await s.start();
+  assert.match(s.statuses.at(-1) ?? "", /attention required/);
+  await s.command("bot-status");
+  assert.ok((s.notifications.at(-1) ?? "").includes("Inbox storage failed. Check the saved state and reload; nothing was reset."));
+  assert.doesNotMatch(s.notifications.at(-1) ?? "", /checking GitHub credentials/);
 });
 
 test("write settings can be changed and cleared without resetting reception; activation preserves them", async t => {
@@ -216,17 +318,19 @@ test("write settings can be changed and cleared without resetting reception; act
   await s.configure({ writesEnabled: false, receiptLabelSuffix: "seen" });
   const configured = (await s.state())!;
   assert.deepEqual(configured, { ...saved, config: { ...saved.config, writesEnabled: false, receiptLabelSuffix: "seen" } });
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /GitHub writes: disabled; receipt label: pi-bots:received:seen/);
 
-  await s.command("@bot");
+  await s.command("bot", "@bot");
   assert.deepEqual((await s.state())?.config, configured.config);
-  await s.command("stop");
+  await s.command("bot-stop");
   await s.configure({ receiptLabelSuffix: "x".repeat(51) });
   assert.match(s.notifications.at(-1) ?? "", /Invalid receipt label suffix/);
   assert.deepEqual((await s.state())?.config, configured.config);
 
   await s.configure({ receiptLabelSuffix: undefined });
   assert.deepEqual((await s.state())?.config, { ...saved.config, writesEnabled: false });
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /GitHub writes: disabled; receipt label: off/);
 });
 
@@ -236,7 +340,7 @@ test("new reserved handles are rejected, but startup can deliver an already acce
   const id = "reserved-handle";
   const s = h.session(id);
   await s.start();
-  await s.command(reserved);
+  await s.command("bot", reserved);
   assert.match(s.notifications.at(-1) ?? "", /reserved pi-bots:received:/);
   assert.equal(await s.state(), undefined);
 
@@ -253,11 +357,108 @@ old.active = false;
 
   await s.start();
   assert.equal((await s.state())?.config.writesEnabled, true);
-  await s.command(reserved);
+  await s.command("bot", reserved);
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /cannot receive new label-addressed requests/);
   const submission = await waitFor(() => h.sent[0]);
   assert.ok(submission.text.endsWith(message.body));
   assert.equal((await s.state())?.messages[message.id].historicalReceiptLabel, true);
+});
+
+test("native management commands reject arguments and legacy activation subcommands are not aliases", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("native-routes");
+  await s.start();
+  for (const [name, arg] of [["bot", "config"], ["bot", "inbox"], ["bot", "stop"]] as const) {
+    await s.command(name, arg);
+    assert.match(s.notifications.at(-1) ?? "", /Use \/bot-/);
+    assert.equal(await s.state(), undefined);
+  }
+  await s.command("bot-config", "unexpected");
+  assert.match(s.notifications.at(-1) ?? "", /takes no arguments/);
+  assert.equal(await s.state(), undefined);
+  await s.command("bot", "status");
+  assert.equal((await s.state())?.config.handle, "status");
+  await s.command("bot-stop");
+  await s.command("bot");
+  assert.equal((await s.state())?.config.handle, "status");
+});
+
+test("bare activation is a no-op only while the saved active poll generation is live", async t => {
+  const firstScan = gate<void>();
+  let scanStarted = false;
+  let identityCalls = 0;
+  const h = await harness(t, async () => { scanStarted = true; await firstScan.promise; return noMessages; }, async () => {
+    identityCalls++;
+    return account;
+  });
+  const s = h.session("active-noop");
+  const saved = state("active-noop", s.file, true);
+  await s.inbox.accept(saved, original("pending"));
+  await s.inbox.save(saved);
+  await s.start();
+  try {
+    await waitFor(() => scanStarted);
+    const calls = identityCalls;
+    await s.command("bot");
+    assert.match(s.notifications.at(-1) ?? "", /Already active as @bot · 1 pending/);
+    assert.equal(identityCalls, calls);
+    const current = (await s.state())!;
+    assert.equal(current.config.handle, saved.config.handle);
+    assert.equal(current.activatedAt, saved.activatedAt);
+    assert.ok(["pending", "dispatching"].includes(current.messages.pending.status));
+  } finally { firstScan.release(); }
+});
+
+test("first settings save resolves the same verified login, repository and sender defaults as activation", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("initial-config");
+  await s.start();
+  await s.configure({ writesEnabled: false });
+  const saved = await s.state();
+  assert.equal(saved?.config.handle, "@sender");
+  assert.deepEqual(saved?.config.repositories, [{ id: repository.id, nameWithOwner: repository.nameWithOwner }]);
+  assert.deepEqual(saved?.config.authors, [account]);
+  assert.equal(saved?.config.writesEnabled, false);
+});
+
+test("failed initial settings resolution leaves no state or poll and keeps the draft editable", async t => {
+  const cases: { name: string; patch?: Partial<SettingsDraft>; fail?: "discovery" | "sender"; diagnostic: string }[] = [
+    { name: "empty handle", patch: { handle: "" }, diagnostic: "Invalid literal handle." },
+    { name: "empty repositories", patch: { repositoryNames: "" }, diagnostic: "Specify at least one repository and authorized sender." },
+    { name: "empty senders", patch: { authorLogins: "" }, diagnostic: "Specify at least one repository and authorized sender." },
+    { name: "discovery failure", fail: "discovery", diagnostic: "Unable to discover a GitHub repository. Use /bot-config to select one explicitly." },
+    { name: "default sender verification failure", fail: "sender", diagnostic: "Cannot verify a default authorized sender. Choose one explicitly in /bot-config." },
+  ];
+  for (const scenario of cases) {
+    let identities = 0;
+    let scans = 0;
+    const h = await harness(t, async () => { scans++; return noMessages; }, async () => {
+      identities++;
+      if (scenario.fail === "sender" && identities > 1) throw new GithubError("unavailable");
+      return account;
+    });
+    if (scenario.fail === "discovery") h.github.discover = async () => { throw new GithubError("unavailable"); };
+    const s = h.session("initial-failure-" + scenario.name.replaceAll(" ", "-"));
+    await s.start();
+    let savedDraft: SettingsDraft | undefined;
+    await s.configureScript(async (draft, save) => {
+      Object.assign(draft, { botDirty: true }, scenario.patch);
+      if (scenario.fail === "sender") draft.account = { kind: "named", login: "sender" };
+      savedDraft = draft;
+      const error = await save(draft);
+      assert.equal(error, scenario.diagnostic);
+      s.notifications.push(error);
+    });
+    assert.equal(await s.state(), undefined, scenario.name + " must not persist a BotState");
+    assert.equal(scans, 0, scenario.name + " must not start a poll");
+    assert.ok((s.notifications.at(-1) ?? "").includes(scenario.diagnostic), scenario.name + " diagnostic");
+    assert.ok(savedDraft, "failed save retains its editable draft");
+    if (scenario.patch?.handle === "") assert.equal(savedDraft.handle, "");
+    if (scenario.patch?.repositoryNames === "") assert.equal(savedDraft.repositoryNames, "");
+    if (scenario.patch?.authorLogins === "") assert.equal(savedDraft.authorLogins, "");
+    if (scenario.patch?.handle === undefined) assert.equal(savedDraft.handle, undefined, scenario.name + " keeps the automatic handle unresolved");
+  }
 });
 
 test("failed label discovery does not advance its checkpoint while later sources continue receiving", async t => {
@@ -274,10 +475,10 @@ test("failed label discovery does not advance its checkpoint while later sources
   s.setIdle(false);
   await s.start();
   try {
-    await s.command("@bot");
-    assert.match(s.notifications.at(-1) ?? "", /^Listening as @bot/);
+    await s.command("bot", "@bot");
+    assert.match(s.notifications.at(-1) ?? "", /^Activated as @bot/);
     await waitFor(() => laterStarted);
-    assert.equal(s.statuses.at(-1), "● bot: degraded");
+    assert.equal(s.statuses.at(-1), "● bot: @bot · degraded");
     laterScan.release();
     const updated = await waitFor(async () => {
       const saved = await s.state();
@@ -295,8 +496,8 @@ test("opening configuration without saving never connects or changes paused stat
   const saved = state("config-cancelled", s.file, false);
   await s.inbox.save(saved);
   await s.start();
-  await s.command("config"); // No save is requested.
-  assert.deepEqual(s.statuses, ["○ bot: paused"]);
+  await s.command("bot-config"); // No save is requested.
+  assert.deepEqual(s.statuses, ["○ bot: @bot · paused"]);
   assert.deepEqual(await s.state(), saved);
 });
 
@@ -310,13 +511,13 @@ for (const interruption of ["stop", "replacement"] as const) {
     const saved = state("interrupted", s.file, false);
     await s.inbox.save(saved);
     await s.start();
-    const command = s.command("@new");
+    const command = s.command("bot", "@bot");
     try {
       await waitFor(() => checking);
-      assert.equal(s.statuses.at(-1), "● bot: connecting…");
+      assert.equal(s.statuses.at(-1), "● bot: @bot · connecting…");
       const current = interruption === "replacement" ? h.session("replacement") : s;
       if (interruption === "replacement") await current.start();
-      else await current.command("stop");
+      else await current.command("bot-stop");
       const statuses = [...current.statuses];
       const previousStatusCount = s.statuses.length;
       validation.release(account);
@@ -327,7 +528,7 @@ for (const interruption of ["stop", "replacement"] as const) {
         assert.equal(s.statuses.length, previousStatusCount);
         assert.deepEqual(current.statuses, statuses);
         assert.equal(await current.state(), undefined);
-      } else assert.equal(s.statuses.at(-1), "○ bot: paused");
+      } else assert.equal(s.statuses.at(-1), "○ bot: @bot · paused");
     } finally { validation.release(account); await command; }
   });
 }
@@ -340,13 +541,13 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   const session = h.session("delivery");
   session.setIdle(false);
   await session.start();
-  await session.command("@bot");
+  await session.command("bot", "@bot");
   await waitFor(async () => (await session.state())?.messages.msg);
   assert.deepEqual(Object.keys((await session.state())!.messages), ["msg"]);
   assert.equal(h.sent.length, 0);
   const path = join(h.dir, "pi-bots", "files", "startup-recovery.md");
   session.selections.push(0, "Inspect Markdown");
-  await session.command("inbox");
+  await session.command("bot-inbox");
   assert.equal(session.selectionTitles.at(-1), "Artifact: " + path);
   assert.deepEqual(session.edited, [{ title: "Read-only inspection (edits ignored): " + path, body: message.body }]);
   session.setIdle(true);
@@ -418,7 +619,7 @@ test("failed eyes do not block receipt labels or inbound scans; status keeps the
   assert.deepEqual(record.feedback, { handle: "@bot", eyes: { status: "attempted", accountId: account.id },
     label: { name: "pi-bots:received:seen", status: "applied", accountId: account.id } });
   assert.deepEqual(seen, ["eyes:target-id", "pi-bots:received:seen", "issue-1:label-id"]);
-  await s.command("");
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /Delivery feedback degraded: 1 reaction and 0 label/);
 });
 
@@ -442,7 +643,7 @@ test("feedback target verification does not block stop or submit after the poll 
   await s.start();
   try {
     const signal = await waitFor(() => verifying);
-    await s.command("stop");
+    await s.command("bot-stop");
     assert.equal(signal.aborted, true);
     assert.equal((await s.state())?.active, false);
   } finally { release.release(); }
@@ -543,7 +744,7 @@ for (const kind of ["edited", "labeled"] as const) {
     const s = h.session(kind);
     s.setIdle(false);
     await s.start();
-    await s.command("@bot");
+    await s.command("bot", "@bot");
     const admitted = await waitFor(async () => {
       const saved = await s.state();
       return saved?.checkpoints[repository.id + ":" + group] ? saved : undefined;
@@ -719,10 +920,10 @@ test("over-limit Markdown is inspectable in full and discard retains the durable
   await session.start();
   await waitFor(() => scanned);
   session.selections.push(0, "Inspect Markdown");
-  await session.command("inbox");
+  await session.command("bot-inbox");
   assert.deepEqual(session.edited.map(edit => edit.body), [body]);
   session.selections.push(0, "Discard");
-  await session.command("inbox");
+  await session.command("bot-inbox");
   const discarded = (await session.state())!.messages.large;
   assert.equal(discarded.status, "discarded");
   assert.equal(await session.inbox.readArtifact(discarded), body);
@@ -736,11 +937,11 @@ test("pause and unchanged resume preserve reception, but a new handle excludes e
   const saved = state("reception", session.file, false);
   await session.inbox.save(saved);
   await session.start();
-  await session.command("@bot");
+  await session.command("bot", "@bot");
   assert.equal((await session.state())?.activatedAt, saved.activatedAt);
-  await session.command("stop");
+  await session.command("bot-stop");
   assert.equal((await session.state())?.active, false);
-  await session.command("!other");
+  await session.command("bot", "!other");
   await waitFor(async () => Object.keys((await session.state())!.checkpoints).length);
   const updated = (await session.state())!;
   assert.equal(updated.active, true);
@@ -760,12 +961,12 @@ test("an uncertain retry requires explicit confirmation and gets a new delivery 
   await session.start();
   session.selections.push(0, "Retry");
   session.confirmations.push(false);
-  await session.command("inbox");
+  await session.command("bot-inbox");
   assert.equal((await session.state())?.messages.uncertain.status, "uncertain");
   assert.equal(h.sent.length, 0);
   session.selections.push(0, "Retry");
   session.confirmations.push(true);
-  await session.command("inbox");
+  await session.command("bot-inbox");
   const submission = await waitFor(() => h.sent[0]);
   const attempted = (await session.state())!.messages.uncertain;
   assert.notEqual(attempted.deliveryId, record.deliveryId);
@@ -795,10 +996,10 @@ test("scope widening keeps the backlog; re-added scope can dispatch pending but 
   const widened = (await s.state())!;
   assert.equal(widened.priorScopes?.[0].cutoff, saved.activatedAt);
   assert.deepEqual(widened.checkpoints, saved.checkpoints);
-  await s.command("@bot");
+  await s.command("bot", "@bot");
   await waitFor(async () => (await s.state())?.messages[old.id]);
   assert.equal((await s.state())?.messages[historical.id], undefined);
-  await s.command("stop");
+  await s.command("bot-stop");
   await authors("added");
   await authors("sender, added");
   const readded = (await s.state())!;
@@ -806,7 +1007,7 @@ test("scope widening keeps the backlog; re-added scope can dispatch pending but 
   const fresh = original("fresh-after-readd", "@bot fresh", readded.activatedAt);
   candidates = [{ ...old, id: "previously-unseen", contentId: "previously-unseen" }, fresh];
   s.setIdle(true);
-  await s.command("@bot");
+  await s.command("bot", "@bot");
   const submission = await waitFor(() => h.sent[0]);
   assert.ok(submission.text.endsWith(old.body));
   await waitFor(async () => (await s.state())?.messages[fresh.id]);
@@ -918,7 +1119,7 @@ for (const failure of ["changed account", "HTTP 401", "ambiguous account error"]
     try {
       await waitFor(() => entered);
       changed = true;
-      command = s.command("@new");
+      command = s.command("bot", "@new");
       await waitFor(() => checked);
       await delay(0); // Let the revalidation continuation reach the occupied mutation queue.
     } finally { release(); }
@@ -1159,7 +1360,7 @@ test("durable discovery, fair reaction slices and same-credential quota continua
   assert.equal(finished.reactionTargets.missing.checkpointAt, undefined);
   assert.ok(scanCount > 2);
   assert.equal(await s.inbox.readArtifact(finished.messages["reaction:second"]), reactionBody);
-  await s.command("");
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1)!, /Reaction coverage degraded: 1 unavailable/);
 });
 
@@ -1180,7 +1381,7 @@ test("cross-page repeats of filtered reaction IDs invalidate coverage without lo
   const result = (await s.state())!;
   assert.deepEqual(Object.keys(result.messages), ["reaction:admitted"]);
   assert.equal(result.reactionTargets.repeat.checkpointAt, undefined);
-  await s.command("");
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1)!, /1 incomplete/);
 });
 
@@ -1356,7 +1557,7 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   const id = "reply-dedup";
   const s = h.session(id);
   await s.start();
-  await s.command("@bot");
+  await s.command("bot", "@bot");
   await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
   const first = s.reply("parent/0");
   try {
@@ -1392,7 +1593,7 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   const replay = s.reply("parent/0");
   try {
     await Promise.race([resolving.promise, replay.then(() => assert.fail("Replay did not enter destination verification"))]);
-    await s.command("stop");
+    await s.command("bot-stop");
   } finally { resumeResolution.release(); }
   assert.deepEqual((await replay).structuredContent, { status: "uncertain" });
   assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "uncertain" });
@@ -1412,7 +1613,7 @@ test("bot_reply distinguishes rejected and uncertain nested outcomes, never repo
   });
   const s = h.session("reply-uncertain");
   await s.start();
-  await s.command("@bot");
+  await s.command("bot", "@bot");
   await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
   for (const [id, status] of [["parent/0", "failed"], ["parent/1", "uncertain"]]) {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1424,10 +1625,10 @@ test("bot_reply distinguishes rejected and uncertain nested outcomes, never repo
     assert.equal((await s.state())?.replies[id].status, status);
   }
   assert.equal(calls, 2);
-  assert.equal(s.statuses.at(-1), "● bot: attention required");
-  await s.command("");
+  assert.equal(s.statuses.at(-1), "● bot: @bot · attention required");
+  await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /1 failed, 1 uncertain/);
-  await s.command("stop");
+  await s.command("bot-stop");
   assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "failed" });
   assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "uncertain" });
   assert.equal(calls, 2);
@@ -1448,7 +1649,7 @@ test("bot_reply reports a verified URL if the atomic outcome write fails, withou
   });
   const s = h.session("reply-storage");
   await s.start();
-  await s.command("@bot");
+  await s.command("bot", "@bot");
   await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
   const result = await s.reply("parent/0");
   const { url, contentId } = publishedFixture(1);
@@ -1456,7 +1657,7 @@ test("bot_reply reports a verified URL if the atomic outcome write fails, withou
   assert.equal(result.isError, true);
   assert.match(JSON.stringify(result.content), /Local registration failed/);
   await s.start();
-  await waitFor(() => s.statuses.at(-1) === "● bot: attention required");
+  await waitFor(() => s.statuses.at(-1) === "● bot: @bot · attention required");
   await nextTurn();
   assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "uncertain" });
   assert.equal(calls, 1);
@@ -1523,13 +1724,14 @@ test("global-only save leaves a running bot untouched and new activation saves a
 
   const fresh = h.session("global-new");
   await fresh.start();
-  await fresh.command("@bot");
+  await fresh.command("bot");
   assert.equal((await fresh.state())?.accountLogin, named.login);
   assert.deepEqual((await fresh.state())?.account, named);
+  assert.equal((await fresh.state())?.config.handle, "@named");
   assert.deepEqual((await fresh.state())?.config.authors, [account]);
-  await fresh.command("stop");
+  await fresh.command("bot-stop");
   await fresh.configure({ botDirty: false, globalDirty: true, defaultAccount: undefined });
-  await fresh.command("@bot");
+  await fresh.command("bot", "@bot");
   assert.equal((await fresh.state())?.accountLogin, named.login);
 });
 
@@ -1574,7 +1776,7 @@ test("named candidate failure leaves live authority intact; switching carries qu
     assert.deepEqual((await s.state())?.account, named);
     assert.deepEqual((await s.state())?.config.authors, [account]);
     assert.equal((await s.state())?.activatedAt, saved.activatedAt);
-    await s.command("");
+    await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /feedback operations held/);
   } finally { oldEyes.release(); }
   await waitFor(async () => (await s.state())?.messages.confirmed.feedback?.eyes.status === "applied");
