@@ -13,7 +13,8 @@ reports unavailable sources in the bot's operational status.
 
 New listeners exclude historical content, using the next whole second as the
 reception cutoff. The default polling interval is 30 seconds; nested reviews
-and discussions target a five-minute scan interval.
+and discussions target a five-minute scan interval. The primary polling interval
+accepts whole seconds from 1 to 86,400.
 
 ## Addressing rules
 
@@ -55,8 +56,9 @@ repositories, authorized authors, source types, thread filters, or polling
 interval. Repositories and senders are matched by stable GitHub IDs. The sender
 is the actor who published, edited, renamed, applied the label, or reacted, not
 necessarily the original author. Being a collaborator or knowing the handle is
-not authorization. Handles can be any nonempty literal string (for example,
-`!review`). Title and body matching is case-sensitive and token-bounded,
+not authorization. Handles are literal strings (for example, `!review`). Empty or whitespace-only
+handles, ASCII control characters and DEL are rejected. New handles cannot
+start with the case-insensitive reserved `pi-bots:received:` prefix. Title and body matching is case-sensitive and token-bounded,
 including inside Markdown quotes and code blocks. Label names must match the
 entire handle exactly, including case. If you publish or edit content from an
 authorized account and include your own listener’s handle literally, even in a
@@ -72,9 +74,11 @@ Already accepted pending items remain inspectable and can be delivered when
 they match the current filters again. In configuration,
 choose explicitly whether to keep, replace, or clear existing thread filters.
 
-GitHub write settings do not reset reception windows. Writes default to on;
+GitHub write settings do not reset reception windows. Writes default to on
+for new and upgraded bots;
 turn them off in `/bot config` to disable receipt feedback and `bot_reply`
-without disabling reaction reception.
+without disabling reaction reception. This does not change the agent's
+independent tools or GitHub permissions.
 
 ## Settings saves and account identity
 
@@ -82,7 +86,8 @@ The native settings list edits a draft. Ctrl+S from the main list validates
 and applies changes; a failed save keeps unapplied edits in the draft. Closing
 a dirty list requires confirmation to discard. Editing alone does not restart
 polling. Saving a new bot configuration activates it; saving an existing
-paused bot keeps it paused.
+paused bot keeps it paused. Esc cancels an individual field edit; return to
+the main list before saving.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -90,7 +95,12 @@ credential lookup, including inherited token variables. Named mode looks up
 the saved login in GitHub CLI storage without inherited token overrides.
 Pi Bots does not save tokens, switch the active CLI account or change the
 environment for ordinary `gh` or Git commands. Polling, reply publication and
-receipt writes all use the bot's selected credential.
+receipt writes all use the bot's selected credential. In the **GitHub account**
+row, choose normal CLI credentials or a stored named account. Browsing named
+accounts requires a `gh` version supporting `gh auth status --json hosts`;
+older versions (for example, 2.46.0) must be upgraded. Normal CLI credentials
+remain selectable if account discovery fails. If the normal CLI identity
+cannot be verified on initial activation, choose authorized senders explicitly.
 
 An existing bot resumes with its saved selector and must still verify as the
 saved GitHub ID. A missing credential or unexpected identity can pause the
@@ -102,8 +112,8 @@ selections retain their stable IDs.
 
 The default for new bots is stored in `<agent-dir>/pi-bots/settings.json`.
 A global-only save does not create, validate or restart the current bot;
-a changed named default is independently verified. Copying the default into
-a bot saves the draft's proposed choice, not a live link to the preference.
+a changed named default is independently verified. Selecting **Copy global default** in the GitHub account editor saves the
+draft's proposed default as a concrete choice, not a live link to the preference.
 When both parts change, validation precedes saving, then the bot is saved
 before the profile preference. If only the latter write fails, the applied
 bot settings stay clean and the global draft stays dirty for retry without
@@ -148,8 +158,9 @@ When Pi history confirms delivery, Pi Bots records the receipt and, if writes ar
 enabled, saves a feedback intent in the same commit. It then ensures 👀 is present
 on the original content, including the target of an incoming reaction. An optional
 suffix in `/bot config` selects an existing `pi-bots:received:<suffix>` label
-on the containing issue or PR. Blank disables labeling. Pi Bots never creates or
-removes labels and does not apply them to Discussions. The prefix is reserved case-insensitively:
+on the containing issue or PR. Blank disables labeling. The complete label name must be at most 50 characters and contain no control
+characters. Pi Bots never creates or removes labels and does not apply them
+to Discussions. The prefix is reserved case-insensitively:
 new handles cannot use it, and reserved labels do not trigger new requests even
 for pre-upgrade handles. Already accepted historical requests are preserved.
 
@@ -169,7 +180,9 @@ reaction specifically and never signals task completion.
 
 ## Publishing replies
 
-`bot_reply` accepts only `thread` and `body`. Use an HTTPS `github.com` issue,
+Publishing requires an active, verified, saved Pi session with GitHub writes
+enabled and permission to call the tool. `bot_reply` takes an object with only
+`thread` and `body`. Use an HTTPS `github.com` issue,
 PR or Discussion URL, or a supported, verifiable comment or review permalink.
 Unknown or mismatched anchors are rejected. Issue and PR permalinks post an
 ordinary conversation comment on the containing thread, not an inline comment
@@ -271,8 +284,9 @@ Pi history entry exists; it does not mean the agent completed the request.
 
 ## Limits
 
-- Handles only match in configured repositories, not platform-wide. Pi Bots
-  does not create a GitHub bot account. Receipts and replies use the
+- Handles only match in configured repositories, not platform-wide. Multiple
+  listeners with identical handles and overlapping scopes can each receive a
+  request. Pi Bots does not create a GitHub bot account. Receipts and replies use the
   authenticated GitHub account and its existing permissions.
 - An action only authorizes the snapshot at the time it was taken, never a
   later revision. Pi Bots skips actions if it cannot verify who acted and which
@@ -293,26 +307,41 @@ Pi history entry exists; it does not mean the agent completed the request.
 - Authorization identifies the sender, not the trustworthiness of quoted
   instructions or links in the incoming message.
 
-## GitHub fixture observations
+## Status and troubleshooting
 
-Preimplementation API probes in a disposable fixture exercised reaction reads
-on all eight source classifications, including Discussion replies, and observed
-same-second ties spanning pages. Adding or removing reactions did not change
-any tested target’s `updatedAt`. Review and inline-comment reactions pointed
-back to the enclosing PR, but the tested exact child connections had disjoint
-reaction IDs. The fixture API even accepted reactions on pending review content;
-reaction presence alone is not proof of publication.
+Use `/bot` to inspect the configured account, repositories, authorized senders,
+source and thread scope, polling coverage, pending feedback and reply outcomes.
 
-The fixture also verified duplicate receipt mutations, returned comment identity,
-Discussion parent semantics and the 262,144-byte comment limit on issue, PR and
-Discussion comments. These are API observations, not end-to-end Pi validation.
-The probes used one authorized account, so they did not verify permission denial
-or cross-account visibility. They did not exercise native Pi invocation, the
-restricted Herdsman Manager profile or the final integrated smoke test.
+| Status indicator | Meaning |
+| --- | --- |
+| `● bot: @reviewer` | Active, without a currently reported problem |
+| `● bot: @reviewer · 2 pending` | Active, with two pending or dispatching requests |
+| `● bot: connecting…` | Activation or validation in progress |
+| `● bot: degraded` | Incomplete coverage, rejected/unverified actions or write diagnostics |
+| `● bot: attention required` | A reported problem, held message or uncertain delivery/reply |
+| `○ bot: paused` | Monitoring and delivery paused |
+
+| Symptom | First action |
+| --- | --- |
+| No incoming request | Check activation, handle, repository, authorized sender, source and thread scope. Allow for polling; see addressing rules for historical and unverifiable content. |
+| Named accounts unavailable | Check that `gh auth status --json hosts` is supported and the desired account is stored. |
+| Credential changed | Revalidate with `/bot @handle` using the saved handle, or intentionally select another account in settings. |
+| Degraded coverage or missing receipt | Check `/bot` for source, reaction and write diagnostics, account permissions and held feedback. |
+| Uncertain delivery | Inspect `/bot inbox`; retrying may execute the request again. |
+| Uncertain reply | Inspect the actual GitHub conversation before issuing a new call. |
+| Inbox storage error | Check the saved state and reload. Do not reset storage to bypass the error. |
+
+## Development evidence
+
+See [PR #18](https://github.com/boadij/pi-bots/pull/18) and
+[issue #14](https://github.com/boadij/pi-bots/issues/14) for the GitHub API
+fixture observations and bidirectional communication validation, and
+[PR #22](https://github.com/boadij/pi-bots/pull/22) for account selection
+validation. Fixture observations are not proof of all end-to-end behaviors.
 
 ## Distribution policy
 
-Automated npm publication is disabled by default. The private GitHub repository
-does not make the unscoped npm package private. Public npm publication requires
-explicit authorization and separate publishing setup; public provenance is
-unavailable while the source repository is private.
+The release workflow publishes to npm only when a release is created and
+the repository variable `NPM_PUBLISH` is set to `true`. Publishing remains a
+maintainer-controlled operation. The package includes this behavioral
+reference alongside the extension and README.
