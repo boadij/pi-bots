@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProviderFactory, ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, digest, envelope, readGlobalSettings, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
@@ -55,6 +56,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   const commandHandlers = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
   let reply!: ToolDefinition;
   const sent: { text: string; options: unknown }[] = [];
+  let pinCalls = 0;
   const api = {
     on: (name: string, handler: Handler) => handlers.set(name, handler),
     registerCommand: (name: string, options: { handler: (args: string, ctx: ExtensionContext) => Promise<void>; description: string }) => {
@@ -67,6 +69,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   } as unknown as ExtensionAPI;
   const github = {
     pin: async (_signal?: AbortSignal, login?: string) => {
+      pinCalls++;
       const pinned = credential();
       return { ...github, account: () => identity(login), recheck: async (expected: typeof account, _signal: AbortSignal, fence: () => void) => {
         if (credential() === pinned) return "same";
@@ -89,7 +92,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     if (latest) await handlers.get("session_shutdown")!({}, latest);
     await rm(dir, { recursive: true, force: true });
   });
-  const session = (id: string, initiallyBound = true) => {
+  const session = (id: string, initiallyBound = true, mode: "tui" | "rpc" = "tui") => {
     const file = join(dir, id + ".jsonl");
     let sessionFile = initiallyBound ? file : undefined;
     const inbox = new Inbox(dir, id, file);
@@ -102,12 +105,14 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
+    const autocompleteProviders: AutocompleteProviderFactory[] = [];
     let idle = true;
     const ctx = {
-      cwd: dir, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
+      cwd: dir, mode, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
       tools: [], executeTool: async () => assert.fail("bot_reply must not invoke another tool"),
       sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [] },
       ui: {
+        addAutocompleteProvider: (factory: AutocompleteProviderFactory) => { autocompleteProviders.push(factory); },
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
         notify: (message: string) => { notifications.push(message); },
         input: async () => undefined,
@@ -124,7 +129,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     } as unknown as ExtensionToolContext;
     settings.set(ctx, edits);
     return {
-      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, edited, notifications, statuses, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
@@ -145,7 +150,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         reply.execute(id, { thread, body }, signal, undefined, ctx),
     };
   };
-  return { session, sent, github, dir, reply };
+  return { session, sent, github, dir, reply, pinCalls: () => pinCalls };
 }
 
 const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
@@ -165,6 +170,48 @@ function v2State({ reactionSince: _reactionSince, reactionTargets: _targets, rep
 }
 
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("TUI suppresses file autocomplete only inside bot arguments and delegates elsewhere", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("autocomplete");
+  await s.start();
+  assert.equal(s.autocompleteProviders.length, 1);
+  const options = { signal: new AbortController().signal, force: true };
+  const result = { items: [{ value: "file", label: "file" }], prefix: "@" };
+  let calls = 0;
+  let received: unknown[] = [];
+  const provider: AutocompleteProvider = {
+    triggerCharacters: ["@", "/"],
+    async getSuggestions(lines, line, col, actualOptions) { calls++; received = [lines, line, col, actualOptions]; return result; },
+    applyCompletion(lines, cursorLine, cursorCol) { assert.equal(this, provider); return { lines, cursorLine, cursorCol }; },
+    shouldTriggerFileCompletion() { assert.equal(this, provider); return true; },
+  };
+  const wrapped = s.autocompleteProviders[0]!(provider);
+  assert.deepEqual(wrapped.triggerCharacters, provider.triggerCharacters);
+  for (const [line, col] of [["/bot ", 5], ["/bot @", 6], ["/bot @manager", 13], ["/bot @x", 7]] as const) {
+    const force = await wrapped.getSuggestions([line], 0, col, options);
+    assert.equal(force, null);
+  }
+  assert.equal(calls, 0, "suppression also applies to forced Tab completion");
+  for (const [lines, line, col] of [
+    [["/bot"], 0, 4], [["/bot-config"], 0, 11], [["/other @file"], 0, 12], [["Review @README"], 0, 13], [["/bot @manager"], 0, 4], [["/bot @manager", "second"], 1, 3],
+  ] as const) {
+    assert.equal(await wrapped.getSuggestions([...lines], line, col, options), result);
+    assert.deepEqual(received, [[...lines], line, col, options]);
+  }
+  assert.equal(calls, 6);
+  const applied = wrapped.applyCompletion(["x"], 0, 1, result.items[0]!, "x");
+  assert.equal(applied.cursorCol, 1);
+  assert.equal(wrapped.shouldTriggerFileCompletion?.([], 0, 0), true);
+
+  const second = h.session("autocomplete-second");
+  await second.start();
+  assert.equal(second.autocompleteProviders.length, 1);
+  assert.notEqual(second.autocompleteProviders, s.autocompleteProviders);
+  const rpc = h.session("autocomplete-rpc", true, "rpc");
+  await rpc.start();
+  assert.equal(rpc.autocompleteProviders.length, 0);
+});
 
 test("activation shows connecting before validation and completes while the first scan is blocked", async t => {
   const validation = gate<typeof account>();
@@ -210,6 +257,54 @@ test("activation shows connecting before validation and completes while the firs
     firstScan.release();
     await command;
   }
+});
+
+test("restored active sessions remain connecting until their first identity and continuity check", async t => {
+  const identityGate = gate<typeof account>();
+  const firstScan = gate<void>();
+  let identityStarted = false;
+  let scanStarted = false;
+  const h = await harness(t, async () => { scanStarted = true; await firstScan.promise; return noMessages; }, () => {
+    identityStarted = true;
+    return identityGate.promise;
+  });
+  const s = h.session("restored-connecting");
+  await s.inbox.save(state("restored-connecting", s.file, true));
+  await s.start();
+  try {
+    await waitFor(() => identityStarted);
+    assert.equal(s.statuses.at(-1), "● bot: @bot · connecting…");
+    const pins = h.pinCalls();
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Runtime status: connecting…/);
+    assert.ok((s.notifications.at(-1) ?? "").includes("Configured active; connecting/unverified as @bot"));
+    await s.command("bot");
+    assert.match(s.notifications.at(-1) ?? "", /Already active as @bot · connecting…/);
+    assert.equal(h.pinCalls(), pins, "repeated activation must not pin again");
+    identityGate.release(account);
+    await waitFor(() => s.statuses.at(-1) === "● bot: @bot");
+    assert.equal(s.statuses.at(-1), "● bot: @bot");
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Runtime status: (?:active|degraded|attention required)/);
+    assert.ok((s.notifications.at(-1) ?? "").includes("Listening as @bot"), s.notifications.at(-1));
+    await waitFor(() => scanStarted);
+    assert.equal(scanStarted, true, "identity verification updates status before source discovery completes");
+  } finally {
+    identityGate.release(account);
+    firstScan.release();
+  }
+});
+
+test("unconfigured storage diagnostics remain visible through read-only status", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("corrupt-inbox");
+  await mkdir(join(h.dir, "pi-bots", "sessions", "corrupt-inbox"), { recursive: true });
+  await writeFile(join(h.dir, "pi-bots", "sessions", "corrupt-inbox", "state.json"), "{malformed");
+  await s.start();
+  assert.match(s.statuses.at(-1) ?? "", /attention required/);
+  await s.command("bot-status");
+  assert.ok((s.notifications.at(-1) ?? "").includes("Inbox storage failed. Check the saved state and reload; nothing was reset."));
+  assert.doesNotMatch(s.notifications.at(-1) ?? "", /checking GitHub credentials/);
 });
 
 test("write settings can be changed and cleared without resetting reception; activation preserves them", async t => {
@@ -325,6 +420,45 @@ test("first settings save resolves the same verified login, repository and sende
   assert.deepEqual(saved?.config.repositories, [{ id: repository.id, nameWithOwner: repository.nameWithOwner }]);
   assert.deepEqual(saved?.config.authors, [account]);
   assert.equal(saved?.config.writesEnabled, false);
+});
+
+test("failed initial settings resolution leaves no state or poll and keeps the draft editable", async t => {
+  const cases: { name: string; patch?: Partial<SettingsDraft>; fail?: "discovery" | "sender"; diagnostic: string }[] = [
+    { name: "empty handle", patch: { handle: "" }, diagnostic: "Invalid literal handle." },
+    { name: "empty repositories", patch: { repositoryNames: "" }, diagnostic: "Specify at least one repository and authorized sender." },
+    { name: "empty senders", patch: { authorLogins: "" }, diagnostic: "Specify at least one repository and authorized sender." },
+    { name: "discovery failure", fail: "discovery", diagnostic: "Unable to discover a GitHub repository. Use /bot-config to select one explicitly." },
+    { name: "default sender verification failure", fail: "sender", diagnostic: "Cannot verify a default authorized sender. Choose one explicitly in /bot-config." },
+  ];
+  for (const scenario of cases) {
+    let identities = 0;
+    let scans = 0;
+    const h = await harness(t, async () => { scans++; return noMessages; }, async () => {
+      identities++;
+      if (scenario.fail === "sender" && identities > 1) throw new GithubError("unavailable");
+      return account;
+    });
+    if (scenario.fail === "discovery") h.github.discover = async () => { throw new GithubError("unavailable"); };
+    const s = h.session("initial-failure-" + scenario.name.replaceAll(" ", "-"));
+    await s.start();
+    let savedDraft: SettingsDraft | undefined;
+    await s.configureScript(async (draft, save) => {
+      Object.assign(draft, { botDirty: true }, scenario.patch);
+      if (scenario.fail === "sender") draft.account = { kind: "named", login: "sender" };
+      savedDraft = draft;
+      const error = await save(draft);
+      assert.equal(error, scenario.diagnostic);
+      s.notifications.push(error);
+    });
+    assert.equal(await s.state(), undefined, scenario.name + " must not persist a BotState");
+    assert.equal(scans, 0, scenario.name + " must not start a poll");
+    assert.ok((s.notifications.at(-1) ?? "").includes(scenario.diagnostic), scenario.name + " diagnostic");
+    assert.ok(savedDraft, "failed save retains its editable draft");
+    if (scenario.patch?.handle === "") assert.equal(savedDraft.handle, "");
+    if (scenario.patch?.repositoryNames === "") assert.equal(savedDraft.repositoryNames, "");
+    if (scenario.patch?.authorLogins === "") assert.equal(savedDraft.authorLogins, "");
+    if (scenario.patch?.handle === undefined) assert.equal(savedDraft.handle, undefined, scenario.name + " keeps the automatic handle unresolved");
+  }
 });
 
 test("failed label discovery does not advance its checkpoint while later sources continue receiving", async t => {

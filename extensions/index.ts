@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { Github, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
@@ -182,6 +182,7 @@ type Binding = {
   activation?: AbortController;
   blocked: boolean;
   verified: boolean;
+  initialVerificationPending: boolean;
   authEpoch: number;
   problem?: string;
   coverage: Map<string, string>;
@@ -292,6 +293,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const s = b.state;
     if (!s) return undefined;
     if (!s.active) return "paused";
+    if (b.initialVerificationPending) return "connecting…";
     if (condition) return condition;
     const pending = Object.values(s.messages).filter(r => r.status === "pending" || r.status === "dispatching").length;
     return pending ? pending + " pending" : undefined;
@@ -577,6 +579,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   function startPoll(b: Binding) {
     stopPoll(b);
+    b.initialVerificationPending = true;
+    status(b);
     b.feedbackProblem = undefined;
     const poll = new AbortController();
     const { signal } = poll;
@@ -865,6 +869,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         pinned = operation;
         pinnedEpoch = authEpoch;
         b.verified = authEpoch === b.authEpoch;
+        if (b.verified && b.initialVerificationPending) {
+          b.initialVerificationPending = false;
+          status(b);
+        }
         schedulePump(b);
         const runFeedbackFirst = feedbackFirst;
         feedbackFirst = !feedbackFirst;
@@ -1049,12 +1057,24 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    if (ctx.mode === "tui") {
+      const wrapAutocomplete: AutocompleteProviderFactory = current => ({
+        triggerCharacters: current.triggerCharacters,
+        async getSuggestions(lines, line, col, options) {
+          if (line === 0 && lines[line]?.slice(0, col).startsWith("/bot ")) return null;
+          return current.getSuggestions(lines, line, col, options);
+        },
+        applyCompletion: current.applyCompletion.bind(current),
+        shouldTriggerFileCompletion: current.shouldTriggerFileCompletion?.bind(current),
+      });
+      ctx.ui.addAutocompleteProvider(wrapAutocomplete);
+    }
     if (current) { stopPoll(current); current.life.abort(); current.command?.abort(); }
     const id = ctx.sessionManager.getSessionId();
     const file = ctx.sessionManager.getSessionFile();
     const b: Binding = {
       ctx, id, file, inbox: new Inbox(agentDir(), id, file), gh: createGithub(ctx.cwd), life: new AbortController(),
-      blocked: false, verified: false, authEpoch: 0, coverage: new Map(), rejected: new Map(), unverifiedPublications: new Map(), holds: new Map(),
+      blocked: false, verified: false, initialVerificationPending: false, authEpoch: 0, coverage: new Map(), rejected: new Map(), unverifiedPublications: new Map(), holds: new Map(),
       feedbackReservations: new Map(),
     };
     current = b;
@@ -1105,7 +1125,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const replies = Object.values(state.replies);
         const held = heldFeedback(state);
         const replyCount = (status: ReplyIntent["status"]) => replies.filter(reply => reply.status === status).length;
-        return (state.active ? "Listening as " : "Paused: ") + config.handle +
+        return (state.active ? b.initialVerificationPending ? "Configured active; connecting/unverified as " : "Listening as " : "Paused: ") + config.handle +
           "\nGitHub account: " + (state.accountLogin ?? "normal CLI credentials") + " (last verified: " + state.account.login + ")" +
           "\nRepositories: " + config.repositories.map(r => r.nameWithOwner).join(", ") +
           "\nAuthorized senders: " + config.authors.map(a => a.login).join(", ") +
@@ -1133,8 +1153,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (op === "status") {
         if (arg) { ctx.ui.notify("Usage: /bot-status", "warning"); return; }
         ctx.ui.notify(s ? "Runtime status: " + (statusLabel(b) ?? "active") + "\n" + describe(s) :
-          statusLabel(b) ? "Runtime status: " + statusLabel(b) + "; checking GitHub credentials." :
-            b.problem ?? "Inactive. Use /bot to activate or /bot-config to configure.", "info");
+          b.problem ?? (statusLabel(b) === "connecting…" ? "Runtime status: connecting…; checking GitHub credentials." :
+            "Inactive. Use /bot to activate or /bot-config to configure."), "info");
         return;
       }
       if (op !== "activate" && arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }

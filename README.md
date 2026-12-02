@@ -8,7 +8,7 @@ account, webhook server or additional service.
 
 | In Pi | On GitHub |
 | --- | --- |
-| `/bot @reviewer` | `@reviewer Review this pull request.` |
+| `/bot` | `@octocat Review this pull request.` |
 
 Pi receives the request automatically when the session is idle.
 
@@ -34,13 +34,13 @@ pi install git:github.com/boadij/pi-bots
 In Pi, run:
 
 ```text
-/bot @reviewer
+/bot
 ```
 
 Pi verifies the selected GitHub account, discovers the current repository, and
-authorizes your normal CLI identity as the default sender. The explicit `@reviewer`
-handle is saved on activation. If you omit the handle, Pi uses the verified
-GitHub login; defaults are saved concretely on first activation/config save. A
+authorizes your normal CLI identity as the default sender. The bare command
+uses the verified GitHub login (illustrated as `@octocat` below); defaults are
+saved concretely on first activation/config save. A
 named bot account changes GitHub activity, not who may send requests. If the
 normal CLI identity cannot be verified, use `/bot-config` to choose authorized
 senders explicitly.
@@ -50,7 +50,7 @@ senders explicitly.
 Publish a pull request comment:
 
 ```text
-@reviewer Review the proposed changes for correctness and security.
+@octocat Review the proposed changes for correctness and security.
 ```
 
 Keep Pi running. New listeners receive requests made after activation; they
