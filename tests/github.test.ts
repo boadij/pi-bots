@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { Github, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github.ts";
+import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github.ts";
 
 import type { ReactionTarget } from "../extensions/inbox.ts";
 
@@ -988,12 +988,26 @@ test("strict destination and body checks reject malformed input without a CLI re
     platform + "/pull/1/files", platform + "/issues/%32", platform + "/issues/9007199254740992", platform + "/issues/2\n",
     "https://github.com:443/example/project/issues/2", "https://github.com@evil.example/example/project/issues/2",
     "https://github.com/example/../issues/2", "http://github.com/example/project/issues/2", "https://github.com/other/project/issues/2"]) {
-    await assert.rejects(gh.resolveReply(url, [repo]), GithubError);
+    await assert.rejects(gh.resolveReply(url, [repo]), GithubDestinationRejected);
   }
   for (const value of [" ", "\uD800", "\uDC00", "🌟".repeat(65_536) + "x", "quoted @bot"]) {
     assert.throws(() => validateReplyBody(value, "@bot"), GithubWriteRejected);
   }
   assert.doesNotThrow(() => validateReplyBody("🌟".repeat(65_536), "@bot"));
+});
+
+test("reply destination verification distinguishes contradictory identity from incomplete and HTTP responses", async t => {
+  const gh = await fixture(t, [
+    gql({ repository: { ...repository, id: "other-repo" } }, "owner=example", "repo=project"),
+    verified(), rootLookup({ ...issueRoot, number: 3 }),
+    verified(), rootLookup({ ...issueRoot, repository: { id: "" } }),
+    verified(), { ...rootLookup(issueRoot), value: {}, status: 404 },
+  ]);
+  const resolve = () => gh.resolveReply(platform + "/issues/2", [repo]);
+  await assert.rejects(resolve(), GithubDestinationRejected);
+  await assert.rejects(resolve(), GithubDestinationRejected);
+  await assert.rejects(resolve(), error => error instanceof GithubError && !(error instanceof GithubDestinationRejected) && error.status === undefined);
+  await assert.rejects(resolve(), error => error instanceof GithubError && !(error instanceof GithubDestinationRejected) && error.status === 404);
 });
 
 test("Discussion reply destinations resolve unknown anchors inside the root and normalize a reply to its proven parent", async t => {
@@ -1008,13 +1022,21 @@ test("Discussion reply destinations resolve unknown anchors inside the root and 
     gql({ node: child }, "id=" + child.id), gql({ node: parent }, "id=" + parent.id),
     { ...mockMutation({ comment: posted }, { id: discussionRoot.id, body: replyBody, replyTo: parent.id }), queryDocument: discussionDocument(true) },
     verified(), rootLookup(discussionRoot), gql({ node: { ...child, discussion: { ...discussionRoot, id: "other" } } }, "id=" + child.id),
+    verified(), rootLookup(discussionRoot), gql({ node: { ...child, id: "other" } }, "id=" + child.id),
+    verified(), rootLookup(discussionRoot), gql({ node: { ...child, url: null } }, "id=" + child.id),
+    verified(), rootLookup(discussionRoot), gql({ node: { ...child, discussion: null } }, "id=" + child.id),
   ])).pin();
   const dest = await gh.resolveReply(child.url, [repo]);
   assert.equal(dest.destinationId, parent.id);
   assert.deepEqual(await gh.publishReply(dest, replyBody, "@bot", actor), {
     contentId: posted.id, source: "discussion_comment", url: posted.url, publishedAt: date,
   });
-  await assert.rejects(gh.resolveReply(child.url, [repo], [{ contentId: child.id, repository: repo, source: "discussion_comment", thread: discussionThread, url: child.url }]), /did not verify/);
+  const resolve = () => gh.resolveReply(child.url, [repo], [{ contentId: child.id, repository: repo, source: "discussion_comment", thread: discussionThread, url: child.url }]);
+  await assert.rejects(resolve(), GithubDestinationRejected);
+  await assert.rejects(resolve(), GithubDestinationRejected);
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(resolve(), error => error instanceof GithubError && !(error instanceof GithubDestinationRejected));
+  }
 });
 
 test("Discussion root destinations submit a complete top-level comment mutation", async t => {

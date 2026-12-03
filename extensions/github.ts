@@ -41,6 +41,8 @@ export class GithubError extends Error {
   }
 }
 
+export class GithubDestinationRejected extends GithubError {}
+
 class ResponseTooLarge extends GithubError {}
 class UnresolvedNodeError extends GithubError {}
 type ReactionQuery = "batch" | "singleton";
@@ -71,6 +73,7 @@ function required(value: unknown): Obj {
   return result;
 }
 function str(value: unknown): value is string { return typeof value === "string" && value.length > 0; }
+function differentIdentity(value: unknown, expected: string): boolean { return str(value) && value !== expected; }
 function timestamp(value: unknown): value is string { return str(value) && Number.isFinite(Date.parse(value)); }
 function serverTimestamp(value: unknown): value is string {
   if (!timestamp(value)) return false;
@@ -87,8 +90,8 @@ function user(value: unknown): GitHubIdentity | undefined {
 function numberValid(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
-function nameParts(name: string): [string, string] {
-  if (!/^[\w-]+\/[\w.-]+$/.test(name) || /\/\.{1,2}$/.test(name)) throw new GithubError("Expected a GitHub owner/repository name");
+function nameParts(name: string, ErrorType = GithubError): [string, string] {
+  if (!/^[\w-]+\/[\w.-]+$/.test(name) || /\/\.{1,2}$/.test(name)) throw new ErrorType("Expected a GitHub owner/repository name");
   return name.split("/") as [string, string];
 }
 function repoInfo(value: unknown): Repository & { discussionsEnabled: boolean } {
@@ -385,27 +388,27 @@ export function validateReplyBody(body: string, handle: string): void {
   if (!str(handle) || containsHandle(body, handle)) throw new GithubWriteRejected("Reply body cannot mention the sending listener");
 }
 
-function parseThreadUrl(value: unknown) {
-  if (!str(value)) throw new GithubError("Invalid GitHub conversation URL");
+function parseThreadUrl(value: unknown, ErrorType = GithubError) {
+  if (!str(value)) throw new ErrorType("Invalid GitHub conversation URL");
   // Check raw syntax before URL normalization (ports, dot segments, escapes, and whitespace are not locators).
   const match = /^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/(issues|pull|discussions)\/([1-9][0-9]*)(?:#([\w-]+))?$/.exec(value);
-  if (!match || match[0] !== value) throw new GithubError("Invalid GitHub conversation URL");
+  if (!match || match[0] !== value) throw new ErrorType("Invalid GitHub conversation URL");
   const url = new URL(value);
   const [, name, path, numberText, anchor] = match;
-  nameParts(name);
+  nameParts(name, ErrorType);
   const number = Number(numberText);
-  if (url.hostname !== "github.com" || !numberValid(number) || number > 2_147_483_647) throw new GithubError("Invalid GitHub conversation URL");
+  if (url.hostname !== "github.com" || !numberValid(number) || number > 2_147_483_647) throw new ErrorType("Invalid GitHub conversation URL");
   const kind: ThreadFilter["kind"] = path === "issues" ? "issue" : path === "pull" ? "pull_request" : "discussion";
   let child: { source: SourceKind; id: string; path?: string } | undefined;
   if (anchor) {
     const parsed = /^(issuecomment-|pullrequestreview-|discussion_r|discussioncomment-)([1-9][0-9]*)$/.exec(anchor);
-    if (!parsed) throw new GithubError("Unsupported GitHub conversation anchor");
+    if (!parsed) throw new ErrorType("Unsupported GitHub conversation anchor");
     const [, prefix, id] = parsed;
     if (prefix === "issuecomment-" && kind !== "discussion") child = { source: kind === "issue" ? "issue_comment" : "pull_request_comment", id, path: "issues/comments/" + id };
     if (prefix === "pullrequestreview-" && kind === "pull_request") child = { source: "review", id, path: "pulls/" + number + "/reviews/" + id };
     if (prefix === "discussion_r" && kind === "pull_request") child = { source: "review_comment", id, path: "pulls/comments/" + id };
     if (prefix === "discussioncomment-" && kind === "discussion") child = { source: "discussion_comment", id };
-    if (!child) throw new GithubError("Unsupported GitHub conversation anchor");
+    if (!child) throw new ErrorType("Unsupported GitHub conversation anchor");
   }
   return { name, kind, number, anchor, child };
 }
@@ -613,7 +616,7 @@ export class Github {
 
   async #verify(repo: Repository, signal?: AbortSignal) {
     const current = await this.repository(repo.nameWithOwner, signal);
-    if (current.id !== repo.id) throw new GithubError("GitHub repository identity changed");
+    if (current.id !== repo.id) throw new GithubDestinationRejected("GitHub repository identity changed");
     return current;
   }
 
@@ -630,7 +633,18 @@ export class Github {
       " { url createdAt publishedAt " + fields + " } } }", { id: locator.contentId }, signal);
     const node = required(raw);
     const rootId = targetRoot(node, locator)?.id;
-    if (!str(rootId)) throw new GithubError("GitHub target identity did not verify");
+    if (!str(rootId)) {
+      const { source, repository, thread } = locator;
+      const root = threadRoot(node, source);
+      const remoteRepo = obj(source === "discussion_comment" ? root?.repository : node.repository);
+      if (differentIdentity(node.id, locator.contentId) || differentIdentity(node.__typename, type) ||
+          differentIdentity(remoteRepo?.id, repository.id) || differentIdentity(obj(root?.repository)?.id, repository.id) ||
+          (numberValid(root?.number) && root.number !== thread.number) || thread.repositoryId !== repository.id ||
+          thread.kind !== threadKind(source) || (source === "issue_comment" && str(obj(node.pullRequest)?.id))) {
+        throw new GithubDestinationRejected("GitHub target identity did not verify");
+      }
+      throw new GithubError("GitHub target identity did not verify");
+    }
     return { node, rootId };
   }
 
@@ -657,6 +671,9 @@ export class Github {
           ") { " + pageInfo + " nodes { id url " + (replies ? "" : "replies(first:1) { totalCount }") + " } } } } }",
           { id: parentId, ...(after ? { after } : {}) }, signal);
         const parent = required(node);
+        if (differentIdentity(parent.id, parentId) || differentIdentity(parent.__typename, type)) {
+          throw new GithubDestinationRejected("GitHub Discussion lookup identity mismatch");
+        }
         if (parent.id !== parentId || parent.__typename !== type) throw new GithubError("GitHub Discussion lookup identity mismatch");
         const connection = required(parent[field]);
         const info = required(connection.pageInfo);
@@ -684,9 +701,9 @@ export class Github {
   }
 
   async resolveReply(url: string, repositories: readonly Repository[], knownTargets: readonly KnownTarget[] = [], signal?: AbortSignal): Promise<ReplyDestination> {
-    const expected = parseThreadUrl(url);
+    const expected = parseThreadUrl(url, GithubDestinationRejected);
     const configured = repositories.find(repo => repo.nameWithOwner.toLowerCase() === expected.name.toLowerCase());
-    if (!configured) throw new GithubError("GitHub conversation repository is not configured");
+    if (!configured) throw new GithubDestinationRejected("GitHub conversation repository is not configured");
     const repository = await this.#verify(configured, signal);
     const [owner, repo] = nameParts(repository.nameWithOwner);
     const source = expected.kind;
@@ -697,6 +714,10 @@ export class Github {
     const remote = required(raw);
     const root = required(remote.root);
     const thread = { repositoryId: repository.id, kind: expected.kind, number: expected.number };
+    if (differentIdentity(remote.id, repository.id) || differentIdentity(obj(root.repository)?.id, repository.id) ||
+        differentIdentity(root.__typename, type) || (numberValid(root.number) && root.number !== thread.number)) {
+      throw new GithubDestinationRejected("GitHub conversation identity did not verify");
+    }
     if (remote.id !== repository.id || obj(root.repository)?.id !== repository.id || root.__typename !== type || root.number !== thread.number || !str(root.id)) {
       throw new GithubError("GitHub conversation identity did not verify");
     }
@@ -709,7 +730,8 @@ export class Github {
       let locator = known?.contentId;
       if (!locator && child.path) {
         const candidate = required((await this.#api(["--method", "GET", "repos/" + repository.nameWithOwner + "/" + child.path], signal)).value);
-        if (!str(candidate.node_id) || !samePermalink(candidate.html_url, canonical)) throw new GithubError("GitHub comment locator did not verify");
+        if (!str(candidate.node_id)) throw new GithubError("GitHub comment locator did not verify");
+        if (!samePermalink(candidate.html_url, canonical)) throw new GithubDestinationRejected("GitHub comment locator did not verify");
         const { node } = await this.#graphql("query($id:ID!) { node(id:$id) { id } }", { id: candidate.node_id }, signal);
         const id = obj(node)?.id;
         if (!str(id)) throw new GithubError("GitHub comment canonical identity did not verify");
@@ -717,17 +739,21 @@ export class Github {
       }
       locator ??= await this.#discussionLocator(root.id, canonical, signal);
       const proof = await this.#targetNode({ contentId: locator, repository, thread, source: child.source }, signal);
-      if (proof.rootId !== root.id || !samePermalink(proof.node.url, canonical) ||
-          !contentPublication(proof.node, child.source)) {
+      if (proof.rootId !== root.id || !samePermalink(proof.node.url, canonical)) {
+        throw new GithubDestinationRejected("GitHub comment destination did not verify");
+      }
+      if (!contentPublication(proof.node, child.source)) {
         throw new GithubError("GitHub comment destination did not verify");
       }
       if (child.source === "discussion_comment") {
         destinationId = locator;
         if (proof.node.replyTo !== null) {
           const parentId = obj(proof.node.replyTo)?.id;
-          if (!str(parentId) || parentId === locator) throw new GithubError("GitHub Discussion reply parent did not verify");
+          if (!str(parentId)) throw new GithubError("GitHub Discussion reply parent did not verify");
+          if (parentId === locator) throw new GithubDestinationRejected("GitHub Discussion reply parent did not verify");
           const parent = await this.#targetNode({ contentId: parentId, repository, thread, source: child.source }, signal);
-          if (parent.rootId !== root.id || parent.node.replyTo !== null || !contentPublication(parent.node, child.source)) throw new GithubError("GitHub Discussion reply parent did not verify");
+          if (parent.rootId !== root.id || str(obj(parent.node.replyTo)?.id)) throw new GithubDestinationRejected("GitHub Discussion reply parent did not verify");
+          if (parent.node.replyTo !== null || !contentPublication(parent.node, child.source)) throw new GithubError("GitHub Discussion reply parent did not verify");
           destinationId = parentId;
         }
       }

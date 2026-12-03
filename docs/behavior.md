@@ -212,9 +212,9 @@ reaction specifically and never signals task completion.
 
 ## Publishing replies
 
-Publishing requires an active, verified, saved Pi session with GitHub writes
-enabled and permission to call the tool. `bot_reply` takes an object with only
-`thread` and `body`. Use an HTTPS `github.com` issue,
+Publishing requires an active, saved Pi session with verified write authority,
+GitHub writes enabled and permission to call the tool. `bot_reply` takes an
+object with only `thread` and `body`. Use an HTTPS `github.com` issue,
 PR or Discussion URL, or a supported, verifiable comment or review permalink.
 Unknown or mismatched anchors are rejected. Issue and PR permalinks post an
 ordinary conversation comment on the containing thread, not an inline comment
@@ -241,12 +241,31 @@ Scripts can use the tool’s structured result without parsing text:
 | Status | Meaning |
 | --- | --- |
 | `published` | `url` and `contentId` identify the verified comment. `registered` says whether the reply and reaction target were saved locally. If false, publication still happened; do not repost to fix local registration. |
-| `failed` | A definite failure, not an ambiguous remote publication. |
+| `failed` | This call is known not to have published. The `reason` field explains why (see below). |
 | `uncertain` | Publication could not be verified and may already have happened. Inspect GitHub before explicitly making another call. |
 
-The tool returns human-readable content alongside structured outcomes, with
-Pi’s `isError` flag on error results. A session-scoped intent is saved before
-submission under the exact native tool-call ID, including nested IDs such as
+The `failed` result includes one of these reasons in both ordinary tool use and
+Code Mode. Reasons diagnose a known unsuccessful call; they are not instructions
+to automatically retry or repost.
+
+| Reason | Meaning |
+| --- | --- |
+| `not_authorized` | No matching active, saved session with verified authority and writes enabled. |
+| `authority_changed` | Captured authority is no longer current, or a credential change or authentication rejection was detected. |
+| `invalid_request` | The parameters, body or tool-call ID are invalid. |
+| `destination_rejected` | The locator is invalid, the repository or thread is outside the configured scope, or the destination identity does not match. |
+| `verification_failed` | A required credential, account or destination check could not be completed. |
+| `rate_limited` | A GitHub rate limit was confirmed before submission. |
+| `cancelled` | The caller cancelled before submission. |
+| `storage_failed` | The required local intent could not be saved before submission. |
+| `write_rejected` | The mutation was definitively rejected without publication. |
+| `previously_failed` | A saved intent with the same ID and fingerprint previously failed. |
+| `call_id_conflict` | The same ID was used for a different request and prior publication is ruled out. |
+
+The tool returns sanitized human-readable content alongside structured
+outcomes, with Pi’s `isError` flag on error results. A session-scoped intent
+is saved before submission under the exact native tool-call ID, including
+nested IDs such as
 `<parent id>/<n>`. A repeated ID with the same destination and body does not
 submit again; reusing the ID with a different fingerprint is rejected. This
 is not remote idempotency. An account switch does not change the intent's
@@ -256,11 +275,22 @@ ambiguous submission is never reposted automatically; a persisted in-flight
 intent becomes uncertain on reload. An uncertain reply may exist without being
 registered for reactions.
 
-Writes use a pinned credential and recheck the account, repository, thread,
-active session and write authority before submission. Stop, reconfiguration,
-credential changes and cancellation fence pending work; none can revoke an
-already submitted GitHub mutation. Late outcomes must not modify another
-session. `/bot-status` reports uncertain publications and write diagnostics separately
+Initial verification and recovery start unverified: writes and incoming
+dispatch wait for verification to succeed. During routine polling revalidation
+of a previously verified listener, incoming dispatch waits, but new and
+in-flight replies can proceed after their own checks. Each reply pins its own
+credential, verifies the account and destination, and rechecks credential
+continuity and write authority before submission, including after saving the
+intent. Routine success does not invalidate captured authority.
+
+A detected credential change (even for the same account) or a failed required
+credential check invalidates current authority and advances its epoch. A later
+success permits new captures, but cannot restore an older capture. Session
+replacement, stop, reconfiguration, disabled writes, destination scope and
+cancellation still constrain pending work. These are local checks: they cannot
+guarantee detection of a credential change after the final check or revoke an
+already submitted mutation. Late outcomes must not modify another session.
+`/bot-status` reports uncertain publications and write diagnostics separately
 from inbound coverage.
 
 ## Inbox and recovery
@@ -323,6 +353,10 @@ model or thinking level, affecting capability and cost. This classification
 does not affect a directly selected physical model. Pi Bots preserves the
 session’s model selection, router configuration, and exact envelope; it does
 not override the router or use a separate fallback for virtual models.
+
+Incoming dispatch waits for successful polling verification, including during
+routine revalidation. If revalidation interrupts a dispatch that was saved
+but is known not to have been sent to Pi, it returns to pending.
 
 Busy sessions queue messages without interruption. Resuming the exact saved
 session restores its listener; forks start inactive. Independent sessions can

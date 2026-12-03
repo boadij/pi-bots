@@ -8,7 +8,8 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type AutocompleteProvider, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
+import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
+import { Check } from "typebox/value";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, digest, envelope, readGlobalSettings, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
 
@@ -1840,7 +1841,7 @@ test("an in-flight reaction slice cannot continue the turn after a reply fences 
   await entered.promise;
   rotate = true;
   try {
-    assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+    assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed", reason: "authority_changed" });
   } finally { response.release([page(locator, ["stale"], "stale-cursor")]); }
   await clock.scheduled();
   assert.deepEqual(cursors, [undefined, undefined]);
@@ -1898,7 +1899,7 @@ for (const phase of ["reaction after reply fence", "scan after reply fence", "re
       assert.deepEqual(cursors, isScan ? [] : [undefined, "after-prior"]);
       if (replyFences) {
         rotateInReply = true;
-        assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+        assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed", reason: "authority_changed" });
       } else token = "rotated"; // A post-error recheck would fence this still-current epoch.
     } finally { response.release(); }
     await clock.scheduled();
@@ -1973,7 +1974,7 @@ test("a stale feedback 401 cannot pause polling after a reply fences the credent
   await entered.promise;
   rotate = true;
   try {
-    assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed" });
+    assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "failed", reason: "authority_changed" });
   } finally { response.release(); }
   await clock.scheduled();
   assert.equal((await s.state())!.active, true);
@@ -2035,7 +2036,7 @@ for (const stale of [false, true]) {
       if (reply) {
         token = "rotated";
         replyRecheck.release();
-        assert.deepEqual((await reply).structuredContent, { status: "failed" });
+        assert.deepEqual((await reply).structuredContent, { status: "failed", reason: "authority_changed" });
       }
     } finally {
       replyRecheck.release();
@@ -2083,6 +2084,357 @@ const publishedFixture = (n: number) => ({
   url: "https://github.com/owner/repo/issues/1#issuecomment-" + n,
 });
 
+test("bot_reply publishes during routine same-credential poll revalidation", async t => {
+  const clock = pollClock(t);
+  const resolving = gate<void>(), resumeResolution = gate<void>(), resumeAccount = gate<void>();
+  let holdAccount = false, accountPending = false, mutations = 0;
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+    resolveReply: async () => {
+      resolving.release();
+      await resumeResolution.promise;
+      return replyDestination;
+    },
+    publishReply: async () => publishedFixture(++mutations),
+  });
+  const pin = h.github.pin;
+  t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+    const operation = await pin(signal, login);
+    if (h.pinCalls() === 1) {
+      const identity = operation.account;
+      operation.account = async (...args) => {
+        if (holdAccount) {
+          accountPending = true;
+          await resumeAccount.promise;
+        }
+        return identity(...args);
+      };
+    }
+    return operation;
+  });
+  const id = "reply-during-poll-revalidation";
+  const s = h.session(id);
+  await s.inbox.save(state(id, s.file, true));
+  await s.start();
+  await clock.scheduled();
+  const reply = s.reply("parent/0");
+  try {
+    await Promise.race([resolving.promise, reply.then(() => assert.fail("Reply did not reach destination resolution"))]);
+    holdAccount = true;
+    await clock.tick();
+    await waitFor(() => accountPending);
+    resumeResolution.release();
+    const { url, contentId } = publishedFixture(1);
+    assert.deepEqual((await reply).structuredContent, { status: "published", url, contentId, registered: true });
+    assert.equal(mutations, 1);
+    assert.equal((await s.state())!.replies["parent/0"].status, "published");
+  } finally {
+    resumeResolution.release();
+    resumeAccount.release();
+  }
+});
+
+for (const overlap of ["new capture", "durable intent", "failed poll account check"] as const) {
+  test("bot_reply overlaps routine poll verification: " + overlap, async t => {
+    const clock = pollClock(t);
+    const accountEntered = gate<void>(), resumeAccount = gate<void>();
+    const intentEntered = gate<void>(), resumeIntent = gate<void>();
+    let holdAccount = false, mutations = 0;
+    const id = "poll-reply-overlap";
+    const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+      resolveReply: async () => replyDestination,
+      publishReply: async () => publishedFixture(++mutations),
+    });
+    const pin = h.github.pin;
+    t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+      const operation = await pin(signal, login);
+      if (h.pinCalls() === 1) {
+        operation.account = async () => {
+          if (holdAccount) {
+            accountEntered.release();
+            await resumeAccount.promise;
+            if (overlap === "failed poll account check") throw new GithubError("opaque account error");
+          }
+          return account;
+        };
+      }
+      return operation;
+    });
+    const save = Inbox.prototype.save;
+    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+      await save.call(this, next);
+      if (overlap !== "new capture" && next.replies["parent/0"]?.status === "publishing") {
+        intentEntered.release();
+        await resumeIntent.promise;
+      }
+    });
+    const s = h.session(id);
+    await s.inbox.save(state(id, s.file, true));
+    await s.start();
+    await clock.scheduled();
+    let reply: ReturnType<typeof s.reply> | undefined;
+    try {
+      if (overlap !== "new capture") {
+        reply = s.reply("parent/0");
+        await Promise.race([intentEntered.promise, reply.then(() => assert.fail("Reply did not persist its intent"))]);
+        const disk = JSON.parse(await readFile(join(h.dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as BotState;
+        assert.equal(disk.replies["parent/0"].status, "publishing");
+      }
+      holdAccount = true;
+      await clock.tick();
+      await accountEntered.promise;
+      if (overlap === "failed poll account check") {
+        resumeAccount.release();
+        await clock.scheduled();
+        assert.equal((await s.state())!.active, true);
+        // Recover before releasing the old capture: returning to verified must not revive it.
+        await clock.tick();
+        await waitFor(() => h.repositoryCalls() === 2);
+        resumeIntent.release();
+        assert.deepEqual((await reply!).structuredContent, { status: "failed", reason: "authority_changed" });
+        assert.equal(mutations, 0);
+        assert.equal((await s.state())!.replies["parent/0"].status, "failed");
+        reply = s.reply("parent/1");
+      } else {
+        resumeIntent.release();
+        reply ??= s.reply("parent/0");
+      }
+      const { url, contentId } = publishedFixture(1);
+      assert.deepEqual((await reply).structuredContent, { status: "published", url, contentId, registered: true });
+      assert.equal(mutations, 1);
+      assert.equal((await s.state())!.replies[overlap === "failed poll account check" ? "parent/1" : "parent/0"].status, "published");
+    } finally {
+      resumeAccount.release();
+      resumeIntent.release();
+      await reply;
+    }
+  });
+}
+
+for (const scenario of ["destination", "superseded destination", "cancelled destination", "definite mutation", "uncertain mutation"] as const) {
+  test("pinned reply API 401 during routine poll verification: " + scenario, async t => {
+    const clock = pollClock(t);
+    const accountEntered = gate<void>(), resumeAccount = gate<void>();
+    const apiEntered = gate<void>(), rejectApi = gate<void>();
+    const mutation = scenario.endsWith("mutation");
+    const staysActive = scenario === "superseded destination" || scenario === "cancelled destination";
+    const cancellation = new AbortController();
+    let holdAccount = false, reject = true, mutations = 0;
+    const reject401 = async () => {
+      apiEntered.release();
+      await rejectApi.promise;
+      if (scenario === "definite mutation") throw new GithubWriteRejected("Unauthenticated", 401);
+      throw new GithubError("Unauthenticated", 401);
+    };
+    const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+      resolveReply: async () => !mutation && reject ? reject401() : replyDestination,
+      publishReply: async () => {
+        mutations++;
+        return mutation ? reject401() : publishedFixture(mutations);
+      },
+    });
+    const pin = h.github.pin;
+    t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+      const operation = await pin(signal, login);
+      if (h.pinCalls() === 1) {
+        const identity = operation.account;
+        operation.account = async (...args) => {
+          if (holdAccount) {
+            accountEntered.release();
+            await resumeAccount.promise;
+          }
+          return identity(...args);
+        };
+      }
+      return operation;
+    });
+    const id = "reply-api-401";
+    const s = h.session(id);
+    s.setIdle(false);
+    const saved = state(id, s.file, true);
+    await s.inbox.accept(saved, original("queued"));
+    await s.start();
+    await clock.scheduled();
+    const repositories = h.repositoryCalls();
+    let reply: ReturnType<typeof s.reply> | undefined;
+    try {
+      holdAccount = true;
+      await clock.tick();
+      await accountEntered.promise;
+      reply = s.reply("parent/0", undefined, cancellation.signal);
+      await Promise.race([apiEntered.promise, reply.then(() => assert.fail("Reply did not reach the pinned API"))]);
+      let replacement: typeof s | undefined;
+      if (scenario === "superseded destination") {
+        replacement = h.session("replacement");
+        await replacement.inbox.save(state("replacement", replacement.file, true));
+        await replacement.start();
+        await clock.scheduled();
+      }
+      if (scenario === "cancelled destination") cancellation.abort();
+      rejectApi.release();
+      assert.deepEqual((await reply).structuredContent, scenario === "uncertain mutation" ? { status: "uncertain" } :
+        { status: "failed", reason: mutation ? "write_rejected" : "authority_changed" });
+      s.setIdle(true);
+      resumeAccount.release();
+      await nextTurn();
+      const disk = (await s.state())!;
+      assert.equal(disk.active, staysActive, "only a live 401 should pause the listener");
+      assert.equal(mutations, Number(mutation));
+      assert.equal(disk.replies["parent/0"]?.status, mutation ? scenario === "uncertain mutation" ? "uncertain" : "failed" : undefined);
+      assert.deepEqual(disk.reactionTargets, {});
+      if (!staysActive) {
+        await s.settled();
+        assert.equal(h.repositoryCalls(), repositories, "the old successful poll must not resume discovery");
+        assert.equal(h.sent.length, 0);
+        assert.equal((await s.state())!.messages.queued.status, "pending");
+      } else {
+        reject = false;
+        const liveSession = replacement ?? s;
+        if (!replacement) await clock.scheduled();
+        assert.equal((await liveSession.state())!.active, true);
+        const { url, contentId } = publishedFixture(1);
+        assert.deepEqual((await liveSession.reply("parent/1")).structuredContent, { status: "published", url, contentId, registered: true });
+      }
+    } finally {
+      rejectApi.release();
+      resumeAccount.release();
+      await reply;
+    }
+  });
+}
+
+test("routine poll revalidation defers a durable incoming dispatch and resumes it once", async t => {
+  const clock = pollClock(t);
+  const accountEntered = gate<void>(), resumeAccount = gate<void>();
+  const dispatchEntered = gate<void>(), resumeDispatch = gate<void>();
+  let holdAccount = false, attempts = 0;
+  const h = await harness(t, async () => noMessages, async () => {
+    if (holdAccount) {
+      accountEntered.release();
+      await resumeAccount.promise;
+    }
+    return account;
+  });
+  const s = h.session("routine-dispatch-deferral");
+  const saved = state("routine-dispatch-deferral", s.file, true);
+  await s.inbox.accept(saved, original("queued"));
+  const save = Inbox.prototype.save;
+  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    await save.call(this, next);
+    if (next.messages.queued?.status === "dispatching" && ++attempts === 1) {
+      dispatchEntered.release();
+      await resumeDispatch.promise;
+    }
+  });
+  await s.start();
+  try {
+    await dispatchEntered.promise;
+    await clock.scheduled();
+    holdAccount = true;
+    await clock.tick();
+    await accountEntered.promise;
+    resumeDispatch.release();
+    await waitFor(async () => {
+      assert.equal(h.sent.length, 0, "must not send while credential verification is pending");
+      return (await s.state())?.messages.queued.status === "pending";
+    });
+  } finally {
+    resumeDispatch.release();
+    resumeAccount.release();
+  }
+  await waitFor(() => h.sent.length);
+  await clock.scheduled();
+  assert.equal(h.sent.length, 1);
+  assert.equal(attempts, 2);
+});
+
+test("initial pin failure does not authorize replies before polling recovery", async t => {
+  const clock = pollClock(t);
+  const pinEntered = gate<void>(), resumePin = gate<void>();
+  let first = true, mutations = 0;
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+    resolveReply: async () => replyDestination,
+    publishReply: async () => publishedFixture(++mutations),
+  });
+  const pin = h.github.pin;
+  t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+    if (first) {
+      first = false;
+      pinEntered.release();
+      await resumePin.promise;
+      throw new GithubError("opaque pin error");
+    }
+    return pin(signal, login);
+  });
+  const s = h.session("initial-pin-failure");
+  await s.inbox.save(state("initial-pin-failure", s.file, true));
+  await s.start();
+  try {
+    await pinEntered.promise;
+    assert.deepEqual((await s.reply("initial")).structuredContent, { status: "failed", reason: "not_authorized" });
+  } finally { resumePin.release(); }
+  await clock.scheduled();
+  assert.deepEqual((await s.reply("after-failure")).structuredContent, { status: "failed", reason: "not_authorized" });
+  assert.equal(mutations, 0);
+  assert.deepEqual((await s.state())!.replies, {});
+  await clock.tick();
+  await clock.scheduled();
+  const { url, contentId } = publishedFixture(1);
+  assert.deepEqual((await s.reply("after-recovery")).structuredContent, { status: "published", url, contentId, registered: true });
+  assert.equal(mutations, 1);
+});
+
+test("a delayed reply credential rejection cannot pause a recovered listener", async t => {
+  const clock = pollClock(t);
+  const rejectionEntered = gate<void>(), rejectCredential = gate<void>();
+  let token = "initial", mutations = 0;
+  const h = await harness(t, async () => noMessages, async () => {
+    if (token === "rejected") {
+      rejectionEntered.release();
+      await rejectCredential.promise;
+      throw new GithubError("Unauthenticated", 401);
+    }
+    return account;
+  }, () => token, undefined, undefined, {
+    resolveReply: async () => replyDestination,
+    publishReply: async () => publishedFixture(++mutations),
+  });
+  const pin = h.github.pin;
+  t.mock.method(h.github, "pin", async (signal?: AbortSignal, login?: string) => {
+    const operation = await pin(signal, login);
+    if (h.pinCalls() === 2) {
+      const recheck = operation.recheck;
+      operation.recheck = (...args) => {
+        token = "rejected";
+        return recheck(...args);
+      };
+    }
+    return operation;
+  });
+  const id = "delayed-reply-rejection";
+  const s = h.session(id);
+  await s.inbox.save(state(id, s.file, true));
+  await s.start();
+  await clock.scheduled();
+  const oldReply = s.reply("parent/0");
+  try {
+    await Promise.race([rejectionEntered.promise, oldReply.then(() => assert.fail("Reply did not reach the changed credential lookup"))]);
+    token = "healthy";
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(h.pinCalls(), 3, "polling must verify a new pin before the old rejection");
+    assert.equal(h.repositoryCalls(), 2, "polling must resume discovery before the old rejection");
+  } finally {
+    rejectCredential.release();
+    await oldReply;
+  }
+  assert.deepEqual((await oldReply).structuredContent, { status: "failed", reason: "authority_changed" });
+  assert.equal(mutations, 0);
+  const { url, contentId } = publishedFixture(1);
+  assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "published", url, contentId, registered: true });
+  assert.equal(mutations, 1);
+  assert.equal((await s.state())!.active, true);
+});
+
 test("ordinary scan stops admitting messages after a concurrent reply fences its credential", async t => {
   const firstWrite = gate<void>();
   const resumeWrite = gate<void>();
@@ -2120,7 +2472,7 @@ test("ordinary scan stops admitting messages after a concurrent reply fences its
   try {
     await Promise.race([fenced.promise, reply.then(() => assert.fail("Reply did not fence the credential"))]);
   } finally { resumeWrite.release(); }
-  assert.deepEqual((await reply).structuredContent, { status: "failed" });
+  assert.deepEqual((await reply).structuredContent, { status: "failed", reason: "authority_changed" });
   const saved = (await s.state())!;
   assert.deepEqual(accepted, ["first"]);
   assert.deepEqual(Object.keys(saved.messages), ["first"]);
@@ -2194,7 +2546,7 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   assert.deepEqual(unverifiable.structuredContent, { status: "uncertain" });
   assert.equal(unverifiable.isError, true);
   assert.ok(!JSON.stringify(unverifiable.content).includes(url));
-  assert.deepEqual((await s.reply("new-id")).structuredContent, { status: "failed" });
+  assert.deepEqual((await s.reply("new-id")).structuredContent, { status: "failed", reason: "verification_failed" });
   verifiable = true;
   holdResolution = true;
   const replay = s.reply("parent/0");
@@ -2204,8 +2556,8 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   } finally { resumeResolution.release(); }
   assert.deepEqual((await replay).structuredContent, { status: "uncertain" });
   assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "uncertain" });
-  assert.deepEqual((await s.reply("new-id")).structuredContent, { status: "failed" });
-  assert.deepEqual((await h.session("other").reply("parent/0")).structuredContent, { status: "failed" });
+  assert.deepEqual((await s.reply("new-id")).structuredContent, { status: "failed", reason: "not_authorized" });
+  assert.deepEqual((await h.session("other").reply("parent/0")).structuredContent, { status: "failed", reason: "not_authorized" });
   assert.equal(calls, 3);
 });
 
@@ -2214,7 +2566,7 @@ test("bot_reply distinguishes rejected and uncertain nested outcomes, never repo
   const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
     resolveReply: async () => replyDestination,
     publishReply: async () => {
-      if (++calls === 1) throw new GithubWriteRejected("definite rejection");
+      if (++calls === 1) throw new GithubWriteRejected("definite rejection secret sentinel");
       throw new GithubError("unverified response secret sentinel");
     },
   });
@@ -2225,20 +2577,89 @@ test("bot_reply distinguishes rejected and uncertain nested outcomes, never repo
   for (const [id, status] of [["parent/0", "failed"], ["parent/1", "uncertain"]]) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const result = await s.reply(id);
-      assert.deepEqual(result.structuredContent, { status });
+      assert.deepEqual(result.structuredContent, status === "failed"
+        ? { status, reason: attempt === 0 ? "write_rejected" : "previously_failed" } : { status });
       assert.equal(result.isError, true);
-      assert.doesNotMatch(JSON.stringify(result.content), /secret sentinel/);
+      assert.doesNotMatch(JSON.stringify(result), /secret sentinel/);
     }
     assert.equal((await s.state())?.replies[id].status, status);
   }
+  assert.equal(calls, 2);
+  assert.deepEqual((await s.reply("parent/0", "Changed body")).structuredContent, { status: "failed", reason: "call_id_conflict" });
   assert.equal(calls, 2);
   assert.equal(s.statuses.at(-1), "● bot: @bot · attention required");
   await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /1 failed, 1 uncertain/);
   await s.command("bot-stop");
-  assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "failed" });
+  assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "failed", reason: "not_authorized" });
   assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "uncertain" });
   assert.equal(calls, 2);
+});
+
+test("bot_reply failure reasons are schema-valid and omit remote and storage details", async t => {
+  const clock = pollClock(t);
+  const secret = "secret sentinel";
+  let failure: GithubError | undefined;
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+    resolveReply: async () => {
+      if (failure) throw failure;
+      return replyDestination;
+    },
+    publishReply: async () => assert.fail("No failure case may submit a mutation"),
+  });
+  const id = "reply-diagnostics";
+  const s = h.session(id);
+  await s.inbox.save(state(id, s.file, true));
+  await s.start();
+  await clock.scheduled();
+  const schema = h.reply.outputSchema;
+  assert.ok(schema);
+  assert.equal(Check(schema, { status: "failed" }), false);
+  assert.equal(Check(schema, { status: "failed", reason: secret }), false);
+  const assertFailure = (result: Awaited<ReturnType<typeof s.reply>>, reason: string) => {
+    assert.deepEqual(result.structuredContent, { status: "failed", reason });
+    assert.equal(Check(schema, result.structuredContent), true);
+    assert.equal(result.isError, true);
+    assert.doesNotMatch(JSON.stringify(result), /secret sentinel/);
+  };
+  for (const [error, reason] of [
+    [new GithubDestinationRejected(secret), "destination_rejected"],
+    [new GithubError(secret, 404), "verification_failed"],
+    [new GithubError(secret), "verification_failed"],
+    [new GithubError(secret, 401, Date.now() + 30_000), "rate_limited"],
+  ] as const) {
+    failure = error;
+    assertFailure(await s.reply("parent/0"), reason);
+  }
+  failure = undefined;
+  const abort = new AbortController();
+  abort.abort(new Error(secret));
+  assertFailure(await s.reply("direct-id", undefined, abort.signal), "cancelled");
+  const save = Inbox.prototype.save;
+  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    if (next.replies["parent/0"]?.status === "publishing") throw new Error(secret);
+    return save.call(this, next);
+  });
+  assertFailure(await s.reply("parent/0"), "storage_failed");
+  assert.deepEqual((await s.state())!.replies, {});
+});
+
+test("bot_reply reports an authentication rejection from pin acquisition, not cancellation from its own pause", async t => {
+  const clock = pollClock(t);
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+    resolveReply: async () => assert.fail("A rejected credential cannot resolve a destination"),
+    publishReply: async () => assert.fail("A rejected credential cannot submit a mutation"),
+  });
+  const s = h.session("reply-pin-auth-rejection");
+  await s.inbox.save(state("reply-pin-auth-rejection", s.file, true));
+  await s.start();
+  await clock.scheduled();
+  t.mock.method(h.github, "pin", async () => { throw new GithubError("secret sentinel", 401); });
+  const result = await s.reply("direct-id");
+  assert.deepEqual(result.structuredContent, { status: "failed", reason: "authority_changed" });
+  assert.doesNotMatch(JSON.stringify(result), /secret sentinel/);
+  assert.equal((await s.state())!.active, false);
+  assert.deepEqual((await s.state())!.replies, {});
 });
 
 test("bot_reply reports a verified URL if the atomic outcome write fails, without enabling a repost", async t => {
@@ -2298,13 +2719,13 @@ test("bot_reply fences nested calls by repository, thread, session, and cancella
   await s.start();
   await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
   const other = h.session("other");
-  assert.deepEqual((await other.reply("parent/0")).structuredContent, { status: "failed" });
-  assert.deepEqual((await s.reply("parent/0", "Don't echo @bot")).structuredContent, { status: "failed" });
+  assert.deepEqual((await other.reply("parent/0")).structuredContent, { status: "failed", reason: "not_authorized" });
+  assert.deepEqual((await s.reply("parent/0", "Don't echo @bot")).structuredContent, { status: "failed", reason: "invalid_request" });
   assert.equal(resolutions, 0);
-  assert.deepEqual((await s.reply("parent/1", undefined, undefined, "https://github.com/owner/repo/issues/2")).structuredContent, { status: "failed" });
-  assert.deepEqual((await s.reply("parent/2", undefined, undefined, "https://github.com/foreign/repo/issues/1")).structuredContent, { status: "failed" });
-  assert.deepEqual((await s.reply("parent/3", undefined, abort.signal)).structuredContent, { status: "failed" });
-  assert.deepEqual((await s.reply("parent/3")).structuredContent, { status: "failed" });
+  assert.deepEqual((await s.reply("parent/1", undefined, undefined, "https://github.com/owner/repo/issues/2")).structuredContent, { status: "failed", reason: "destination_rejected" });
+  assert.deepEqual((await s.reply("parent/2", undefined, undefined, "https://github.com/foreign/repo/issues/1")).structuredContent, { status: "failed", reason: "destination_rejected" });
+  assert.deepEqual((await s.reply("parent/3", undefined, abort.signal)).structuredContent, { status: "failed", reason: "cancelled" });
+  assert.deepEqual((await s.reply("parent/3")).structuredContent, { status: "failed", reason: "previously_failed" });
   const replies = (await s.state())!.replies;
   assert.deepEqual(Object.keys(replies), ["parent/3"]);
   assert.equal(replies["parent/3"].status, "failed");
