@@ -42,6 +42,8 @@ export class GithubError extends Error {
 }
 
 class ResponseTooLarge extends GithubError {}
+class UnresolvedNodeError extends GithubError {}
+type ReactionQuery = "batch" | "singleton";
 
 const GROUPS: Record<ScanGroup, SourceKind[]> = {
   issues: ["issue", "pull_request"],
@@ -267,8 +269,13 @@ export type VerifiedSnapshot = ReactionTarget & Pick<IncomingMessage, "body" | "
   revisionAt?: string;
 };
 export type ReactionPageRequest = { target: ReactionTarget; floor: string; after?: string; before?: string };
+export type ReactionFailure = {
+  status: "unresolved" | "unavailable" | "incomplete";
+  reason?: "null node" | "GitHub NOT_FOUND" | "GitHub 403 / FORBIDDEN" | "GitHub 404 / NOT_FOUND" |
+    "incomplete response" | "reaction request failed" | "invalid continuation";
+};
 export type ReactionPageResult = { target: ReactionTarget } & (
-  | { status: "unavailable" | "incomplete"; snapshot?: never; reactions?: never; rawIds?: never; next?: never }
+  | (ReactionFailure & { snapshot?: never; reactions?: never; rawIds?: never; next?: never })
   | { status: "page"; snapshot: VerifiedSnapshot; next?: { after: string; before: string };
       /** All verified rows in wire order, including ones filtered out of reactions. */
       rawIds?: string[];
@@ -317,7 +324,7 @@ function matchesReactionBackref(reactable: unknown, source: SourceKind, targetId
 function parseReactionPage(raw: unknown, request: ReactionPageRequest, width: number): ReactionPageResult {
   const { target, floor, after, before } = request;
   const incomplete = { target, status: "incomplete" } as const;
-  if (raw === null) return { target, status: "unavailable" };
+  if (raw === null) return { target, status: "unresolved", reason: "null node" };
   const node = obj(raw);
   const root = node && targetRoot(node, target);
   if (!node || !root) return incomplete;
@@ -514,7 +521,7 @@ export class Github {
     return identity.id === expected.id ? "rotated" : "changed";
   }
 
-  async #api(args: string[], signal?: AbortSignal, input?: string): Promise<{ value: unknown; headers: Map<string, string> }> {
+  async #api(args: string[], signal?: AbortSignal, input?: string, reaction?: ReactionQuery): Promise<{ value: unknown; headers: Map<string, string> }> {
     const { stdout, stderr, failed } = await this.#run(["api", "--hostname", "github.com", "--include", ...args], signal, "pinned", input);
     const boundary = /\r?\n\r?\n/.exec(stdout);
     const lines = boundary ? stdout.slice(0, boundary.index).split(/\r?\n/) : [];
@@ -535,12 +542,27 @@ export class Github {
       throw new GithubWriteRejected("GitHub rejected the write", status);
     }
     if (status && status >= 400) throw new GithubError("GitHub API request failed (HTTP " + status + ")", status);
+    if (reaction && result && Object.hasOwn(result, "errors") && !Array.isArray(result.errors)) {
+      throw new GithubError("Invalid GitHub reaction error envelope");
+    }
     if (errors.length) {
       const category = errors.every(error => error?.type === "FORBIDDEN") ? 403 : errors.every(error => error?.type === "NOT_FOUND") ? 404 : undefined;
       if (input !== undefined && category && (result?.data === null ||
           (obj(result?.data)?.operation === null && Object.keys(required(result?.data)).length === 1)) &&
           errors.every(error => Array.isArray(error?.path) && error.path[0] === "operation" && error.path.length === 1)) {
         throw new GithubWriteRejected("GitHub rejected the write", category);
+      }
+      // gh can exit nonzero for GraphQL errors even when the HTTP response is 200.
+      if (reaction === "singleton" && status === 200 && category === 404) {
+        const data = obj(result?.data);
+        const nodes = data?.nodes;
+        if (data && Object.keys(data).length === 1 && Array.isArray(nodes) && nodes.length === 1 && nodes[0] === null &&
+            errors.every(error => {
+              const path = error?.path;
+              return Array.isArray(path) && path.length === 2 && path[0] === "nodes" && path[1] === 0;
+            })) {
+          throw new UnresolvedNodeError("GitHub API returned incomplete results", category);
+        }
       }
       throw new GithubError("GitHub API returned incomplete results", category);
     }
@@ -549,13 +571,13 @@ export class Github {
     return { value, headers };
   }
 
-  async #graphql(query: string, vars: Record<string, string | string[] | number> = {}, signal?: AbortSignal): Promise<Obj> {
+  async #graphql(query: string, vars: Record<string, string | string[] | number> = {}, signal?: AbortSignal, reaction?: ReactionQuery): Promise<Obj> {
     const args = ["graphql", "-H", "X-Github-Next-Global-ID: 1", "-f", "query=" + query];
     for (const [key, value] of Object.entries(vars)) {
       if (Array.isArray(value)) for (const item of value) args.push("-f", key + "[]=" + item);
       else args.push(typeof value === "number" ? "-F" : "-f", key + "=" + value);
     }
-    return required(required((await this.#api(args, signal)).value).data);
+    return required(required((await this.#api(args, signal, undefined, reaction)).value).data);
   }
 
   async account(signal?: AbortSignal): Promise<GitHubIdentity> {
@@ -816,7 +838,7 @@ export class Github {
       }
       const query = "query(" + declarations.join(",") + ") { " + selections.join(" ") + " }";
       try {
-        const data = await this.#graphql(query, vars, signal);
+        const data = await this.#graphql(query, vars, signal, batch.length === 1 ? "singleton" : "batch");
         const nodes: unknown[] = [];
         for (const { key, indices } of envelopes) {
           const group = data[key];
@@ -837,7 +859,12 @@ export class Github {
           const mid = Math.floor(batch.length / 2);
           return [...await read(batch.slice(0, mid), width), ...await read(batch.slice(mid), width)];
         }
-        if (unavailable) return [{ target: batch[0].target, status: "unavailable" }];
+        if (error instanceof UnresolvedNodeError) {
+          return [{ target: batch[0].target, status: "unresolved", reason: "GitHub NOT_FOUND" }];
+        }
+        // A 404 alone does not distinguish an unresolved node from a failed request.
+        if (unavailable) return [{ target: batch[0].target, status: "unavailable",
+          reason: error.status === 403 ? "GitHub 403 / FORBIDDEN" : "GitHub 404 / NOT_FOUND" }];
         if (width > 1) return read(batch, 1);
         throw error;
       }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
-import { Github, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
+import { Github, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
   DEFAULT_WRITES_ENABLED, Inbox, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
@@ -186,7 +186,7 @@ type Binding = {
   authEpoch: number;
   problem?: string;
   coverage: Map<string, string>;
-  reactionCoverage?: string;
+  reactionCoverage?: { degraded: boolean; detail: string };
   feedbackProblem?: string;
   feedbackReservations: Map<string, FeedbackReservation>;
   rejected: Map<string, number>;
@@ -284,7 +284,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const records = Object.values(s?.messages ?? {});
     const attention = b.problem || b.holds.size || records.some(r => r.status === "uncertain") ||
       Object.values(s?.replies ?? {}).some(reply => reply.status === "uncertain");
-    const degraded = b.feedbackProblem || (s && heldFeedback(s)) || b.reactionCoverage || [...b.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
+    const degraded = b.feedbackProblem || (s && heldFeedback(s)) || b.reactionCoverage?.degraded || [...b.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
       [...b.rejected.values(), ...b.unverifiedPublications.values()].some(Boolean);
     return attention ? "attention required" : degraded ? "degraded" : undefined;
   }
@@ -612,7 +612,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     // Insertion order is the round-robin queue. Cursors stay in this generation;
     // only completed sweep starts survive in the inbox.
     type Sweep = { started: number; floor: string; next: { after: string; before: string }; cursors: Set<string>; ids: Set<string> };
-    type Work = { due: number; sweep?: Sweep; issue?: "unavailable" | "incomplete" };
+    type Work = { due: number; sweep?: Sweep; issue?: ReactionFailure };
     const queue = new Map<string, Work>();
     const isQuotaError = (error: unknown) => error instanceof GithubError &&
       (error.status === 429 || error.retryAt !== undefined);
@@ -632,16 +632,36 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
 
     function updateReactionCoverage() {
-      let unavailable = 0, incomplete = 0, overdue = 0;
+      let unresolved = 0, unavailable = 0, incomplete = 0, overdue = 0;
       const now = Date.now();
+      const diagnostics: string[] = [];
       for (const [id, work] of queue) {
-        if (!queuedTarget(id)) continue;
-        if (work.issue === "unavailable") unavailable++;
-        else if (work.issue === "incomplete") incomplete++;
-        else if (now - (work.sweep?.started ?? work.due) >= primary) overdue++;
+        const target = queuedTarget(id);
+        if (!target) continue;
+        const { issue } = work;
+        const late = (!issue || issue.status === "unresolved") && now - (work.sweep?.started ?? work.due) >= primary;
+        if (issue?.status === "unresolved") unresolved++;
+        else if (issue?.status === "unavailable") unavailable++;
+        else if (issue?.status === "incomplete") incomplete++;
+        if (late) overdue++;
+        if (!issue && !late) continue;
+        const { repository, thread, source, contentId } = target;
+        const dueAt = new Date(issue ? Math.max(work.due, cooldownUntil) : work.due);
+        const scheduled = Number.isFinite(dueAt.getTime()) ? dueAt.toISOString() : "unknown";
+        const cadence = "behind polling cadence";
+        const observation = issue
+          ? (issue.reason ?? "incomplete response") + (late ? "; " + cadence : "") + "; retry scheduled: " + scheduled
+          : cadence + "; scheduled due: " + scheduled;
+        diagnostics.push(
+          "  " + repository.nameWithOwner + "#" + thread.number + " (" + thread.kind + ", " + source + ") " + contentId,
+          "  " + observation,
+        );
       }
-      b.reactionCoverage = unavailable || incomplete || overdue ?
-        "Reaction coverage degraded: " + unavailable + " unavailable, " + incomplete + " incomplete, " + overdue + " behind polling cadence." : undefined;
+      const degraded = unavailable > 0 || incomplete > 0 || overdue > 0;
+      const summary: string[] = [];
+      if (degraded) summary.push("Reaction coverage degraded: " + unavailable + " unavailable, " + incomplete + " incomplete, " + overdue + " behind polling cadence.");
+      if (unresolved) summary.push("Reaction targets unresolved: " + unresolved);
+      b.reactionCoverage = summary.length ? { degraded, detail: [...summary, ...diagnostics].join("\n") } : undefined;
     }
 
     async function pollReactions(operation: Github, recheck: () => Promise<void>, floor: number, authEpoch: number, budget: number) {
@@ -663,9 +683,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         queue.delete(contentId);
         queue.set(contentId, work);
       }
-      const retry = (work: Work, issue: NonNullable<Work["issue"]>) => {
-        work.issue = issue;
-        work.due = Date.now() + (issue === "unavailable" ? nestedInterval : Math.max(primary, 60_000));
+      const retry = (work: Work, issue: ReactionFailure) => {
+        work.issue = { status: issue.status, reason: issue.reason };
+        work.due = Date.now() + (issue.status === "incomplete" ? Math.max(primary, 60_000) : nestedInterval);
         work.sweep = undefined;
       };
       let results: ReactionPageResult[];
@@ -678,7 +698,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (error instanceof GithubError && error.status === 401) throw error;
         await recheck();
         if (!authorized()) return requests.length;
-        for (const { target } of requests) retry(queue.get(target.contentId)!, "incomplete");
+        for (const { target } of requests) retry(queue.get(target.contentId)!, { status: "incomplete", reason: "reaction request failed" });
         return requests.length;
       }
       for (const [index, request] of requests.entries()) {
@@ -694,9 +714,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (!authorized()) return false;
           await recheck();
           if (!authorized()) return false;
-          if (!result || result.status !== "page" || pageIds.some(id => ids.has(id)) ||
+          if (!result || result.status !== "page") {
+            retry(work, result ?? { status: "incomplete", reason: "incomplete response" });
+            return true;
+          }
+          if (pageIds.some(id => ids.has(id)) ||
             (result.next && (cursors.has(result.next.after) || cursors.size >= reactionCursorLimit))) {
-            retry(work, result?.status === "unavailable" ? "unavailable" : "incomplete");
+            retry(work, { status: "incomplete", reason: "invalid continuation" });
             return true;
           }
           const { snapshot, next } = result;
@@ -1202,7 +1226,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
           "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
           "\nReaction targets in scope: " + Object.values(state.reactionTargets).filter(target => matchesScope(target, config)).length +
-          (b.reactionCoverage ? "\n" + b.reactionCoverage : "") +
+          (b.reactionCoverage ? "\n" + b.reactionCoverage.detail : "") +
           (b.feedbackProblem ? "\n" + b.feedbackProblem : "") +
           (held ? "\n" + held + " feedback operations held: attempted by another GitHub account." : "") +
           "\nGitHub writes: " + (config.writesEnabled ? "enabled" : "disabled") + "; receipt label: " + (receiptLabelName(config.receiptLabelSuffix) ?? "off") +
