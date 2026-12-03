@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/boadij/pi-bots/compare/v0.4.0...v0.5.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* simplify bot activation and expose native commands ([#25](https://github.com/boadij/pi-bots/issues/25))
+
+### Features
+
+* simplify bot activation and expose native commands ([#25](https://github.com/boadij/pi-bots/issues/25)) ([d6c1332](https://github.com/boadij/pi-bots/commit/d6c13326f1f25e95240ca363c4453f2d6158a04e))
+
+
+### Bug Fixes
+
+* improve reaction polling scheduling and batching ([#28](https://github.com/boadij/pi-bots/issues/28)) ([096457f](https://github.com/boadij/pi-bots/commit/096457fe5d354867a3895f0a8ef9a211afef37bb))
+
 ## [0.4.0](https://github.com/boadij/pi-bots/compare/v0.3.0...v0.4.0) (2026-12-01)
 
 
