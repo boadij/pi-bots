@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/boadij/pi-bots/compare/v0.6.0...v0.6.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* decouple write authority from routine polling verification ([#35](https://github.com/boadij/pi-bots/issues/35)) ([e2304d9](https://github.com/boadij/pi-bots/commit/e2304d95fef64a4547024042747ba803f7f19a7c))
+
 ## [0.6.0](https://github.com/boadij/pi-bots/compare/v0.5.0...v0.6.0) (2026-12-03)
 
 
