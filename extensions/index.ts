@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { getAgentDir, getMarkdownTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { Github, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
+import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
@@ -13,9 +13,40 @@ import {
 import { editSettings, type SettingsDraft } from "./settings.ts";
 
 const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
+const replyFailureReason = Type.Union([
+  Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),
+  Type.Literal("destination_rejected"), Type.Literal("verification_failed"), Type.Literal("rate_limited"),
+  Type.Literal("cancelled"), Type.Literal("storage_failed"), Type.Literal("write_rejected"),
+  Type.Literal("previously_failed"), Type.Literal("call_id_conflict"),
+]);
+type ReplyFailureReason = Static<typeof replyFailureReason>;
+const replyFailureMessages: Record<ReplyFailureReason, string> = {
+  not_authorized: "An active, verified session with GitHub writes enabled is required.",
+  authority_changed: "GitHub write authorization changed before submission. Check the session and GitHub authentication.",
+  invalid_request: "Expected a GitHub conversation URL, a valid tool-call ID, and a valid Markdown body without a self-mention.",
+  destination_rejected: "The GitHub conversation is invalid or outside the configured reply scope.",
+  verification_failed: "Could not verify the GitHub credential or conversation. Check authentication and repository access.",
+  rate_limited: "GitHub rate limited verification before the reply was submitted.",
+  cancelled: "The reply was cancelled before submission.",
+  storage_failed: "Could not save the reply intent. No reply was submitted.",
+  write_rejected: "GitHub rejected the reply without publishing it.",
+  previously_failed: "This tool call previously failed without publishing; it was not resubmitted.",
+  call_id_conflict: "This tool-call ID was already used for a different reply.",
+};
+class WritePreparationError extends Error {
+  readonly reason: "authority_changed" | "cancelled" | "destination_rejected";
+  constructor(reason: WritePreparationError["reason"]) {
+    super(replyFailureMessages[reason]);
+    this.reason = reason;
+  }
+}
+const isQuotaError = (error: unknown) => error instanceof GithubError &&
+  (error.status === 429 || error.retryAt !== undefined);
+const isAuthRejection = (error: unknown) => error instanceof GithubError && error.status === 401 && !isQuotaError(error);
+
 const replyOutput = Type.Union([
   Type.Object({ status: Type.Literal("published"), url: Type.String(), contentId: Type.String(), registered: Type.Boolean() }),
-  Type.Object({ status: Type.Literal("failed") }),
+  Type.Object({ status: Type.Literal("failed"), reason: replyFailureReason }),
   Type.Object({ status: Type.Literal("uncertain") }),
 ]);
 
@@ -246,6 +277,8 @@ function queuedFeedback(previous: InboxRecord, kind: FeedbackReservation["kind"]
     { status: "queued" } : { status: "queued", name: feedback.label!.name } } };
 }
 
+type Verification = "unverified" | "verified" | "revalidating";
+
 type Binding = {
   ctx: ExtensionContext;
   id: string;
@@ -260,7 +293,7 @@ type Binding = {
   command?: AbortController;
   activation?: AbortController;
   blocked: boolean;
-  verified: boolean;
+  verification: Verification;
   initialVerificationPending: boolean;
   authEpoch: number;
   problem?: string;
@@ -285,6 +318,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   const bound = (b: Binding) => current === b && !b.life.signal.aborted &&
     b.id === b.ctx.sessionManager.getSessionId() && (!b.file || b.file === b.ctx.sessionManager.getSessionFile());
 
+  function invalidateAuth(b: Binding, poll: Binding["poll"], epoch: number): boolean {
+    if (!bound(b) || b.blocked || b.poll !== poll || b.authEpoch !== epoch) return false;
+    b.verification = "unverified";
+    b.authEpoch++;
+    return true;
+  }
+
   // Capture before the first await. Use the same authority and pinned client for
   // destination resolution, durable intent (if any), and the remote mutation.
   function captureWrite(ctx: ExtensionContext, cancellation?: AbortSignal) {
@@ -298,18 +338,19 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const sameSession = () => bound(b) && b.file === file && !b.blocked;
     const sameGeneration = () => sameSession() && b.poll === poll && b.state?.active &&
       b.state.config === config && b.state.account === account;
-    const live = () => Boolean(sameGeneration() && !signal.aborted && config.writesEnabled && b.verified && b.authEpoch === authEpoch);
-    if (!live()) return;
+    const authorized = () => Boolean(sameGeneration() && config.writesEnabled && b.verification !== "unverified" && b.authEpoch === authEpoch);
+    const live = () => authorized() && !signal.aborted;
+    if (!authorized()) return;
     const assertLive = (destination?: ReplyDestination) => {
-      if (!live() || (destination && (destination.repository.id !== destination.thread.repositoryId ||
-          !matchesThreadScope(destination.thread, config)))) throw new GithubWriteRejected("GitHub write is no longer authorized");
+      if (cancellation?.aborted) throw new WritePreparationError("cancelled");
+      if (!live()) throw new WritePreparationError("authority_changed");
+      if (destination && (destination.repository.id !== destination.thread.repositoryId ||
+          !matchesThreadScope(destination.thread, config))) throw new WritePreparationError("destination_rejected");
     };
-    const fence = () => {
-      if (!sameGeneration() || b.authEpoch !== authEpoch) return false;
-      b.verified = false;
-      b.authEpoch++;
-      return true;
-    };
+    const fence = () => !signal.aborted && sameGeneration() && invalidateAuth(b, poll, authEpoch);
+    // Polling can recover at the fenced epoch while credential lookup is pending.
+    const ownsFence = () => sameGeneration() && !signal.aborted &&
+      b.authEpoch === authEpoch + 1 && b.verification === "unverified";
     async function checkCredential(gh: Github, destination?: ReplyDestination) {
       assertLive(destination);
       let fencedHere = false;
@@ -317,39 +358,47 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       let result;
       try { result = await gh.recheck(account, signal, fenceHere); }
       catch (error) {
-        if (signal.aborted && b.authEpoch === authEpoch) throw error;
+        const changed = fencedHere || isAuthRejection(error);
         fenceHere();
-        if (error instanceof GithubError && error.status === 401 && fencedHere && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
+        if (isAuthRejection(error) && fencedHere && ownsFence()) await pauseAuth(b);
+        if (changed && !isQuotaError(error)) throw new WritePreparationError("authority_changed");
         throw error;
       }
       if (result !== "same") {
         fenceHere();
-        if (result === "changed" && fencedHere && sameGeneration() && b.authEpoch === authEpoch + 1) await pauseAuth(b);
-        throw new GithubWriteRejected("GitHub credential changed before submission");
+        if (result === "changed" && fencedHere && ownsFence()) await pauseAuth(b);
+        throw new WritePreparationError("authority_changed");
       }
       assertLive(destination);
+    }
+    async function verifyCredential<T>(check: () => Promise<T>): Promise<T> {
+      try { return await check(); }
+      catch (error) {
+        const rejected = isAuthRejection(error);
+        if (fence() && rejected) await pauseAuth(b);
+        if (rejected) throw new WritePreparationError("authority_changed");
+        throw error;
+      }
     }
     async function pin(verifiedClient?: Github) {
       assertLive();
       if (verifiedClient) return verifiedClient; // Only the poll's already account-checked pin.
-      try {
-        const gh = await b.gh.pin(signal, accountLogin);
-        assertLive();
-        const identity = await gh.account(signal);
-        assertLive();
-        if (identity.id !== account.id) throw new GithubError("GitHub account changed before submission", 401);
-        await checkCredential(gh);
-        return gh;
-      } catch (error) {
-        if (error instanceof GithubError && error.status === 401 && live()) await pauseAuth(b);
-        throw error;
+      const gh = await verifyCredential(() => b.gh.pin(signal, accountLogin));
+      assertLive();
+      const identity = await verifyCredential(() => gh.account(signal));
+      assertLive();
+      if (identity.id !== account.id) {
+        if (fence()) await pauseAuth(b);
+        throw new WritePreparationError("authority_changed");
       }
+      await checkCredential(gh);
+      return gh;
     }
     return { binding: b, config, account, signal, sameSession, live, assertLive, checkCredential, pin };
   }
 
   function stopPoll(b: Binding) {
-    b.verified = false;
+    b.verification = "unverified";
     b.reactionCoverage = undefined;
     b.poll?.abort();
     b.poll = undefined;
@@ -428,7 +477,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     parameters: replyParameters,
     outputSchema: replyOutput,
     async execute(toolCallId, params, cancellation, _onUpdate, ctx) {
-      const failed = (text: string) => replyResult({ status: "failed" }, text);
+      const failed = (reason: ReplyFailureReason) => replyResult({ status: "failed", reason }, replyFailureMessages[reason]);
       const uncertain = () => replyResult({ status: "uncertain" },
         "The reply may have been published. Inspect the GitHub conversation before issuing a new call; this call will not repost.");
       const published = ({ url, contentId }: { url: string; contentId: string }, registered: boolean) =>
@@ -442,21 +491,30 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const replies = binding?.state?.replies;
         return replies && Object.hasOwn(replies, toolCallId) ? replies[toolCallId] : undefined;
       };
-      const withoutFingerprint = (text: string) => {
+      const withoutFingerprint = (reason: ReplyFailureReason) => {
         const prior = previous();
         // Without a verified match, don't disclose a previous publication URL
         // or imply that a possibly published operation definitively failed.
-        return prior && prior.status !== "failed" ? uncertain() : failed(text);
+        return prior && prior.status !== "failed" ? uncertain() : failed(reason);
       };
       // Wait for earlier intent commits before concluding that there was no prior publication.
-      const reject = (text: string) => serialized(async () => withoutFingerprint(text));
-      if (!authority) return reject("An active, verified session with GitHub writes enabled is required.");
-      if (!toolCallId || !params || typeof params.thread !== "string" || !params.thread.trim() || typeof params.body !== "string" ||
-          Object.keys(params).some(key => key !== "thread" && key !== "body")) return reject("Expected a GitHub conversation URL and Markdown body.");
+      const reject = (reason: ReplyFailureReason) => serialized(async () => withoutFingerprint(reason));
+      if (!authority) return reject("not_authorized");
+      if (cancellation?.aborted) return reject("cancelled");
+      if (typeof toolCallId !== "string" || !toolCallId.trim() || !params || typeof params.thread !== "string" || !params.thread.trim() ||
+          typeof params.body !== "string" || Object.keys(params).some(key => key !== "thread" && key !== "body")) return reject("invalid_request");
       const { binding: b, config, account, signal } = authority;
+      const preparationFailure = (error: unknown): ReplyFailureReason => {
+        if (error instanceof WritePreparationError) return error.reason;
+        if (error instanceof GithubDestinationRejected) return "destination_rejected";
+        if (isQuotaError(error)) return "rate_limited";
+        if (isAuthRejection(error)) return "authority_changed";
+        if (cancellation?.aborted) return "cancelled";
+        return signal.aborted ? "authority_changed" : "verification_failed";
+      };
       const { thread, body } = params;
       try { validateReplyBody(body, config.handle); }
-      catch (error) { return reject(error instanceof GithubWriteRejected ? error.message : "Invalid reply body."); }
+      catch { return reject("invalid_request"); }
       const bodyDigest = digest(body);
       let gh: Github;
       let destination: ReplyDestination;
@@ -473,26 +531,27 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         ];
         destination = await gh.resolveReply(thread, config.repositories, knownTargets, signal);
         authority.assertLive(destination);
-      } catch {
-        return reject("Could not verify an authorized GitHub reply destination. No reply was submitted.");
+      } catch (error) {
+        return reject(preparationFailure(error));
       }
       const { id, nameWithOwner } = destination.repository;
       const intent: ReplyIntent = { id: toolCallId, accountId: account.id, handle: config.handle, repository: { id, nameWithOwner },
         thread: destination.thread, destinationId: destination.destinationId, bodyDigest, startedAt: new Date().toISOString(), status: "publishing" };
       const existing = await serialized(async () => {
-        if (!authority.live()) return withoutFingerprint("Reply authorization ended before submission.");
+        try { authority.assertLive(destination); }
+        catch (error) { return withoutFingerprint(preparationFailure(error)); }
         const state = b.state!;
         const prior = previous();
         if (prior) {
           if (prior.bodyDigest !== bodyDigest || prior.handle !== config.handle ||
               prior.repository.id !== intent.repository.id || prior.thread.kind !== intent.thread.kind || prior.thread.number !== intent.thread.number ||
-              prior.destinationId !== intent.destinationId) return withoutFingerprint("This tool-call ID was already used for a different reply.");
+              prior.destinationId !== intent.destinationId) return withoutFingerprint("call_id_conflict");
           if (prior.status === "published") return published(prior, true);
-          if (prior.status === "failed") return failed("This tool call previously failed without publishing; it was not resubmitted.");
+          if (prior.status === "failed") return failed("previously_failed");
           return uncertain();
         }
         if (!await commit(b, { ...state, replies: { ...state.replies, [toolCallId]: intent } })) {
-          return failed("Could not save the reply intent. No reply was submitted.");
+          return failed("storage_failed");
         }
       });
       if (existing) return existing;
@@ -500,6 +559,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       let submitting = false;
       let publication: PublishedReply | undefined;
       let outcome: ReplyIntent;
+      let failureReason: ReplyFailureReason | undefined;
       try {
         await authority.checkCredential(gh, destination);
         authority.assertLive(destination);
@@ -508,7 +568,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const { contentId, url, publishedAt } = publication;
         outcome = { ...intent, status: "published", contentId, url, publishedAt };
       } catch (error) {
-        outcome = { ...intent, status: !submitting || error instanceof GithubWriteRejected ? "failed" : "uncertain" };
+        if (!submitting) failureReason = preparationFailure(error);
+        else if (error instanceof GithubWriteRejected) failureReason = "write_rejected";
+        outcome = { ...intent, status: failureReason ? "failed" : "uncertain" };
       }
       const registered = await serialized(async () => {
         if (!authority.sameSession()) return false;
@@ -522,7 +584,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         return saved;
       });
       if (publication) return published(publication, registered);
-      return outcome.status === "uncertain" ? uncertain() : failed("The GitHub reply was not published.");
+      return failureReason ? failed(failureReason) : uncertain();
     },
   });
 
@@ -597,7 +659,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   async function deliver(b: Binding) {
     const s = b.state;
-    if (!s?.active || !b.verified || b.blocked || !bound(b) || !b.ctx.isIdle() || b.ctx.hasPendingMessages()) return;
+    if (!s?.active || b.verification !== "verified" || b.blocked || !bound(b) || !b.ctx.isIdle() || b.ctx.hasPendingMessages()) return;
     const poll = b.poll;
     const authEpoch = b.authEpoch;
     const ordered = Object.values(s.messages).sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
@@ -618,7 +680,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         b.holds.set(r.messageId, "artifact unavailable or digest mismatch");
         continue;
       }
-      if (!bound(b) || b.poll !== poll || !b.verified || b.authEpoch !== authEpoch) return;
+      if (!bound(b) || b.poll !== poll || b.verification !== "verified" || b.authEpoch !== authEpoch) return;
       if (!matchesDelivery(r, body, s)) {
         b.holds.set(r.messageId, "excluded by current configuration");
         continue;
@@ -635,7 +697,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       // Pi #11267: a first custom turn does not create a transcript.
       const persistedSession = hasPersistedTranscript(b.file);
       if (!bound(b)) return;
-      if (b.poll !== poll || !b.verified || b.authEpoch !== authEpoch || !b.ctx.isIdle() || b.ctx.hasPendingMessages()) {
+      if (b.poll !== poll || b.verification !== "verified" || b.authEpoch !== authEpoch || !b.ctx.isIdle() || b.ctx.hasPendingMessages()) {
         // No submission was attempted; returning it to pending is safe.
         await patchRecord(b, r);
         return;
@@ -704,8 +766,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     type Sweep = { started: number; floor: string; next: { after: string; before: string }; cursors: Set<string>; ids: Set<string> };
     type Work = { due: number; sweep?: Sweep; issue?: ReactionFailure };
     const queue = new Map<string, Work>();
-    const isQuotaError = (error: unknown) => error instanceof GithubError &&
-      (error.status === 429 || error.retryAt !== undefined);
 
     function queuedTarget(id: string) {
       const target = b.state!.reactionTargets[id];
@@ -977,35 +1037,27 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       // Its application can predate the root's newer updated_at (e.g. unlabeling).
       const labelSince = new Date(Math.max(scopeFloor, Date.parse(addressingSince))).toISOString();
       const reactionFloor = Math.max(scopeFloor, Date.parse(reactionSince));
+      const authEpoch = b.authEpoch;
+      if (b.verification === "verified") b.verification = "revalidating";
+      const authorized = () => live() && b.authEpoch === authEpoch;
+      const checkTurn = () => {
+        if (live() && !authorized()) throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+        return live();
+      };
+      let fenced = false;
+      const fence = () => {
+        if (fenced || !live() || !invalidateAuth(b, poll, authEpoch)) return;
+        fenced = true;
+        pinned = undefined;
+        for (const work of queue.values()) work.sweep = undefined;
+      };
+      const ownsAuthError = () => live() && b.authEpoch === authEpoch + Number(fenced);
       try {
-        b.verified = false;
-        const authEpoch = b.authEpoch;
-        const authorized = () => live() && b.authEpoch === authEpoch;
-        const checkTurn = () => {
-          if (live() && !authorized()) throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
-          return live();
-        };
         if (pinnedEpoch !== authEpoch) {
           pinned = undefined;
           for (const work of queue.values()) work.sweep = undefined;
         }
-        // Check the epoch on rejection as well: a stale 401 must not pause the session.
         let operation: Github;
-        try { operation = pinned ?? await b.gh.pin(signal, accountLogin); }
-        catch (error) {
-          if (!isQuotaError(error)) checkTurn();
-          throw error;
-        }
-        if (!checkTurn()) return;
-        let fenced = false;
-        const fence = () => {
-          if (fenced || !live() || b.authEpoch !== authEpoch) return;
-          fenced = true;
-          b.verified = false;
-          b.authEpoch++;
-          pinned = undefined;
-          for (const work of queue.values()) work.sweep = undefined;
-        };
         const recheck = async () => {
           try {
             const result = await operation.recheck(account, signal, fence);
@@ -1014,29 +1066,28 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
             }
           } catch (error) {
-            // A recheck may fence its own epoch before verifying the new token.
-            // A fence from another operation cannot authorize this recheck's 401.
-            if (live() && b.authEpoch !== authEpoch + Number(fenced) && error instanceof GithubError && error.status === 401 && !isQuotaError(error)) checkTurn();
             fence();
             throw error;
           }
         };
-        if (pinned) await recheck(); // Check continuity before reusing a credential or cursor.
-        if (!checkTurn()) return;
-        let identity: Awaited<ReturnType<Github["account"]>>;
-        try { identity = await operation.account(signal); }
-        catch (error) {
-          if (!isQuotaError(error)) checkTurn();
+        try {
+          operation = pinned ?? await b.gh.pin(signal, accountLogin);
+          if (!checkTurn()) return;
+          if (pinned) await recheck(); // Check continuity before reusing a credential or cursor.
+          if (!checkTurn()) return;
+          const identity = await operation.account(signal);
+          if (!checkTurn()) return;
+          if (identity.id !== account.id) throw new GithubError("GitHub account changed during polling", 401);
+          await recheck();
+          if (!checkTurn()) return;
+        } catch (error) {
+          fence();
           throw error;
         }
-        if (!checkTurn()) return;
-        if (identity.id !== account.id) { await pauseAuth(b); return; }
-        await recheck();
-        if (!checkTurn()) return;
         pinned = operation;
         pinnedEpoch = authEpoch;
-        b.verified = authEpoch === b.authEpoch;
-        if (b.verified && b.initialVerificationPending) {
+        b.verification = "verified";
+        if (b.initialVerificationPending) {
           b.initialVerificationPending = false;
           status(b);
         }
@@ -1166,7 +1217,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       } catch (error) {
         if (!live()) return;
         const rateLimited = isQuotaError(error);
-        if (!rateLimited && error instanceof GithubError && error.status === 401) {
+        // A 401 from a superseded epoch follows the ordinary retry path;
+        // only the current turn or its own fence may pause this generation.
+        if (isAuthRejection(error) && ownsAuthError()) {
+          fence();
           await pauseAuth(b);
           return;
         }
@@ -1257,7 +1311,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const file = ctx.sessionManager.getSessionFile();
     const b: Binding = {
       ctx, id, file, inbox: new Inbox(agentDir(), id, file), gh: createGithub(ctx.cwd), life: new AbortController(),
-      blocked: false, verified: false, initialVerificationPending: false, authEpoch: 0, coverage: new Map(), rejected: new Map(), unverifiedPublications: new Map(), holds: new Map(),
+      blocked: false, verification: "unverified", initialVerificationPending: false, authEpoch: 0, coverage: new Map(), rejected: new Map(), unverifiedPublications: new Map(), holds: new Map(),
       feedbackReservations: new Map(),
     };
     current = b;
@@ -1391,17 +1445,18 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const accountLogin = draft.account.kind === "global" ? draft.defaultAccount : draft.account.kind === "named" ? draft.account.login : undefined;
         const sameLocator = original && original.accountLogin?.toLowerCase() === accountLogin?.toLowerCase();
         const oldPoll = b.poll;
+        const authEpoch = b.authEpoch;
         let fenced = false;
         let suspended = false;
         const fence = () => {
-          if (!sameLocator || fenced || !live() || b.poll !== oldPoll) return;
-          fenced = true;
-          b.verified = false;
-          b.authEpoch++;
+          if (!sameLocator || fenced || !live()) return;
+          fenced = invalidateAuth(b, oldPoll, authEpoch);
         };
+        const ownsFence = (poll: Binding["poll"]) => fenced && live() && !b.blocked && b.poll === poll &&
+          b.authEpoch === authEpoch + 1 && b.verification === "unverified";
         const rejectCredential = async (result: "changed" | "rotated") => {
           guard();
-          if (result === "changed" && sameLocator && b.poll === oldPoll && b.state?.active) await pauseAuth(b, command);
+          if (result === "changed" && ownsFence(oldPoll) && b.state?.active) await pauseAuth(b, command);
           throw new ConfigError(result === "changed" ? "GitHub authentication changed during validation. Select an account and retry." :
             "GitHub credential rotated during validation. Retry the save or activation.");
         };
@@ -1412,7 +1467,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           try { candidate = await pinIdentity(accountLogin); }
           catch (error) {
             fence();
-            if (error instanceof GithubError && error.status === 401) {
+            if (isAuthRejection(error)) {
               if (sameLocator) await rejectCredential("changed");
               throw new ConfigError("Could not verify the selected GitHub credential. Check gh authentication or choose another account.");
             }
@@ -1425,6 +1480,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             if (sameLocator) {
               // The old identity is no longer authorized. Keep it fenced while
               // confirmation is open; a successful apply can still stay active.
+              if (!ownsFence(oldPoll)) await rejectCredential("changed");
               if (original.active) { stopPoll(b); suspended = true; }
               if (!await ctx.ui.confirm("GitHub identity changed", "Replace the saved GitHub identity with the newly verified " + account.login + "?", { signal })) {
                 throw new ConfigError("GitHub identity replacement cancelled.");
@@ -1442,7 +1498,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             } catch (error) {
               fence();
               // Pause outside the serialized queue; fence immediately.
-              if (error instanceof GithubError && error.status === 401) return "changed";
+              if (isAuthRejection(error)) return "changed";
               throw error;
             }
           };
@@ -1475,7 +1531,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               // recheck awaits. The poll must verify again at the new epoch.
               fence();
               // Identical token bytes do not prove GitHub still accepts them.
-              if (error.status === 401) await rejectCredential("changed");
+              if (isAuthRejection(error)) await rejectCredential("changed");
               const result = await recheck();
               if (result !== "same") await rejectCredential(result);
             }
@@ -1530,7 +1586,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (result === "changed" || result === "rotated") return await rejectCredential(result);
           if (result !== "saved") throw new ConfigError("Bot configuration was not saved.");
         } finally {
-          if (suspended && live() && b.state?.active) await pauseAuth(b, command);
+          if (suspended && ownsFence(undefined) && b.state?.active) await pauseAuth(b, command);
           if (b.activation === command) b.activation = undefined;
           status(b);
         }
