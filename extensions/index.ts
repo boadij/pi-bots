@@ -394,7 +394,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       await checkCredential(gh);
       return gh;
     }
-    return { binding: b, config, account, signal, sameSession, live, assertLive, checkCredential, pin };
+    async function rejectAuthentication(error: unknown) {
+      if (isAuthRejection(error) && fence()) await pauseAuth(b);
+    }
+    return { binding: b, config, account, signal, sameSession, live, assertLive, checkCredential, pin, rejectAuthentication };
   }
 
   function stopPoll(b: Binding) {
@@ -532,6 +535,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         destination = await gh.resolveReply(thread, config.repositories, knownTargets, signal);
         authority.assertLive(destination);
       } catch (error) {
+        // Pin/account errors already went through the credential checks; fence a pinned lookup 401 here.
+        await authority.rejectAuthentication(error);
         return reject(preparationFailure(error));
       }
       const { id, nameWithOwner } = destination.repository;
@@ -569,7 +574,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         outcome = { ...intent, status: "published", contentId, url, publishedAt };
       } catch (error) {
         if (!submitting) failureReason = preparationFailure(error);
-        else if (error instanceof GithubWriteRejected) failureReason = "write_rejected";
+        else {
+          if (error instanceof GithubWriteRejected) failureReason = "write_rejected";
+          // Authentication evidence does not establish whether the mutation published.
+          await authority.rejectAuthentication(error);
+        }
         outcome = { ...intent, status: failureReason ? "failed" : "uncertain" };
       }
       const registered = await serialized(async () => {
