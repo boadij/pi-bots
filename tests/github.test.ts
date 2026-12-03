@@ -869,7 +869,7 @@ test("batches all source kinds by concrete type and restores request order", asy
   assert.deepEqual(pages.map(page => page.reactions?.[0]?.id), batch.map(({ target }) => "reaction-" + target.contentId));
   await assert.rejects(gh.reactionPages(batch), /Incomplete GitHub reaction target batch/);
   assert.deepEqual((await gh.reactionPages(batch)).map(page => page.status),
-    ["page", "incomplete", "page", "unavailable", "page", "page", "page", "page"]);
+    ["page", "incomplete", "page", "unresolved", "page", "page", "page", "page"]);
 });
 
 for (const { target, fields } of reactionCases.filter(({ backref }) => backref)) {
@@ -929,7 +929,7 @@ test("reaction pages include equal-floor records, reject nonprogress, and refres
   const [edited] = await gh.reactionPages([request]);
   assert.deepEqual(edited.reactions?.map(x => x.id), ["newer"]);
   assert.equal(Date.parse(edited.snapshot?.revisionAt ?? ""), Date.parse(later));
-  assert.equal((await gh.reactionPages([request]))[0].status, "unavailable");
+  assert.deepEqual((await gh.reactionPages([request]))[0], { target, status: "unresolved", reason: "null node" });
   for (let i = 0; i < 2; i++) assert.equal((await gh.reactionPages([request]))[0].status, "incomplete");
 });
 
@@ -1118,6 +1118,42 @@ test("isolates unavailable targets without converting a throttled reaction batch
   const batch = [{ target, floor: date }, { target: other, floor: date }];
   const pages = await gh.reactionPages(batch);
   assert.deepEqual(pages.map(page => page.status), ["unavailable", "page"]);
+  assert.deepEqual(pages[0], { target, status: "unavailable", reason: "GitHub 403 / FORBIDDEN" });
   assert.deepEqual(pages[1].reactions?.map(item => item.id), ["ok"]);
   await assert.rejects(gh.reactionPages(batch), error => error instanceof GithubError && error.retryAt !== undefined);
+});
+
+test("reaction pages retain generic 404 failures and distinguish explicit null slots", async t => {
+  const { target } = reactionCases[0];
+  const { target: other, fields } = reactionCases[1];
+  const request = { target, floor: date };
+  const singleton = gql({ nodes: [null] }, "ids[]=" + target.contentId);
+  // Model the status, exit code and node-level error observed in the baseline probe.
+  const notFound = (path?: (string | number)[]): Response => ({
+    ...singleton, value: { data: { nodes: [null] }, errors: [{ type: "NOT_FOUND", path }] }, exit: 1,
+  });
+  const sibling = content(other.contentId, { ...fields, reactions: conn([reaction("ok", other.contentId)]) });
+  const mixed = gql({ nodes: [null], nodes1: [sibling] }, "ids[]=" + target.contentId, "ids1[]=" + other.contentId);
+  const gh = await fixture(t, [
+    { ...mixed, value: { data: { nodes: [null], nodes1: [sibling] }, errors: [{ type: "NOT_FOUND", path: ["nodes", 0] }] }, exit: 1 },
+    notFound(["nodes", 0]),
+    gql({ nodes: [sibling] }, "ids[]=" + other.contentId),
+    notFound(["nodes", 0, "reactions"]), notFound(), notFound(["nodes", 1]),
+    { ...notFound(["nodes", 0]), status: 404 },
+    { ...singleton, value: { data: { nodes: [null] }, errors: { type: "NOT_FOUND" } } },
+    gql({ nodes: [null] }), gql({ nodes: [{}] }),
+    mixed,
+  ]);
+  const batch = [request, { target: other, floor: date }];
+  const unavailable = { target, status: "unavailable", reason: "GitHub 404 / NOT_FOUND" };
+  const pages = await gh.reactionPages(batch);
+  assert.deepEqual(pages[0], { target, status: "unresolved", reason: "GitHub NOT_FOUND" });
+  assert.deepEqual(pages[1].reactions?.map(item => item.id), ["ok"]);
+  for (let i = 0; i < 4; i++) assert.deepEqual(await gh.reactionPages([request]), [unavailable]);
+  await assert.rejects(gh.reactionPages([request]), /Invalid GitHub reaction error envelope/);
+  await assert.rejects(gh.reactionPages(batch), /Incomplete GitHub reaction target batch/);
+  assert.equal((await gh.reactionPages([request]))[0].status, "incomplete");
+  const clean = await gh.reactionPages(batch);
+  assert.deepEqual(clean[0], { target, status: "unresolved", reason: "null node" });
+  assert.deepEqual(clean[1].reactions?.map(item => item.id), ["ok"]);
 });

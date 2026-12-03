@@ -167,10 +167,22 @@ checkpoint to that sweep’s start. Same-credential cooldowns can preserve in-me
 continuations; changing poll generation or credentials discards them. Restart
 resumes from durable coverage with overlap and deduplication. Pagination is not
 atomic: deleted reactions can be missed, and new reactions can be found on a later
-sweep. Old undiscovered posts may stay undiscovered. Long discovery sweeps, a
-growing target backlog, or limited quota can still put coverage behind;
-`/bot-status` reports unavailable, incomplete or overdue coverage rather than
-promising a fixed delivery interval.
+sweep. Old undiscovered posts may stay undiscovered.
+
+An explicit null node in a complete, error-free reaction response is reported as
+unresolved. The same applies when a single-target reaction query returns HTTP
+200 with only `nodes: [null]` in its data and all errors are `NOT_FOUND` at the
+exact path `["nodes", 0]`. This is the last observed result, not proof of
+deletion. Other `NOT_FOUND` errors and HTTP 404 responses remain unavailable.
+An unresolved target stays registered
+with its last checkpoint and is scheduled for a recheck in five minutes, subject
+to quota cooldown and normal scheduling. Permanently missing nodes therefore
+still consume periodic API checks.
+
+Unavailable, incomplete or overdue reaction work degrades coverage. An
+unresolved result alone does not, but an overdue recheck does. Long discovery
+sweeps, a growing target backlog, or limited quota can still put coverage behind.
+Status does not guarantee complete visibility or a fixed delivery interval.
 
 ## Confirmed-delivery feedback
 
@@ -337,11 +349,16 @@ source and thread scope, polling coverage, pending feedback and reply outcomes.
 | `● bot: @reviewer` | Active, without a currently reported problem |
 | `● bot: @reviewer · 2 pending` | Active, with two pending or dispatching requests |
 | `● bot: @reviewer · connecting…` | Activation or initial verification in progress |
-| `● bot: @reviewer · degraded` | Incomplete coverage, rejected/unverified actions or write diagnostics |
+| `● bot: @reviewer · degraded` | Unavailable, incomplete or overdue coverage, rejected/unverified actions or write diagnostics |
 | `● bot: @reviewer · attention required` | A reported problem, held message or uncertain delivery/reply |
 | `○ bot: @reviewer · paused` | Monitoring and delivery paused |
 
 The handle is omitted when it is not yet known, for example during first activation.
+
+Reaction diagnostics in `/bot-status` identify the target and show the last
+observed failure reason and scheduled retry time (UTC), or the due time for
+overdue work without a failure. A scheduled time is not a guarantee. An active
+listener can still report unresolved targets.
 
 | Symptom | First action |
 | --- | --- |

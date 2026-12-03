@@ -1297,17 +1297,17 @@ function page(target: ReactionTarget, ids: string[], next?: string): Extract<Rea
 
 function pollClock(t: TestContext) {
   let now = Date.now();
-  const pending: (() => void)[] = [];
+  const pending: ((lateBy: number) => void)[] = [];
   const set = globalThis.setTimeout;
   t.mock.method(Date, "now", () => now);
   t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number) => {
     if (ms < 1000) return set(fn, ms);
-    pending.push(() => { now += ms; fn(); });
+    pending.push(lateBy => { now += ms + lateBy; fn(); });
     return { unref() {} };
   });
   return {
     async scheduled() { await waitFor(() => pending.length); },
-    async tick() { await waitFor(() => pending.length); pending.shift()!(); },
+    async tick(lateBy = 0) { await waitFor(() => pending.length); pending.shift()!(lateBy); },
   };
 }
 
@@ -1329,7 +1329,7 @@ test("durable discovery, fair reaction slices and same-credential quota continua
       retryAt = Date.now() + (2 ** 31 - 1) + 90_000;
       throw new GithubError("Quota", 429, retryAt);
     }
-    return requests.map(({ target, after }) => target.contentId === missing.contentId ? { target, status: "unavailable" } :
+    return requests.map(({ target, after }) => target.contentId === missing.contentId ? { target, status: "unavailable", reason: "GitHub 403 / FORBIDDEN" } :
       target.contentId === hot.contentId ? page(target, after ? ["second"] : ["first"], after ? undefined : "older") : page(target, []));
   });
   const s = h.session("fair");
@@ -1374,6 +1374,116 @@ test("durable discovery, fair reaction slices and same-credential quota continua
   assert.equal(await s.inbox.readArtifact(finished.messages["reaction:second"]), reactionBody);
   await s.command("bot-status");
   assert.match(s.notifications.at(-1)!, /Reaction coverage degraded: 1 unavailable/);
+});
+
+test("unresolved reactions retain their checkpoint and history without degrading an on-time listener", async t => {
+  const clock = pollClock(t);
+  const missing = { ...target("missing"), checkpointAt: "2026-02-01T00:02:00.000Z" };
+  const healthy = target("healthy");
+  const replyBody = "Plain reply";
+  const attempts: number[] = [];
+  const requests: ReactionPageRequest[] = [];
+  const continuation = gate<void>();
+  let healthyCalls = 0, recovering = false, retryAt = 0;
+  const h = await harness(t, async () => noMessages, undefined, undefined, async batch => Promise.all(batch.map(async (request): Promise<ReactionPageResult> => {
+    const { target, after } = request;
+    if (target.contentId === healthy.contentId) {
+      if (++healthyCalls === 2) return { target, status: "incomplete", reason: "incomplete response" };
+      return page(target, []);
+    }
+    requests.push(request);
+    if (!recovering) {
+      attempts.push(Date.now());
+      return { target, status: "unresolved", reason: "null node" };
+    }
+    if (!retryAt) {
+      retryAt = Date.now() + 60_000;
+      throw new GithubError("Quota", 429, retryAt);
+    }
+    if (after) await continuation.promise;
+    const result = page(target, after ? [] : ["known", "new"], after ? undefined : "older");
+    return { ...result, snapshot: { ...result.snapshot, body: replyBody, sender: account } };
+  })));
+  const s = h.session("unresolved-retry");
+  s.setIdle(false);
+  const saved = state("unresolved-retry", s.file, true);
+  saved.config.writesEnabled = false;
+  saved.reactionTargets = { missing, healthy };
+  saved.replies.reply = { id: "reply", status: "published", contentId: missing.contentId, destinationId: "root",
+    thread: missing.thread, repository: missing.repository, accountId: account.id, handle: "@bot",
+    url: original(missing.contentId).url, publishedAt: reactionAt, startedAt: reactionAt, bodyDigest: digest(replyBody) };
+  await s.inbox.save(saved);
+  await confirmOnDisk(s, saved, { ...original("reaction:known", replyBody, reactionAt), contentId: missing.contentId,
+    trigger: { kind: "reacted", reactionId: "known", reaction: "HEART", reply: { id: "reply", handle: "@bot" } } });
+  await s.inbox.save(saved);
+  await s.start();
+  await clock.scheduled();
+  const start = Date.now();
+  const status = async () => { await s.command("bot-status"); return s.notifications.at(-1)!; };
+  const initial = await status();
+  assert.match(initial, /^Runtime status: active\b/);
+  assert.match(initial, /Reaction targets unresolved: 1\n  owner\/repo#1 \(issue, issue_comment\) missing/);
+  assert.ok(initial.includes("null node; retry scheduled: " + new Date(start + 300_000).toISOString()));
+  assert.doesNotMatch(initial, /Reaction coverage degraded/);
+  assert.equal(s.statuses.at(-1), "● bot: @bot");
+  const known = (await s.state())!.messages["reaction:known"];
+  assert.equal(known.status, "delivered");
+  for (let turn = 0; turn < 30; turn++) {
+    if (turn) { await clock.tick(); await clock.scheduled(); }
+    assert.equal(Date.now(), start + turn * 30_000);
+    assert.deepEqual(attempts, Array.from({ length: 1 + Math.floor(turn / 10) }, (_, i) => start + i * 300_000));
+    const current = (await s.state())!;
+    assert.deepEqual(current.reactionTargets.missing, missing);
+    assert.deepEqual(current.messages, { "reaction:known": known });
+    assert.deepEqual(current.replies, saved.replies);
+    if (turn === 1) {
+      const mixed = await status();
+      assert.match(mixed, /^Runtime status: degraded\b/);
+      assert.match(mixed, /Reaction coverage degraded: 0 unavailable, 1 incomplete, 0 behind polling cadence/);
+      assert.match(mixed, /Reaction targets unresolved: 1/);
+      assert.equal(s.statuses.at(-1), "● bot: @bot · degraded");
+    }
+    if (turn >= 3) assert.equal(current.reactionTargets.healthy.checkpointAt, new Date(Date.now()).toISOString());
+    if (turn === 3) assert.equal(s.statuses.at(-1), "● bot: @bot");
+  }
+  recovering = true;
+// Simulate a late wakeup, then quota prevents the overdue recheck from clearing the observation.
+  await clock.tick(30_000);
+  await clock.scheduled();
+  const overdue = await status();
+  assert.match(overdue, /^Runtime status: attention required\b/);
+  assert.match(overdue, /Reaction coverage degraded: 0 unavailable, 0 incomplete, [1-9]\d* behind polling cadence/);
+  assert.match(overdue, /Reaction targets unresolved: 1/);
+  assert.ok(overdue.includes("null node; behind polling cadence; retry scheduled: " + new Date(retryAt).toISOString()));
+  assert.equal(overdue.split("(issue, issue_comment) missing").length, 2);
+
+  await clock.tick();
+  await waitFor(() => requests.at(-1)?.after === "older");
+  const partial = (await s.state())!;
+  assert.equal(partial.reactionTargets.missing.checkpointAt, missing.checkpointAt);
+  assert.deepEqual(requests.slice(-2).map(request => [request.after, request.floor]), [
+    [undefined, "2026-01-31T23:57:00.000Z"], ["older", "2026-01-31T23:57:00.000Z"],
+  ]);
+  assert.deepEqual(partial.messages["reaction:known"], known);
+  assert.equal(partial.messages["reaction:new"].status, "pending");
+  continuation.release();
+  await clock.scheduled();
+  const recovered = (await s.state())!;
+  assert.equal(recovered.reactionTargets.missing.checkpointAt, new Date(retryAt).toISOString());
+  assert.deepEqual(Object.keys(recovered.messages), ["reaction:known", "reaction:new"]);
+  assert.deepEqual(recovered.replies, saved.replies);
+  assert.doesNotMatch(await status(), /Reaction targets unresolved|Reaction coverage degraded/);
+  assert.equal(s.statuses.at(-1), "● bot: @bot · 1 pending");
+
+  recovering = false;
+  await clock.tick();
+  await clock.scheduled();
+  assert.match(await status(), /Reaction targets unresolved: 1/);
+  await s.command("bot-stop");
+  const paused = await status();
+  assert.match(paused, /^Runtime status: paused/);
+  assert.doesNotMatch(paused, /Reaction targets unresolved|Reaction coverage degraded/);
+  assert.deepEqual((await s.state())!.reactionTargets.missing, recovered.reactionTargets.missing);
 });
 
 for (const count of [9, 40]) {
