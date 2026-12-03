@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, getMarkdownTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Github, GithubError, GithubWriteRejected, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
-  DEFAULT_WRITES_ENABLED, Inbox, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
+  DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
   type FeedbackAction, type BotConfig, type BotState, type InboxRecord, type IncomingMessage, type ReplyIntent, type SourceKind,
 } from "./inbox.ts";
@@ -37,8 +39,85 @@ const groups: [ScanGroup, SourceKind[], boolean][] = [
   ["discussions", ["discussion", "discussion_comment"], true],
 ];
 
-function userText(entry: unknown): string | undefined {
-  const value = entry as { type?: string; message?: { role?: string; content?: unknown } } | null;
+const githubMessageType = "pi-bots-github";
+type GithubMessageDetails = { source: InboxRecord["source"]; bodyStart: number };
+
+function displayText(text: string): string {
+  // oxlint-disable-next-line no-control-regex -- Strip residual C0/C1 controls, preserving LF and TAB for Markdown.
+  return stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/gu, "");
+}
+
+const oneLine = (text: string) => displayText(text).replace(/\s+/gu, " ").trim();
+
+function githubTrigger(source: GithubMessageDetails["source"] | undefined): string | undefined {
+  const trigger = source?.trigger;
+  switch (trigger?.kind) {
+    case "published": return "publication";
+    case "edited": return "edit";
+    case "renamed": return "title rename";
+    case "labeled": return typeof trigger.label === "string" ? "label applied: " + trigger.label : undefined;
+    case "reacted": return REACTION_CONTENTS.includes(trigger.reaction) ? "reaction " + reactionEmoji(trigger.reaction) : undefined;
+  }
+}
+
+const renderGithubMessage: MessageRenderer<GithubMessageDetails> = ({ content, details }, options, theme) => {
+  const source = details?.source;
+  const trigger = githubTrigger(source);
+  const bodyStart = details?.bodyStart;
+  const valid = typeof content === "string" && typeof bodyStart === "number" && Number.isInteger(bodyStart) &&
+    bodyStart >= 0 && bodyStart <= content.length && source && trigger && SOURCE_KINDS.includes(source.source) &&
+    typeof source.sender?.login === "string" && typeof source.repository?.nameWithOwner === "string" &&
+    Number.isSafeInteger(source.thread?.number) && source.thread.number > 0;
+  const text = typeof content === "string" ? content : Array.isArray(content) ? content.map(block =>
+    block?.type === "text" && typeof block.text === "string" ? block.text : "[Non-text content]").join("\n") : "";
+  let expanded = options.expanded;
+  const container = new Container();
+  const rebuild = () => {
+    const box = new Box(options.outputPad, 1, line => theme.bg("customMessageBg", line));
+    const hint = options.keyHint("app.tools.expand", expanded ? "to collapse" : "to expand");
+    box.addChild(new TruncatedText(theme.fg("customMessageLabel", theme.bold("GitHub message")) + (hint ? "  " + hint : ""), 0, 0));
+    if (valid) {
+      const label = oneLine(`@${source.sender.login} · ${source.repository.nameWithOwner} #${source.thread.number} · ${source.source.replaceAll("_", " ")} · ${trigger}`);
+      box.addChild(new TruncatedText(theme.fg("customMessageLabel", label), 0, 0));
+    }
+    const color = (line: string) => theme.fg("customMessageText", line);
+    const body = valid ? text.slice(bodyStart) : text;
+    if (!expanded) {
+      const title = valid && typeof source.title === "string" ? oneLine(source.title) : "";
+      box.addChild(new TruncatedText(theme.fg("dim", oneLine(body) || title || "(empty body)"), 0, 0));
+    } else if (valid) {
+      box.addChild(new Text(color(displayText(text.slice(0, bodyStart)).trimEnd()), 0, 0));
+      if (body) box.addChild(new Markdown(displayText(body), 0, 0, getMarkdownTheme(), { color }));
+    } else {
+      box.addChild(new Text(color(displayText(text)), 0, 0));
+    }
+    container.clear();
+    container.addChild(box);
+  };
+  rebuild();
+  return new MouseRegion(container, event => {
+    if (event.type !== "click" || event.button !== "left") return undefined;
+    expanded = !expanded;
+    rebuild();
+    return { handled: true };
+  });
+};
+
+function hasPersistedTranscript(file: string | undefined): boolean {
+  if (!file) return false;
+  try {
+    const stat = statSync(file);
+    return stat.isFile() && stat.size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function receiptText(entry: unknown): string | undefined {
+  const value = entry as { type?: string; customType?: string; content?: unknown; message?: { role?: string; content?: unknown } } | null;
+  if (value?.type === "custom_message") {
+    return value.customType === githubMessageType && typeof value.content === "string" ? value.content : undefined;
+  }
   if (value?.type !== "message" || value.message?.role !== "user") return;
   const { content } = value.message;
   if (typeof content === "string") return content;
@@ -50,7 +129,7 @@ function userText(entry: unknown): string | undefined {
 function receiptDigests(entries: Iterable<unknown>): Set<string> {
   const found = new Set<string>();
   for (const entry of entries) {
-    const body = userText(entry);
+    const body = receiptText(entry);
     if (body !== undefined) found.add(digest(body));
   }
   return found;
@@ -339,6 +418,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
   }
 
+  pi.registerMessageRenderer(githubMessageType, renderGithubMessage);
   pi.registerTool({
     name: "bot_reply",
     label: "Reply to conversation",
@@ -551,14 +631,24 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const text = envelope(r, s.config.handle, body, path);
       const attempt: InboxRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
       if (!b.ctx.isIdle() || b.ctx.hasPendingMessages()) return;
-      if (!await patchRecord(b, attempt) || !bound(b)) return;
+      if (!await patchRecord(b, attempt)) return;
+      // Pi #11267: a first custom turn does not create a transcript.
+      const persistedSession = hasPersistedTranscript(b.file);
+      if (!bound(b)) return;
       if (b.poll !== poll || !b.verified || b.authEpoch !== authEpoch || !b.ctx.isIdle() || b.ctx.hasPendingMessages()) {
         // No submission was attempted; returning it to pending is safe.
         await patchRecord(b, r);
         return;
       }
       try {
-        pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false });
+        if (persistedSession) {
+          pi.sendMessage<GithubMessageDetails>({
+            customType: githubMessageType, content: text, display: true,
+            details: { source: r.source, bodyStart: text.length - body.length },
+          }, { triggerTurn: true, deliverAs: "followUp" });
+        } else {
+          pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false });
+        }
       } catch {
         // Even a throwing submission is ambiguous after the durable attempt.
       }

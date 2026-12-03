@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
-import type { AutocompleteProviderFactory, ExtensionAPI, ExtensionContext, ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { AutocompleteProvider } from "@earendil-works/pi-tui";
+import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, visibleWidth, type AutocompleteProvider, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, digest, envelope, readGlobalSettings, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
@@ -55,7 +55,10 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   const handlers = new Map<string, Handler>();
   const commandHandlers = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
   let reply!: ToolDefinition;
-  const sent: { text: string; options: unknown }[] = [];
+  type CustomSubmission = Parameters<ExtensionAPI["sendMessage"]>[0];
+  const sent: { text: string; options: unknown; message?: CustomSubmission }[] = [];
+  let renderer!: MessageRenderer;
+  let failSubmission = false;
   let pinCalls = 0;
   let repositoryCalls = 0;
   const api = {
@@ -66,7 +69,20 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       commandHandlers.set(name, options.handler);
     },
     registerTool: (tool: ToolDefinition) => { assert.equal(tool.name, "bot_reply"); reply = tool; },
-    sendUserMessage: (text: string, options: unknown) => { sent.push({ text, options }); },
+    registerMessageRenderer: (name: string, render: MessageRenderer) => {
+      assert.equal(name, "pi-bots-github");
+      assert.equal(renderer, undefined);
+      renderer = render;
+    },
+    sendMessage: (message: CustomSubmission, options: unknown) => {
+      assert.equal(typeof message.content, "string");
+      sent.push({ text: message.content as string, options, message });
+      if (failSubmission) throw new Error("ambiguous submission");
+    },
+    sendUserMessage: (text: string, options: unknown) => {
+      sent.push({ text, options });
+      if (failSubmission) throw new Error("ambiguous submission");
+    },
   } as unknown as ExtensionAPI;
   const github = {
     pin: async (_signal?: AbortSignal, login?: string) => {
@@ -151,7 +167,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         reply.execute(id, { thread, body }, signal, undefined, ctx),
     };
   };
-  return { session, sent, github, dir, reply, pinCalls: () => pinCalls, repositoryCalls: () => repositoryCalls };
+  return { session, sent, github, dir, reply, renderer, failNextSubmission: () => { failSubmission = true; }, pinCalls: () => pinCalls, repositoryCalls: () => repositoryCalls };
 }
 
 const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
@@ -170,7 +186,49 @@ function v2State({ reactionSince: _reactionSince, reactionTargets: _targets, rep
   return { ...saved, version: 2, config: legacyConfig };
 }
 
+const customEntry = (content: string, customType = "pi-bots-github") => ({ type: "custom_message", customType, content, display: true });
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("GitHub cards use native width and mouse handling and render malformed details as safe text", async t => {
+  initTheme("dark", false);
+  const h = await harness(t, async () => noMessages);
+  const theme = { fg: (_token: string, value: string) => value, bg: (_token: string, value: string) => value, bold: (value: string) => value } as Theme;
+  const esc = String.fromCharCode(27);
+  const prefix = "Target URL: https://github.com/owner/repo/issues/1\nDelivery ID: receipt\nArtifact: /tmp/snapshot.md\n\n";
+  const body = "@bot  日本語\r\n\r\n~~~\r\n  sample" + esc + "[2J" + String.fromCharCode(0x9b) + "!\r\n~~~\r\n";
+  const source = { ...original("render"), trigger: { kind: "reacted", reaction: "ROCKET" } };
+  const message = { role: "custom" as const, customType: "pi-bots-github", display: true, timestamp: 0,
+    content: prefix + body, details: { source, bodyStart: prefix.length } };
+  const options = { expanded: false, outputPad: 1, keyText: () => "alt+e", keyHint: (key: string, action: string) => {
+    assert.equal(key, "app.tools.expand");
+    return "alt+e " + action;
+  } };
+  const card = h.renderer(message, options, theme)!;
+  const second = h.renderer({ ...message, content: prefix, details: { ...message.details, source: { ...source, title: "Title only" } } }, options, theme)!;
+  const rendered = (component: typeof card, width = 90) => component.render(width).map(stripTerminalSequences).join("\n");
+  assert.match(rendered(card), /GitHub message  alt\+e to expand/);
+  assert.match(rendered(card), /@sender · owner\/repo #1 · issue comment · reaction 🚀/u);
+  assert.match(rendered(card), /@bot 日本語/);
+  assert.doesNotMatch(rendered(card), /Artifact:/);
+  assert.match(rendered(second), /Title only/);
+  assert.ok(card.render(17).every(line => visibleWidth(line) <= 17));
+  const mouse: TuiMouseEvent = { type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 90, height: 5, shift: false, alt: false, ctrl: false };
+  assert.equal(card.handleMouse?.({ ...mouse, type: "drag" }), undefined);
+  assert.equal(card.handleMouse?.({ ...mouse, button: "right" }), undefined);
+  assert.equal(card.handleMouse?.(mouse)?.handled, true);
+  assert.match(rendered(card), /Artifact: \/tmp\/snapshot.md/);
+  assert.match(rendered(card), /  sample!/);
+  assert.ok(rendered(card).includes("日本語"));
+  assert.equal(rendered(card).includes(String.fromCharCode(0x9b)), false);
+  assert.doesNotMatch(rendered(second), /Artifact:/);
+  assert.match(rendered(h.renderer(message, { ...options, expanded: true }, theme)!), /Artifact:/);
+  assert.doesNotMatch(rendered(h.renderer(message, options, theme)!), /Artifact:/);
+  const malformed = h.renderer({ ...message, details: { source: { sender: 1 }, bodyStart: -1 } }, { ...options, expanded: true }, theme)!;
+  assert.doesNotMatch(rendered(malformed), /@sender/);
+  assert.match(rendered(malformed), /Delivery ID: receipt/);
+  assert.match(rendered(malformed), /sample!/);
+  assert.equal(message.content, prefix + body);
+});
 
 test("TUI suppresses file autocomplete only inside bot arguments and delegates elsewhere", async t => {
   const h = await harness(t, async () => noMessages);
@@ -540,6 +598,7 @@ test("durably dispatches after native settlement and confirms exact receipt outs
     messages: [original("historical", "@bot old", "2025-01-01T00:00:00.000Z"), message], rejectedEdits: 0,
   } : noMessages);
   const session = h.session("delivery");
+  await writeFile(session.file, JSON.stringify(userEntry("local prompt")) + "\n");
   session.setIdle(false);
   await session.start();
   await session.command("bot", "@bot");
@@ -560,8 +619,12 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.ok(submission.text.split("\n").includes("Artifact: " + path));
   assert.deepEqual(await readFile(path), Buffer.from(message.body));
   assert.equal(submission.text.endsWith(message.body), true);
-  assert.deepEqual(submission.options, { deliverAs: "followUp", expandPromptTemplates: false });
-  const entry = userEntry(submission.text);
+  const expected = envelope(attempted, "@bot", message.body, path);
+  assert.deepEqual(Buffer.from(submission.text), Buffer.from(expected));
+  assert.deepEqual(submission.options, { deliverAs: "followUp", triggerTurn: true });
+  assert.deepEqual(submission.message, { customType: "pi-bots-github", content: expected, display: true,
+    details: { source: attempted.source, bodyStart: expected.length - message.body.length } });
+  const entry = customEntry(submission.text);
   session.entries.push(entry);
   await appendFile(session.file, JSON.stringify(entry) + "\n");
   await session.settled();
@@ -573,11 +636,67 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.equal(h.sent.length, 1);
 });
 
+test("uses the fallback until a nonempty regular transcript exists", async t => {
+  for (const kind of ["missing", "empty", "directory", "undefined"] as const) {
+    await t.test(kind, async t => {
+      const first = original("first");
+      const second = original("second");
+      const h = await harness(t, async (_repo, group) => group === "issue_comments" ? {
+        ...noMessages, messages: kind === "missing" ? [first, second] : [first],
+      } : noMessages);
+      const s = h.session(kind, kind !== "undefined");
+      if (kind === "empty") await writeFile(s.file, "");
+      if (kind === "directory") await mkdir(s.file);
+      await s.start();
+      await s.command("bot", "@bot");
+      const fallback = await waitFor(() => h.sent[0]);
+      assert.equal(fallback.message, undefined);
+      assert.deepEqual(fallback.options, { deliverAs: "followUp", expandPromptTemplates: false });
+      assert.equal((await s.state())!.messages.first.envelopeDigest, digest(fallback.text));
+      if (kind === "missing") {
+        const entry = userEntry(fallback.text);
+        s.entries.push(entry);
+        await appendFile(s.file, JSON.stringify(entry) + "\n");
+        await s.start();
+        const next = await waitFor(() => h.sent[1]);
+        assert.equal((await s.state())!.messages.first.status, "delivered");
+        assert.equal(next.message?.customType, "pi-bots-github");
+        assert.equal((await s.state())!.messages.second.envelopeDigest, digest(next.text));
+      } else {
+        s.entries.push(userEntry(fallback.text));
+        await s.start();
+        assert.equal((await s.state())!.messages.first.status, "uncertain");
+        assert.equal(h.sent.length, 1);
+      }
+    });
+  }
+});
+
+test("a throwing submission never retries using the other path", async t => {
+  for (const persisted of [false, true]) {
+    await t.test(persisted ? "custom" : "fallback", async t => {
+      const incoming = original("throwing");
+      const h = await harness(t, async (_repo, group) => group === "issue_comments" ? { ...noMessages, messages: [incoming] } : noMessages);
+      const s = h.session("throwing");
+      if (persisted) await writeFile(s.file, JSON.stringify(userEntry("local prompt")) + "\n");
+      h.failNextSubmission();
+      await s.start();
+      await s.command("bot", "@bot");
+      const sent = await waitFor(() => h.sent[0]);
+      assert.equal(Boolean(sent.message), persisted);
+      assert.equal((await s.state())!.messages.throwing.status, "dispatching");
+      await s.start();
+      assert.equal((await s.state())!.messages.throwing.status, "uncertain");
+      assert.equal(h.sent.length, 1);
+    });
+  }
+});
+
 async function confirmOnDisk(s: ReturnType<Awaited<ReturnType<typeof harness>>["session"]>, saved: BotState, incoming: IncomingMessage) {
   assert.equal(await s.inbox.accept(saved, incoming), true);
   const record = saved.messages[incoming.id];
   const text = envelope(record, saved.config.handle, incoming.body, s.inbox.exposedPath(record));
-  const entry = userEntry(text);
+  const entry = customEntry(text);
   s.entries.push(entry);
   await appendFile(s.file, JSON.stringify(entry) + "\n");
   saved.messages[incoming.id] = { ...record, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
@@ -764,6 +883,8 @@ for (const kind of ["edited", "labeled"] as const) {
     await s.settled();
     const submission = await waitFor(() => h.sent[0]);
     assert.equal(submission.text.endsWith(message.body), true);
+    assert.equal(submission.message, undefined);
+    assert.deepEqual(submission.options, { deliverAs: "followUp", expandPromptTemplates: false });
     const entry = userEntry(submission.text);
     s.entries.push(entry);
     await appendFile(s.file, JSON.stringify(entry) + "\n");
@@ -867,24 +988,24 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
   assert.equal(h.sent.length, 0);
 });
 
-test("a modified envelope or memory-only receipt remains uncertain on restoration", async t => {
+test("a modified, wrong-type or memory-only receipt remains uncertain on restoration", async t => {
   const h = await harness(t, async () => noMessages);
   const session = h.session("restore");
   const saved = state("restore", session.file, true);
-  for (const id of ["modified", "memory-only"]) {
+  for (const id of ["modified", "wrong-type", "memory-only"]) {
     const incoming = original(id);
     assert.equal(await session.inbox.accept(saved, incoming), true);
     const record = saved.messages[id];
     const submitted = envelope(record, "@bot", incoming.body, session.inbox.exposedPath(record));
-    const entry = userEntry(id === "modified" ? submitted + " modified" : submitted);
+    const entry = customEntry(id === "modified" ? submitted + " modified" : submitted, id === "wrong-type" ? "unrelated" : undefined);
     session.entries.push(entry);
-    if (id === "modified") await appendFile(session.file, JSON.stringify(entry) + "\n");
+    if (id !== "memory-only") await appendFile(session.file, JSON.stringify(entry) + "\n");
     saved.messages[id] = { ...record, status: "dispatching", envelopeDigest: digest(submitted), dispatchedAt: new Date().toISOString() };
   }
   await session.inbox.save(saved);
   await session.start();
   const restored = await session.state();
-  assert.deepEqual(Object.values(restored!.messages).map(r => r.status), ["uncertain", "uncertain"]);
+  assert.deepEqual(Object.values(restored!.messages).map(r => r.status), ["uncertain", "uncertain", "uncertain"]);
   assert.equal(h.sent.length, 0);
 });
 

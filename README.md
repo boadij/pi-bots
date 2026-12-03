@@ -86,6 +86,19 @@ it applied does not subscribe the thread to future edits.
 
 ## Receipts, replies and reactions
 
+**In Pi:** GitHub requests show as compact cards (for example,
+`@octocat · owner/repo #42 · issue comment · publication`). Left-click a card in
+Pi's fullscreen UI to expand just that request, or use Pi's global expand
+shortcut (Ctrl+O by default). If the session has not yet saved a transcript,
+the request appears as an ordinary user message so Pi can save the first turn.
+Once the transcript exists, later requests use cards.
+
+For virtual models, Pi routes the first request of a card-triggered turn as
+`continuation` and the ordinary-message fallback as `user`. A router that uses
+this distinction may choose a different physical model or thinking level,
+which can affect capability and cost. A directly selected physical model is
+unaffected by this distinction. Pi Bots does not override routing.
+
 **👀 Delivery receipt:** Pi Bots ensures eyes are present after Pi history
 confirms delivery, not task completion. An existing reaction may be manual
 or from an earlier delivery. For optional receipt labels, create
