@@ -302,6 +302,28 @@ preserved in full. Use `/bot-inbox` to inspect the full Markdown or discard the
 pending delivery; Pi Bots does not send oversized messages automatically or
 offer file-only delivery. Discarding keeps the artifact and deduplication record.
 
+If the bound Pi session already has a nonempty regular transcript file, Pi Bots
+submits the envelope as a native `pi-bots-github` custom message. Pi still sends
+the full, unchanged envelope to the model as user-role content. The compact card
+and expanded Markdown are presentation only: a fullscreen left click toggles
+one card, and Pi's global expand shortcut (Ctrl+O by default) controls all cards
+and tool outputs. Per-card expansion is not stored in the transcript.
+
+If a transcript cannot be verified (including fresh or unsaved forked sessions),
+Pi Bots submits the same envelope as an ordinary user message. This lets a first
+GitHub request start a persistent conversation despite [Pi #11267](https://github.com/earendil-works/pi/issues/11267),
+without needing a local prompt. The listener does not try the other path if
+submission is ambiguous, and a nonpersistent session cannot be recovered.
+
+For a virtual model, Pi sets the routing reason for the first model request
+of a native custom-message turn to `continuation`, even though the envelope
+is sent as user-role content. The ordinary-message fallback retains `user`
+routing. A router that considers the reason may select a different physical
+model or thinking level, affecting capability and cost. This classification
+does not affect a directly selected physical model. Pi Bots preserves the
+session’s model selection, router configuration, and exact envelope; it does
+not override the router or use a separate fallback for virtual models.
+
 Busy sessions queue messages without interruption. Resuming the exact saved
 session restores its listener; forks start inactive. Independent sessions can
 listen in the same directory, but opening the same transcript in multiple
@@ -311,8 +333,13 @@ restore a listener whose session was never saved.
 Use `/bot-inbox` to inspect or discard held messages and resolve uncertain
 delivery. A retry can execute a message that already ran, so retries require
 explicit confirmation. Persistent reception and conservative duplicate
-prevention are not exactly-once execution. Confirmed receipt means a matching
-Pi history entry exists; it does not mean the agent completed the request.
+prevention are not exactly-once execution. Both submission paths (and ordinary
+user entries from older versions) require the exact envelope digest in both
+native Pi history and the persisted transcript, even if the entry is outside the
+active branch. Only the exact GitHub custom type counts as a custom receipt.
+After interruption, a matching receipt confirms delivery without replay; a
+missing or unverified receipt leaves the attempt uncertain. Confirmed receipt
+does not mean the agent completed the request.
 
 ## Limits
 
