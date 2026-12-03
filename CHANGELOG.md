@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/boadij/pi-bots/compare/v0.5.0...v0.6.0) (2026-12-03)
+
+
+### Features
+
+* deliver expandable GitHub messages ([#34](https://github.com/boadij/pi-bots/issues/34)) ([fecc505](https://github.com/boadij/pi-bots/commit/fecc5056ba3001159dbc6b656045c621b5d26bc4))
+
+
+### Bug Fixes
+
+* distinguish unresolved reaction targets from listener degradation ([#31](https://github.com/boadij/pi-bots/issues/31)) ([d3f6ac4](https://github.com/boadij/pi-bots/commit/d3f6ac4f6eb2e6e619b3d9cb17071f0345e5148b))
+
 ## [0.5.0](https://github.com/boadij/pi-bots/compare/v0.4.0...v0.5.0) (2026-12-02)
 
 
