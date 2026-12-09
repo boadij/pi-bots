@@ -152,6 +152,11 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       command: (name: string, arg = "") => commandHandlers.get(name)!(arg, ctx),
+      promptSections: async (messageType: "user" | "custom" = "user") => {
+        const sections: Record<string, string> = { other: "preserved" };
+        await handlers.get("before_agent_start")!({ messageType, systemPromptOptions: { sections } }, ctx);
+        return sections;
+      },
       configure: (patch: Partial<SettingsDraft>) => {
         edits.push(async (draft, save) => {
           Object.assign(draft, { botDirty: true }, patch);
@@ -189,6 +194,52 @@ function v2State({ reactionSince: _reactionSince, reactionTargets: _targets, rep
 
 const customEntry = (content: string, customType = "pi-bots-github") => ({ type: "custom_message", customType, content, display: true });
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("model guidance reflects the applied session binding without changing tool registration", async t => {
+  const named = { id: "named-id", login: "named" };
+  const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account);
+  const s = h.session("model-guidance");
+  const ready = /"publishing":"ready, subject to tool permissions and live checks"/;
+  await s.start();
+  assert.ok(h.reply.promptSnippet);
+  assert.ok(h.reply.promptGuidelines?.some(rule => rule.includes("uncertain")));
+  assert.match((await s.promptSections()).pi_bots, /"status":"not configured","publishing":"unavailable"/);
+
+  await s.command("bot", "@bot");
+  await waitFor(async () => ready.test((await s.promptSections()).pi_bots));
+  const sections = await s.promptSections();
+  assert.equal(sections.other, "preserved");
+  assert.deepEqual(await s.promptSections("custom"), sections);
+  assert.match(sections.pi_bots, /"handle":"@bot","lastVerifiedAccount":"sender","repositories":\["owner\/repo"\],"threads":"all"/);
+  assert.match(sections.pi_bots, /Local assistant responses are not published externally/);
+
+  await s.command("bot-stop");
+  assert.match((await s.promptSections()).pi_bots, /"status":"paused".*"publishing":"unavailable"/);
+  const handle = "@new</pi_bots>";
+  await s.configure({ handle, accountEdited: true, account: { kind: "named", login: named.login }, writesEnabled: false,
+    threadEdit: { kind: "replace", groups: [{ repository: repository.nameWithOwner, kind: "issue", numbers: "123" }] } });
+  const changed = (await s.promptSections()).pi_bots;
+  assert.ok(changed.includes(String.raw`"handle":"@new\u003c/pi_bots\u003e"`));
+  assert.ok(!changed.includes("</pi_bots>"));
+  assert.match(changed, /"lastVerifiedAccount":"named"/);
+  assert.match(changed, /"threads":\[\{"repository":"owner\/repo","kind":"issue","number":123\}\]/);
+  assert.match(changed, /"publishing":"disabled"/);
+  await s.configure({ receiptLabelSuffix: "x".repeat(51), handle: "@invalid" });
+  assert.equal((await s.promptSections()).pi_bots, changed);
+  await s.command("bot");
+  assert.match((await s.promptSections()).pi_bots, /"publishing":"disabled"/);
+  await s.configure({ writesEnabled: true });
+  await waitFor(async () => ready.test((await s.promptSections()).pi_bots));
+
+  const fresh = h.session("model-guidance-fresh");
+  await fresh.start();
+  for (const session of [fresh, s]) {
+    const prompt = (await session.promptSections()).pi_bots;
+    assert.match(prompt, /"status":"not configured","publishing":"unavailable"/);
+    assert.doesNotMatch(prompt, /"handle"|"lastVerifiedAccount"/);
+  }
+  assert.equal(h.reply.exposure, "direct");
+});
 
 test("GitHub cards use native width and mouse handling and render malformed details as safe text", async t => {
   initTheme("dark", false);
@@ -334,6 +385,7 @@ test("restored active sessions remain connecting until their first identity and 
   try {
     await waitFor(() => identityStarted);
     assert.equal(s.statuses.at(-1), "● bot: @bot · connecting…");
+    assert.match((await s.promptSections()).pi_bots, /"status":"unverified".*"publishing":"unavailable"/);
     const pins = h.pinCalls();
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Runtime status: connecting…/);
@@ -2122,6 +2174,7 @@ test("bot_reply publishes during routine same-credential poll revalidation", asy
     holdAccount = true;
     await clock.tick();
     await waitFor(() => accountPending);
+    assert.match((await s.promptSections()).pi_bots, /"status":"revalidating".*"publishing":"ready, subject to tool permissions and live checks"/);
     resumeResolution.release();
     const { url, contentId } = publishedFixture(1);
     assert.deepEqual((await reply).structuredContent, { status: "published", url, contentId, registered: true });
