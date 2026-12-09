@@ -62,15 +62,30 @@ repositories, authorized authors, source types, thread filters, or polling
 interval. Repositories and senders are matched by stable GitHub IDs. The sender
 is the actor who published, edited, renamed, applied the label, or reacted, not
 necessarily the original author. Being a collaborator or knowing the handle is
-not authorization. Handles are literal strings (for example, `!review`). Empty or whitespace-only
-handles, ASCII control characters and DEL are rejected. New handles cannot
-start with the case-insensitive reserved `pi-bots:received:` prefix. Title and body matching is case-sensitive and token-bounded,
-including inside Markdown quotes and code blocks. Label names must match the
-entire handle exactly, including case. If you publish or edit content from an
-authorized account and include your own listener’s handle literally, even in a
-quote or code block, it can retrigger that listener. The verified login used
-as a default handle may also identify a real GitHub user; identical handles
-in overlapping scopes can each receive a matching authorized request.
+not authorization.
+
+Handles are literal strings (for example, `!review`). To distinguish sessions
+sharing a GitHub account, use qualified handles such as `@my-bot:reviewer`.
+The username portion is a convention, not a credential binding. Matching is
+case-sensitive and token-bounded, including inside Markdown quotes and code
+blocks. A colon between address segments joins them: a colon followed by a
+Unicode letter, number, underscore or hyphen continues a handle, while a colon
+after a token character also prevents matching a bare segment at its right.
+Thus `@my-bot:reviewer` does not address `@my-bot` or `reviewer`, while
+`@my-bot: Please review this.` still addresses `@my-bot`. There is no implicit
+broadcast or fallback. Pi Bots matches the original Markdown independently
+of GitHub's mention rendering and notifications.
+
+Empty or whitespace-only handles, ASCII control characters and DEL are
+rejected. New handles cannot start with the case-insensitive reserved
+`pi-bots:received:` prefix. Label names must match the entire handle exactly,
+including case. If you publish or edit content from an authorized account
+and include your own listener’s handle literally, even in a quote or code
+block, it can retrigger that listener. The verified login used as a default
+handle may also identify a real GitHub user; identical handles in overlapping
+scopes can each receive a matching authorized request. Sessions sharing a
+GitHub account share its visible author identity and account-level reactions;
+registered replies retain their session-specific ownership.
 
 `/bot-stop` pauses monitoring and delivery without deleting the backlog.
 Running `/bot` again with unchanged configuration resumes and catches up on
@@ -84,7 +99,8 @@ reception window. A newly included or re-added sender, repository, source, or th
 only admits newly discovered actions taken from that change onward.
 Changing the handle starts a new discovery window for the entire listener.
 Already accepted pending items remain inspectable and can be delivered when
-they match the current filters again. In configuration,
+they match the current filters again. This also applies if a previously accepted
+partial handle match becomes ineligible under qualified address matching. In configuration,
 choose explicitly whether to keep, replace, or clear existing thread filters.
 
 GitHub write settings do not reset reception windows. Writes default to on

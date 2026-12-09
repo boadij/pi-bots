@@ -47,6 +47,46 @@ test("handle matching is literal, case-sensitive, and Unicode token bounded", ()
   assert.equal(containsHandle("anything", ""), false);
 });
 
+test("qualified handles do not address their prefixes or suffixes", () => {
+  for (const [body, handle, expected] of [
+    ["@bot:manager", "@bot", false],
+    ["@bot:manager", "@bot:manager", true],
+    ["@bot:reviewer", "@bot:manager", false],
+    ["@bot:Manager", "@bot:manager", false],
+    ["@bot:unknown", "@bot", false],
+    ["@bot:manager-backup", "@bot:manager", false],
+    ["@bot:manager:backup", "@bot:manager", false],
+    ["@bot:manager:backup", "@bot:manager:backup", true],
+    ["@bot:manager.", "@bot:manager", true],
+    ["@bot: Hello", "@bot", true],
+    ["@bot:manager: Hello", "@bot:manager", true],
+    ["@bot:", "@bot", true],
+    ["@bot:manager", "manager", false],
+    ["@bot:manager", "bot:manager", false],
+    ["Note: manager", "manager", true],
+    ["Note:@bot", "@bot", true],
+    ["@bot:manager @bot", "@bot", true],
+    ["@bot:manager @bot:reviewer", "@bot:reviewer", true],
+    ["@bot:雪", "@bot", false],
+    ["@bot:雪", "@bot:雪", true],
+    ["@bot:２", "@bot", false],
+    ["!review:urgent", "!review", false],
+    ["!review: urgent", "!review", true],
+  ] as const) assert.equal(containsHandle(body, handle), expected, body + " / " + handle);
+});
+
+test("qualified pending requests remain subject to the current address", async (t) => {
+  const { inbox, state } = await fixture(t);
+  state.config.handle = "@bot:manager";
+  const request = { ...message, body: "@bot:manager Review this." };
+  assert.equal(await inbox.accept(state, request), true);
+  const loaded = (await inbox.load())!;
+  const record = loaded.messages[request.id];
+  assert.equal(matchesDelivery(record, request.body, loaded), true);
+  assert.equal(matchesDelivery(record, request.body, { ...loaded, config: { ...loaded.config, handle: "@bot" } }), false);
+  assert.equal(await inbox.readArtifact(record), request.body);
+});
+
 test("matching requires every category and uses immutable identities", async (t) => {
   const { state: { config } } = await fixture(t);
   assert.equal(matches({ ...message, sender: { ...message.sender, login: "renamed" } }, config), true);

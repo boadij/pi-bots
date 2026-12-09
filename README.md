@@ -73,9 +73,11 @@ Run independent Pi sessions with different handles, models, tools and instructio
 
 | Start in Pi | Send from GitHub |
 | --- | --- |
-| `/bot @planner` | `@planner Propose a design.` |
-| `/bot @builder` | `@builder Implement the approved design.` |
-| `/bot @reviewer` | `@reviewer Review the changes.` |
+| `/bot @manager` | `@manager Coordinate the release.` |
+| `/bot @my-bot:builder` | `@my-bot:builder Implement the approved design.` |
+| `/bot @my-bot:reviewer` | `@my-bot:reviewer Review the changes.` |
+
+Use custom handles or add a suffix to a GitHub username to distinguish bots sharing an account.
 
 Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). Pi Bots handles communication; your agents handle the work.
 
