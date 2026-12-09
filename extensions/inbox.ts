@@ -152,7 +152,11 @@ type LegacyState = Omit<V2State, "version" | "addressingSince" | "messages"> & {
 
 function handlePattern(handle: string, flags: string): RegExp {
   const escaped = handle.replace(/[$.*+?^{}()|[\]\\]/g, "\\$&");
-  return new RegExp("(?<![\\p{L}\\p{N}_@-])" + escaped + "(?![\\p{L}\\p{N}_@-])", flags);
+  const token = "[\\p{L}\\p{N}_@-]";
+  const segment = "[\\p{L}\\p{N}_-]";
+  // A colon followed by an address segment joins tokens, not punctuation.
+  const suffixBoundary = /^[\p{L}\p{N}_-]/u.test(handle) ? "(?<!" + token + ":)" : "";
+  return new RegExp("(?<!" + token + ")" + suffixBoundary + escaped + "(?!" + token + "|:" + segment + ")", flags);
 }
 
 export function containsHandle(body: string, handle: string): boolean {
