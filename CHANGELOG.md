@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/boadij/pi-bots/compare/v0.6.1...v0.7.0) (2026-12-09)
+
+
+### Features
+
+* provide native model guidance and runtime context ([#47](https://github.com/boadij/pi-bots/issues/47)) ([87c2dcd](https://github.com/boadij/pi-bots/commit/87c2dcd13c09b0ed29a77044b198c0483e6e63a2))
+* support unambiguous qualified bot handles ([#50](https://github.com/boadij/pi-bots/issues/50)) ([44329a4](https://github.com/boadij/pi-bots/commit/44329a4574508a7117d3c507500f8f9deeb5effb))
+
 ## [0.6.1](https://github.com/boadij/pi-bots/compare/v0.6.0...v0.6.1) (2026-12-03)
 
 
