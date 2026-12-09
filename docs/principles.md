@@ -33,6 +33,13 @@ implementation's guarantees and limitations.
   feedback. The agent reasons about their meaning and decides what to do. Do
   not introduce task states, approval workflows, execution policies or
   agent scheduling. Delivery confirmation is not task completion.
+- **README as a landing page.** Make the project's purpose, value and usage
+  immediately understandable to beginners and experienced users alike. Keep it
+  concise, visually appealing and example-driven. Show practical interactions
+  before explaining technical details. Make getting started effortless. Move
+  detailed configuration, behavioral contracts, architecture and edge cases
+  into dedicated documentation. When adding features, preserve clarity rather
+  than turning the README into a comprehensive reference manual.
 
 ## Engineering principles
 
