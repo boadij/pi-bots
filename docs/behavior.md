@@ -212,6 +212,22 @@ an earlier delivery, and sessions sharing an account cannot distinguish their
 receipts by reaction alone. It does not acknowledge the latest revision or
 reaction specifically and never signals task completion.
 
+## Model guidance
+
+Pi Bots supplies concise communication guidance through Pi's native tool metadata
+and a named system prompt section. At the start of each agent run, including
+runs started by incoming messages, the section describes the applied session
+binding: platform, status, handle, last verified account, repository and thread
+scope, and local publishing readiness. It does not expose credentials or change
+tool selection. Local readiness is not a guarantee of tool permissions or a
+successful write; execution still verifies authority and the destination.
+
+Changes to the binding appear on the next run. An ongoing run may have an older
+snapshot; stopping or reconfiguring the bot still fences writes immediately.
+The reply tool remains registered while inactive, paused or read-only, subject
+to Pi's normal tool permissions. Incoming message content and delivery receipts
+are unchanged. Pi Bots does not require the agent to reply or prescribe workflows.
+
 ## Publishing replies
 
 Publishing requires an active, saved Pi session with verified write authority,
