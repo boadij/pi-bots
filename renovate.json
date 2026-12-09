@@ -1,0 +1,55 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:disableTypesNodeMajor",
+    ":disablePeerDependencies"
+  ],
+  "postUpdateOptions": [
+    "npmInstallTwice"
+  ],
+  "prConcurrentLimit": 3,
+  "semanticCommits": "enabled",
+  "automerge": false,
+  "packageRules": [
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepNames": [
+        "node"
+      ],
+      "enabled": false
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "npm non-major updates",
+      "matchPackageNames": [
+        "!@earendil-works/pi-coding-agent",
+        "!@earendil-works/pi-tui"
+      ]
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "@earendil-works/pi-coding-agent",
+        "@earendil-works/pi-tui"
+      ],
+      "matchDepTypes": [
+        "devDependencies"
+      ],
+      "groupName": "Pi SDK",
+      "groupSlug": "pi-sdk",
+      "separateMajorMinor": false,
+      "ignoreUnstable": true
+    }
+  ]
+}
