@@ -994,6 +994,9 @@ test("strict destination and body checks reject malformed input without a CLI re
     assert.throws(() => validateReplyBody(value, "@bot"), GithubWriteRejected);
   }
   assert.doesNotThrow(() => validateReplyBody("🌟".repeat(65_536), "@bot"));
+  assert.doesNotThrow(() => validateReplyBody("@bot:reviewer Review this.", "@bot"));
+  assert.doesNotThrow(() => validateReplyBody("@bot:reviewer Review this.", "@bot:manager"));
+  assert.throws(() => validateReplyBody("@bot:manager: Review this.", "@bot:manager"), GithubWriteRejected);
 });
 
 test("reply destination verification distinguishes contradictory identity from incomplete and HTTP responses", async t => {
