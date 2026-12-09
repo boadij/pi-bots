@@ -208,6 +208,9 @@ account settings, troubleshooting, storage and upgrade notes. The reference
 also ships with the npm package containing this README. If the relative link
 is unavailable, read the [reference on GitHub](https://github.com/boadij/pi-bots/blob/main/docs/behavior.md).
 
+For contributors: [product principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md)
+and [architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/adr/README.md).
+
 ## Develop
 
 ```sh

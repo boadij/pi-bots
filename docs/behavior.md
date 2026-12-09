@@ -1,6 +1,8 @@
 # Behavior and recovery
 
 For installation, examples and commands, see the [README](../README.md).
+For the design rationale, see [product principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md)
+and [architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/adr/README.md).
 
 ## Activation and polling
 
