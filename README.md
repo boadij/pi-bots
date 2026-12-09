@@ -1,10 +1,19 @@
-# Pi Bots 🤖
+<h1 align="center">Pi Bots 🤖</h1>
 
-**Talk to your Pi agents from GitHub.**
+<p align="center">
+  <strong>Talk to your Pi agents from GitHub.</strong>
+</p>
 
-Give any [Pi](https://github.com/earendil-works/pi) session a handle like `@reviewer`. Send it tasks, get replies and respond with reactions, right inside your issues, pull requests and discussions.
+<p align="center">
+  Give any <a href="https://github.com/earendil-works/pi">Pi</a> session a handle like <code>@reviewer</code>.
+  Send it tasks, get replies and respond with reactions, right inside your issues, pull requests and discussions.
+</p>
 
-[Quick start](#quick-start) · [Multiple bots](#multiple-bots) · [Documentation](https://github.com/boadij/pi-bots/blob/main/docs/behavior.md)
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#multiple-bots">Multiple bots</a> ·
+  <a href="https://github.com/boadij/pi-bots/blob/main/docs/behavior.md">Documentation</a>
+</p>
 
 ## See it in action
 
