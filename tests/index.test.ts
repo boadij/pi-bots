@@ -414,6 +414,7 @@ test("unconfigured storage diagnostics remain visible through read-only status",
   await writeFile(join(h.dir, "pi-bots", "sessions", "corrupt-inbox", "state.json"), "{malformed");
   await s.start();
   assert.match(s.statuses.at(-1) ?? "", /attention required/);
+  assert.match((await s.promptSections()).pi_bots, /"status":"blocked","publishing":"unavailable"/);
   await s.command("bot-status");
   assert.ok((s.notifications.at(-1) ?? "").includes("Inbox storage failed. Check the saved state and reload; nothing was reset."));
   assert.doesNotMatch(s.notifications.at(-1) ?? "", /checking GitHub credentials/);
@@ -703,6 +704,7 @@ test("uses the fallback until a nonempty regular transcript exists", async t => 
       await s.start();
       await s.command("bot", "@bot");
       const fallback = await waitFor(() => h.sent[0]);
+      if (kind === "undefined") assert.match((await s.promptSections()).pi_bots, /"publishing":"unavailable"/);
       assert.equal(fallback.message, undefined);
       assert.deepEqual(fallback.options, { deliverAs: "followUp", expandPromptTemplates: false });
       assert.equal((await s.state())!.messages.first.envelopeDigest, digest(fallback.text));
