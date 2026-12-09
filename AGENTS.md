@@ -74,3 +74,6 @@ off the exact PR head/base and verification evidence for human-directed
 external review. Do not autonomously initiate or commission external review,
 merge, or release without explicit authorization. Never bypass required checks.
 Review outgoing public content for secrets and private information. Do not edit issue or PR bodies authored by other contributors.
+
+When drafting or updating release notes, follow the
+[release notes style guide](docs/release-notes.md).
