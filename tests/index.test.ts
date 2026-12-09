@@ -2361,8 +2361,12 @@ test("routine poll revalidation defers a durable incoming dispatch and resumes i
   const clock = pollClock(t);
   const accountEntered = gate<void>(), resumeAccount = gate<void>();
   const dispatchEntered = gate<void>(), resumeDispatch = gate<void>();
-  let holdAccount = false, attempts = 0;
-  const h = await harness(t, async () => noMessages, async () => {
+  const resumeScan = gate<void>();
+  let holdAccount = false, scans = 0;
+  const h = await harness(t, async () => {
+    if (++scans === 2) await resumeScan.promise;
+    return noMessages;
+  }, async () => {
     if (holdAccount) {
       accountEntered.release();
       await resumeAccount.promise;
@@ -2370,36 +2374,57 @@ test("routine poll revalidation defers a durable incoming dispatch and resumes i
     return account;
   });
   const s = h.session("routine-dispatch-deferral");
+  s.setIdle(false);
   const saved = state("routine-dispatch-deferral", s.file, true);
   await s.inbox.accept(saved, original("queued"));
+  const transitions = [saved.messages.queued.status];
   const save = Inbox.prototype.save;
   t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
     await save.call(this, next);
-    if (next.messages.queued?.status === "dispatching" && ++attempts === 1) {
+    const status = next.messages.queued.status;
+    if (status === transitions.at(-1)) return;
+    transitions.push(status);
+    if (status === "dispatching" && transitions.length === 2) {
       dispatchEntered.release();
       await resumeDispatch.promise;
     }
   });
-  await s.start();
   try {
-    await dispatchEntered.promise;
+    await s.start();
+    // Complete initial polling before dispatch can schedule a receipt timer.
     await clock.scheduled();
+    const key = repository.id + ":issue_comments";
+    const initialCheckpoint = (await s.state())!.checkpoints[key];
+    assert.ok(initialCheckpoint);
+    assert.equal(scans, 1);
+    s.setIdle(true);
+    await s.settled();
+    await dispatchEntered.promise;
     holdAccount = true;
     await clock.tick();
     await accountEntered.promise;
     resumeDispatch.release();
-    await waitFor(async () => {
-      assert.equal(h.sent.length, 0, "must not send while credential verification is pending");
-      return (await s.state())?.messages.queued.status === "pending";
+    await waitFor(async () => (await s.state())?.messages.queued.status === "pending");
+    assert.equal(h.sent.length, 0, "must not send while credential verification is pending");
+
+    resumeAccount.release();
+    await waitFor(() => scans === 2);
+    await waitFor(() => h.sent.length);
+    assert.equal(h.sent.length, 1);
+    // Persist an unrelated checkpoint after submission, while still dispatching.
+    resumeScan.release();
+    const after = await waitFor(async () => {
+      const disk = await s.state();
+      return disk?.checkpoints[key] && disk.checkpoints[key] !== initialCheckpoint ? disk : undefined;
     });
+    assert.equal(after.messages.queued.status, "dispatching");
+    assert.deepEqual(transitions, ["pending", "dispatching", "pending", "dispatching"]);
+    assert.equal(h.sent.length, 1);
   } finally {
     resumeDispatch.release();
     resumeAccount.release();
+    resumeScan.release();
   }
-  await waitFor(() => h.sent.length);
-  await clock.scheduled();
-  assert.equal(h.sent.length, 1);
-  assert.equal(attempts, 2);
 });
 
 test("initial pin failure does not authorize replies before polling recovery", async t => {
