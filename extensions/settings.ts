@@ -27,6 +27,7 @@ export type SettingsDraft = {
 type Options = {
   signal: AbortSignal;
   telegram?: (page?: "accounts") => Promise<void>;
+  editDefaultAccount?: boolean;
   lifecycle?: { label(): string; status(): string; saveStarts(): boolean; run(draft: SettingsDraft): Promise<string | undefined> };
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
@@ -98,6 +99,10 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
 }
 
 export type SettingsRow = { id: string; label: string; value?: string; description?: string };
+export const accountSettingsRows = (telegram: boolean): SettingsRow[] => [
+  { id: "default", label: "Default GitHub account" },
+  ...(telegram ? [{ id: "telegram", label: "Telegram accounts" }] : []),
+];
 
 // Use the same native list for immediate operations and draft submenus.
 export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortSignal, title: string, rows: readonly SettingsRow[]): Promise<string | undefined> {
@@ -161,7 +166,7 @@ export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, t
   }
 }
 
-export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, telegram, lifecycle }: Options): Promise<void> {
+export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, telegram, lifecycle, editDefaultAccount }: Options): Promise<void> {
   let baseline = botValues(draft);
   let defaultBaseline = draft.defaultAccount;
   let diagnostic: string | undefined;
@@ -301,6 +306,11 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     }
   }
 
+  if (editDefaultAccount) {
+    await accountField(true);
+    updateDirty();
+    selected = "accounts";
+  }
   for (;;) {
     const action = await view<Action>(ctx, signal, "Pi Bots settings", (theme, finish, rows) => {
       const field = (id: Field, label: string, currentValue: string, description: string): SettingItem => ({
@@ -319,7 +329,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         ...(telegram ? [{ id: "provider", label: "Provider", currentValue: "GitHub", description: "Browse Telegram settings. The current binding stays unchanged until you confirm a change.",
           submenu: () => { finish({ kind: "telegram" }); return new Container(); } }] : []),
         field("handle", "Handle", draft.handle === undefined ? "Automatic (GitHub login)" : draft.handle, "Literal address recognized in GitHub messages."),
-        field("account", "GitHub account", accountLabel(draft.account, draft.defaultAccount), "Credential for this bot only. Does not change authorized senders."),
+        field("account", "Account", accountLabel(draft.account, draft.defaultAccount), "Credential for this bot only. Does not change authorized senders."),
         field("repositories", "Repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories the bot listens to. Enter explicitly replaces saved identities."),
         field("authors", "Authorized senders", senderPending ? "Verified normal CLI identity, if available" : summary(csv(authorLogins()), "None"),
           senderPending ? "On save, use the verified normal CLI identity if available. Enter to choose senders instead."
@@ -386,10 +396,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           updateDirty();
         }
       } else if (action.kind === "accounts") {
-        const choice = await selectSettingsAction(ctx, signal, "Manage accounts", [
-          { id: "default", label: "Default GitHub account", value: draft.defaultAccount ?? cli },
-          ...(telegram ? [{ id: "telegram", label: "Telegram accounts" }] : []),
-        ]);
+        const choice = await selectSettingsAction(ctx, signal, "Manage accounts", accountSettingsRows(!!telegram));
         if (choice === "default") { await accountField(true); updateDirty(); }
         if (choice === "telegram") await telegram?.("accounts");
       } else if (action.kind === "lifecycle" && lifecycle) {

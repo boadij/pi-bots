@@ -229,3 +229,31 @@ test("native immediate settings rows return stable IDs and Escape cancels", asyn
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), "chats");
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), undefined);
 });
+
+
+test("editing one GitHub thread filter preserves the other configured filters", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(up, up, enter), // Advanced
+    keys(down, enter), // Thread filters
+    keys(down, enter), // Pull requests for owner/repo
+    keys("9", enter),
+    keys(esc), // Back to main settings
+    keys(save),
+    keys(esc),
+  ]);
+  draft.threads = [{ repositoryId: "R_1", kind: "issue", number: 7 }];
+  let saves = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => assert.fail("thread editing needs no account enumeration"),
+    save: async candidate => {
+      saves++;
+      assert.deepEqual(candidate.threadEdit, { kind: "replace", groups: [
+        { repository: "owner/repo", kind: "issue", numbers: "7" },
+        { repository: "owner/repo", kind: "pull_request", numbers: "9" },
+      ] });
+      candidate.botDirty = false;
+      return undefined;
+    },
+  });
+  assert.equal(saves, 1);
+});

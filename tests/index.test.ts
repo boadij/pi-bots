@@ -3624,6 +3624,11 @@ test("GitHub → Telegram → GitHub retains published reply provenance with a f
   assert.ok(initial?.provider === "github");
   const target = initial.reactionTargets["posted-1"];
   assert.ok(target);
+  await s.configureScript(async (_draft, _save, telegram) => { assert.ok(telegram); await telegram(); });
+  const browsed = await s.inbox.peekState();
+  assert.ok(browsed?.provider === "github" && browsed.active);
+  assert.deepEqual(browsed.config, initial.config);
+  assert.deepEqual(browsed.replies, initial.replies);
   s.selections.push("Account", 0);
   await s.configureScript(async (_draft, _save, telegram) => { assert.ok(telegram); await telegram(); });
   const telegram = await s.inbox.peekState();
@@ -3631,6 +3636,14 @@ test("GitHub → Telegram → GitHub retains published reply provenance with a f
   s.selections.push("Provider");
   await s.configureScript(async () => {});
   assert.deepEqual(await s.inbox.peekState(), telegram, "browsing another provider must not release the binding");
+  s.selections.push("Manage accounts", "Default GitHub account");
+  await s.configureScript(async (draft, save) => {
+    draft.globalDirty = true;
+    draft.defaultAccount = account.login;
+    assert.equal(await save(draft), undefined);
+  });
+  assert.equal((await readGlobalSettings(h.dir)).defaultAccount, account.login);
+  assert.deepEqual(await s.inbox.peekState(), telegram, "profile preferences must not switch the provider");
   s.selections.push("Provider");
   s.confirmations.push(false);
   await s.configure({ handle: "@bot" });

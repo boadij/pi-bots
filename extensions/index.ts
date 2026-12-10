@@ -15,7 +15,7 @@ import {
 } from "./inbox.ts";
 import { TelegramAccounts, TelegramLockCleanupError, createTelegramPairing, isTelegramPairingControl, type TelegramAccount, type TelegramOperation } from "./telegram-accounts.ts";
 import { TelegramError, normalizeTelegramMessage, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
-import { editSettings, promptSecret, selectSettingsAction, type SettingsDraft, type SettingsRow } from "./settings.ts";
+import { accountSettingsRows, editSettings, promptSecret, selectSettingsAction, type SettingsDraft, type SettingsRow } from "./settings.ts";
 
 const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
 const replyFailureReason = Type.Union([
@@ -1986,7 +1986,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     });
   }
 
-  async function telegramSettings(b: Binding, signal: AbortSignal, page?: "accounts"): Promise<"github" | undefined> {
+  async function telegramSettings(b: Binding, signal: AbortSignal, page?: "accounts"): Promise<"github" | "githubDefault" | undefined> {
     const ctx = b.ctx;
     const accounts = registry();
     const guard = () => {
@@ -2107,7 +2107,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (choice === "create") { await createBot(); continue; }
           const account = options.find(option => option.botId === choice);
           if (!account) continue;
-          const action = await choose("@" + account.username + " · " + account.botId, [
+          const reservation = accounts.reservation(account.botId);
+          const action = await choose("@" + account.username + " · " + account.botId +
+            (reservation ? " · Assigned to " + oneLine(reservation.sessionId) : ""), [
             { id: "replace", label: "Replace token" },
             ...(account.role === "manager" && !account.managerCreatorId ? [{ id: "pair", label: "Pair management human" }] : []),
             { id: "remove", label: "Remove local account" },
@@ -2179,7 +2181,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!action) return;
         if (action === "provider") return "github";
         if (action === "account") await accountSelector();
-        if (action === "accounts") await manageAccounts();
+        if (action === "accounts") {
+          const accountPage = await choose("Manage accounts", accountSettingsRows(true));
+          if (accountPage === "default") return "githubDefault";
+          if (accountPage === "telegram") await manageAccounts();
+        }
         if (action === "advanced") {
           if (await choose("Telegram · Advanced", [{ id: "recovery", label: "Recover local ownership" }]) === "recovery") await recoverOwnership();
         }
@@ -2502,19 +2508,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           b.telegramSetup = setup.then(() => undefined, () => undefined);
           return setup;
         };
-        if (b.state?.provider === "telegram" && await telegramMenu() !== "github") return;
+        let githubPage = b.state?.provider === "telegram" ? await telegramMenu() : "github";
         const profile = agentDir();
-        for (;;) {
+        while (githubPage) {
           const global = await readGlobalSettings(profile);
           guard();
           const draft = settingsDraft(githubState(b), global.defaultAccount);
           let saving = false;
-          let backToGithub = false;
+          const editDefaultAccount = githubPage === "githubDefault";
+          githubPage = undefined;
           await openSettings(ctx, draft, {
-            signal,
+            signal, editDefaultAccount,
             telegram: async page => {
               const next = await telegramMenu(page);
-              if (!page) backToGithub = next === "github";
+              if (!page) githubPage = next;
             },
             lifecycle: {
               label: () => githubState(b)?.active ? "Pause listening" : githubState(b) ? "Resume listening" : "Start listening",
@@ -2573,7 +2580,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               } finally { saving = false; }
             },
           });
-          if (!backToGithub) break;
         }
       } catch (error) {
         if (live()) ctx.ui.notify(diagnostic(error), "error");

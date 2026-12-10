@@ -140,7 +140,7 @@ paused bot keeps it paused. Esc cancels an individual field edit; return to
 the main list before saving. Listening sources, thread filters, polling
 interval and receipt label are under **Advanced**. Select a repository and
 thread kind to edit its filter, or explicitly clear all filters. The profile
-default is under **Manage accounts**.
+default is under **Manage accounts** from either provider.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -148,7 +148,7 @@ credential lookup, including inherited token variables. Named mode looks up
 the saved login in GitHub CLI storage without inherited token overrides.
 Pi Bots does not save tokens, switch the active CLI account or change the
 environment for ordinary `gh` or Git commands. Polling, reply publication and
-receipt writes all use the bot's selected credential. In the **GitHub account**
+receipt writes all use the bot's selected credential. In the GitHub **Account**
 row, choose normal CLI credentials or a stored named account. Browsing named
 accounts requires a `gh` version supporting `gh auth status --json hosts`;
 older versions (for example, 2.46.0) must be upgraded. Normal CLI credentials
