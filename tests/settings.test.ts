@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { editSettings, type SettingsDraft } from "../extensions/settings.ts";
+import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, isFocusable, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { editSettings, promptSecret, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
 const theme = { fg: (_token: string, value: string) => value, bold: (value: string) => value } as Theme;
@@ -21,13 +21,16 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
     repositories: [{ id: "R_1", nameWithOwner: "owner/repo" }], authors: [{ id: "42", login: "sender" }],
   };
   const controller = new AbortController();
+  const completions: unknown[] = [];
+  const keybindings = new KeybindingsManager(TUI_KEYBINDINGS);
   const ui = {
-    custom<T>(factory: (tui: unknown, theme: Theme, keys: undefined, done: (value: T) => void) => Component) {
+    custom<T>(factory: (tui: unknown, theme: Theme, keys: KeybindingsManager, done: (value: T) => void) => Component) {
       const interact = views.shift();
       assert.ok(interact, "unexpected custom view");
       const results: T[] = [];
-      const component = factory({ terminal: { rows: 24 }, requestRender() {} }, theme, undefined, result => {
+      const component = factory({ terminal: { rows: 24 }, requestRender() {} }, theme, keybindings, result => {
         results.push(result);
+        completions.push(result);
       });
       assert.ok(component.render(30).every(line => visibleWidth(line) <= 30), "narrow screen must fit");
       interact(component);
@@ -39,8 +42,47 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
       return Promise.resolve(answers.shift());
     },
   };
-  return { draft, controller, ctx: { ui } as unknown as ExtensionContext };
+  return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
 }
+
+test("secret prompt masks typed and pasted input and returns only the accepted value", async () => {
+  const paste = (text: string) => esc + "[200~" + text + esc + "[201~";
+  const secret = "fixture:masked-token_1234567890";
+  let closedComponent: Component | undefined;
+  const { ctx, draft, controller, completions } = fixture([component => {
+    assert.ok(isFocusable(component));
+    component.focused = true;
+    keys(enter, esc + "[102u", paste(secret.slice(1) + "e\u0301"), "\x7f",
+      paste("invalid\nsecond-line"), paste(esc + "]52;c;ignored\x07"), "\x15", "\x19", esc + "[D")(component);
+    for (const width of [1, 12, 72]) {
+      const lines = component.render(width);
+      assert.ok(lines.every(line => visibleWidth(line) <= width));
+      assert.doesNotMatch(lines.join(" "), /fixture:|masked-token|invalid|second-line|\]52/);
+      assert.ok(lines.some(line => line.includes(CURSOR_MARKER)));
+    }
+    assert.ok(component.render(72).some(line => line.startsWith("*".repeat(secret.length))));
+    keys(enter, "stale", enter)(component);
+    closedComponent = component;
+  }]);
+  const before = structuredClone(draft);
+  assert.equal(await promptSecret(ctx, controller.signal, "Local credential"), secret);
+  assert.deepEqual(completions, [true]);
+  assert.deepEqual(draft, before);
+  assert.ok(closedComponent);
+  assert.doesNotMatch(closedComponent.render(72).join(" "), /\*/);
+});
+
+test("secret prompt cancels without accepting buffered text on Escape or abort", async () => {
+  const cancelled = fixture([keys("unused-secret", esc, enter)]);
+  assert.equal(await promptSecret(cancelled.ctx, cancelled.controller.signal, "Local credential"), undefined);
+
+  const aborted = fixture([component => {
+    keys("unused-secret")(component);
+    aborted.controller.abort();
+    keys(enter)(component);
+  }]);
+  await assert.rejects(promptSecret(aborted.ctx, aborted.controller.signal, "Local credential"), { name: "AbortError" });
+});
 
 test("account Esc cancels only the field; same selector reselection is explicit; failed save retains draft", async () => {
   const views = [keys(down, enter), keys(save, esc), keys(save, enter), keys(enter), keys(save, save),
@@ -165,4 +207,14 @@ test("unresolved handle is labeled automatic, and Esc preserves it while Enter c
   });
   assert.equal(draft.handle, "");
   assert.equal(draft.botDirty, false);
+});
+
+test("the provider row opens Telegram settings without saving a GitHub draft", async () => {
+  const { ctx, draft, controller } = fixture([keys(enter)]);
+  let selected = false;
+  const original = structuredClone(draft);
+  await editSettings(ctx, draft, { signal: controller.signal, listAccounts: async () => assert.fail("must not enumerate GitHub accounts"),
+    save: async () => assert.fail("must not save GitHub config"), telegram: async () => { selected = true; } });
+  assert.equal(selected, true);
+  assert.deepEqual(draft, original);
 });

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import { getSelectListTheme, getSettingsListTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { Container, Input, SelectList, SettingsList, Text, matchesKey, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
+import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, matchesKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type ThreadFilter } from "./inbox.ts";
 
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
@@ -26,12 +26,13 @@ export type SettingsDraft = {
 };
 type Options = {
   signal: AbortSignal;
+  telegram?: () => Promise<void>;
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
 type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount";
-type Action = { kind: "save" | "close" } | { kind: "edit"; field: Field };
+type Action = { kind: "save" | "close" | "telegram" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
 const summary = (items: readonly string[], fallback: string) => items.length ? items[0] + (items.length > 1 ? " +" + (items.length - 1) : "") : fallback;
@@ -45,12 +46,12 @@ function botValues({ botDirty: _bot, globalDirty: _global, defaultAccount: _defa
 
 // Close the current component before starting async work or opening another view.
 async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string,
-  build: (theme: Theme, finish: (value?: T) => void, rows: number) => Component,
+  build: (theme: Theme, finish: (value?: T) => void, rows: number, keys: KeybindingsManager) => Component,
 ): Promise<T | undefined> {
   signal.throwIfAborted();
   let detach: (() => void) | undefined;
   try {
-    const result = await ctx.ui.custom<T | undefined>((tui, theme, _keys, done) => {
+    const result = await ctx.ui.custom<T | undefined>((tui, theme, keys, done) => {
       let closed = false;
       const finish = (value?: T) => {
         if (closed) return;
@@ -62,7 +63,7 @@ async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string
       detach = () => signal.removeEventListener("abort", abort);
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
-      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 12)));
+      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 12)), keys);
       return {
         capturesViewportInput: component.capturesViewportInput,
         render: width => component.render(width),
@@ -95,7 +96,57 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
   });
 }
 
-export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save }: Options): Promise<void> {
+// Pass a non-secret title. Use the accepted value directly, not as part of a settings draft.
+export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, title: string): Promise<string | undefined> {
+  const pasteStart = "\x1b[200~";
+  const pasteEnd = "\x1b[201~";
+  const segmenter = new Intl.Segmenter();
+  let value = "";
+  try {
+    // Pi Input renders its raw value and keeps undo/kill history. Only a boolean
+    // leaves this component through Pi's completion callback.
+    const accepted = await view<boolean>(ctx, signal, title, (theme, finish, _rows, keys) => {
+      const field = {
+        focused: false,
+        render(width: number) {
+          if (width < 1) return [];
+          return ["*".repeat(Math.min(value.length, width - 1)) + (this.focused ? CURSOR_MARKER : "") + renderFakeCursor(" ")];
+        },
+        invalidate() {},
+        handleInput(data: string) {
+          let text: string;
+          if (data.startsWith(pasteStart) && data.endsWith(pasteEnd)) {
+            // Pi's terminal delivers the complete bracketed paste as one event.
+            text = data.slice(pasteStart.length, -pasteEnd.length);
+          } else if (keys.matches(data, "tui.select.cancel")) {
+            value = "";
+            finish();
+            return;
+          } else if (keys.matches(data, "tui.input.submit") || data === "\n") {
+            if (value) finish(true);
+            return;
+          } else if (keys.matches(data, "tui.editor.deleteCharBackward")) {
+            const last = segmenter.segment(value).containing(value.length - 1);
+            if (last) value = value.slice(0, last.index);
+            return;
+          } else {
+            text = decodePrintableKey(data) ?? data;
+          }
+          if (!/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(text)) value += text;
+        },
+      };
+      return Object.defineProperty(panel(theme, title, field, "Enter Accept · Esc Cancel · Backspace Delete"), "focused", {
+        get: () => field.focused,
+        set: (focused: boolean) => { field.focused = focused; },
+      });
+    });
+    return accepted ? value : undefined;
+  } finally {
+    value = "";
+  }
+}
+
+export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, telegram }: Options): Promise<void> {
   let baseline = botValues(draft);
   let defaultBaseline = draft.defaultAccount;
   let diagnostic: string | undefined;
@@ -240,7 +291,9 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       const threads = draft.threadEdit?.kind === "replace" ? draft.threadEdit.groups.reduce((count, group) => count + csv(group.numbers).length, 0)
         : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
-      const items = [
+      const items: SettingItem[] = [
+        ...(telegram ? [{ id: "provider", label: "Provider", currentValue: "GitHub", description: "Open Telegram account and binding settings.",
+          submenu: () => { finish({ kind: "telegram" }); return new Container(); } }] : []),
         field("handle", "Handle", draft.handle === undefined ? "Automatic (GitHub login)" : draft.handle, "Literal address recognized in GitHub messages."),
         field("account", "GitHub account", accountLabel(draft.account, draft.defaultAccount), "Credential for this bot only. Does not change authorized senders."),
         field("repositories", "Repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories the bot listens to. Enter explicitly replaces saved identities."),
@@ -280,12 +333,14 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       });
     });
     if (!action) return;
-    if (action.kind === "close") {
-      if (!draft.botDirty && !draft.globalDirty) return;
-      const discard = await ctx.ui.confirm("Discard unsaved Pi Bots settings?", "Applied settings will not change.", { signal });
-      signal.throwIfAborted();
-      if (discard) return;
-      continue;
+    if (action.kind === "close" || action.kind === "telegram") {
+      if (draft.botDirty || draft.globalDirty) {
+        const discard = await ctx.ui.confirm("Discard unsaved Pi Bots settings?", "Applied settings will not change.", { signal });
+        signal.throwIfAborted();
+        if (!discard) continue;
+      }
+      if (action.kind === "telegram") await telegram?.();
+      return;
     }
     try {
       if (action.kind === "edit") {

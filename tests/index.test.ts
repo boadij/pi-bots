@@ -10,8 +10,9 @@ import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type Ex
 import { stripTerminalSequences, visibleWidth, type AutocompleteProvider, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
 import { Check } from "typebox/value";
+import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, digest, envelope, readGlobalSettings, type BotState, type IncomingMessage, type ReactionTarget } from "../extensions/inbox.ts";
+import { Inbox, digest, envelope, gitHubView, isGitHubRecord, readGlobalSettings, telegramEventId, type BotState, type GitHubState, type IncomingMessage, type ReactionTarget, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -50,7 +51,7 @@ const feedbackTransport: FeedbackTransport = {
 
 async function harness(t: TestContext, scan: Scan, identity: (login?: string) => Promise<typeof account> = async () => account, credential = () => "initial",
   reactionPages?: Github["reactionPages"], feedback: FeedbackTransport = feedbackTransport,
-  replyTransport?: Pick<Github, "resolveReply" | "publishReply">) {
+  replyTransport?: Pick<Github, "resolveReply" | "publishReply">, telegramFetch?: typeof fetch) {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-index-"));
   type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
   const handlers = new Map<string, Handler>();
@@ -59,6 +60,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   type CustomSubmission = Parameters<ExtensionAPI["sendMessage"]>[0];
   const sent: { text: string; options: unknown; message?: CustomSubmission }[] = [];
   let renderer!: MessageRenderer;
+  const renderers = new Set<string>();
   let failSubmission = false;
   let pinCalls = 0;
   let repositoryCalls = 0;
@@ -71,9 +73,10 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     },
     registerTool: (tool: ToolDefinition) => { assert.equal(tool.name, "bot_reply"); reply = tool; },
     registerMessageRenderer: (name: string, render: MessageRenderer) => {
-      assert.equal(name, "pi-bots-github");
-      assert.equal(renderer, undefined);
-      renderer = render;
+      assert.ok(name === "pi-bots-github" || name === "pi-bots-telegram");
+      assert.ok(!renderers.has(name));
+      renderers.add(name);
+      if (name === "pi-bots-github") renderer = render;
     },
     sendMessage: (message: CustomSubmission, options: unknown) => {
       assert.equal(typeof message.content, "string");
@@ -99,11 +102,11 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     author: async (login: string) => login === account.login ? account : { id: login, login },
     scan, reactionPages, ...feedback, ...replyTransport,
   } as unknown as Github;
-  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>) => Promise<void>;
+  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>, telegram?: () => Promise<void>) => Promise<void>;
   const settings = new Map<ExtensionContext, SettingsScript[]>();
-  registerBot(api, () => dir, () => github, async (ctx, draft, { save }) => {
-    await settings.get(ctx)?.shift()?.(draft, save);
-  });
+  registerBot(api, () => dir, () => github, async (ctx, draft, { save, telegram }) => {
+    await settings.get(ctx)?.shift()?.(draft, save, telegram);
+  }, telegramFetch);
   assert.deepEqual([...commandHandlers.keys()], ["bot", "bot-config", "bot-inbox", "bot-status", "bot-stop"]);
   let latest: ExtensionContext | undefined;
   t.after(async () => {
@@ -120,6 +123,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     const edits: SettingsScript[] = [];
     const confirmations: (boolean | Promise<boolean>)[] = [];
     const confirmationTitles: string[] = [];
+    const confirmationMessages: string[] = [];
     const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
@@ -138,8 +142,9 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
           selectionTitles.push(title);
           const choice = selections.shift();
           return typeof choice === "number" ? options[choice] : choice;
-        }, confirm: async (title: string) => {
+        }, confirm: async (title: string, message: string) => {
           confirmationTitles.push(title);
+          confirmationMessages.push(message);
           return confirmations.shift() ?? true;
         },
         editor: async (title: string, body: string) => { edited.push({ title, body }); },
@@ -147,7 +152,15 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     } as unknown as ExtensionToolContext;
     settings.set(ctx, edits);
     return {
-      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, state: () => inbox.load(),
+      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, state: async () => {
+        // Observe without running startup recovery while a publication is in flight.
+        try {
+          return gitHubView(JSON.parse(await readFile(join(dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as GitHubState);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+          throw error;
+        }
+      },
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
@@ -677,7 +690,7 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.deepEqual(Buffer.from(submission.text), Buffer.from(expected));
   assert.deepEqual(submission.options, { deliverAs: "followUp", triggerTurn: true });
   assert.deepEqual(submission.message, { customType: "pi-bots-github", content: expected, display: true,
-    details: { source: attempted.source, bodyStart: expected.length - message.body.length } });
+    details: { source: { ...attempted.source, provider: "github" }, bodyStart: expected.length - message.body.length } });
   const entry = customEntry(submission.text);
   session.entries.push(entry);
   await appendFile(session.file, JSON.stringify(entry) + "\n");
@@ -960,7 +973,7 @@ test("first transcript binding preserves the feature cutoff migrated at session 
   await writeFile(path, JSON.stringify({ ...legacy, version: 1 }));
   await s.start();
   const migrated = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(migrated.version, 4);
+  assert.equal(migrated.version, 5);
   assert.equal(typeof migrated.addressingSince, "string");
   assert.equal(migrated.reactionSince, migrated.addressingSince);
   assert.equal(migrated.config.writesEnabled, true);
@@ -972,7 +985,8 @@ test("first transcript binding preserves the feature cutoff migrated at session 
     const saved = await s.state();
     return saved?.sessionFile ? saved : undefined;
   });
-  assert.deepEqual(rebound, { ...migrated, sessionFile: s.file });
+  assert.equal(rebound.addressingSince, migrated.addressingSince);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { ...migrated, sessionFile: s.file });
 });
 
 test("startup durably recovers a current-state publishing intent without resubmitting it", async t => {
@@ -989,8 +1003,9 @@ test("startup durably recovers a current-state publishing intent without resubmi
   await s.inbox.save(saved);
   await s.start();
   const path = join(h.dir, "pi-bots", "sessions", id, "state.json");
-  const recovered = JSON.parse(await readFile(path, "utf8")) as BotState;
-  assert.deepEqual(recovered, { ...saved, replies: { [reply.id]: { ...reply, status: "uncertain" } } });
+  const recovered = JSON.parse(await readFile(path, "utf8")) as GitHubState;
+  assert.deepEqual(recovered, { ...saved, version: 5, provider: "github", config: { ...saved.config, provider: "github" },
+    replies: { [reply.id]: { ...reply, provider: "github", status: "uncertain" } } });
   assert.equal(h.sent.length, 0);
 });
 
@@ -1029,8 +1044,8 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
 
   await s.start();
   // Read disk directly so the test cannot accidentally perform the migration itself.
-  const restored = JSON.parse(await readFile(path, "utf8")) as BotState;
-  assert.equal(restored.version, 4);
+  const restored = JSON.parse(await readFile(path, "utf8")) as GitHubState;
+  assert.equal(restored.version, 5);
   assert.equal(restored.messages[message.id].status, "delivered");
   assert.equal(restored.messages[message.id].envelopeDigest, envelopeDigest);
   assert.equal(restored.messages[message.id].deliveryId, record.deliveryId);
@@ -1039,7 +1054,7 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
     const snapshot = await s.state();
     return snapshot?.checkpoints[repository.id + ":issue_comments"] ? snapshot : undefined;
   });
-  assert.deepEqual(polled.messages, restored.messages);
+  assert.deepEqual(polled.messages, gitHubView(restored).messages);
   assert.equal(h.sent.length, 0);
 });
 
@@ -1273,8 +1288,8 @@ for (const failure of ["changed account", "HTTP 401", "ambiguous account error"]
     let entered = false;
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const save = Inbox.prototype.save;
-    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    const save = Inbox.prototype.saveState;
+    t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
       if (Object.values(next.messages).some(r => r.status === "dispatching")) {
         entered = true;
         await gate;
@@ -1312,8 +1327,8 @@ test("credential change after initial config validation fences an in-flight disp
   let credential = "initial";
   let saving = false;
   const resumeSave = gate<void>();
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     if (next.messages.queued?.status === "dispatching") {
       saving = true;
       await resumeSave.promise;
@@ -2117,8 +2132,8 @@ test("a failed target discovery commit cannot advance the scan checkpoint", asyn
   const s = h.session("lost-target");
   const saved = state("lost-target", s.file, true);
   await s.inbox.save(saved);
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     if (next.reactionTargets[locator.contentId]) throw new Error("controlled storage failure");
     return save.call(this, next);
   });
@@ -2214,8 +2229,8 @@ for (const overlap of ["new capture", "durable intent", "failed poll account che
       }
       return operation;
     });
-    const save = Inbox.prototype.save;
-    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    const save = Inbox.prototype.saveState;
+    t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
       await save.call(this, next);
       if (overlap !== "new capture" && next.replies["parent/0"]?.status === "publishing") {
         intentEntered.release();
@@ -2231,7 +2246,7 @@ for (const overlap of ["new capture", "durable intent", "failed poll account che
       if (overlap !== "new capture") {
         reply = s.reply("parent/0");
         await Promise.race([intentEntered.promise, reply.then(() => assert.fail("Reply did not persist its intent"))]);
-        const disk = JSON.parse(await readFile(join(h.dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as BotState;
+        const disk = JSON.parse(await readFile(join(h.dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as GitHubState;
         assert.equal(disk.replies["parent/0"].status, "publishing");
       }
       holdAccount = true;
@@ -2378,8 +2393,8 @@ test("routine poll revalidation defers a durable incoming dispatch and resumes i
   const saved = state("routine-dispatch-deferral", s.file, true);
   await s.inbox.accept(saved, original("queued"));
   const transitions = [saved.messages.queued.status];
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     await save.call(this, next);
     const status = next.messages.queued.status;
     if (status === transitions.at(-1)) return;
@@ -2520,8 +2535,8 @@ test("ordinary scan stops admitting messages after a concurrent reply fences its
   const resumeWrite = gate<void>();
   const fenced = gate<void>();
   const accepted: string[] = [];
-  const accept = Inbox.prototype.accept;
-  t.mock.method(Inbox.prototype, "accept", async function (this: Inbox, saved: BotState, message: IncomingMessage) {
+  const accept = Inbox.prototype.acceptGitHub;
+  t.mock.method(Inbox.prototype, "acceptGitHub", async function (this: Inbox, saved: GitHubState, message: IncomingMessage) {
     accepted.push(message.id);
     if (accepted.length === 1) {
       firstWrite.release();
@@ -2581,7 +2596,7 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
       const n = ++calls;
       assert.equal(body, "Plain reply");
       if (n === 1) {
-        const disk = JSON.parse(await readFile(join(h.dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as BotState;
+        const disk = JSON.parse(await readFile(join(h.dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as GitHubState;
         assert.equal(disk.replies["parent/0"].status, "publishing");
         assert.equal(disk.replies["parent/0"].bodyDigest, digest(body));
         entered.release();
@@ -2715,8 +2730,8 @@ test("bot_reply failure reasons are schema-valid and omit remote and storage det
   const abort = new AbortController();
   abort.abort(new Error(secret));
   assertFailure(await s.reply("direct-id", undefined, abort.signal), "cancelled");
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     if (next.replies["parent/0"]?.status === "publishing") throw new Error(secret);
     return save.call(this, next);
   });
@@ -2743,8 +2758,8 @@ test("bot_reply reports an authentication rejection from pin acquisition, not ca
 });
 
 test("bot_reply reports a verified URL if the atomic outcome write fails, without enabling a repost", async t => {
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     if (next.replies["parent/0"]?.status === "published") {
       assert.ok(next.reactionTargets["posted-1"]);
       throw new Error("controlled storage failure");
@@ -2774,8 +2789,8 @@ test("bot_reply reports a verified URL if the atomic outcome write fails, withou
 
 test("bot_reply fences nested calls by repository, thread, session, and cancellation after writing the intent", async t => {
   const abort = new AbortController();
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     await save.call(this, next);
     if (next.replies["parent/3"]?.status === "publishing") abort.abort();
   });
@@ -2918,6 +2933,47 @@ test("bot_reply recognizes a historical publication or uncertainty after a delib
   assert.equal((await s.state())?.replies.published.accountId, account.id);
 });
 
+test("an active GitHub binding holds Telegram history and cannot reuse its reply call IDs", async t => {
+  let publications = 0;
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
+    resolveReply: async () => replyDestination,
+    publishReply: async () => publishedFixture(++publications),
+  });
+  const id = "mixed-provider-history";
+  const s = h.session(id);
+  const saved = state(id, s.file, true);
+  await s.inbox.save(saved);
+  const github = await s.inbox.loadState();
+  assert.ok(github?.provider === "github");
+  const target = { botId: "10", chatId: "-10022", messageId: 42 };
+  const { activatedAt, sessionFile, sessionId } = github;
+  const telegram: TelegramState = {
+    version: 5, provider: "telegram", sessionId, sessionFile, active: true, activatedAt,
+    config: { provider: "telegram", botId: target.botId, chats: { [target.chatId]: activatedAt }, senders: { "22": activatedAt }, writesEnabled: true },
+    messages: {}, replies: {}, reactionTargets: {},
+  };
+  await s.inbox.saveState(telegram);
+  const incomingId = telegramEventId(target);
+  assert.equal(await s.inbox.acceptTelegram(telegram, { provider: "telegram", id: incomingId, target, senderId: "22",
+    triggeredAt: activatedAt, addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot Review this." },
+  ["review_bot"]), "accepted");
+  const intent: TelegramReply = { provider: "telegram", id: "parent/0", target, bodyDigest: digest("Plain reply"), startedAt: activatedAt, status: "publishing" };
+  await s.inbox.saveState({ ...telegram, replies: { [intent.id]: intent } });
+  const outcome: TelegramReply = { ...intent, status: "published", result: { ...target, messageId: 43 }, publishedAt: activatedAt };
+  const replies = { [intent.id]: outcome };
+  await s.inbox.saveState({ ...telegram, replies });
+  await s.inbox.saveState({ ...github, messages: telegram.messages, replies });
+  await s.start();
+  await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
+  await s.settled();
+  assert.deepEqual((await s.reply(intent.id)).structuredContent, { status: "uncertain" });
+  assert.equal(h.sent.length, 0);
+  assert.equal(publications, 0);
+  const restored = await s.inbox.loadState();
+  assert.deepEqual(restored?.messages[incomingId], telegram.messages[incomingId]);
+  assert.deepEqual(restored?.replies[intent.id], outcome);
+});
+
 test("a partial global write failure rebases the bot draft and retries only the profile preference", async t => {
   const named = { id: "named-id", login: "named" };
   const pins: (string | undefined)[] = [];
@@ -2984,8 +3040,8 @@ for (const failure of ["reselection confirmation", "same-token 401"] as const) {
     let saving = false;
     let revoked = false;
     let rejectedLookup = false;
-    const save = Inbox.prototype.save;
-    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    const save = Inbox.prototype.saveState;
+    t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
       if (next.messages.queued?.status === "dispatching") {
         saving = true;
         await resumeSave.promise;
@@ -3124,8 +3180,8 @@ test("opaque live validation error fences dispatch before recheck and polling ve
   let failAuthor = false;
   let configSignal: AbortSignal | undefined;
   let identities = 0;
-  const save = Inbox.prototype.save;
-  t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     if (next.messages.queued?.status === "dispatching") {
       saving = true;
       await resumeSave.promise;
@@ -3190,10 +3246,11 @@ for (const differentAccount of [true, false]) {
     let transitionAction: unknown;
     let credentialChecks = 0;
     let verificationStarted = false;
-    const save = Inbox.prototype.save;
-    t.mock.method(Inbox.prototype, "save", async function (this: Inbox, next: BotState) {
+    const save = Inbox.prototype.saveState;
+    t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
       if (next.accountLogin === named.login && transitionAction === undefined) {
-        transitionAction = next.messages.confirmed.feedback?.eyes;
+        const record = next.messages.confirmed;
+        transitionAction = isGitHubRecord(record) ? record.feedback?.eyes : undefined;
       }
       return save.call(this, next);
     });
@@ -3247,3 +3304,332 @@ for (const differentAccount of [true, false]) {
     assert.deepEqual(calls, [named.login]);
   });
 }
+
+const telegramToken = "710:synthetic_telegram_token";
+const telegramBot = { id: 710, is_bot: true, first_name: "Fixture", username: "Review_bot",
+  can_join_groups: true, can_read_all_group_messages: true };
+const telegramHuman = { id: 42, is_bot: false, first_name: "Human" };
+const privateChat = { id: 42, type: "private" };
+const forum = { id: -1001, type: "supergroup" };
+const telegramOk = (result: unknown) => Response.json({ ok: true, result });
+
+function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook = () => telegramOk({ url: "" })): typeof fetch {
+  return async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.telegram.org");
+    assert.equal(url.pathname.split("/")[1], "bot" + telegramToken);
+    const method = url.pathname.split("/")[2];
+    if (method === "getMe") return telegramOk(telegramBot);
+    if (method === "getWebhookInfo") return webhook();
+    assert.equal(typeof init?.body, "string");
+    assert.ok(init?.signal);
+    return handle(method, JSON.parse(init.body as string) as Record<string, unknown>, init.signal);
+  };
+}
+
+async function untilAborted(signal: AbortSignal): Promise<never> {
+  if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  throw signal.reason;
+}
+
+test("Telegram settings pair and activate, admit while busy, publish one exact topic reply, settle and unbind", async t => {
+  type TestSession = ReturnType<Awaited<ReturnType<typeof harness>>["session"]>;
+  let s: TestSession;
+  let phase: "private" | "group" | "listen" | "topic" = "private";
+  let queued = false;
+  let sends = 0;
+  let reactions = 0;
+  let polls = 0;
+  const mutationEntered = gate<void>();
+  const mutationAborted = gate<void>();
+  const mutationSettled = gate<void>();
+  let activePolls = 0;
+  const now = () => Math.ceil(Date.now() / 1000) + 1;
+  const groupLocation = { chat: forum, message_thread_id: 13, is_topic_message: true };
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      assert.equal(++activePolls, 1, "setup and receiver must never overlap");
+      try {
+        polls++;
+        if (body.offset !== undefined) {
+          const state = await s.inbox.peekState();
+          assert.ok(state?.provider === "telegram");
+          if (phase === "private") assert.ok(state.config.chats["42"]);
+          if (phase === "group") assert.ok(state.config.chats["-1001"]);
+          if (phase === "topic") assert.ok(state.messages["telegram:710:-1001:9"] && state.messages["telegram:710:-1001:10"]);
+          return telegramOk([]);
+        }
+        if (phase === "listen" || queued) return await untilAborted(signal);
+        queued = true;
+        if (phase === "topic") return telegramOk([9, 10].map((id, i) => ({ update_id: 7 + i, message: {
+          ...groupLocation, message_id: id, date: now(), from: telegramHuman, text: "@Review_bot Please inspect " + id,
+          entities: [{ type: "mention", offset: 0, length: 11 }],
+        } })));
+        const link = s.confirmationMessages.at(-1)?.match(/https:\/\/t\.me\/[^ ]+/)?.[0];
+        assert.ok(link);
+        const challenge = new URL(link).searchParams.get(phase === "private" ? "start" : "startgroup");
+        assert.ok(challenge);
+        return telegramOk([{ update_id: 4, message: { chat: phase === "private" ? privateChat : forum,
+          message_id: 4, from: telegramHuman, date: now(), text: "/start " + challenge, entities: [{ type: "bot_command", offset: 0, length: 6 }] } }]);
+      } finally { activePolls--; }
+    }
+    if (method === "setMessageReaction") {
+      reactions++;
+      assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:" + body.message_id].status, "delivered");
+      return telegramOk(true);
+    }
+    assert.equal(method, "sendRichMessage");
+    sends++;
+    assert.deepEqual(body, { chat_id: -1001, message_thread_id: 13, reply_parameters: { message_id: 9, allow_sending_without_reply: false },
+      rich_message: { markdown: "Plain reply" } });
+    const id = sends === 1 ? "native" : "settling";
+    assert.equal((await s.inbox.peekState())?.replies[id].status, "publishing");
+    if (sends === 2) {
+      signal.addEventListener("abort", () => mutationAborted.release(), { once: true });
+      mutationEntered.release();
+      await mutationSettled.promise;
+    }
+    return telegramOk({ ...groupLocation, date: now(), message_id: 89 + sends, from: telegramBot, rich_message: { blocks: [] },
+      reply_to_message: { ...groupLocation, date: now(), message_id: 9 } });
+  });
+  const h = await harness(t, async () => assert.fail("Telegram must not scan GitHub"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  s = h.session("telegram-native", false);
+  await s.start();
+  s.selections.push("Bind Telegram account", 0, "Pair private chat");
+  await s.configureScript(async (_draft, _save, telegram) => { assert.ok(telegram); await telegram(); });
+  const paired = await s.inbox.peekState();
+  assert.ok(paired?.provider === "telegram" && !paired.active);
+  assert.equal(paired.activatedAt, undefined);
+  assert.deepEqual(Object.keys(paired.config.chats), ["42"]);
+  assert.equal(h.sent.length, 0);
+  phase = "listen";
+  await s.command("bot");
+  await waitFor(() => activePolls === 1);
+  phase = "group";
+  queued = false;
+  s.selections.push("Authorize group/forum");
+  await s.command("bot-config");
+  await waitFor(() => activePolls === 1);
+  await s.command("bot-stop");
+  assert.equal(activePolls, 0);
+  const paused = await s.inbox.peekState();
+  assert.ok(paused?.provider === "telegram" && !paused.active && paused.activatedAt);
+  phase = "topic";
+  queued = false;
+  s.setIdle(false);
+  await s.command("bot");
+  await waitFor(async () => (await s.inbox.peekState())?.messages["telegram:710:-1001:9"]);
+  assert.equal(h.sent.length, 0);
+  assert.match((await s.promptSections()).pi_bots, /"platform":"Telegram"/);
+  assert.doesNotMatch((await s.promptSections()).pi_bots, /synthetic_telegram_token/);
+  s.setIdle(true);
+  await s.settled();
+  const delivered = await waitFor(() => h.sent[0]);
+  assert.equal(delivered.message, undefined, "first turn uses the durable native user-message fallback");
+  assert.match(delivered.text, /telegram:710:-1001:13:9/);
+  assert.equal(reactions, 0);
+  const entry = userEntry(delivered.text);
+  s.entries.push(entry);
+  s.bind();
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  await s.settled();
+  await waitFor(() => reactions === 1);
+  await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
+  const second = await waitFor(() => h.sent[1]);
+  assert.equal(second.message?.customType, "pi-bots-telegram");
+  const foreign = customEntry(second.text);
+  s.entries.push(foreign);
+  await appendFile(s.file, JSON.stringify(foreign) + "\n");
+  await s.settled();
+  assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:10"].status, "dispatching");
+  const receipt = { ...foreign, customType: "pi-bots-telegram" };
+  s.entries.push(receipt);
+  await appendFile(s.file, JSON.stringify(receipt) + "\n");
+  await s.settled();
+  await waitFor(() => reactions === 2);
+  assert.deepEqual((await s.reply("bad", undefined, undefined, "telegram:710:-1001:12:9")).structuredContent, { status: "failed", reason: "destination_rejected" });
+  const reference = "telegram:710:-1001:13:9";
+  const result = await s.reply("native", undefined, undefined, reference);
+  assert.deepEqual(result.structuredContent, { status: "published", thread: "telegram:710:-1001:13:90", registered: true });
+  assert.deepEqual((await s.reply("native", undefined, undefined, reference)).structuredContent, result.structuredContent);
+  assert.equal(sends, 1);
+  const pendingWrite = s.reply("settling", undefined, undefined, reference);
+  await waitFor(() => Promise.race([mutationEntered.promise.then(() => true), delay(10, false)]));
+  s.selections.push("Unbind Telegram account");
+  const unbinding = s.command("bot-config");
+  try {
+    await waitFor(() => Promise.race([mutationAborted.promise.then(() => true), delay(10, false)]));
+    assert.equal(accounts.reservation("710")?.sessionId, "telegram-native");
+    assert.equal((await s.inbox.peekState())?.active, true);
+  } finally { mutationSettled.release(); }
+  assert.deepEqual((await pendingWrite).structuredContent, { status: "published", thread: "telegram:710:-1001:13:91", registered: true });
+  await unbinding;
+  assert.equal(activePolls, 0);
+  assert.equal(accounts.reservation("710"), undefined);
+  const unbound = await s.inbox.peekState();
+  assert.ok(unbound?.provider === "telegram" && !unbound.active && !unbound.config.botId);
+  assert.equal(unbound.messages["telegram:710:-1001:9"].status, "delivered");
+  assert.equal(unbound.replies.native.status, "published");
+  assert.ok(polls > 5);
+  assert.equal(h.pinCalls(), 0);
+});
+
+test("Telegram startup under another runtime owner does not recover its publishing intent", async t => {
+  const fakeFetch = telegramFixture(() => assert.fail("A competing runtime must not contact Telegram"));
+  const h = await harness(t, async () => assert.fail("Must not switch to GitHub"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  const sessionId = "telegram-competing-runtime";
+  const s = h.session(sessionId);
+  const owner = { sessionId, sessionFile: s.file };
+  accounts.reserve("710", owner);
+  const at = "2026-01-01T00:00:00.000Z";
+  const state: TelegramState = { version: 5, provider: "telegram", ...owner, active: true, activatedAt: at,
+    config: { provider: "telegram", botId: "710", writesEnabled: true, senders: { "42": at }, chats: { "42": at } },
+    messages: {}, replies: {}, reactionTargets: {} };
+  await s.inbox.saveState(state);
+  const target = { botId: "710", chatId: "42", messageId: 7 };
+  assert.equal(await s.inbox.acceptTelegram(state, { provider: "telegram", id: telegramEventId(target), target, senderId: "42",
+    format: "text", addressing: { kind: "private" }, triggeredAt: at, body: "Please reply" }, ["review_bot"]), "accepted");
+  const intent: TelegramReply = { provider: "telegram", id: "live-write", status: "publishing", bodyDigest: digest("reply"), target, startedAt: at };
+  await s.inbox.saveState({ ...state, replies: { [intent.id]: intent } });
+  const lock = await accounts.lockBinding("710", owner);
+  try {
+    await s.start();
+    await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
+    assert.equal((await s.inbox.peekState())?.replies[intent.id].status, "publishing");
+    assert.deepEqual((await s.reply(intent.id, "reply", undefined, "telegram:710:42:0:7")).structuredContent, { status: "uncertain" });
+    await s.command("bot-stop");
+    assert.equal((await s.inbox.peekState())?.active, true);
+    assert.equal(h.sent.length, 0);
+  } finally { await lock.close(); }
+});
+
+async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string, accounts: TelegramAccounts) {
+  await accounts.importToken(telegramToken);
+  accounts.reserve("710", { sessionId, sessionFile });
+  const at = "2026-01-01T00:00:00.000Z";
+  const state = { version: 5, provider: "telegram", sessionId, sessionFile, active: true, activatedAt: at,
+    config: { provider: "telegram", botId: "710", writesEnabled: true, senders: { "42": at }, chats: { "42": at } },
+    messages: {}, replies: {}, reactionTargets: {} } as const;
+  await inbox.saveState(state);
+  return state;
+}
+
+for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram initial verification: " + outcome, async t => {
+  let attempts = 0;
+  let polls = 0;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (++polls === 1) return telegramOk([{ update_id: 1, message: { chat: privateChat, message_id: 7, from: telegramHuman,
+      date: 1_800_000_000, text: "Durable after reconnect" } }]);
+    if (body.offset) return telegramOk([]);
+    return untilAborted(signal);
+  }, () => {
+    attempts++;
+    if (outcome === "credential") return Response.json({ ok: false, error_code: 401 }, { status: 401 });
+    if (attempts === 1) return Response.json({ ok: false, error_code: 503 }, { status: 503 });
+    return telegramOk({ url: "" });
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-initial-" + outcome;
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await seedTelegram(s.inbox, id, s.file, accounts);
+  await s.start();
+  await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
+  assert.equal(polls, 0);
+  assert.deepEqual((await s.reply("preverified", "Reply", undefined, "telegram:710:42:0:7")).structuredContent, { status: "failed", reason: "not_authorized" });
+  if (outcome === "retry") {
+    await waitFor(async () => (await s.inbox.peekState())?.messages["telegram:710:42:7"]);
+    assert.equal(attempts, 2);
+  } else {
+    if (outcome === "pause") await s.command("bot-stop");
+    await delay(550);
+    assert.equal(attempts, 1);
+    assert.equal(polls, 0);
+    assert.equal((await s.inbox.peekState())?.active, outcome !== "pause");
+    assert.equal(accounts.staleLocks().length, 0);
+  }
+});
+
+test("Telegram group pairing never restores a sender revoked by the former runtime owner", async t => {
+  let sent = false;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (body.offset) return telegramOk([]);
+    if (sent) return untilAborted(signal);
+    const link = s.confirmationMessages.at(-1)?.match(/https:\/\/t\.me\/[^ ]+/)?.[0];
+    assert.ok(link);
+    const challenge = new URL(link).searchParams.get("startgroup");
+    assert.ok(challenge);
+    sent = true;
+    return telegramOk([42, 43].map(sender => ({ update_id: sender, message: {
+      chat: { ...forum, id: -sender }, message_id: sender, from: { ...telegramHuman, id: sender }, date: 1_800_000_000,
+      text: "/start " + challenge, entities: [{ type: "bot_command", offset: 0, length: 6 }],
+    } })));
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-stale-pair";
+  const s = h.session(id);
+  const owner = { sessionId: id, sessionFile: s.file };
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const state = await seedTelegram(s.inbox, id, s.file, accounts);
+  const lock = await accounts.lockBinding("710", owner);
+  try {
+    await s.start();
+    await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
+    await s.inbox.saveState({ ...state, config: { ...state.config, senders: { "43": state.activatedAt }, chats: { "43": state.activatedAt } } });
+  } finally { await lock.close(); }
+  s.selections.push("Authorize group/forum");
+  await s.command("bot-config");
+  const current = await s.inbox.peekState();
+  assert.ok(current?.provider === "telegram");
+  assert.deepEqual(Object.keys(current.config.senders), ["43"]);
+  assert.deepEqual(Object.keys(current.config.chats).sort(), ["-43", "43"]);
+  assert.equal(s.confirmationMessages.includes("Human 42 · chat -42"), false);
+});
+
+test("GitHub → Telegram → GitHub retains published reply provenance with a fresh reaction floor", async t => {
+  let publications = 0;
+  let resumed = false;
+  const requestsAfterSwitch: ReactionPageRequest[] = [];
+  const fakeFetch = telegramFixture(() => assert.fail("An inactive Telegram binding must not poll"));
+  const h = await harness(t, async () => noMessages, undefined, undefined, async requests => {
+    if (resumed) requestsAfterSwitch.push(...requests);
+    return requests.map(({ target }) => page(target, []));
+  }, undefined, {
+    resolveReply: async () => replyDestination,
+    publishReply: async () => publishedFixture(++publications),
+  }, fakeFetch);
+  const id = "github-telegram-round-trip";
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  await s.inbox.save(state(id, s.file, true));
+  await s.start();
+  await waitFor(async () => Object.keys((await s.state())!.checkpoints).length);
+  const reply = await s.reply("published-before-switch");
+  assert.equal((reply.structuredContent as { status: string }).status, "published");
+  const initial = await s.inbox.peekState();
+  assert.ok(initial?.provider === "github");
+  const target = initial.reactionTargets["posted-1"];
+  assert.ok(target);
+  s.selections.push("Bind Telegram account", 0);
+  await s.configureScript(async (_draft, _save, telegram) => { assert.ok(telegram); await telegram(); });
+  assert.equal((await s.inbox.peekState())?.provider, "telegram");
+  s.selections.push("Unbind Telegram account", "Configure GitHub");
+  resumed = true;
+  await s.configure({ handle: "@bot", sources: ["issue_comment"], authors: [account], repositories: [repository] });
+  const restored = await s.inbox.peekState();
+  assert.ok(restored?.provider === "github");
+  assert.deepEqual(restored.replies["published-before-switch"], initial.replies["published-before-switch"]);
+  assert.deepEqual({ ...restored.reactionTargets["posted-1"], checkpointAt: undefined }, { ...target, checkpointAt: undefined });
+  assert.ok(restored.reactionSince > initial.reactionSince);
+  const request = await waitFor(() => requestsAfterSwitch.find(request => request.target.contentId === "posted-1"));
+  assert.equal(request.floor, restored.reactionSince);
+  assert.deepEqual((await s.reply("published-before-switch")).structuredContent, reply.structuredContent);
+  assert.equal(publications, 1);
+});

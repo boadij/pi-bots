@@ -1,12 +1,12 @@
 <h1 align="center">Pi Bots 🤖</h1>
 
 <p align="center">
-  <strong>Talk to your Pi agents from GitHub.</strong>
+  <strong>Talk to your Pi agents from GitHub or Telegram.</strong>
 </p>
 
 <p align="center">
-  Give any <a href="https://github.com/earendil-works/pi">Pi</a> session a handle like <code>@reviewer</code>.
-  Send it tasks, get replies and respond with reactions, right inside your issues, pull requests and discussions.
+  Give a <a href="https://github.com/earendil-works/pi">Pi</a> session a GitHub handle like <code>@reviewer</code>
+  or a dedicated Telegram bot like <code>@reviewer_bot</code>. Send requests and get replies where the conversation already happens.
 </p>
 
 <p align="center">
@@ -24,9 +24,11 @@
 | 🤖 Agent | Found a redundant validation step. Should I remove it? |
 | 👍 You | React to the reply to send your approval back to Pi. |
 
-Pi Bots connects GitHub to the Pi session you already use. No separate bot account, webhook server or orchestration framework required.
+Pi Bots connects to the Pi session you already use. No webhook server or orchestration framework required.
 
 ## Quick start
+
+### GitHub
 
 You'll need Pi 1.7+, Node.js (24 used in CI) and an authenticated [GitHub CLI](https://cli.github.com/) with access to your repository.
 
@@ -56,7 +58,17 @@ Post a new GitHub comment:
 
 Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is idle. The 👀 reaction confirms delivery, not task completion.
 
-## More ways to communicate
+### Telegram (draft integration)
+
+The draft implementation is in this branch, not the npm quick start above. The setup and reply paths have offline fixture coverage, not live Telegram verification.
+
+1. Create a dedicated bot with [BotFather](https://t.me/BotFather). In Pi, open `/bot-config`, choose **Provider** to open Telegram settings, then choose **Import agent token**. Enter the token at the masked prompt.
+2. Choose **Bind Telegram account**, then **Pair private chat**. Follow the Telegram link, start the bot and confirm the observed sender and chat in Pi. Run bare `/bot` to start listening.
+3. Send a private message, or use **Authorize group/forum** in Pi before posting `@reviewer_bot Please review this and reply here.` in a group or forum topic. To publish a reply the agent uses `bot_reply`; ordinary Pi output stays local.
+
+See [Telegram setup, limits and verification](docs/behavior.md#telegram) for group privacy, optional Managed Bots registration and recovery.
+
+## More ways to communicate on GitHub
 
 | Action | Example |
 | --- | --- |
@@ -77,7 +89,7 @@ Run independent Pi sessions with different handles, models, tools and instructio
 | `/bot @my-bot:builder` | `@my-bot:builder Implement the approved design.` |
 | `/bot @my-bot:reviewer` | `@my-bot:reviewer Review the changes.` |
 
-Use custom handles or add a suffix to a GitHub username to distinguish bots sharing an account.
+On GitHub, use custom handles or add a suffix to distinguish bots sharing an account. On Telegram, use a separate bot account per session, even in a shared group. Telegram does not use virtual handles.
 
 Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). Pi Bots handles communication; your agents handle the work.
 
@@ -86,7 +98,7 @@ Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-h
 | In Pi | What it does |
 | --- | --- |
 | `/bot [handle]` | Start or resume |
-| `/bot-config` | Configure accounts, senders, repositories and more |
+| `/bot-config` | Choose a provider and configure accounts and authorized scope |
 | `/bot-status` | Check status and diagnostics |
 | `/bot-inbox` | Inspect and manage unresolved requests |
 | `/bot-stop` | Pause |

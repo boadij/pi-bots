@@ -1,0 +1,256 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { TelegramClient, TelegramError, normalizeTelegramMessage, pollTelegram, selectTelegramPublication } from "../extensions/telegram.ts";
+import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram.ts";
+
+const token = "123:synthetic_test_token";
+const bot = { id: 123, is_bot: true, first_name: "Bot" };
+const human = { id: 42, is_bot: false, first_name: "Human" };
+const identity: TelegramIdentity = { botId: "123", username: "Review_bot", usernames: ["review_bot", "alias"],
+  canJoinGroups: true, canReadAllGroupMessages: false, canManageBots: true };
+const chat = { id: -1001, type: "supergroup" };
+const base = { message_id: 50, date: 1_800_000_000, from: human, chat, message_thread_id: 13, is_topic_message: true };
+const target = { botId: "123", chatId: "-1001", topicId: 13, messageId: 50 };
+const ok = (result: unknown) => Response.json({ ok: true, result });
+const update = (id: number, message: object) => ({ update_id: id, message });
+const entity = (type: string, offset: number, length: number) => ({ type, offset, length });
+
+function fixture(fn: (method: string, body: unknown) => Response | Promise<Response>): TelegramClient {
+  return new TelegramClient(token, async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.telegram.org");
+    assert.equal(url.pathname.split("/")[1], "bot" + token);
+    assert.equal(init?.method, "POST");
+    assert.equal(init?.redirect, "error");
+    return fn(url.pathname.split("/")[2], typeof init?.body === "string" ? JSON.parse(init.body) as unknown : init?.body);
+  });
+}
+
+async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
+  const received: TelegramUpdate[] = [];
+  const requests: unknown[] = [];
+  const signal = AbortSignal.timeout(2000);
+  await pollTelegram(fixture((method, request) => {
+    assert.equal(method, "getUpdates");
+    requests.push(request);
+    return ok(requests.length === 1 ? values : []);
+  }), { signal, fence() {}, handle(value) { received.push(value); },
+    shouldStop: () => true, allowedUpdates: ["message", "managed_bot"], onError(error) { throw error; } });
+  assert.equal(signal.aborted, false);
+  assert.equal(received.length, values.length);
+  assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot"], limit: 20, timeout: 30 });
+  return received;
+}
+
+void test("verify identity aliases, webhook state and management wire contracts", async () => {
+  const calls: unknown[] = [];
+  const client = fixture((method, body) => {
+    calls.push([method, body]);
+    switch (method) {
+      case "getMe": return ok({ ...bot, username: "Review_bot", active_usernames: ["REVIEW_BOT", "Alias"],
+        can_join_groups: true, can_read_all_group_messages: false, can_manage_bots: true });
+      case "getWebhookInfo": return ok({ url: "https://private.example/secret" });
+      case "getManagedBotToken": return ok("612:synthetic_managed_token");
+      default: return ok(true);
+    }
+  });
+  assert.deepEqual(await client.getMe(), identity);
+  assert.deepEqual(await client.getWebhookInfo(), { active: true });
+  await client.setMySettings({ can_manage_bots: true });
+  assert.equal(await client.getManagedBotToken("612"), "612:synthetic_managed_token");
+  await client.react(target);
+  assert.deepEqual(calls.slice(2), [
+    ["setMySettings", { can_manage_bots: true }], ["getManagedBotToken", { user_id: 612 }],
+    ["setMessageReaction", { chat_id: -1001, message_id: 50, reaction: [{ type: "emoji", emoji: "👀" }] }],
+  ]);
+  assert.deepEqual(await receive([{ update_id: 22, managed_bot: { user: human, bot } }]),
+    [{ updateId: 22, kind: "managed_bot", creatorId: "42", botId: "123" }]);
+});
+
+void test("only native regular entities address aliases, with UTF-16 and qualified suffix guards", async () => {
+  const cases = [
+    ["🗂 @ALIAS: please", [entity("mention", 3, 6)], true],
+    ["🗂 @alias:réviser", [entity("mention", 3, 6)], false],
+    ["/ask@Review_bot:next", [entity("bot_command", 0, 15)], false],
+    ["/ask@Review_bot do this", [entity("bot_command", 0, 15)], true],
+    ["@alias:next @ALIAS", [entity("mention", 0, 6), entity("mention", 12, 6)], true],
+    ["@Review_bot", [], false],
+    ["@alias_suffix", [entity("mention", 0, 6)], false],
+  ] as const;
+  const received = await receive(cases.map(([text, entities], index) => update(index + 1, { ...base, text, entities })));
+  received.forEach((value, index) => {
+    assert.equal(value.kind, "message");
+    const source = normalizeTelegramMessage(identity, value.message);
+    assert.equal(!!source, cases[index][2]);
+    if (source) {
+      assert.deepEqual(source.target, target);
+      assert.equal(source.body, cases[index][0]);
+      assert.equal(source.id, "telegram:123:-1001:50");
+    }
+  });
+});
+
+void test("private provenance, same-topic replies, and gated messages", async () => {
+  const reply = { ...base, message_id: 30, from: bot };
+  const privateMessage = { message_id: 51, chat: { id: 42, type: "private" }, date: base.date, from: human, text: " hello  ",
+    entities: [{ ...entity("text_link", 1, 5), url: "https://example.com" }] };
+  const group = { ...base, text: "reply", reply_to_message: reply };
+  const received = await receive([
+    privateMessage, group, { ...group, reply_to_message: { ...reply, message_thread_id: 14 } },
+    { ...group, from: bot }, { ...group, from: undefined }, { ...group, sender_chat: chat },
+    { ...group, forward_origin: {} }, { ...group, document: {} }, { ...group, text: undefined, caption: "@alias" },
+  ].map((message, index) => update(index + 1, message)));
+  const sources = received.map(value => value.kind === "message" ? normalizeTelegramMessage(identity, value.message) : undefined);
+  assert.deepEqual(sources.map(source => source?.addressing.kind), ["private", "reply", ...Array(7).fill(undefined)]);
+  assert.equal(sources[0]?.body, privateMessage.text);
+  assert.deepEqual(sources[0]?.entities, privateMessage.entities);
+  assert.deepEqual(received[8], { updateId: 9, kind: "ignored", unsupportedContent: true });
+});
+
+void test("rich native entities use visible boundaries and preserve complete JSON", async () => {
+  const mention = { type: "mention", text: "@Alias", username: "Alias" };
+  const rich = { is_rtl: false, blocks: [{ type: "paragraph", text: ["🗂 ", { type: "bold", text: mention }, ": please"] }] };
+  const received = await receive([
+    rich, { blocks: [{ type: "paragraph", text: [mention, { type: "bold", text: ":次" }] }] },
+    { blocks: [{ type: "pre", text: mention }] }, { blocks: [{ type: "photo", caption: mention }] },
+    { blocks: [{ type: "paragraph", text: [{ type: "bot_command", text: "/ask@Alias", bot_command: "/ask@Alias" }] }] },
+  ].map((rich_message, i) => update(i + 1, { ...base, rich_message })));
+  const sources = received.map(value => value.kind === "message" ? normalizeTelegramMessage(identity, value.message) : undefined);
+  assert.equal(sources[0]?.body, JSON.stringify(rich));
+  assert.equal(sources[0]?.format, "rich");
+  assert.equal(sources[0]?.entities, undefined);
+  assert.deepEqual(sources.map(source => source?.addressing), [
+    { kind: "username", username: "alias" }, undefined, undefined, undefined, { kind: "username", username: "alias" },
+  ]);
+});
+
+void test("acknowledge only the durably processed prefix; process the returned suffix", async () => {
+  const first = update(22, { ...base, text: "1" });
+  const second = update(23, { ...base, text: "2" });
+  const malformed = update(23, { ...base, text: "🗂", entities: [entity("mention", 1, 1)] });
+  for (const storageFailure of [true, false]) {
+    const offsets: unknown[] = [];
+    const handled: number[] = [];
+    const errors: string[] = [];
+    let fail = storageFailure;
+    await pollTelegram(fixture((_, body) => {
+      const { offset } = body as { offset?: number };
+      offsets.push(offset);
+      return ok(offset === undefined ? [first, storageFailure ? second : malformed] : offset === 23 ? [second] : []);
+    }), { signal: AbortSignal.timeout(3000), fence() {}, shouldStop: () => true, onError(error) { errors.push(error.kind); },
+      handle(value) {
+        if (value.updateId === 23 && fail) { fail = false; throw new Error("local storage path"); }
+        handled.push(value.updateId);
+      },
+    });
+    assert.deepEqual(offsets, [undefined, 23, 24]);
+    assert.deepEqual(handled, [22, 23]);
+    assert.deepEqual(errors, [storageFailure ? "held" : "invalid_response"]);
+  }
+});
+
+void test("lost ACK rediscovers with no offset; a fence prevents the next ACK", async () => {
+  const offsets: unknown[] = [];
+  const handled: number[] = [];
+  const message = { ...base, text: "payload" };
+  const client = fixture((_, body) => {
+    offsets.push((body as { offset?: number }).offset);
+    if (offsets.length === 2) throw new Error(token);
+    return ok([update(offsets.length === 1 ? 89 : 4, message)]);
+  });
+  await assert.rejects(pollTelegram(client, { signal: AbortSignal.timeout(3000),
+    fence() { if (handled.length === 2) throw new Error("old generation"); }, handle(value) { handled.push(value.updateId); },
+  }), /old generation/);
+  assert.deepEqual(offsets, [undefined, 90, undefined]);
+  assert.deepEqual(handled, [89, 4]);
+});
+
+void test("a clock gap invalidates the processed offset; an unordered batch never reaches handling", async t => {
+  const offsets: unknown[] = [];
+  const handled: number[] = [];
+  const message = { ...base, text: "payload" };
+  const clock = t.mock.method(Date, "now", () => handled.length ? 200_000 : 100_000);
+  try {
+    await pollTelegram(fixture((_, body) => {
+      offsets.push((body as { offset?: number }).offset);
+      return ok(offsets.length === 1 ? [update(8, message)] : [update(8, message), update(7, message)]);
+    }), { signal: AbortSignal.timeout(2000), fence() {}, handle(value) { handled.push(value.updateId); },
+      onError(error) { assert.equal(error.kind, "invalid_response"); throw error; },
+    }).then(() => assert.fail("expected malformed batch failure"), error => assert.ok(error instanceof TelegramError));
+  } finally {
+    clock.mock.restore();
+  }
+  assert.deepEqual(offsets, [undefined, undefined]);
+  assert.deepEqual(handled, [8]);
+});
+
+void test("auth, conflict, rate-limit and cancellation never leak the token or raw diagnostics", async () => {
+  for (const [status, kind] of [[401, "credential"], [409, "conflict"], [429, "rate_limited"]] as const) {
+    const client = fixture(() => Response.json({ ok: false, error_code: status, description: token,
+      parameters: { retry_after: 7 } }, { status }));
+    await assert.rejects(client.getMe(), error => error instanceof TelegramError && error.kind === kind &&
+      !error.message.includes(token) && error.definitive && (status !== 429 || error.retryAfter === 7));
+  }
+  const controller = new AbortController();
+  const broken = new TelegramClient(token, async (_, request) => {
+    controller.abort(token);
+    throw request?.signal?.reason;
+  });
+  await assert.rejects(broken.getMe(controller.signal), error => error instanceof TelegramError &&
+    error.kind === "cancelled" && !error.definitive && !error.message.includes(token));
+});
+
+void test("strict rich reply verifies topic and original message or leaves publication uncertain", async () => {
+  const markdown = "  **hello**\n";
+  const sent = { ...base, message_id: 51, from: bot, reply_to_message: base, rich_message: { blocks: [] } };
+  for (const reply of [sent, { ...sent, message_thread_id: 14 }, { ...sent, reply_to_message: undefined }, { ...sent, from: human }]) {
+    let sends = 0;
+    const client = fixture((method, body) => {
+      sends++;
+      assert.equal(method, "sendRichMessage");
+      assert.deepEqual(body, { chat_id: -1001, message_thread_id: 13, rich_message: { markdown },
+        reply_parameters: { message_id: 50, allow_sending_without_reply: false } });
+      return ok(reply);
+    });
+    if (reply === sent) assert.deepEqual(await client.publish(target, markdown, "rich"), { ...target, messageId: 51 });
+    else await assert.rejects(client.publish(target, markdown, "rich"), error => error instanceof TelegramError && !error.definitive);
+    assert.equal(sends, 1);
+  }
+});
+
+void test("oversized Markdown uses one document request with byte-exact body", async () => {
+  const markdown = "🪿".repeat(32_769);
+  assert.equal(selectTelegramPublication(markdown), "document");
+  assert.throws(() => selectTelegramPublication("\uD800"), TelegramError);
+  const client = fixture(async (method, body) => {
+    assert.equal(method, "sendDocument");
+    assert.ok(body instanceof FormData);
+    assert.equal(body.get("chat_id"), "-1001");
+    assert.equal(body.get("message_thread_id"), "13");
+    assert.equal(body.get("reply_parameters"), '{"message_id":50,"allow_sending_without_reply":false}');
+    const file = body.get("document");
+    assert.ok(file instanceof File);
+    assert.equal(file.name, "reply.md");
+    assert.equal(await file.text(), markdown);
+    return ok({ ...base, message_id: 51, from: bot, reply_to_message: base,
+      document: { file_id: "file", file_unique_id: "unique", file_size: Buffer.byteLength(markdown) } });
+  });
+  assert.deepEqual(await client.publish(target, markdown, "document"), { ...target, messageId: 51 });
+});
+
+void test("document reply may omit size but still requires document and destination evidence", async () => {
+  const markdown = "a".repeat(32_769);
+  const document = { file_id: "file", file_unique_id: "unique" };
+  const sent = { ...base, message_id: 51, from: bot, reply_to_message: base, document };
+  assert.deepEqual(await fixture(() => ok(sent)).publish(target, markdown, "document"), { ...target, messageId: 51 });
+  for (const response of [
+    { ...sent, document: {} },
+    { ...sent, document: { ...document, file_size: markdown.length - 1 } },
+    { ...sent, document: { ...document, file_size: String(markdown.length) } },
+    { ...sent, message_thread_id: 14 },
+    { ...sent, reply_to_message: { ...base, message_id: 49 } },
+  ]) {
+    await assert.rejects(fixture(() => ok(response)).publish(target, markdown, "document"),
+      error => error instanceof TelegramError && error.kind === "invalid_response" && !error.definitive);
+  }
+});

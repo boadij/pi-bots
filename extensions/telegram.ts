@@ -1,0 +1,516 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { telegramEventId, type TelegramIncoming, type TelegramTarget } from "./inbox.ts";
+
+export type TelegramIdentity = {
+  botId: string;
+  username: string;
+  usernames: readonly string[];
+  canJoinGroups: boolean;
+  canReadAllGroupMessages: boolean;
+  canManageBots: boolean;
+};
+
+type ErrorKind = "invalid_request" | "cancelled" | "credential" | "conflict" | "rate_limited" |
+  "rejected" | "unavailable" | "invalid_response" | "held";
+export class TelegramError extends Error {
+  readonly kind: ErrorKind;
+  readonly definitive: boolean;
+  readonly retryAfter?: number;
+
+  constructor(kind: ErrorKind, definitive = false, retryAfter?: number) {
+    super({
+      invalid_request: "Invalid Telegram request", cancelled: "Telegram operation cancelled",
+      credential: "Telegram credential rejected", conflict: "Telegram receiver or webhook conflict",
+      rate_limited: "Telegram rate limit reached", rejected: "Telegram rejected the request",
+      unavailable: "Telegram API unavailable", invalid_response: "Unverified Telegram API response",
+      held: "Telegram update held: required handling did not complete",
+    }[kind]);
+    this.name = "TelegramError";
+    this.kind = kind;
+    this.definitive = definitive;
+    this.retryAfter = retryAfter;
+  }
+}
+
+const MAX_ID = 2 ** 52 - 1;
+const MAX_RESPONSE = 8 * 1024 * 1024;
+const MAX_ACK_AGE = 60_000;
+const tokenPattern = /^([1-9]\d*):[A-Za-z0-9_-]+$/;
+const usernamePattern = /^[A-Za-z0-9_]{1,32}$/;
+const qualifiedSuffix = /^:[\p{L}\p{N}_-]/u;
+
+type ObjectValue = Record<string, unknown>;
+function invalid(): never { throw new TelegramError("invalid_response"); }
+function object(v: unknown): ObjectValue {
+  if (!v || typeof v !== "object" || Array.isArray(v)) invalid();
+  return v as ObjectValue;
+}
+function array(v: unknown): unknown[] { return Array.isArray(v) ? v : invalid(); }
+function integer(v: unknown, min = 1, max = MAX_ID): number {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= min && v <= max ? v : invalid();
+}
+// In Unicode mode a valid surrogate pair is a single code point and does not match.
+const unpairedSurrogate = /[\uD800-\uDFFF]/u;
+function string(v: unknown): string { return typeof v === "string" && !unpairedSurrogate.test(v) ? v : invalid(); }
+function boolean(v: unknown): boolean { return typeof v === "boolean" ? v : invalid(); }
+function username(v: unknown): string {
+  const name = string(v);
+  return usernamePattern.test(name) ? name : invalid();
+}
+function user(v: unknown) {
+  const value = object(v);
+  string(value.first_name);
+  return { id: String(integer(value.id)), bot: boolean(value.is_bot) };
+}
+function locator(v: unknown, dateMin = 1) {
+  const m = object(v);
+  const chat = object(m.chat);
+  const chatType = chat.type;
+  if (chatType !== "private" && chatType !== "group" && chatType !== "supergroup" && chatType !== "channel") invalid();
+  const chatId = integer(chat.id, -MAX_ID);
+  if (chatId === 0 || (chatId > 0) !== (chatType === "private")) invalid();
+  const topicId = m.message_thread_id === undefined ? undefined : integer(m.message_thread_id);
+  if (topicId !== undefined && chatType !== "private" && chatType !== "supergroup") invalid();
+  if (m.is_topic_message !== undefined && boolean(m.is_topic_message) && topicId === undefined) invalid();
+  return { chatId: String(chatId), chatType: chatType as "private" | "group" | "supergroup" | "channel",
+    messageId: integer(m.message_id, 0), topicId,
+    triggeredAt: new Date(integer(m.date, dateMin, 8_640_000_000_000) * 1000).toISOString() };
+}
+function decimal(v: string, signed = false): boolean {
+  return (signed ? /^-?[1-9]\d*$/ : /^[1-9]\d*$/).test(v) && Math.abs(Number(v)) <= MAX_ID;
+}
+
+async function responseJson(response: Response): Promise<unknown> {
+  if (!response.body) invalid();
+  const reader = response.body.getReader();
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let body = "";
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return JSON.parse(body + decoder.decode()) as unknown;
+      size += value.byteLength;
+      if (size > MAX_RESPONSE) invalid();
+      body += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    void reader.cancel().catch(() => undefined);
+    return invalid();
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+type Method = "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
+  "sendRichMessage" | "sendDocument" | "setMessageReaction";
+export type TelegramPublication = "rich" | "document";
+export function selectTelegramPublication(body: string): TelegramPublication {
+  if (!body.trim() || unpairedSurrogate.test(body) || Buffer.byteLength(body) > 262_144) throw new TelegramError("invalid_request", true);
+  return [...body].length <= 32_768 ? "rich" : "document";
+}
+export type TelegramUpdateKind = "message" | "managed_bot";
+
+export class TelegramClient {
+  readonly #token: string;
+  readonly #botId: string;
+  readonly #fetch: typeof fetch;
+
+  constructor(token: string, fetcher: typeof fetch = fetch) {
+    const id = tokenPattern.exec(token)?.[1];
+    if (!id || !decimal(id)) throw new TelegramError("invalid_request", true);
+    this.#token = token;
+    this.#botId = id;
+    this.#fetch = fetcher;
+  }
+
+  async #call(method: Method, params: ObjectValue | FormData, signal?: AbortSignal): Promise<unknown> {
+    if (signal?.aborted) throw new TelegramError("cancelled", true);
+    const deadline = AbortSignal.timeout(method === "getUpdates" ? 40_000 : 25_000);
+    const multipart = params instanceof FormData;
+    let response: Response;
+    try {
+      response = await this.#fetch("https://api.telegram.org/bot" + this.#token + "/" + method, {
+        method: "POST", redirect: "error", signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+        headers: multipart ? undefined : { "content-type": "application/json" },
+        body: multipart ? params : JSON.stringify(params),
+      });
+    } catch {
+      throw new TelegramError(signal?.aborted ? "cancelled" : "unavailable");
+    }
+    let data: ObjectValue;
+    try {
+      if (response.redirected) invalid();
+      data = object(await responseJson(response));
+    } catch {
+      if (response.status === 401 || response.status === 409 || response.status === 429) {
+        throw new TelegramError(response.status === 401 ? "credential" : response.status === 409 ? "conflict" : "rate_limited");
+      }
+      throw new TelegramError(signal?.aborted ? "cancelled" : "invalid_response");
+    }
+    if (data.ok === true && response.ok && Object.hasOwn(data, "result") && !Object.hasOwn(data, "error_code")) return data.result;
+    const code = data.ok === false && Number.isInteger(data.error_code) ? Number(data.error_code) : undefined;
+    const definitive = code !== undefined && [400, 401, 403, 404, 409, 429].includes(code) &&
+      (response.ok || response.status === code);
+    if (response.status === 401 || code === 401) throw new TelegramError("credential", definitive);
+    if (response.status === 409 || code === 409) throw new TelegramError("conflict", definitive);
+    if (response.status === 429 || code === 429) {
+      const parameters = data.parameters;
+      const retryAfter = parameters && typeof parameters === "object" && "retry_after" in parameters ? parameters.retry_after : undefined;
+      throw new TelegramError("rate_limited", definitive,
+        typeof retryAfter === "number" && Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined);
+    }
+    if (definitive) throw new TelegramError("rejected", true);
+    if (response.status >= 500 || (code !== undefined && code >= 500)) throw new TelegramError("unavailable");
+    return invalid();
+  }
+
+  async getMe(signal?: AbortSignal): Promise<TelegramIdentity> {
+    const me = object(await this.#call("getMe", {}, signal));
+    const actor = user(me);
+    if (!actor.bot || actor.id !== this.#botId) throw new TelegramError("credential");
+    const primary = username(me.username);
+    const aliases = me.active_usernames === undefined ? [] : array(me.active_usernames).map(username);
+    return { botId: actor.id, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
+      canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
+      canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
+  }
+
+  async getWebhookInfo(signal?: AbortSignal): Promise<{ active: boolean }> {
+    const info = object(await this.#call("getWebhookInfo", {}, signal));
+    return { active: string(info.url) !== "" };
+  }
+
+  async getUpdates(allowedUpdates: readonly TelegramUpdateKind[], offset?: number, signal?: AbortSignal) {
+    if (!allowedUpdates.length || allowedUpdates.some(kind => kind !== "message" && kind !== "managed_bot") ||
+      (offset !== undefined && (!Number.isSafeInteger(offset) || offset <= 0))) throw new TelegramError("invalid_request", true);
+    const batch = array(await this.#call("getUpdates", {
+      allowed_updates: allowedUpdates, limit: 20, offset, timeout: offset === undefined ? 30 : 0,
+    }, signal));
+    if (batch.length > 20) invalid();
+    let previous = (offset ?? 1) - 1;
+    return batch.map(raw => {
+      const value = object(raw);
+      const updateId = integer(value.update_id, previous + 1, Number.MAX_SAFE_INTEGER - 1);
+      previous = updateId;
+      return { updateId, value };
+    });
+  }
+
+  async setMySettings(settings: { can_manage_bots?: boolean; can_read_all_group_messages?: boolean }, signal?: AbortSignal): Promise<void> {
+    const { can_manage_bots, can_read_all_group_messages } = settings;
+    if (await this.#call("setMySettings", { can_manage_bots, can_read_all_group_messages }, signal) !== true) invalid();
+  }
+
+  async getManagedBotToken(botId: string, signal?: AbortSignal): Promise<string> {
+    if (!decimal(botId)) throw new TelegramError("invalid_request", true);
+    const token = string(await this.#call("getManagedBotToken", { user_id: Number(botId) }, signal));
+    if (tokenPattern.exec(token)?.[1] !== botId) invalid();
+    return token;
+  }
+
+  #checkTarget(target: TelegramTarget): void {
+    if (target.botId !== this.#botId || !decimal(target.chatId, true) || !Number.isSafeInteger(target.messageId) ||
+      target.messageId <= 0 || (target.topicId !== undefined && (!Number.isSafeInteger(target.topicId) || target.topicId <= 0))) {
+      throw new TelegramError("invalid_request", true);
+    }
+  }
+
+  async react(target: TelegramTarget, signal?: AbortSignal): Promise<void> {
+    this.#checkTarget(target);
+    if (await this.#call("setMessageReaction", { chat_id: Number(target.chatId), message_id: target.messageId,
+      reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
+  }
+
+  async publish(target: TelegramTarget, body: string, mode: TelegramPublication, signal?: AbortSignal): Promise<TelegramTarget> {
+    this.#checkTarget(target);
+    if (selectTelegramPublication(body) !== mode) throw new TelegramError("invalid_request", true);
+    const reply = { message_id: target.messageId, allow_sending_without_reply: false };
+    let sent: unknown;
+    if (mode === "rich") {
+      sent = await this.#call("sendRichMessage", { chat_id: Number(target.chatId), message_thread_id: target.topicId,
+        reply_parameters: reply, rich_message: { markdown: body } }, signal);
+    } else {
+      const form = new FormData();
+      form.set("chat_id", target.chatId);
+      if (target.topicId !== undefined) form.set("message_thread_id", String(target.topicId));
+      form.set("reply_parameters", JSON.stringify(reply));
+      form.set("document", new Blob([body], { type: "text/markdown;charset=utf-8" }), "reply.md");
+      sent = await this.#call("sendDocument", form, signal);
+    }
+    const message = object(sent);
+    const location = locator(message);
+    const original = locator(message.reply_to_message, 0);
+    const sender = message.from === undefined ? undefined : user(message.from);
+    if (location.messageId === 0 || location.messageId === target.messageId || location.chatType === "channel" || location.chatId !== target.chatId ||
+      location.topicId !== target.topicId || original.chatId !== target.chatId || original.chatType !== location.chatType ||
+      original.topicId !== target.topicId || original.messageId !== target.messageId || message.sender_chat !== undefined ||
+      (sender && (!sender.bot || sender.id !== target.botId))) invalid();
+    if (mode === "rich") array(object(message.rich_message).blocks);
+    else {
+      const document = object(message.document);
+      if (!string(document.file_id).trim() || !string(document.file_unique_id).trim() ||
+        (document.file_size !== undefined && integer(document.file_size) !== Buffer.byteLength(body))) invalid();
+    }
+    return { ...target, messageId: location.messageId };
+  }
+}
+
+type Entity = { type: string; offset: number; length: number };
+export type TelegramMessage = {
+  chatId: string;
+  chatType: "private" | "group" | "supergroup";
+  topicId?: number;
+  messageId: number;
+  senderId: string;
+  triggeredAt: string;
+  text?: string;
+  entities: readonly Entity[];
+  rich?: ObjectValue;
+  replyBotId?: string;
+};
+export type TelegramUpdate =
+  | { updateId: number; kind: "message"; message: TelegramMessage }
+  | { updateId: number; kind: "managed_bot"; creatorId: string; botId: string }
+  | { updateId: number; kind: "ignored"; unsupportedContent?: boolean };
+
+// Fail closed if Telegram adds new content fields alongside text. Only metadata
+// understood not to replace the content or substitute an actor is allowlisted.
+const ordinaryFields = new Set([
+  "message_id", "message_thread_id", "date", "from", "chat", "is_topic_message", "sender_boost_count", "sender_tag",
+  "reply_to_message", "external_reply", "quote", "link_preview_options", "has_protected_content", "effect_id",
+  "text", "entities", "rich_message", "reply_markup",
+]);
+function splitsSurrogate(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  return code >= 0xDC00 && code <= 0xDFFF;
+}
+function entity(v: unknown, text: string): Entity {
+  const e = object(v);
+  const offset = integer(e.offset, 0, text.length - 1);
+  const length = integer(e.length, 1, text.length - offset);
+  if (splitsSurrogate(text, offset) || splitsSurrogate(text, offset + length)) invalid();
+  return { ...e, type: string(e.type), offset, length };
+}
+
+// Only traverse schema-defined visible text, not arbitrary objects such as a
+// button, URL, sender, or attachment. Keep the *whole* rich JSON for the body.
+class UnsupportedRich extends Error {}
+function richRuns(rich: ObjectValue): { text: string; entities: Entity[] }[] {
+  if (rich.is_rtl !== undefined) boolean(rich.is_rtl);
+  const runs: { text: string; entities: Entity[] }[] = [];
+  function readRun(value: unknown, addresses = true): void {
+    const run = { text: "", entities: [] as Entity[] };
+    function append(v: unknown, depth: number, allowAddress: boolean): void {
+      if (depth > 64) invalid();
+      if (typeof v === "string") { run.text += string(v); return; }
+      if (Array.isArray(v)) { for (const piece of v) append(piece, depth + 1, allowAddress); return; }
+      const part = object(v);
+      const type = string(part.type);
+      if (type === "mathematical_expression") { run.text += string(part.expression); return; }
+      if (type === "anchor") { string(part.name); return; }
+      if (![
+        "bold", "italic", "underline", "strikethrough", "spoiler", "subscript", "superscript", "marked", "code",
+        "custom_emoji", "url", "email_address", "phone_number", "bank_card_number", "ton_address", "mention",
+        "hashtag", "cashtag", "bot_command", "date_time", "text_mention", "anchor_link", "reference", "reference_link",
+      ].includes(type)) throw new UnsupportedRich();
+      const offset = run.text.length;
+      append(part.text, depth + 1, allowAddress && ["bold", "italic", "underline", "strikethrough", "spoiler", "marked"].includes(type));
+      const label = run.text.slice(offset);
+      const semantic = type === "mention" ? "@" + string(part.username).replace(/^@/, "") :
+        type === "bot_command" ? "/" + string(part.bot_command).replace(/^\//, "") : undefined;
+      if (allowAddress && semantic && label.toLowerCase() === semantic.toLowerCase()) {
+        run.entities.push({ type, offset, length: label.length });
+      }
+    }
+    append(value, 0, addresses);
+    runs.push(run);
+  }
+  function blocks(values: unknown, depth: number): void {
+    if (depth > 32) invalid();
+    for (const v of array(values)) {
+      const block = object(v);
+      switch (string(block.type)) {
+        case "paragraph": case "heading": case "footer": case "pullquote": readRun(block.text); break;
+        case "pre": readRun(block.text, false); break;
+        case "details": readRun(block.summary); blocks(block.blocks, depth + 1); break;
+        case "blockquote": case "expandable_blockquote": blocks(block.blocks, depth + 1); break;
+        case "list": for (const item of array(block.items)) blocks(object(item).blocks, depth + 1); break;
+        case "table":
+          for (const row of array(block.cells)) for (const cell of array(row)) {
+            const { text } = object(cell);
+            if (text !== undefined) readRun(text);
+          }
+          if (block.caption !== undefined) readRun(block.caption);
+          break;
+        case "divider": break;
+        case "anchor": string(block.name); break;
+        case "mathematical_expression": string(block.expression); break;
+        default: throw new UnsupportedRich();
+      }
+      if (block.credit !== undefined) readRun(block.credit);
+    }
+  }
+  blocks(rich.blocks, 0);
+  return runs;
+}
+
+function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValue },
+  allowed: readonly TelegramUpdateKind[]): TelegramUpdate {
+  const fields = Object.keys(value).filter(k => k !== "update_id");
+  if (fields.length !== 1) invalid();
+  const kind = fields[0];
+  const ignored = { updateId, kind: "ignored" } as const;
+  if ((kind !== "message" && kind !== "managed_bot") || !allowed.includes(kind)) {
+    object(value[kind]);
+    return ignored;
+  }
+  if (kind === "managed_bot") {
+    const event = object(value.managed_bot);
+    const creator = user(event.user);
+    const bot = user(event.bot);
+    if (!bot.bot || creator.bot || bot.id === creator.id) invalid();
+    return { updateId, kind, creatorId: creator.id, botId: bot.id };
+  }
+  const m = object(value.message);
+  const location = locator(m);
+  const { chatType } = location;
+  const sender = m.from === undefined ? undefined : user(m.from);
+  if (location.messageId === 0 || !sender || sender.bot || chatType === "channel" ||
+    (chatType === "private" && location.chatId !== sender.id) ||
+    ["sender_chat", "forward_origin", "is_automatic_forward", "via_bot", "guest_query_id", "business_connection_id"].some(k => k in m)) return ignored;
+  if (Object.keys(m).some(k => !ordinaryFields.has(k)) || (m.text === undefined && m.rich_message === undefined)) {
+    return { ...ignored, unsupportedContent: true };
+  }
+  const text = m.text === undefined ? undefined : string(m.text);
+  if (m.entities !== undefined && text === undefined) invalid();
+  const entities = m.entities === undefined || text === undefined ? [] : array(m.entities).map(v => entity(v, text));
+  const rich = m.rich_message === undefined ? undefined : object(m.rich_message);
+  if (rich) {
+    try { richRuns(rich); } catch (error) {
+      if (!(error instanceof UnsupportedRich)) throw error;
+      return { ...ignored, unsupportedContent: true };
+    }
+  }
+  let replyBotId: string | undefined;
+  if (m.reply_to_message !== undefined) {
+    const reply = object(m.reply_to_message);
+    const original = locator(reply, 0);
+    const author = reply.from === undefined ? undefined : user(reply.from);
+    if (original.messageId > 0 && original.messageId < location.messageId && original.chatId === location.chatId &&
+      original.chatType === chatType && original.topicId === location.topicId && author?.bot && !m.external_reply &&
+      !["sender_chat", "forward_origin", "business_connection_id", "guest_query_id"].some(k => k in reply)) replyBotId = author.id;
+  }
+  // If both representations co-occur, use rich only; never pair from a parallel text projection.
+  return { updateId, kind, message: { ...location, chatType, senderId: sender.id,
+    text: rich ? undefined : text, entities: rich ? [] : entities, rich, replyBotId } };
+}
+
+export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
+  if (message.senderId === identity.botId) return;
+  const { chatId, topicId, messageId, senderId, triggeredAt, rich, text } = message;
+  const body = rich ? JSON.stringify(rich) : text;
+  if (!body?.trim()) return;
+  let addressing: TelegramIncoming["addressing"] | undefined;
+  if (message.chatType === "private") addressing = { kind: "private" };
+  else if (message.replyBotId === identity.botId) addressing = { kind: "reply" };
+  else {
+    const runs = rich ? richRuns(rich) : [{ text: text ?? "", entities: message.entities }];
+    for (const run of runs) {
+      for (const { type, offset, length } of run.entities) {
+        const end = offset + length;
+        const literal = run.text.slice(offset, end);
+        const match = type === "mention" ? /^@([A-Za-z0-9_]+)$/.exec(literal) :
+          type === "bot_command" ? /^\/[A-Za-z0-9_]+@([A-Za-z0-9_]+)$/.exec(literal) : null;
+        const name = match?.[1]?.toLowerCase();
+        const after = run.text.slice(end);
+        if (name && identity.usernames.includes(name) && !qualifiedSuffix.test(after) && !/^[A-Za-z0-9_]/.test(after)) {
+          addressing = { kind: "username", username: name };
+          break;
+        }
+      }
+      if (addressing) break;
+    }
+  }
+  if (!addressing) return;
+  const target = { botId: identity.botId, chatId, topicId, messageId };
+  return { provider: "telegram", id: telegramEventId(target), target, senderId, triggeredAt, body,
+    format: rich ? "rich" : "text", addressing, ...(rich ? {} : { entities: message.entities }) };
+}
+
+export type TelegramPollOptions = {
+  signal: AbortSignal;
+  /** Throw if account, credential or lifecycle generation is no longer current. */
+  fence(): void | Promise<void>;
+  /** Resolve only after durable handling or an intentional skip. Reject to hold the update. */
+  handle(update: TelegramUpdate): void | Promise<void>;
+  onContact?(): void;
+  onError?(error: TelegramError): void;
+  allowedUpdates?: readonly TelegramUpdateKind[];
+  /** Graceful stop after an ACK response yields no further updates. */
+  shouldStop?(): boolean;
+};
+
+export async function waitTelegramRetry(signal: AbortSignal, failures: number, error?: TelegramError): Promise<void> {
+  const retry = error?.retryAfter;
+  const wait = retry === undefined ? Math.min(30_000, 500 * 2 ** Math.min(failures, 6)) : retry * 1000;
+  // Node's timers clamp huge delays to 1ms; honor server cooldown in chunks.
+  for (let remaining = wait; remaining > 0 && !signal.aborted; remaining -= 60_000) {
+    await delay(Math.min(remaining, 60_000), undefined, { signal }).catch(() => undefined);
+  }
+}
+
+export async function pollTelegram(client: TelegramClient, options: TelegramPollOptions): Promise<void> {
+  const { signal, fence, handle, onContact, onError, shouldStop, allowedUpdates = ["message"] } = options;
+  let prefix: { id: number; wall: number; monotonic: number } | undefined;
+  let hold = false;
+  let failures = 0;
+  const backoff = (error?: TelegramError) => waitTelegramRetry(signal, error?.retryAfter === undefined ? failures++ : failures, error);
+  while (!signal.aborted) {
+    await fence();
+    if (signal.aborted) return;
+    const stale = prefix && (Date.now() - prefix.wall >= MAX_ACK_AGE || Date.now() < prefix.wall ||
+      performance.now() - prefix.monotonic >= MAX_ACK_AGE);
+    const offset = prefix && !stale ? prefix.id + 1 : undefined;
+    prefix = undefined;
+    let batch: Awaited<ReturnType<TelegramClient["getUpdates"]>>;
+    const wall = Date.now();
+    const monotonic = performance.now();
+    try {
+      batch = await client.getUpdates(allowedUpdates, offset, signal);
+    } catch (error) {
+      if (signal.aborted) return;
+      const failure = error instanceof TelegramError ? error : new TelegramError("unavailable");
+      onError?.(failure);
+      if (["credential", "conflict", "invalid_request", "rejected"].includes(failure.kind)) throw failure;
+      hold = false;
+      await backoff(failure);
+      continue;
+    }
+    if (signal.aborted) return;
+    onContact?.();
+    if (!batch.length && shouldStop?.()) return;
+    // ACK a processed prefix promptly even on a hold. Back off before retrying
+    // its blocked suffix, including when that suffix came back in the ACK response.
+    if (hold) await backoff();
+    hold = false;
+    for (const raw of batch) {
+      if (signal.aborted) return;
+      await fence();
+      if (signal.aborted) return;
+      try {
+        await handle(decodeUpdate(raw, allowedUpdates));
+      } catch (error) {
+        if (signal.aborted) return;
+        const failure = error instanceof TelegramError ? error : new TelegramError("held");
+        onError?.(failure);
+        if (failure.kind === "credential" || failure.kind === "conflict") throw failure;
+        hold = true;
+        break;
+      }
+      prefix = { id: raw.updateId, wall, monotonic };
+    }
+    if (!hold) failures = 0;
+    if (hold && !prefix) { await backoff(); hold = false; }
+  }
+}

@@ -24,32 +24,7 @@ See [principles](../principles.md) for enduring goals and
 | [0009: Independent reception and write authority](0009-independent-reception-and-write-authority.md) | Accepted |
 | [0010: Fair reception and evidence-based diagnostics](0010-fair-reception-and-diagnostics.md) | Accepted |
 | [0011: Native message presentation with persistence safeguards](0011-native-message-presentation.md) | Accepted |
-
-## Open design questions
-
-These are candidates for the next provider, not accepted architecture or
-implementation requirements beyond the product principles.
-
-- **Provider boundary:** GitHub-specific assumptions currently extend into
-  inbox schemas, settings and the runtime. Extract only shared mechanics
-  justified by a concrete second provider; retain native semantics and
-  preserve existing session history and recovery.
-- **Telegram addressing:** A single registered bot account with native topics
-  for independent Pi sessions is a promising organized workspace with low
-  setup friction. Dedicated Telegram bots and shared accounts are alternatives
-  to evaluate; native provisioning may reduce account-creation friction.
-  Verify the applicable Telegram API contracts and real client behavior.
-- **Reception:** A shared Telegram bot has an account-wide update stream.
-  Investigate automatic receiver ownership, durable routing before update
-  acknowledgement, failover and offline behavior without requiring a
-  separately managed service. No daemon, broker, database, locking scheme or
-  leader-election design has been chosen.
-- **Management:** Reuse credentials and provide native Pi add/remove/select
-  operations. Determine safe token storage, verified sender pairing, binding
-  identity and removal semantics. Prefer preserving topic history on unbind.
-- **Provider cardinality:** One or multiple active providers per session, and
-  one or multiple sessions per communication account, remain open. Avoid
-  introducing speculative configuration or unsupported modes.
+| [0012: Native Telegram communication](0012-native-telegram-communication.md) | Accepted |
 
 Capture new decisions when a concrete problem and evidence justify them.
 Use the next numeric ID, a descriptive filename, status (Proposed, Accepted,
