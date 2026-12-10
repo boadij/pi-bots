@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { debuglog } from "node:util";
-import { addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./inbox.ts";
-import type { GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./inbox.ts";
+import { addressesTarget, isGitHubRecord, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./inbox.ts";
+import type { GitHubState, GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./inbox.ts";
 
 const childProcessDebug = debuglog("child_process");
 
@@ -380,6 +380,18 @@ export type ReplyDestination = Readonly<{
 }>;
 export type KnownTarget = ReactionTarget & { url: string };
 export type PublishedReply = { contentId: string; url: string; source: SourceKind; publishedAt: string };
+
+/** Locators are hints only; resolveReply still verifies destination and scope. */
+export function knownReplyTargets(state: GitHubState, thread: string) {
+  return [
+    ...Object.values(state.messages).filter(isGitHubRecord).map(record => record.source).filter(source => source.url === thread),
+    ...Object.values(state.replies).flatMap(reply => {
+      if (reply.provider !== "github" || reply.status !== "published" || reply.url !== thread) return [];
+      const target = state.reactionTargets[reply.contentId];
+      return target ? [{ ...target, url: reply.url }] : [];
+    }),
+  ];
+}
 
 export function validateReplyBody(body: string, handle: string): void {
   if (typeof body !== "string" || !body.trim() || /[\p{Cs}]/u.test(body) || Buffer.byteLength(body) > 262_144) {

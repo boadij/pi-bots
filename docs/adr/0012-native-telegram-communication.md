@@ -1,0 +1,49 @@
+# 0012: Native Telegram communication
+
+**Status:** Accepted
+
+## Context
+
+Telegram exposes accounts with native usernames and an account-wide update
+queue. A group or forum topic is a conversation, not an execution identity.
+Sharing one token across sessions would require a router and shared ownership
+of update acknowledgement. GitHub's virtual handles and repository discovery
+are not Telegram addressing or reception semantics.
+
+## Decision
+
+Use one active provider per Pi session and a dedicated Telegram bot per
+Telegram binding. A profile-local reservation binds the stable bot ID to one
+session; an exclusive operation lock protects reception and binding changes.
+Keep credentials in a separate profile registry. Pair human and chat IDs
+explicitly in Pi, and use Telegram's mentions, targeted commands and replies
+rather than virtual handles. A management bot can register accounts during
+explicit setup, but does not bind them or act as a receiver for agent traffic.
+Direct token import is independent of management.
+
+Use outbound Bot API long polling, without webhooks or an additional service.
+Acknowledge only the durably handled prefix of the account queue. Deduplicate
+accepted messages by stable source identity; an update offset is not a
+persistent checkpoint.
+
+Share the existing Pi lifecycle, inbox, receipt reconciliation and publication
+intent mechanisms. Version 5 distinguishes providers and retains mixed
+history under one current configuration. Keep each provider's credentials,
+addressing, reception, and remote write rules separate. Telegram publication
+uses the same explicit reply tool, restricted to verified stored destinations
+in the current bot's authorized chats, with no cross-topic fallback.
+
+## Consequences
+
+Independent sessions can share a conversation without sharing a receiver.
+Locks are local, not distributed ownership; recovery requires explicit
+confirmation rather than time-based takeover. Telegram retention bounds remote
+catch-up, but does not expire accepted local artifacts. Older extensions cannot
+read the new inbox format. The architecture is accepted and implemented; this
+record does not establish native Pi or live Telegram verification. See the
+[behavioral reference](../behavior.md#telegram) for current scope and limits.
+
+## References
+
+- [Issue #42](https://github.com/boadij/pi-bots/issues/42) · [Telegram Bot API](https://core.telegram.org/bots/api).
+- [Telegram transport](../../extensions/telegram.ts), [account ownership](../../extensions/telegram-accounts.ts), [shared inbox](../../extensions/inbox.ts), and [Pi integration](../../extensions/index.ts).

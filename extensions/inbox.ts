@@ -98,18 +98,20 @@ export type IncomingMessage = {
   body: string;
 };
 export type DeliveryStatus = "pending" | "dispatching" | "delivered" | "uncertain" | "discarded";
-export type InboxRecord = {
+type RecordBase = {
   messageId: string;
   deliveryId: string;
   artifactPath: string;
   fileName?: string;
   contentDigest: string;
   status: DeliveryStatus;
-  source: Omit<IncomingMessage, "body">;
   receivedAt: string;
   dispatchedAt?: string;
   deliveredAt?: string;
   envelopeDigest?: string;
+};
+export type InboxRecord = RecordBase & {
+  source: Omit<IncomingMessage, "body">;
   feedback?: DeliveryFeedback;
   historicalReceiptLabel?: true;
 };
@@ -130,6 +132,101 @@ export type BotState = {
   replies: Record<string, ReplyIntent>;
   messages: Record<string, InboxRecord>;
 };
+export type TelegramTarget = { botId: string; chatId: string; topicId?: number; messageId: number };
+export type TelegramSource = {
+  provider: "telegram";
+  id: string;
+  target: TelegramTarget;
+  senderId: string;
+  triggeredAt: string;
+  format: "text" | "rich";
+  /** Original text entities, with Telegram's validated UTF-16 offsets. Rich entities remain in the artifact. */
+  entities?: readonly { type: string; offset: number; length: number }[];
+  addressing: { kind: "private" | "reply" } | { kind: "username"; username: string };
+};
+export type TelegramIncoming = TelegramSource & { body: string };
+export type TelegramRecord = RecordBase & {
+  source: TelegramSource;
+  feedback?: { status: "queued" | "attempted" | "applied" };
+};
+export type GitHubRecord = InboxRecord & { source: { provider: "github" } };
+export type ProviderRecord = GitHubRecord | TelegramRecord;
+export type TelegramReply = {
+  provider: "telegram";
+  id: string;
+  target: TelegramTarget;
+  bodyDigest: string;
+  startedAt: string;
+} & (
+  | { status: "publishing" | "failed" | "uncertain" }
+  | { status: "published"; result: TelegramTarget; publishedAt: string }
+);
+export type ProviderReply = (ReplyIntent & { provider: "github" }) | TelegramReply;
+export type TelegramConfig = {
+  botId: string;
+  writesEnabled: boolean;
+  /** Stable IDs mapped to the cutoff at which they were continuously authorized. */
+  senders: Record<string, string>;
+  chats: Record<string, string>;
+};
+type SessionHistory = Pick<BotState, "sessionId" | "sessionFile" | "active" | "activatedAt" | "reactionTargets"> & {
+  version: 5;
+  messages: Record<string, ProviderRecord>;
+  replies: Record<string, ProviderReply>;
+};
+export type GitHubState = SessionHistory & Omit<BotState, keyof SessionHistory | "config"> & {
+  provider: "github";
+  config: BotConfig & { provider: "github" };
+};
+export type BoundTelegramState = Omit<SessionHistory, "active" | "activatedAt"> & {
+  provider: "telegram";
+  config: TelegramConfig & { provider: "telegram" };
+} & (
+  | { active: false; activatedAt?: never }
+  | { active: boolean; activatedAt: string }
+);
+export type UnboundTelegramState = Omit<SessionHistory, "active" | "activatedAt"> & {
+  provider: "telegram";
+  active: false;
+  activatedAt?: never;
+  config: Omit<TelegramConfig, "botId" | "senders" | "chats"> & {
+    provider: "telegram";
+    botId?: never;
+    senders: Record<string, never>;
+    chats: Record<string, never>;
+  };
+};
+export type TelegramState = BoundTelegramState | UnboundTelegramState;
+export type ProviderState = GitHubState | TelegramState;
+export const isGitHubRecord = (record: ProviderRecord): record is GitHubRecord => record.source.provider === "github";
+
+function upgradeGitHub({ messages, replies, ...state }: BotState): GitHubState {
+  return {
+    ...state, version: 5, provider: "github", config: { ...state.config, provider: "github" },
+    messages: Object.fromEntries(Object.entries(messages).map(([id, record]) =>
+      [id, { ...record, source: { ...record.source, provider: "github" } }])),
+    replies: Object.fromEntries(Object.entries(replies).map(([id, reply]) => [id, { ...reply, provider: "github" }])),
+  };
+}
+
+/** GitHub policy view; use the shared history when looking up a tool-call ID. */
+export function gitHubView({ provider: _provider, config, messages, replies, ...state }: GitHubState): BotState {
+  const { provider: _configProvider, ...legacyConfig } = config;
+  return {
+    ...state, version: 4, config: legacyConfig,
+    messages: Object.fromEntries(Object.entries(messages).filter((entry): entry is [string, GitHubRecord] =>
+      isGitHubRecord(entry[1])).map(([id, { source, ...record }]) => {
+      const { provider: _sourceProvider, ...legacySource } = source;
+      return [id, { ...record, source: legacySource }];
+    })),
+    replies: Object.fromEntries(Object.entries(replies).flatMap(([id, reply]) => {
+      if (reply.provider !== "github") return [];
+      const { provider: _replyProvider, ...legacyReply } = reply;
+      return [[id, legacyReply] as const];
+    })),
+  };
+}
+
 type LegacySource = Pick<IncomingMessage, "id" | "repository" | "source" | "thread" | "url"> & {
   author: GitHubIdentity;
   publishedAt: string;
@@ -174,10 +271,10 @@ function validFileName(value: unknown): value is string {
     !deviceName.test(match[1].slice(0, suffix.index));
 }
 
-function semanticStem(message: IncomingMessage, handle: string): string {
-  const pattern = handlePattern(handle, "gu");
+function semanticStem(body: string, lastResort: string, handle?: string, title?: string): string {
+  const pattern = handle ? handlePattern(handle, "gu") : undefined;
   const slug = (candidate: string): string => {
-    const clean = candidate.replace(pattern, " ").normalize("NFKD").replace(/\p{M}/gu, "");
+    const clean = (pattern ? candidate.replace(pattern, " ") : candidate).normalize("NFKD").replace(/\p{M}/gu, "");
     if (/[\p{Cc}\\/]/u.test(clean) || /^\s*[a-z]:/i.test(clean)) return "";
     const stem = clean.trim().toLowerCase().replace(/\.md$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
     const prefix = stem.slice(0, 48);
@@ -189,7 +286,7 @@ function semanticStem(message: IncomingMessage, handle: string): string {
   };
   let fence: string | undefined;
   let fallback = "";
-  for (const line of message.body.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
+  for (const line of body.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)) {
     const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = undefined;
@@ -205,7 +302,7 @@ function semanticStem(message: IncomingMessage, handle: string): string {
       if (stem) return stem;
     } else if (!fallback) fallback = slug(line);
   }
-  return slug(message.title ?? "") || fallback || message.source.replace(/_/g, "-") + "-" + message.thread.number;
+  return slug(title ?? "") || fallback || lastResort;
 }
 
 export function isReceiptLabel(name: string): boolean {
@@ -425,10 +522,10 @@ export function matchesReplyPermalink(value: unknown, repository: Repository, th
     match[3] === String(thread.number) && match[4] === anchor;
 }
 
-function validReply(v: unknown, id: string): v is ReplyIntent {
+function validReply(v: unknown, id: string, tagged: boolean): v is ReplyIntent {
   if (!object(v) || !nonempty(id) || v.id !== id || !canonicalId(v.accountId) || !nonempty(v.handle) ||
     !validLocator(v) || !canonicalId(v.destinationId) || !sha256(v.bodyDigest) || !timestamp(v.startedAt)) return false;
-  const base = ["id", "accountId", "handle", "repository", "thread", "destinationId", "bodyDigest", "startedAt", "status"];
+  const base = ["id", "accountId", "handle", "repository", "thread", "destinationId", "bodyDigest", "startedAt", "status", ...(tagged ? ["provider"] : [])];
   if (v.status === "published") return canonicalId(v.contentId) && v.contentId !== v.destinationId &&
     nonempty(v.url) && timestamp(v.publishedAt) && onlyKeys(v, ...base, "contentId", "url", "publishedAt");
   return (v.status === "publishing" || v.status === "failed" || v.status === "uncertain") && onlyKeys(v, ...base);
@@ -488,7 +585,7 @@ function validLegacySource(v: unknown, id: string): boolean {
     v.lastEditedAt === null && v.editorId === null;
 }
 
-function validSource(v: unknown, id: string, current = true): v is Omit<IncomingMessage, "body"> {
+function validSource(v: unknown, id: string, current = true, tagged = false): v is Omit<IncomingMessage, "body"> {
   if (!object(v) || v.id !== id || !nonempty(v.contentId) || /^(edit|rename|label):/.test(v.contentId) ||
     ["body", "author", "publishedAt", "lastEditedAt", "editorId"].some(key => Object.hasOwn(v, key)) ||
     !object(v.repository) || !repository(v.repository) || !identity(v.sender) ||
@@ -507,11 +604,97 @@ function validSource(v: unknown, id: string, current = true): v is Omit<Incoming
       nonempty(v.trigger.label) && id === "label:" + v.trigger.eventId;
     case "reacted": return current && canonicalId(v.contentId) && canonicalId(v.trigger.reactionId) &&
       id === "reaction:" + v.trigger.reactionId && validReactionContent(v.trigger.reaction) &&
-      onlyKeys(v, "id", "contentId", "repository", "source", "thread", "sender", "triggeredAt", "trigger", "url", "title") &&
+      onlyKeys(v, "id", "contentId", "repository", "source", "thread", "sender", "triggeredAt", "trigger", "url", "title", ...(tagged ? ["provider"] : [])) &&
       (keys === 3 && !Object.hasOwn(v.trigger, "reply") || keys === 4 && object(v.trigger.reply) &&
         nonempty(v.trigger.reply.id) && nonempty(v.trigger.reply.handle) && onlyKeys(v.trigger.reply, "id", "handle"));
     default: return false;
   }
+}
+
+const telegramId = (v: unknown): v is string => typeof v === "string" && /^[1-9][0-9]*(?![\s\S])/.test(v) && Number.isSafeInteger(Number(v));
+const telegramChatId = (v: unknown): v is string => typeof v === "string" && telegramId(v.startsWith("-") ? v.slice(1) : v);
+const telegramUsername = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_]{1,32}(?![\s\S])/.test(v);
+
+function validTelegramTarget(v: unknown): v is TelegramTarget {
+  return object(v) && onlyKeys(v, "botId", "chatId", "topicId", "messageId") && telegramId(v.botId) &&
+    telegramChatId(v.chatId) && positiveInteger(v.messageId) && (v.topicId === undefined || positiveInteger(v.topicId));
+}
+
+// One original publication per bot/chat/message. Topic is routing evidence, not event identity.
+export function telegramEventId(target: TelegramTarget): string {
+  return "telegram:" + target.botId + ":" + target.chatId + ":" + target.messageId;
+}
+
+export function telegramReference(target: TelegramTarget): string {
+  return "telegram:" + target.botId + ":" + target.chatId + ":" + (target.topicId ?? 0) + ":" + target.messageId;
+}
+
+function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
+  if (!object(v) || !onlyKeys(v, "provider", "botId", "writesEnabled", "senders", "chats") || v.provider !== "telegram" ||
+    typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
+  if (v.botId === undefined) {
+    return !active && activatedAt === undefined && !Object.keys(v.senders).length && !Object.keys(v.chats).length;
+  }
+  return telegramId(v.botId) && (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
+    Object.entries(v.senders).every(([id, cutoff]) => telegramId(id) && id !== v.botId && timestamp(cutoff)) &&
+    Object.entries(v.chats).every(([id, cutoff]) => telegramChatId(id) && timestamp(cutoff));
+}
+
+function validTelegramSource(v: unknown, id: string): v is TelegramSource {
+  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "triggeredAt", "format", "addressing", "entities") ||
+    v.provider !== "telegram" || !validTelegramTarget(v.target) || v.id !== id || telegramEventId(v.target) !== id ||
+    !telegramId(v.senderId) || v.senderId === v.target.botId || !timestamp(v.triggeredAt) ||
+    (v.format !== "text" && v.format !== "rich") || !object(v.addressing)) return false;
+  if (v.entities !== undefined && (v.format !== "text" || !Array.isArray(v.entities) || !v.entities.every(entity =>
+    object(entity) && nonempty(entity.type) && typeof entity.offset === "number" && Number.isSafeInteger(entity.offset) &&
+    entity.offset >= 0 && positiveInteger(entity.length)))) return false;
+  if (v.addressing.kind === "private") return onlyKeys(v.addressing, "kind") && v.target.chatId === v.senderId;
+  return v.addressing.kind === "reply" ? onlyKeys(v.addressing, "kind") : v.addressing.kind === "username" &&
+    onlyKeys(v.addressing, "kind", "username") && telegramUsername(v.addressing.username);
+}
+
+function validTelegramReply(v: unknown, id: string): v is TelegramReply {
+  if (!object(v) || v.provider !== "telegram" || !id || v.id !== id || !validTelegramTarget(v.target) ||
+    !sha256(v.bodyDigest) || !timestamp(v.startedAt)) return false;
+  const base = ["provider", "id", "target", "bodyDigest", "startedAt", "status"];
+  if (v.status === "published") return onlyKeys(v, ...base, "result", "publishedAt") && timestamp(v.publishedAt) &&
+    validTelegramTarget(v.result) && v.result.botId === v.target.botId && v.result.chatId === v.target.chatId &&
+    v.result.topicId === v.target.topicId && v.result.messageId !== v.target.messageId;
+  return onlyKeys(v, ...base) && (v.status === "publishing" || v.status === "failed" || v.status === "uncertain");
+}
+
+export function matchesTelegramDelivery(record: TelegramRecord, state: TelegramState, usernames: readonly string[]): boolean {
+  const { senderId, target, addressing } = record.source;
+  return state.active && state.activatedAt !== undefined && target.botId === state.config.botId && Object.hasOwn(state.config.senders, senderId) &&
+    Object.hasOwn(state.config.chats, target.chatId) && (addressing.kind !== "username" ||
+      usernames.some(username => username.toLowerCase() === addressing.username.toLowerCase()));
+}
+
+export function resolveTelegramReplyTarget(state: TelegramState, reference: string): TelegramTarget | undefined {
+  if (!state.active) return undefined;
+  const match = /^telegram:([0-9]+):(-?[0-9]+):([0-9]+):([0-9]+)(?![\s\S])/.exec(reference);
+  if (!match) return undefined;
+  const [, botId, chatId, topic, message] = match;
+  const target = { botId, chatId, ...(topic === "0" ? {} : { topicId: Number(topic) }), messageId: Number(message) };
+  if (!validTelegramTarget(target) || telegramReference(target) !== reference ||
+    botId !== state.config.botId || !Object.hasOwn(state.config.chats, chatId)) return undefined;
+  const id = telegramEventId(target);
+  const record = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
+  if (record && !isGitHubRecord(record) && telegramReference(record.source.target) === reference) return target;
+  return Object.values(state.replies).some(reply => reply.provider === "telegram" && reply.status === "published" &&
+    telegramReference(reply.result) === reference) ? target : undefined;
+}
+
+// Optional fields set to undefined are absent after the JSON round trip.
+function samePersistedValue(a: object, b: object): boolean {
+  return isDeepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
+}
+
+export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
+  if (a.id !== b.id || a.bodyDigest !== b.bodyDigest) return false;
+  if (a.provider === "telegram") return b.provider === "telegram" && telegramReference(a.target) === telegramReference(b.target);
+  return b.provider === "github" && a.accountId === b.accountId && a.handle === b.handle &&
+    a.repository.id === b.repository.id && sameThread(a.thread, b.thread) && a.destinationId === b.destinationId;
 }
 
 async function readRegular(path: string, expected?: BigIntStats): Promise<{ bytes: Buffer; stat: BigIntStats }> {
@@ -624,7 +807,7 @@ export class Inbox {
     return join(this.artifacts, digest(messageId) + ".md");
   }
 
-  exposedPath(record: InboxRecord): string {
+  exposedPath(record: RecordBase): string {
     const canonical = this.artifactPath(record.messageId);
     if (record.artifactPath !== canonical) throw new Error("Invalid inbox artifact path");
     if (record.fileName === undefined) return canonical;
@@ -636,18 +819,29 @@ export class Inbox {
     return directoriesReady(create, paths);
   }
 
-  private validate(state: unknown): asserts state is BotState | V3State | V2State | LegacyState {
-    if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3 && state.version !== 4) ||
-      (state.version !== 1 && !timestamp(state.addressingSince)) || typeof state.active !== "boolean" ||
-      !identity(state.account) || !validConfig(state.config, state.version >= 3) || !timestamp(state.activatedAt) ||
-      (state.accountLogin !== undefined && (state.version !== 4 || !validAccountLogin(state.accountLogin))) ||
+  private validate(state: unknown): asserts state is ProviderState | BotState | V3State | V2State | LegacyState {
+    if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3 && state.version !== 4 && state.version !== 5) ||
+      typeof state.active !== "boolean" || !object(state.messages)) {
+      throw new Error("Invalid inbox state");
+    }
+    const tagged = state.version === 5;
+    if (tagged && state.provider === "telegram") {
+      if (!validTelegramConfig(state.config, state.active, state.activatedAt) || !onlyKeys(state, "version", "provider", "sessionId", "sessionFile",
+        "active", "activatedAt", "config", "replies", "messages", "reactionTargets")) throw new Error("Invalid Telegram inbox state");
+    } else if ((tagged && (state.provider !== "github" || !object(state.config) || state.config.provider !== "github")) ||
+      !timestamp(state.activatedAt) || (state.version !== 1 && !timestamp(state.addressingSince)) || !identity(state.account) ||
+      !validConfig(state.config, state.version >= 3) ||
+      (state.accountLogin !== undefined && (state.version < 4 || !validAccountLogin(state.accountLogin))) ||
       !validScopeHistory(state.priorScopes, state.config, state.activatedAt) ||
-      !object(state.checkpoints) || !Object.values(state.checkpoints).every(timestamp) || !object(state.messages)) {
+      !object(state.checkpoints) || !Object.values(state.checkpoints).every(timestamp) ||
+      (state.version >= 3 && !timestamp(state.reactionSince))) {
       throw new Error("Invalid inbox state");
     }
     const replies = new Map<string, ReplyIntent>();
+    const telegramReplies: TelegramReply[] = [];
+    const telegramTargets = new Set<string>();
     if (state.version >= 3) {
-      if (!timestamp(state.reactionSince) || !object(state.reactionTargets) || !object(state.replies)) {
+      if (!object(state.reactionTargets) || !object(state.replies)) {
         throw new Error("Invalid inbox state");
       }
       for (const [id, target] of Object.entries(state.reactionTargets)) {
@@ -655,14 +849,28 @@ export class Inbox {
       }
       const ownedContent = new Set<string>();
       for (const [id, reply] of Object.entries(state.replies)) {
-        if (!nonempty(state.sessionFile) || !validReply(reply, id)) throw new Error("Invalid inbox reply");
+        if (!nonempty(state.sessionFile)) throw new Error("Invalid inbox reply");
+        if (tagged && validTelegramReply(reply, id)) {
+          telegramReplies.push(reply);
+          if (reply.status === "published") {
+            const key = telegramEventId(reply.result);
+            if (ownedContent.has(key)) throw new Error("Invalid Telegram reply ownership");
+            ownedContent.add(key);
+            telegramTargets.add(telegramReference(reply.result));
+          }
+          continue;
+        }
+        if ((tagged && (!object(reply) || reply.provider !== "github")) || !validReply(reply, id, tagged)) {
+          throw new Error("Invalid inbox reply");
+        }
         if (reply.status === "published") {
           const target = Object.hasOwn(state.reactionTargets, reply.contentId) ? state.reactionTargets[reply.contentId] : undefined;
-          if (ownedContent.has(reply.contentId) || !validTarget(target, reply.contentId) || !bindsReply(reply, target, reply.bodyDigest) ||
+          const key = "github:" + reply.contentId;
+          if (ownedContent.has(key) || !validTarget(target, reply.contentId) || !bindsReply(reply, target, reply.bodyDigest) ||
               !matchesReplyPermalink(reply.url, reply.repository, reply.thread)) {
             throw new Error("Invalid inbox reply ownership");
           }
-          ownedContent.add(reply.contentId);
+          ownedContent.add(key);
         }
         replies.set(id, reply);
       }
@@ -683,12 +891,29 @@ export class Inbox {
         (record.deliveredAt !== undefined && !timestamp(record.deliveredAt)) ||
         (record.envelopeDigest !== undefined && !sha256(record.envelopeDigest)) ||
         (record.status === "dispatching" && (!timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
-        !["pending", "dispatching", "delivered", "uncertain", "discarded"].some(s => s === record.status) ||
-        !(state.version === 1 ? validLegacySource(record.source, id) : validSource(record.source, id, state.version >= 3))) {
+        !["pending", "dispatching", "delivered", "uncertain", "discarded"].some(s => s === record.status)) {
+        throw new Error("Invalid inbox record");
+      }
+      deliveryIds.add(record.deliveryId);
+      if (record.fileName !== undefined) fileNames.add(record.fileName);
+      if (tagged && validTelegramSource(record.source, id)) {
+        const feedback = record.feedback;
+        if (!onlyKeys(record, "messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
+          "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest", "feedback") ||
+          (record.status === "delivered" && (!timestamp(record.deliveredAt) || !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
+          (feedback !== undefined && (record.status !== "delivered" || !object(feedback) ||
+            !onlyKeys(feedback, "status") || !["queued", "attempted", "applied"].some(status => status === feedback.status)))) {
+          throw new Error("Invalid Telegram inbox record");
+        }
+        telegramTargets.add(telegramReference(record.source.target));
+        continue;
+      }
+      if ((tagged && (!object(record.source) || record.source.provider !== "github")) ||
+        !(state.version === 1 ? validLegacySource(record.source, id) : validSource(record.source, id, state.version >= 3, tagged))) {
         throw new Error("Invalid inbox record");
       }
       if (state.version >= 3) {
-        if (Object.hasOwn(record, "body") || !validSource(record.source, id) ||
+        if (Object.hasOwn(record, "body") || !validSource(record.source, id, true, tagged) ||
           (record.feedback !== undefined && !validFeedback(record.feedback, record, record.source, state.version === 3)) ||
           ((record.source.trigger.kind === "labeled" && isReceiptLabel(record.source.trigger.label)) ?
             record.historicalReceiptLabel !== true : Object.hasOwn(record, "historicalReceiptLabel")) ||
@@ -699,12 +924,13 @@ export class Inbox {
       } else if (Object.hasOwn(record, "feedback") || Object.hasOwn(record, "historicalReceiptLabel")) {
         throw new Error("Invalid legacy inbox record");
       }
-      deliveryIds.add(record.deliveryId);
-      if (record.fileName !== undefined) fileNames.add(record.fileName);
+    }
+    if (telegramReplies.some(reply => !telegramTargets.has(telegramReference(reply.target)))) {
+      throw new Error("Invalid Telegram reply destination");
     }
   }
 
-  private async readState(): Promise<BotState | V3State | V2State | LegacyState | undefined> {
+  private async readState(): Promise<ProviderState | BotState | V3State | V2State | LegacyState | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     let contents: Buffer;
     try { ({ bytes: contents } = await readRegular(this.statePath)); }
@@ -719,22 +945,49 @@ export class Inbox {
     return state;
   }
 
-  // Use only on binding startup, inside the serialized session boundary: load can publish recovery or migration.
+  /** GitHub-only compatibility entry point. Mixed history requires loadState(). */
   async load(): Promise<BotState | undefined> {
-    const state = await this.readState();
-    if (!state) return undefined;
+    const state = await this.loadState();
+    return state === undefined ? undefined : this.legacyView(state);
+  }
+
+  private legacyView(state: ProviderState): BotState {
+    if (state.provider !== "github" || Object.values(state.messages).some(record => !isGitHubRecord(record)) ||
+      Object.values(state.replies).some(reply => reply.provider !== "github")) throw new Error("Inbox requires provider-aware access");
+    return gitHubView(state);
+  }
+
+  /** Validated snapshot for inspection before ownership. Legacy data is projected, not migrated on disk. */
+  async peekState(): Promise<ProviderState | undefined> {
+    const stored = await this.readState();
+    if (!stored || stored.version === 5) return stored;
+    const projected = await this.projectLegacy(stored);
+    this.validate(projected);
+    return projected;
+  }
+
+  // Use only on binding startup inside the serialized boundary, with Telegram runtime ownership if bound.
+  async loadState(): Promise<ProviderState | undefined> {
+    const stored = await this.readState();
+    if (!stored) return undefined;
+    const state = stored.version === 5 ? stored : await this.projectLegacy(stored);
+    const interrupted = Object.values(state.replies).some(reply => reply.status === "publishing");
+    if (stored.version === 5 && !interrupted) return state;
+    const replies = Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, ProviderReply] =>
+      [id, reply.status === "publishing" ? { ...reply, status: "uncertain" } : reply]));
+    const next = { ...state, replies };
+    // Migration preserves an unbound session; saveState() handles first transcript binding.
+    await this.writeState(next);
+    return next;
+  }
+
+  private async projectLegacy(state: BotState | V3State | V2State | LegacyState): Promise<GitHubState> {
     if (state.version === 3 || state.version === 4) {
-      if (state.version === 4 && !Object.values(state.replies).some(reply => reply.status === "publishing")) return state;
-      const replies = Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, ReplyIntent] =>
-        [id, reply.status === "publishing" ? { ...reply, status: "uncertain" } : reply]));
       const messages = state.version === 4 ? state.messages : Object.fromEntries(Object.entries(state.messages).map(([id, record]) => {
         const { feedback, ...rest } = record;
         return [id, feedback ? { ...rest, feedback: migrateFeedback(feedback) } : rest];
       }));
-      const next: BotState = { ...state, version: 4, replies, messages };
-      this.validate(next);
-      await atomicWrite(this.statePath, JSON.stringify(next), rename);
-      return next;
+      return upgradeGitHub({ ...state, version: 4, messages });
     }
     const reactionSince = receptionCutoff();
     const addressingSince = state.version === 1 ? reactionSince : state.addressingSince;
@@ -770,40 +1023,74 @@ export class Inbox {
       }
       next.reactionTargets = Object.fromEntries(targets);
     }
-    this.validate(next);
-    // Migration preserves an unbound session; save() handles first transcript binding.
-    await atomicWrite(this.statePath, JSON.stringify(next), rename);
-    return next;
+    return upgradeGitHub(next);
   }
 
-  private async readForWrite(state: BotState): Promise<BotState | undefined> {
-    // Validate without migrating in the middle of a save/admission using a prior snapshot.
+  private async currentState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
-    if (stored && (stored.version !== 4 || stored.addressingSince !== state.addressingSince || stored.reactionSince !== state.reactionSince)) {
-      throw new Error("Reload inbox before writing state");
-    }
+    if (stored && stored.version !== 5) throw new Error("Reload inbox before writing state");
+    return stored;
+  }
+
+  private checkHistory(state: ProviderState, stored: ProviderState | undefined): void {
     for (const record of Object.values(state.messages)) {
-      if (record.historicalReceiptLabel && (!stored || !Object.hasOwn(stored.messages, record.messageId) ||
-        !stored.messages[record.messageId].historicalReceiptLabel ||
-        !isDeepStrictEqual(stored.messages[record.messageId].source, record.source))) {
-        throw new Error("Invalid historical receipt label record");
+      if (isGitHubRecord(record) && record.historicalReceiptLabel) {
+        const prior = stored && Object.hasOwn(stored.messages, record.messageId) ? stored.messages[record.messageId] : undefined;
+        if (!prior || !isGitHubRecord(prior) || !prior.historicalReceiptLabel || !isDeepStrictEqual(prior.source, record.source)) {
+          throw new Error("Invalid historical receipt label record");
+        }
       }
     }
-    return stored;
+    for (const [id, prior] of Object.entries(stored?.messages ?? {})) {
+      const next = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
+      if (!next || next.artifactPath !== prior.artifactPath ||
+        next.fileName !== prior.fileName || next.contentDigest !== prior.contentDigest || next.receivedAt !== prior.receivedAt ||
+        !samePersistedValue(next.source, prior.source)) throw new Error("Cannot replace accepted inbox history");
+    }
+    for (const [id, reply] of Object.entries(state.replies)) {
+      if (reply.provider !== "telegram" || (stored && Object.hasOwn(stored.replies, id))) continue;
+      if (reply.status !== "publishing" || stored?.provider !== "telegram" || state.provider !== "telegram" ||
+        !stored.config.writesEnabled || !state.config.writesEnabled ||
+        !resolveTelegramReplyTarget(stored, telegramReference(reply.target)) ||
+        !resolveTelegramReplyTarget(state, telegramReference(reply.target))) throw new Error("Invalid new Telegram reply intent");
+    }
+    for (const [id, prior] of Object.entries(stored?.replies ?? {})) {
+      const next = Object.hasOwn(state.replies, id) ? state.replies[id] : undefined;
+      if (!next || !sameReplyRequest(prior, next) || prior.startedAt !== next.startedAt ||
+        (prior.status !== "publishing" && !samePersistedValue(prior, next))) throw new Error("Cannot replace reply intent");
+    }
   }
 
   async save(state: BotState): Promise<void> {
     this.validate(state);
     if (state.version !== 4) throw new Error("Invalid inbox state");
-    // Never replace an unreadable or differently owned state, even without a prior load.
-    await this.readForWrite(state);
-    await this.writeState(state);
+    const stored = await this.currentState();
+    if (stored) {
+      const prior = this.legacyView(stored);
+      if (prior.addressingSince !== state.addressingSince || prior.reactionSince !== state.reactionSince) {
+        throw new Error("Reload inbox before writing state");
+      }
+    }
+    const next = upgradeGitHub(state);
+    this.checkHistory(next, stored);
+    await this.writeState(next, this.sessionFile);
+    if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
   }
 
-  private async writeState(state: BotState): Promise<void> {
-    await this.directoriesReady(true);
-    await atomicWrite(this.statePath, JSON.stringify({ ...state, sessionFile: this.sessionFile }), rename);
+  async saveState(state: ProviderState): Promise<void> {
+    this.validate(state);
+    if (state.version !== 5) throw new Error("Invalid inbox state");
+    const stored = await this.currentState();
+    this.checkHistory(state, stored);
+    await this.writeState(state, this.sessionFile);
     if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
+  }
+
+  private async writeState(state: ProviderState, sessionFile = state.sessionFile): Promise<void> {
+    this.validate(state);
+    if (state.version !== 5) throw new Error("Invalid inbox state");
+    await this.directoriesReady(true);
+    await atomicWrite(this.statePath, JSON.stringify({ ...state, sessionFile }), rename);
   }
 
   private async allocateName(canonical: string, expected: BigIntStats, stem: string, assigned: Set<string>): Promise<string> {
@@ -836,22 +1123,85 @@ export class Inbox {
   }
 
   async accept(state: BotState, message: IncomingMessage): Promise<boolean> {
-    const { body, ...source } = message;
-    if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
-      !validSource(source, message.id)) return false;
-    if (state.version !== 4) throw new Error("Invalid inbox state");
     this.validate(state);
-    if (!matchesReception(message, state)) return false;
-    const stored = await this.readForWrite(state);
+    if (state.version !== 4) throw new Error("Invalid inbox state");
+    const next = upgradeGitHub(state);
+    const stored = await this.currentState();
+    if (stored) this.legacyView(stored);
+    if (!await this.admitGitHub(next, message, stored)) return false;
+    Object.assign(state, gitHubView(next));
+    return true;
+  }
+
+  async acceptGitHub(state: GitHubState, message: IncomingMessage): Promise<boolean> {
+    return this.admitGitHub(state, message, await this.currentState());
+  }
+
+  private async admitGitHub(state: GitHubState, message: IncomingMessage, stored: ProviderState | undefined): Promise<boolean> {
+    const { body, ...source } = message;
+    const view = gitHubView(state);
+    if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
+      !validSource(source, message.id) || !matchesReception(message, view)) return false;
+    if (stored && (stored.provider !== "github" || stored.addressingSince !== state.addressingSince || stored.reactionSince !== state.reactionSince)) {
+      throw new Error("Reload inbox before writing state");
+    }
     if (stored && Object.hasOwn(stored.messages, message.id)) return false;
     if (source.trigger.kind === "reacted" && source.trigger.reply) {
       if (!stored || stored.account.id !== state.account.id || stored.config.handle !== state.config.handle) return false;
       const bodyDigest = digest(body);
-      const reply = reactionReply(source, bodyDigest, stored.replies);
-      if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, state.replies))) return false;
+      const reply = reactionReply(source, bodyDigest, gitHubView(stored).replies);
+      if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, view.replies))) return false;
     }
+    await this.admit(state, { ...source, provider: "github" }, body,
+      semanticStem(body, message.source.replace(/_/g, "-") + "-" + message.thread.number, state.config.handle, message.title), stored);
+    return true;
+  }
+
+  /** A thrown error holds the Telegram update; all three outcomes permit prefix acknowledgement. */
+  async acceptTelegram(state: TelegramState, message: TelegramIncoming, usernames: readonly string[]): Promise<"accepted" | "duplicate" | "irrelevant"> {
+    const { body, ...source } = message;
+    if (!validTelegramSource(source, source.id) || typeof body !== "string" || /\p{Cs}/u.test(body)) {
+      throw new Error("Invalid Telegram inbox message");
+    }
+    if (source.entities?.some(({ offset, length }) => offset + length > body.length ||
+      [offset, offset + length].some(index => /[\uDC00-\uDFFF]/.test(body.charAt(index))))) {
+      throw new Error("Invalid Telegram inbox entities");
+    }
+    if (source.format === "rich") {
+      try { if (!object(JSON.parse(body))) throw new Error(); }
+      catch { throw new Error("Invalid Telegram rich message"); }
+    }
+    this.validate(state);
+    const stored = await this.currentState();
+    if (stored?.provider !== "telegram" || stored.active !== state.active || stored.activatedAt !== state.activatedAt ||
+      !samePersistedValue(stored.config, state.config) || !samePersistedValue(stored.messages, state.messages)) {
+      throw new Error("Reload inbox before writing state");
+    }
+    if (!state.active || state.activatedAt === undefined || source.target.botId !== state.config.botId) {
+      throw new Error("Telegram inbox binding is not active");
+    }
+    if (Object.hasOwn(stored.messages, source.id)) {
+      const prior = stored.messages[source.id];
+      if (!samePersistedValue(prior.source, source) || await this.readArtifact(prior) !== body) {
+        throw new Error("Telegram inbox duplicate conflict");
+      }
+      return "duplicate";
+    }
+    const { target, senderId, addressing } = source;
+    if (!Object.hasOwn(state.config.senders, senderId) || !Object.hasOwn(state.config.chats, target.chatId) ||
+      (addressing.kind === "username" && !usernames.some(username => username.toLowerCase() === addressing.username.toLowerCase())) ||
+      Date.parse(source.triggeredAt) < Math.max(Date.parse(state.activatedAt), Date.parse(state.config.senders[senderId]),
+        Date.parse(state.config.chats[target.chatId]))) return "irrelevant";
+    const stem = "telegram-" + (source.format === "rich" ? "rich-" : "") + target.messageId;
+    await this.admit(state, source, body, source.format === "rich" ? stem :
+      semanticStem(body, stem, addressing.kind === "username" ? "@" + addressing.username : undefined), stored);
+    return "accepted";
+  }
+
+  private async admit(state: ProviderState, source: ProviderRecord["source"], body: string, stem: string, stored: ProviderState | undefined): Promise<void> {
+    this.validate(state);
     await this.directoriesReady(true, [...this.directories, this.artifacts, this.files, this.reservations]);
-    const artifactPath = this.artifactPath(message.id);
+    const artifactPath = this.artifactPath(source.id);
     const bytes = Buffer.from(body, "utf8");
     const contentDigest = hash(bytes);
     // Publish atomically without replacing an artifact left by a previous attempt.
@@ -863,18 +1213,20 @@ export class Inbox {
     if (hash(canonical.bytes) !== contentDigest) throw new Error("Inbox artifact conflict");
     const assigned = new Set([...Object.values(state.messages), ...Object.values(stored?.messages ?? {})]
       .flatMap(record => record.fileName === undefined ? [] : [record.fileName]));
-    const fileName = await this.allocateName(artifactPath, canonical.stat, semanticStem(message, state.config.handle), assigned);
-    const record: InboxRecord = {
-      messageId: message.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
-      status: "pending", source, receivedAt: new Date().toISOString(),
+    const fileName = await this.allocateName(artifactPath, canonical.stat, stem, assigned);
+    const base: RecordBase = {
+      messageId: source.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
+      status: "pending", receivedAt: new Date().toISOString(),
     };
-    const next = { ...state, messages: { ...state.messages, [message.id]: record } };
-    await this.writeState(next);
+    const record: ProviderRecord = source.provider === "github" ? { ...base, source } : { ...base, source };
+    const next = { ...state, messages: { ...state.messages, [source.id]: record } };
+    this.checkHistory(next, stored);
+    await this.writeState(next, this.sessionFile);
+    if (this.sessionFile !== undefined) next.sessionFile = this.sessionFile;
     Object.assign(state, next);
-    return true;
   }
 
-  async readArtifact(record: InboxRecord): Promise<string> {
+  async readArtifact(record: RecordBase): Promise<string> {
     const path = this.exposedPath(record);
     const canonicalPath = record.artifactPath;
     if (!await this.directoriesReady(false, [...this.directories, this.artifacts])) {
@@ -909,8 +1261,22 @@ export class Inbox {
   }
 }
 
-export function envelope(record: InboxRecord, handle: string, body: string, resolvedPath = record.artifactPath): string {
-  const { sender, repository, source, thread, trigger, triggeredAt, title, url } = record.source;
+export function envelope(record: InboxRecord | TelegramRecord, handle: string, body: string, resolvedPath = record.artifactPath): string {
+  const metadata = record.source;
+  if (!("repository" in metadata)) {
+    const { senderId, triggeredAt, target, format } = metadata;
+    return [
+      "Incoming Telegram message", "",
+      "Sender ID: " + senderId + " (authorized sender)",
+      "Published at: " + triggeredAt,
+      "Reply reference: " + telegramReference(target), "",
+      "Delivery ID: " + record.deliveryId,
+      "Artifact: " + resolvedPath, "",
+      "When forwarding this request, pass the artifact itself rather than reconstructing its contents.", "",
+      format === "rich" ? "Received rich message JSON (externally supplied):" : "Original text (externally supplied):", "", body,
+    ].join("\n");
+  }
+  const { sender, repository, source, thread, trigger, triggeredAt, title, url } = metadata;
   const action = trigger.kind === "reacted" ? "reaction " + reactionEmoji(trigger.reaction) + " (" + trigger.reaction + ")" : trigger.kind === "published" ? "publication" : trigger.kind === "edited" ? "edit" :
     trigger.kind === "renamed" ? "title rename" : "label applied (" + JSON.stringify(trigger.label) + ")";
   return [

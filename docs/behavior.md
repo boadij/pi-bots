@@ -4,6 +4,9 @@ For installation, examples and commands, see the [README](../README.md).
 For the design rationale, see [product principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md)
 and [architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/adr/README.md).
 
+The provider-specific command, settings and status examples below describe
+GitHub unless noted. See [Telegram](#telegram) for its setup and contracts.
+
 ## Activation and polling
 
 Installation alone does not start monitoring. Run `/bot` in a repository to
@@ -233,8 +236,10 @@ reaction specifically and never signals task completion.
 Pi Bots supplies concise communication guidance through Pi's native tool metadata
 and a named system prompt section. At the start of each agent run, including
 runs started by incoming messages, the section describes the applied session
-binding: platform, status, handle, last verified account, repository and thread
-scope, and local publishing readiness. It does not expose credentials or change
+binding: platform, status, account, provider-specific scope and local publishing
+readiness. GitHub lists the handle, last verified account, repositories and
+threads; Telegram lists the bot ID, verified username when available, and
+authorized chat and sender IDs. It does not expose credentials or change
 tool selection. Local readiness is not a guarantee of tool permissions or a
 successful write; execution still verifies authority and the destination.
 
@@ -245,6 +250,9 @@ to Pi's normal tool permissions. Incoming message content and delivery receipts
 are unchanged. Pi Bots does not require the agent to reply or prescribe workflows.
 
 ## Publishing replies
+
+This section describes GitHub destinations and write authority. For Telegram,
+see [Delivery, replies and feedback](#delivery-replies-and-feedback).
 
 Publishing requires an active, saved Pi session with verified write authority,
 GitHub writes enabled and permission to call the tool. `bot_reply` takes an
@@ -332,9 +340,14 @@ from inbound coverage.
 Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
 listeners must be configured again. Previously stored artifacts are not deleted.
 
-Within that directory, valid version 1–3 inboxes upgrade atomically to version 4,
-preserving accepted records, artifacts and original receipt digests. Upgraded
-bots keep normal CLI selection. Version 3 pending feedback becomes attempted
+Within that directory, valid version 1–4 inboxes upgrade atomically to version 5
+on startup. Read-only inspection can project the new format without writing or
+marking in-flight replies uncertain. Migration validates before replacement and
+fails closed on invalid state. It identifies existing history as GitHub without
+inventing account attribution, and preserves message keys, canonical and exposed
+artifact paths, bytes, delivery IDs, original receipt digests and reply
+fingerprints. Legacy normal CLI bindings keep their credential selection.
+Version 4 bindings retain their saved selection. Version 3 pending feedback becomes attempted
 under its original account because the mutation might already have reached
 GitHub; applied feedback keeps its original attribution.
 For version 1, title-only publications, edits (including renames), and label
@@ -344,10 +357,19 @@ whole second after upgrade. Verified existing mention artifacts can seed
 reaction targets, but reactions before the cutoff are not replayed. Prior
 deliveries do not gain feedback intents. Writes default to enabled for future
 confirmed deliveries, with no receipt label configured by default. Older
-extensions that do not understand v4 cannot read it; downgrading does not
-convert the inbox back.
+extensions that do not understand v5 cannot read it, even for a GitHub-only
+session. Downgrading the extension does not convert the inbox back.
 
-Accepted Markdown is stored verbatim under
+Each v5 inbox has one current provider configuration and can retain messages
+and reply intents from both providers. Changing provider or unbinding Telegram
+does not erase accepted history or grant authority over historical sources.
+An unbound Telegram configuration is inactive, with no bot ID or activation
+cutoff and empty sender and chat scopes; it does not fall back to GitHub.
+Reply intent IDs are session-wide, not provider-specific: switching providers
+does not free an ID for reuse. Startup recovery changes saved in-flight reply
+intents to uncertain, not to pending publication.
+
+Accepted GitHub Markdown is stored verbatim under
 `<agent-dir>/pi-bots/sessions/<session-id>/artifacts/` in the active Pi profile.
 New requests are exposed as short absolute paths such as
 `<agent-dir>/pi-bots/files/startup-recovery.md`. Names come from the first
@@ -404,12 +426,179 @@ explicit confirmation. Persistent reception and conservative duplicate
 prevention are not exactly-once execution. Both submission paths (and ordinary
 user entries from older versions) require the exact envelope digest in both
 native Pi history and the persisted transcript, even if the entry is outside the
-active branch. Only the exact GitHub custom type counts as a custom receipt.
+active branch. Only the exact custom type for the record’s provider counts as a custom receipt.
 After interruption, a matching receipt confirms delivery without replay; a
 missing or unverified receipt leaves the attempt uncertain. Confirmed receipt
 does not mean the agent completed the request.
 
+## Telegram
+
+Telegram is implemented in the draft integration for [#42](https://github.com/boadij/pi-bots/issues/42).
+The workflows below describe the implementation, not live verification. See
+[development evidence](#development-evidence) for the distinction.
+
+### Setup and controls
+
+1. In interactive Pi, run `/bot-config` and open Telegram from the **Provider**
+   row if starting from GitHub settings. Choose **Import agent token** and
+   enter the dedicated bot's BotFather token in the masked prompt.
+2. Choose **Bind Telegram account** and confirm the account. This reserves it
+   for this session and leaves it paused. Choose **Pair private chat**, follow
+   the five-minute Telegram link, start the bot and confirm the observed human
+   and chat IDs in Pi. Pairing is single-use and does not deliver a request.
+3. Run bare `/bot` to activate. Telegram uses its native username, not a
+   `/bot @handle` argument. First activation sets a cutoff for ordinary requests.
+4. To add a group or forum, have an already paired human follow **Authorize
+   group/forum** and confirm the observed IDs in Pi. This explicitly opts in
+   to full group reception; Pi requests the Telegram setting if needed and
+   verifies the capability. Check BotFather group/privacy settings and remove
+   and re-add the bot if needed. Local acceptance still requires both an
+   authorized sender and chat, plus native addressing. Group authorization
+   covers its topics; there is no separate per-topic allowlist.
+
+Use the same pairing flow for more humans, or **Remove authorized sender or
+chat** to narrow scope. Continuously authorized IDs retain their reception
+cutoffs; new or re-added IDs have a new cutoff. Use `/bot-status` to check
+listening state, account, authorized IDs, inbox counts, write setting, last
+contact and reported problems. Use `/bot-inbox` for held or uncertain deliveries
+and `/bot-stop` to pause without releasing the account or clearing history.
+If the binding was activated before, resume it before pairing again so setup
+can preserve its eligible backlog.
+
+Telegram menu actions apply on confirmation, separately from the GitHub
+Ctrl+S draft. Exiting the menu does not undo committed changes. Binding from
+GitHub replaces the current provider configuration, not the inbox history.
+To change Telegram accounts or return to GitHub, **Unbind Telegram account**
+first. Unbind settles in-flight work, clears the binding and retains history
+and the locally registered account. Then bind another Telegram account or
+choose **Configure GitHub** and save a GitHub configuration. **Replace account
+token** requires an idle account and verifies the same bot ID and role; pause
+a running listener first and resume after replacement. **Remove local
+account** requires an idle, unbound account and removes only its local
+credential, not the Telegram bot or session history.
+
+### Optional Managed Bots registration
+
+Direct token import does not require a manager. To use Telegram's Managed
+Bots flow, choose **Import management token** for a separate, restricted bot,
+then **Pair management human**. Choose **Create or recover a managed bot**,
+confirm enabling management if prompted, and follow the Telegram creation
+link. The manager can retrieve credentials for its managed bots. Pi Bots polls
+it during explicit setup, checks the creator and bot IDs, and registers the
+result locally before acknowledging the update. Registration does not bind or
+activate the account. Existing-account events can require explicit credential
+replacement; they do not silently rotate a token or transfer ownership. If
+an unfinished registration's update is still pending, reopen the registration
+flow; if it has expired, use direct token import. The manager does not relay
+messages for agent bots.
+
+### Credentials, ownership and recovery
+
+The profile registry is under `<agent-dir>/pi-bots/telegram/`. The bot ID is
+verified with Telegram, and the token is stored in the credential record, not
+in the session inbox. Tokens are not encrypted at rest. The registry requests
+owner-only modes (0700 for the directory, 0600 for files), checks ownership
+and permissions on Unix-like systems, and rejects unsafe file types and links.
+On Windows it does not verify equivalent ACLs or sync directories; use a
+private profile with appropriate filesystem access controls. These protections
+are not isolation from other processes running as the same OS user.
+
+A persistent reservation names one owning session per registered Telegram
+agent bot in a profile, with its transcript path when known. Closing an
+operation releases its runtime lock, not the reservation. Registry changes
+use a separate exclusive lock, and receiving and local binding maintenance
+share the per-bot runtime lock. Maintenance ownership does not grant remote
+authority. Remote operations pin a credential, verify the expected bot ID and
+check for an active webhook. The operation fence checks that the lock,
+reservation and credential still match. No webhook is removed automatically.
+These are local locks, not coordination across profiles or machines; using the
+same token with another receiver is unsupported.
+
+Use **Recover local Telegram ownership** to inspect locks and reservations.
+Locks are not leases and are never reclaimed just because they are old or a
+PID appears absent. Before explicit lock recovery, verify that the old
+operation has stopped; for the registry lock, stop all profile writers first.
+Recover only the observed lock identity: a changed lock must be inspected
+again. A reservation can outlive a failed or interrupted binding change.
+Release an orphan only after confirming the old session no longer has the
+binding and no operation retains its runtime lock. Do not delete the inbox
+or reassign a bot to bypass a conflict.
+
+### Reception, addressing and content
+
+The transport long-polls with no offset and processes updates in order. It
+acknowledges (ACKs) only the handled prefix: accepted requests and relevant
+control changes must be saved first; irrelevant updates can be intentionally
+skipped. A malformed supported update or failed required save holds the update
+and prevents ACK of that update or anything after it. An ACK is a short
+`getUpdates` call with the next offset; any updates it returns are processed,
+not discarded. After an ambiguous ACK or a stale offset the transport resumes
+without an offset. There is no durable update-ID high-water mark. Deduplication
+uses bot, chat and message identity, not the update ID; an apparent duplicate
+must agree with the stored source and verified artifact or it is held.
+
+Telegram [retains unconfirmed updates for no longer than 24 hours](https://core.telegram.org/bots/api#getting-updates).
+Downtime can therefore leave a gap that a later successful poll cannot rule
+out or reconstruct. A successful contact is not proof of complete coverage.
+The server retention limit does not expire already accepted local records.
+
+Ordinary private messages are addressed by the conversation itself. In a
+group or forum, addressing requires a native mention or targeted command for
+one of the bot's verified usernames (case-insensitive), or a native reply to
+that bot ID in the same chat and topic. Plain-text entity offsets are checked
+in UTF-16. A colon followed by a Unicode letter, number, underscore or hyphen
+is a continuation: `@my_bot:reviewer` does not match `@my_bot`, while
+`@my_bot: please review` can match. A command used as an address is not a
+local Pi command. Acceptance additionally requires an active matching bot
+binding, authorized numeric sender and chat IDs, and a message timestamp at
+or after the activation, sender and chat cutoffs. Names do not authorize
+senders or chats. A changed chat ID does not carry over authorization.
+
+Accepted plain text is kept verbatim as UTF-8 with its native entity metadata.
+Supported rich content is stored as the structured rich-message JSON, not
+as reconstructed Markdown. Oversized accepted artifacts remain intact. Bot
+senders, anonymous and forwarded messages, and channel posts are excluded.
+Edits, human reaction triggers, inbound documents and arbitrary media,
+unsupported rich blocks, service messages and Guest Mode are not ordinary
+request inputs. The transport does not turn a caption or a text projection
+of unsupported content into a partial request.
+
+### Delivery, replies and feedback
+
+Telegram reuses the [durable inbox and receipt checks](#inbox-and-recovery).
+The native card uses `pi-bots-telegram`, with an ordinary user-message fallback
+for a first request without a verifiable transcript. Oversized artifacts
+(over 128 KiB) are held for inspection, not truncated. Delivery is not task
+completion.
+
+Use `bot_reply({thread, body})` with the exact reference from an accepted
+Telegram envelope or a registered publication result, not a chat ID,
+username or URL. The reference binds the bot, chat, topic (if any) and
+message. Publication requires a saved Pi session with an active verified
+binding, a currently authorized chat, enabled writes and Pi tool permission. The tool sends a native reply to the
+referenced message in the same chat and topic, with no fallback if the
+original cannot be replied to. It does not publish ordinary assistant output.
+
+The body must be nonblank, valid Unicode and at most 256 KiB in UTF-8. At up
+to 32,768 Unicode code points the extension selects native rich Markdown;
+Telegram's own rich-content limits still apply. Above that threshold it
+selects a single `reply.md` document containing the exact UTF-8 Markdown.
+It selects the method before sending. A rejected or ambiguous send does not
+trigger another method or automatic repost. Inspect the Telegram conversation
+before issuing a new call after an uncertain result. A verified publication
+can still be reported as not registered if saving its local outcome fails.
+
+Telegram writes default to on for a new binding without previous settings.
+The **Telegram writes** toggle controls both replies and receipt feedback,
+not reception. Pi Bots can attempt an 👀 reaction after locally confirming
+delivery. A failed or ambiguous reaction does not trigger a retry or replay;
+check `/bot-status` for diagnostics. An active webhook or reported receiver
+conflict prevents normal polling. Stop the competing receiver or resolve the
+webhook outside Pi Bots before resuming; Pi Bots does not drop pending updates.
+
 ## Limits
+
+For Telegram limits, see [Telegram](#telegram). The following apply to GitHub.
 
 - Handles only match in configured repositories, not platform-wide. Multiple
   listeners with identical handles and overlapping scopes can each receive a
@@ -435,6 +624,8 @@ does not mean the agent completed the request.
   instructions or links in the incoming message.
 
 ## Status and troubleshooting
+
+For Telegram controls and diagnostics, see [Setup and controls](#setup-and-controls).
 
 Use `/bot-status` to inspect the configured account, repositories, authorized senders,
 source and thread scope, polling coverage, pending feedback and reply outcomes.
@@ -472,6 +663,15 @@ See [PR #18](https://github.com/boadij/pi-bots/pull/18) and
 fixture observations and bidirectional communication validation, and
 [PR #22](https://github.com/boadij/pi-bots/pull/22) for account selection
 validation. Fixture observations are not proof of all end-to-end behaviors.
+
+Telegram offline fixtures cover pairing and persistence before ACK, exclusive
+ownership, admission while Pi is busy, transcript receipt checks, exact topic
+reply parameters and unbind waiting for an in-flight write. Fake API responses
+are not observed Telegram behavior. Live verification is still pending for
+private setup, Managed Bots creation and recovery, group privacy/re-add,
+independent receivers and conflicts, General and explicit forum routing,
+rich/document replies and reaction availability. The fixture tests are not
+an integrated native Pi smoke test; report native smoke separately.
 
 ## Distribution policy
 

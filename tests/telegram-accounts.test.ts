@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict';
+import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram-accounts.ts';
+import { pollTelegram, type TelegramUpdate } from '../extensions/telegram.ts';
+
+const token = '100:fixture_agent';
+const managerToken = '200:fixture_manager';
+const owner = { sessionId: 'session' };
+const otherOwner = { sessionId: 'other' };
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-bots-accounts-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls: string[] = [];
+  let managedToken = token;
+  let manage = false;
+  let groups = false;
+  let webhook = false;
+  const fetcher: typeof fetch = async (input, init) => {
+    const [, credential, method] = new URL(String(input)).pathname.split('/');
+    const id = Number(credential.slice(3).split(':')[0]);
+    calls.push(method);
+    switch (method) {
+      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: 'Fixture', username: 'PrimaryBot', active_usernames: ['OtherBot'],
+        can_join_groups: true, can_read_all_group_messages: groups, can_manage_bots: id === 200 && manage } });
+      case 'getWebhookInfo': return Response.json({ ok: true, result: { url: webhook ? 'https://fixture.invalid/' : '' } });
+      case 'getManagedBotToken':
+        assert.equal(JSON.parse(String(init?.body)).user_id, 100);
+        return Response.json({ ok: true, result: managedToken });
+      case 'setMySettings': {
+        const body = JSON.parse(String(init?.body));
+        if (body.can_manage_bots && id === 200) manage = true;
+        if (body.can_read_all_group_messages) groups = true;
+        return Response.json({ ok: true, result: true });
+      }
+      default: throw new Error('Unplanned fixture method');
+    }
+  };
+  return { dir, root: join(dir, 'pi-bots', 'telegram'), accounts: new TelegramAccounts(dir, fetcher), fetcher, calls,
+    rotate: () => { managedToken = '100:fixture_rotated'; }, wrongIdentity: () => { managedToken = '101:fixture_wrong'; },
+    activeWebhook: () => { webhook = true; } };
+}
+
+test('credentials are protected, redacted, verified, and replace only the same unowned identity', async t => {
+  const f = fixture(t);
+  assert.equal((await f.accounts.importToken(token)).botId, '100');
+  assert.doesNotMatch(JSON.stringify(f.accounts.list()), /fixture_agent|token|generation/);
+  const file = join(f.root, 'account-100');
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(f.root).mode & 0o777, 0o700);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    chmodSync(file, 0o644);
+    assert.throws(() => f.accounts.list(), /unsafe/);
+    chmodSync(file, 0o600);
+    linkSync(file, join(f.dir, 'unexpected-link'));
+    assert.throws(() => f.accounts.list(), /unsafe/);
+    rmSync(join(f.dir, 'unexpected-link'));
+    const staged = join(f.root, '.tmp-01234567-89ab-cdef-0123-456789abcdef');
+    linkSync(file, staged);
+    assert.equal(f.accounts.list()[0]?.botId, '100');
+    rmSync(staged);
+    rmSync(file);
+    symlinkSync(join(f.root, 'bogus'), file);
+    assert.throws(() => f.accounts.list(), /unsafe/);
+    rmSync(file);
+    await f.accounts.importToken(token);
+  }
+  await assert.rejects(f.accounts.importToken(token), /already registered/);
+  await assert.rejects(f.accounts.importToken(managerToken, { replaceBotId: '100' }), /same Telegram account/);
+  assert.match(readFileSync(file, 'utf8'), /fixture_agent/);
+});
+
+test('claims survive pause or crash; a second instance needs explicit recovery, not just the same session ID', async t => {
+  const f = fixture(t);
+  const other = new TelegramAccounts(f.dir, f.fetcher);
+  await f.accounts.importToken(token);
+  f.accounts.reserve('100', owner);
+  assert.deepEqual(other.reservation('100'), owner);
+  assert.throws(() => other.reserve('100', otherOwner), /another session/);
+  assert.throws(() => other.remove('100'), /Unbind/);
+  const operation = await f.accounts.open('100', owner);
+  assert.equal(operation.fence(), true);
+  await assert.rejects(other.open('100', owner), /already claimed/);
+  await assert.rejects(other.importToken(token, { replaceBotId: '100' }), /still owned/);
+  assert.throws(() => other.recoverReservation('100', owner), /still owned/);
+  const observed = other.staleLocks()[0]!;
+  assert.equal(observed.name, 'runtime-100');
+  // Simulate recovery after an old receiver has stopped all work.
+  other.recoverLock(observed);
+  assert.equal(operation.fence(), false);
+  const replacement = await other.open('100', owner);
+  operation.close();
+  assert.equal(replacement.fence(), true);
+  assert.throws(() => other.recoverLock(observed), /lock changed/);
+  replacement.close();
+  other.recoverReservation('100', owner);
+  other.reserve('100', otherOwner);
+  f.activeWebhook();
+  await assert.rejects(other.open('100', otherOwner), /webhook is active/);
+  assert.deepEqual(other.staleLocks(), []);
+  assert.deepEqual(other.reservation('100'), otherOwner);
+});
+
+test('local binding maintenance shares the runtime lock without needing valid Telegram credentials', async t => {
+  const f = fixture(t);
+  let calls = 0;
+  const offline = new TelegramAccounts(f.dir, async () => {
+    calls++;
+    return Response.json({ ok: false, error_code: 401 }, { status: 401 });
+  });
+  await f.accounts.importToken(token);
+  f.accounts.reserve('100', owner);
+  assert.throws(() => offline.lockBinding('100', otherOwner), /not reserved/);
+  const live = await f.accounts.open('100', owner);
+  assert.throws(() => offline.lockBinding('100', owner), /already claimed/);
+  live.close();
+  await assert.rejects(offline.open('100', owner), { kind: 'credential' });
+  assert.equal(calls, 1);
+
+  const binding = offline.lockBinding('100', owner);
+  assert.equal(binding.fence(), true);
+  await assert.rejects(offline.open('100', owner), /already claimed/);
+  assert.throws(() => offline.unreserve('100', owner), /still owned/);
+  // Simulate explicit recovery after the old owner has stopped.
+  const observed = offline.staleLocks().find(lock => lock.name === 'runtime-100')!;
+  offline.recoverLock(observed);
+  assert.equal(binding.fence(), false);
+  const replacement = offline.lockBinding('100', owner);
+  binding.close();
+  assert.equal(replacement.fence(), true);
+  replacement.close();
+  assert.equal(replacement.fence(), false);
+  offline.unreserve('100', owner);
+  assert.equal(offline.reservation('100'), undefined);
+  assert.equal(calls, 1);
+});
+
+test('pairing requires native command, account fence, expected chat and authorized human; ordinary backlog uses durable handler', async t => {
+  const f = fixture(t);
+  await f.accounts.importToken(token);
+  f.accounts.reserve('100', owner);
+  const operation = await f.accounts.open('100', owner);
+  const pairing = createTelegramPairing(operation, { kind: 'group', authorizedHumans: ['21'] });
+  const secret = new URL(pairing.url).searchParams.get('startgroup');
+  assert.match(secret ?? '', /^[A-Za-z0-9_-]{32}$/);
+  const text = '/start@OTHERBOT ' + secret;
+  const message: TelegramUpdate = { updateId: 1, kind: 'message', message: { chatType: 'supergroup', chatId: '-44', senderId: '21',
+    text, entities: [{ type: 'bot_command', offset: 0, length: 15 }], messageId: 1, triggeredAt: '2026-12-10T00:00:00Z' } };
+  let normal = 0;
+  let approvals = 0;
+  const save: Parameters<typeof pairing.handle>[1] = (candidate, fence) => {
+    assert.equal(fence(), true);
+    assert.deepEqual(candidate, { senderId: '21', chatId: '-44' });
+    approvals++;
+  };
+  const admit = () => { normal++; };
+  await pairing.handle({ ...message, message: { ...message.message, text: 'eligible backlog' } }, save, admit);
+  await pairing.handle({ ...message, message: { ...message.message, senderId: '22' } }, save, admit);
+  await pairing.handle({ ...message, message: { ...message.message, entities: [] } }, save, admit);
+  assert.equal(normal, 1);
+  assert.equal(approvals, 0);
+  await assert.rejects(pairing.handle(message, () => { throw new Error('failed local save'); }, admit), /failed local save/);
+  await pairing.handle(message, save, admit);
+  await pairing.handle(message, save, admit);
+  assert.equal(isTelegramPairingControl(message), true);
+  assert.equal(normal, 1);
+  assert.equal(approvals, 1);
+  assert.equal((await f.accounts.setGroupReception(operation)).canReadAllGroupMessages, true);
+  operation.close();
+});
+
+test('setup sends an ACK only after preceding ordinary backlog and private pairing are saved', async t => {
+  const f = fixture(t);
+  const events: string[] = [];
+  let secret: string | null = null;
+  const fetcher: typeof fetch = async (input, init) => {
+    if (!String(input).endsWith('/getUpdates')) return f.fetcher(input, init);
+    const { offset } = JSON.parse(String(init?.body));
+    events.push('offset:' + offset);
+    if (offset) return Response.json({ ok: true, result: [] });
+    const base = { date: 1796860800, chat: { id: 21, type: 'private' }, from: { id: 21, first_name: 'Human', is_bot: false } };
+    return Response.json({ ok: true, result: [
+      { update_id: 1, message: { ...base, message_id: 10, text: 'eligible backlog' } },
+      { update_id: 2, message: { ...base, message_id: 11, text: '/start ' + secret,
+        entities: [{ type: 'bot_command', offset: 0, length: 6 }] } },
+    ] });
+  };
+  const accounts = new TelegramAccounts(f.dir, fetcher);
+  await accounts.importToken(token);
+  accounts.reserve('100', owner);
+  const signal = AbortSignal.timeout(5000);
+  const operation = await accounts.open('100', owner, signal);
+  const pairing = createTelegramPairing(operation, { kind: 'private' });
+  secret = new URL(pairing.url).searchParams.get('start');
+  let paired = false;
+  let first = true;
+  await pollTelegram(operation.client, {
+    signal,
+    fence: () => { assert.equal(operation.fence(), true); },
+    shouldStop: () => paired,
+    handle: update => pairing.handle(update, candidate => {
+      assert.deepEqual(candidate, { chatId: '21', senderId: '21' });
+      events.push('pairing saved');
+      paired = true;
+    }, ordinary => {
+      assert.equal(ordinary.kind, 'message');
+      if (first) {
+        first = false;
+        events.push('admission blocked');
+        throw new Error('Inbox unavailable');
+      }
+      events.push('ordinary saved');
+    }),
+  });
+  operation.close();
+  assert.deepEqual(events, ['offset:undefined', 'admission blocked', 'offset:undefined', 'ordinary saved', 'pairing saved', 'offset:3']);
+});
+
+test('managed registration is creator-gated, idempotent and fences the old credential on rotation', async t => {
+  const f = fixture(t);
+  await f.accounts.importToken(managerToken, { role: 'manager' });
+  const manager = await f.accounts.open('200');
+  f.accounts.setManagerCreator(manager, '21');
+  assert.throws(() => f.accounts.setManagerCreator(manager, '22'), /another creator/);
+  await f.accounts.setManagementEnabled(manager);
+  assert.equal(f.accounts.managedBotLink(manager, 'DedicatedBot', 'Test & Save'), 'https://t.me/newbot/PrimaryBot/DedicatedBot?name=Test+%26+Save');
+  const update: TelegramUpdate = { kind: 'managed_bot', updateId: 5, creatorId: '21', botId: '100' };
+  assert.equal(await f.accounts.registerManaged(manager, { ...update, creatorId: '22' }), undefined);
+  assert.equal(f.calls.includes('getManagedBotToken'), false);
+  f.wrongIdentity();
+  await assert.rejects(f.accounts.registerManaged(manager, update));
+  assert.deepEqual(f.accounts.list().map(account => account.botId), ['200']);
+  f.rotate();
+  const first = await f.accounts.registerManaged(manager, update);
+  assert.equal(first?.needsAttention, false);
+  assert.deepEqual(await f.accounts.registerManaged(manager, update), first);
+  assert.equal(f.accounts.reservation('100'), undefined);
+  f.accounts.reserve('100', owner);
+  const agent = await f.accounts.open('100', owner);
+  assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 6 }))?.needsAttention, true);
+  assert.equal(agent.fence(), false);
+  agent.close();
+  await assert.rejects(f.accounts.open('100', owner), /needs explicit/);
+  await f.accounts.importToken(token, { replaceBotId: '100' });
+  const revalidated = await f.accounts.open('100', owner);
+  const count = f.calls.length;
+  assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 7, creatorId: '22' }))?.needsAttention, true);
+  assert.equal(f.calls.length, count);
+  assert.equal(revalidated.fence(), false);
+  revalidated.close();
+  manager.close();
+});

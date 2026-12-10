@@ -4,8 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, matches, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
-import type { BotState, IncomingMessage, ReplyIntent } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import type { BotState, BoundTelegramState, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
 
 const cutoff = "2026-11-30T12:00:01.000Z";
 const message: IncomingMessage = {
@@ -355,7 +355,10 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   assert.equal(loaded.version, 4);
   assert.ok(Date.parse(loaded.addressingSince) >= Date.parse(receptionCutoff(new Date(start))));
   assert.ok(Date.parse(loaded.addressingSince) <= Date.parse(receptionCutoff()));
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), loaded);
+  const persisted = await inbox.loadState();
+  assert.ok(persisted?.provider === "github");
+  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
+  assert.deepEqual(gitHubView(persisted), loaded);
   assert.deepEqual(loaded.config, { ...legacy.config, writesEnabled: true });
   assert.equal(loaded.reactionSince, loaded.addressingSince);
   assert.deepEqual(loaded.replies, {});
@@ -700,9 +703,15 @@ test("v3 migration preserves original feedback owners and recovers interrupted p
   };
   assert.deepEqual(recovered, expected);
   assert.equal(await inbox.readArtifact(recovered.messages[message.id]), message.body);
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), recovered);
+  const persisted = await inbox.loadState();
+  assert.ok(persisted?.provider === "github");
+  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
+  assert.deepEqual(gitHubView(persisted), recovered);
+  await assert.rejects(inbox.save({ ...recovered, reactionTargets: { [contentId]: { contentId, repository: reply.repository,
+    thread: reply.thread, source: message.source } }, replies: { [reply.id]: reply } }), /Cannot replace reply intent/);
+  reply.id = "separate-publication";
   const target = { contentId, repository: reply.repository, thread: reply.thread, source: message.source };
-  const registered = { ...recovered, reactionTargets: { [contentId]: target }, replies: { [reply.id]: reply } };
+  const registered = { ...recovered, reactionTargets: { [contentId]: target }, replies: { ...recovered.replies, [reply.id]: reply } };
   const currentRecord = registered.messages[message.id];
   currentRecord.feedback = { handle: state.config.handle, eyes: { status: "queued" },
     label: { name: legacyFeedback.label.name, status: "applied", accountId: "historical" } };
@@ -791,4 +800,182 @@ test("aborting a global save after staging preserves settings and removes the te
   }
   assert.deepEqual(await readGlobalSettings(dir), settings);
   assert.deepEqual(await readdir(join(dir, "pi-bots")), ["settings.json"]);
+});
+
+function telegramBinding(state: BotState): BoundTelegramState {
+  const { sessionId, sessionFile, activatedAt } = state;
+  return { version: 5, provider: "telegram", sessionId, sessionFile, activatedAt, active: true, reactionTargets: {}, messages: {}, replies: {},
+    config: { provider: "telegram", botId: "10", chats: { "-10022": cutoff }, senders: { "22": cutoff }, writesEnabled: true } };
+}
+
+const telegramTarget = { botId: "10", chatId: "-10022", topicId: 7, messageId: 42 };
+const telegramMessage: TelegramIncoming = {
+  provider: "telegram", id: telegramEventId(telegramTarget), target: telegramTarget, senderId: "22", triggeredAt: cutoff,
+  addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
+};
+
+test("explicit v4 migration preserves delivery evidence and GitHub intent attribution", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  await inbox.accept(state, message);
+  const record = state.messages[message.id];
+  const original = envelope(record, state.config.handle, message.body, inbox.exposedPath(record));
+  Object.assign(record, { status: "dispatching", dispatchedAt: cutoff, envelopeDigest: digest(original) });
+  const { contentId: _content, publishedAt: _published, url: _url, ...reply } = publishedReply();
+  state.replies[reply.id] = { ...reply, status: "publishing" };
+  const legacy = JSON.stringify(state, null, 2);
+  await writeFile(statePath, legacy);
+  const before = await stat(statePath);
+  const peeked = await inbox.peekState();
+  assert.ok(peeked?.provider === "github");
+  assert.equal(peeked.version, 5);
+  assert.equal(peeked.replies[reply.id].status, "publishing");
+  assert.equal(await readFile(statePath, "utf8"), legacy);
+  assert.equal((await stat(statePath)).ino, before.ino);
+  const migrated = await inbox.loadState();
+  assert.ok(migrated?.provider === "github");
+  assert.equal(migrated.version, 5);
+  assert.equal(migrated.config.provider, "github");
+  assert.deepEqual(migrated.messages[message.id], { ...record, source: { ...record.source, provider: "github" } });
+  assert.deepEqual(migrated.replies[reply.id], { ...reply, provider: "github", status: "uncertain" });
+  assert.equal(envelope(migrated.messages[message.id], state.config.handle, message.body, inbox.exposedPath(record)), original);
+  assert.equal(await inbox.readArtifact(migrated.messages[message.id]), message.body);
+  const bad = { ...migrated, messages: { [message.id]: record } }; // Missing v5 discriminator.
+  await writeFile(statePath, JSON.stringify(bad));
+  await assert.rejects(inbox.peekState(), /Invalid inbox record/);
+  await assert.rejects(inbox.loadState(), /Invalid inbox record/);
+  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), bad);
+});
+
+test("Telegram admission acknowledges only eligible or verified duplicate events", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["Other_bot"]), "irrelevant");
+  await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, entities: [
+    { type: "mention", offset: 0, length: telegramMessage.body.length + 1 },
+  ] }, ["review_bot"]), /Invalid Telegram inbox entities/);
+  assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, triggeredAt: "2026-11-30T12:00:00.000Z" }, ["Review_bot"]), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["review_bot"]), "accepted");
+  const record = binding.messages[telegramMessage.id];
+  assert.ok(!isGitHubRecord(record));
+  assert.equal(await inbox.readArtifact(record), telegramMessage.body);
+  assert.ok(envelope(record, "", telegramMessage.body).endsWith(telegramMessage.body));
+  assert.equal(matchesTelegramDelivery(record, binding, ["review_bot"]), true);
+  assert.equal(matchesTelegramDelivery(record, { ...binding, config: { ...binding.config, senders: {} } }, ["review_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, binding, ["renamed_bot"]), false);
+  assert.equal(await inbox.acceptTelegram(binding, telegramMessage, []), "duplicate");
+  const target = { ...telegramTarget, messageId: 43 };
+  const rich: TelegramIncoming = { ...telegramMessage, id: telegramEventId(target), target, format: "rich", body: '{"text":"🌲"}' };
+  assert.equal(await inbox.acceptTelegram(binding, rich, ["review_bot"]), "accepted");
+  const richRecord = binding.messages[rich.id];
+  assert.equal(await inbox.readArtifact(richRecord), rich.body);
+  assert.match(envelope(richRecord, "", rich.body), /Received rich message JSON/);
+  await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, target: { ...telegramTarget, topicId: 8 } }, []), /duplicate conflict/);
+  await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, body: "changed" }, []), /duplicate conflict/);
+  await writeFile(record.artifactPath, "damaged");
+  await assert.rejects(inbox.acceptTelegram(binding, telegramMessage, []), /digest mismatch/);
+});
+
+test("provider switch preserves mixed history and session-global intent ownership", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  assert.equal(await inbox.peekState(), undefined);
+  await inbox.accept(state, message);
+  const github = await inbox.loadState();
+  assert.ok(github?.provider === "github");
+  const telegram = { ...telegramBinding(state), messages: github.messages };
+  await inbox.saveState(telegram);
+  assert.equal(await inbox.acceptTelegram(telegram, telegramMessage, ["review_bot"]), "accepted");
+  const reference = telegramReference(telegramTarget);
+  assert.deepEqual(resolveTelegramReplyTarget(telegram, reference), telegramTarget);
+  assert.equal(resolveTelegramReplyTarget(telegram, reference.replace(":7:", ":8:")), undefined);
+  const intent: TelegramReply = { provider: "telegram", status: "publishing", id: "call/1", target: telegramTarget, startedAt: cutoff, bodyDigest: digest("reply") };
+  await inbox.saveState({ ...telegram, replies: { [intent.id]: intent } });
+  const raw = await readFile(statePath, "utf8");
+  assert.equal((await inbox.peekState())?.replies[intent.id].status, "publishing");
+  assert.equal(await readFile(statePath, "utf8"), raw);
+  const current = await inbox.loadState();
+  assert.ok(current?.provider === "telegram");
+  assert.equal(current.replies[intent.id].status, "uncertain");
+  const back = { ...github, messages: current.messages, replies: current.replies };
+  await inbox.saveState(back);
+  await assert.rejects(inbox.saveState(github), /accepted inbox history/);
+  const { contentId: _content, publishedAt: _published, url: _url, ...request } = publishedReply();
+  const githubReply = { ...request, id: intent.id, bodyDigest: intent.bodyDigest, provider: "github" as const, status: "publishing" as const };
+  assert.equal(sameReplyRequest(intent, githubReply), false);
+  await assert.rejects(inbox.saveState({ ...back, replies: { [intent.id]: githubReply } }), /replace reply intent/);
+  assert.deepEqual(await inbox.loadState(), back);
+  const nextIntent = { ...intent, id: "call/2" };
+  const publishing = { ...current, replies: { ...current.replies, [nextIntent.id]: nextIntent } };
+  await assert.rejects(inbox.saveState(publishing), /Invalid new Telegram reply intent/); // GitHub was still bound.
+  await inbox.saveState(current);
+  await inbox.saveState(publishing);
+  const result = { ...telegramTarget, messageId: 90 };
+  const outcome: TelegramReply = { ...nextIntent, status: "published", result, publishedAt: cutoff };
+  await assert.rejects(inbox.saveState({ ...publishing, replies: { ...publishing.replies,
+    [outcome.id]: { ...outcome, result: { ...result, topicId: 8 } } } }), /Invalid inbox reply/);
+  const published = { ...publishing, replies: { ...publishing.replies, [outcome.id]: outcome } };
+  await inbox.saveState(published);
+  assert.deepEqual(resolveTelegramReplyTarget(published, telegramReference(result)), result);
+
+  const { activatedAt: _activatedAt, ...history } = published;
+  const unbound: UnboundTelegramState = { ...history, active: false,
+    config: { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } };
+  await inbox.saveState(unbound);
+  assert.deepEqual(await inbox.peekState(), unbound);
+  assert.deepEqual(await inbox.loadState(), unbound);
+  await assert.rejects(inbox.load(), /provider-aware access/);
+  assert.equal(resolveTelegramReplyTarget(unbound, reference), undefined);
+  await assert.rejects(inbox.acceptTelegram(unbound, telegramMessage, ["review_bot"]), /binding is not active/);
+});
+
+test("bound Telegram preserves preactivation scopes but requires activation for reception and delivery", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  const { activatedAt: _activatedAt, ...binding } = telegramBinding(state);
+  const preactivation: BoundTelegramState = { ...binding, active: false };
+  await inbox.saveState(preactivation);
+  assert.deepEqual(await inbox.peekState(), preactivation);
+  assert.deepEqual(await inbox.loadState(), preactivation);
+  await assert.rejects(inbox.acceptTelegram(preactivation, telegramMessage, ["review_bot"]), /binding is not active/);
+  assert.deepEqual((await inbox.peekState())?.messages, {});
+
+  const activatedAt = "2026-11-30T12:00:02.000Z";
+  const active: BoundTelegramState = { ...binding, active: true, activatedAt };
+  await inbox.saveState(active);
+  assert.equal(await inbox.acceptTelegram(active, telegramMessage, ["review_bot"]), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(active, { ...telegramMessage, triggeredAt: activatedAt }, ["review_bot"]), "accepted");
+  const record = active.messages[telegramMessage.id];
+  assert.ok(!isGitHubRecord(record));
+  assert.equal(matchesTelegramDelivery(record, preactivation, ["review_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, active, ["review_bot"]), true);
+
+  const paused = { ...active, active: false } as const;
+  await inbox.saveState(paused);
+  assert.deepEqual(await inbox.loadState(), paused);
+  assert.equal(matchesTelegramDelivery(record, paused, ["review_bot"]), false);
+  for (const invalid of [{ ...preactivation, active: true }, { ...paused, activatedAt: "invalid" }]) {
+    await writeFile(statePath, JSON.stringify(invalid));
+    await assert.rejects(inbox.peekState(), /Invalid Telegram inbox state/);
+  }
+});
+
+test("unbound Telegram state rejects active bindings, retained authorization, and reception progress", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  const { activatedAt: _activatedAt, ...history } = telegramBinding(state);
+  const config = { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } as const;
+  const unbound = { ...history, active: false, config } as const;
+  await inbox.saveState(unbound);
+  for (const invalid of [
+    { ...unbound, active: true },
+    { ...unbound, activatedAt: cutoff },
+    { ...unbound, config: { ...config, senders: { "22": cutoff } } },
+    { ...unbound, config: { ...config, chats: { "-10022": cutoff } } },
+    { ...unbound, config: { ...config, botId: "not-an-id" } },
+    { ...unbound, config: { ...config, botId: null } },
+    { ...unbound, checkpoints: {} },
+  ]) {
+    const raw = JSON.stringify(invalid);
+    await writeFile(statePath, raw);
+    await assert.rejects(inbox.peekState(), /Invalid Telegram inbox state/);
+    assert.equal(await readFile(statePath, "utf8"), raw);
+  }
 });
