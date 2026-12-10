@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -94,10 +94,10 @@ test('claims survive pause or crash; a second instance needs explicit recovery, 
   other.recoverLock(observed);
   assert.equal(operation.fence(), false);
   const replacement = await other.open('100', owner);
-  operation.close();
+  await operation.close();
   assert.equal(replacement.fence(), true);
   assert.throws(() => other.recoverLock(observed), /lock changed/);
-  replacement.close();
+  await replacement.close();
   other.recoverReservation('100', owner);
   other.reserve('100', otherOwner);
   f.activeWebhook();
@@ -115,14 +115,14 @@ test('local binding maintenance shares the runtime lock without needing valid Te
   });
   await f.accounts.importToken(token);
   f.accounts.reserve('100', owner);
-  assert.throws(() => offline.lockBinding('100', otherOwner), /not reserved/);
+  await assert.rejects(() => offline.lockBinding('100', otherOwner), /not reserved/);
   const live = await f.accounts.open('100', owner);
-  assert.throws(() => offline.lockBinding('100', owner), /already claimed/);
-  live.close();
+  await assert.rejects(() => offline.lockBinding('100', owner), /already claimed/);
+  await live.close();
   await assert.rejects(offline.open('100', owner), { kind: 'credential' });
   assert.equal(calls, 1);
 
-  const binding = offline.lockBinding('100', owner);
+  const binding = await offline.lockBinding('100', owner);
   assert.equal(binding.fence(), true);
   await assert.rejects(offline.open('100', owner), /already claimed/);
   assert.throws(() => offline.unreserve('100', owner), /still owned/);
@@ -130,10 +130,10 @@ test('local binding maintenance shares the runtime lock without needing valid Te
   const observed = offline.staleLocks().find(lock => lock.name === 'runtime-100')!;
   offline.recoverLock(observed);
   assert.equal(binding.fence(), false);
-  const replacement = offline.lockBinding('100', owner);
-  binding.close();
+  const replacement = await offline.lockBinding('100', owner);
+  await binding.close();
   assert.equal(replacement.fence(), true);
-  replacement.close();
+  await replacement.close();
   assert.equal(replacement.fence(), false);
   offline.unreserve('100', owner);
   assert.equal(offline.reservation('100'), undefined);
@@ -171,7 +171,7 @@ test('pairing requires native command, account fence, expected chat and authoriz
   assert.equal(normal, 1);
   assert.equal(approvals, 1);
   assert.equal((await f.accounts.setGroupReception(operation)).canReadAllGroupMessages, true);
-  operation.close();
+  await operation.close();
 });
 
 test('setup sends an ACK only after preceding ordinary backlog and private pairing are saved', async t => {
@@ -217,7 +217,7 @@ test('setup sends an ACK only after preceding ordinary backlog and private pairi
       events.push('ordinary saved');
     }),
   });
-  operation.close();
+  await operation.close();
   assert.deepEqual(events, ['offset:undefined', 'admission blocked', 'offset:undefined', 'ordinary saved', 'pairing saved', 'offset:3']);
 });
 
@@ -244,7 +244,7 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   const agent = await f.accounts.open('100', owner);
   assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 6 }))?.needsAttention, true);
   assert.equal(agent.fence(), false);
-  agent.close();
+  await agent.close();
   await assert.rejects(f.accounts.open('100', owner), /needs explicit/);
   await f.accounts.importToken(token, { replaceBotId: '100' });
   const revalidated = await f.accounts.open('100', owner);
@@ -252,6 +252,25 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 7, creatorId: '22' }))?.needsAttention, true);
   assert.equal(f.calls.length, count);
   assert.equal(revalidated.fence(), false);
-  revalidated.close();
-  manager.close();
+  await revalidated.close();
+  await manager.close();
+});
+
+test('brief independent registry contention does not strand a runtime lock', async t => {
+  const { root, accounts } = fixture(t);
+  await accounts.importToken(token);
+  accounts.reserve('100', owner);
+  const operation = await accounts.open('100', owner);
+  const registry = join(root, 'registry.lock');
+  writeFileSync(registry, JSON.stringify({ nonce: '00000000-0000-4000-8000-000000000001', pid: process.pid }), { mode: 0o600, flag: 'wx' });
+  const cleanup = operation.close();
+  assert.equal(operation.fence(), false);
+  assert.ok(accounts.staleLocks().some(lock => lock.name === 'runtime-100'));
+  const reopening = accounts.open('100', owner);
+  // Queue cleanup first, then let its bounded retry run before reopening.
+  rmSync(registry);
+  await cleanup;
+  const reopened = await reopening;
+  assert.equal(reopened.fence(), true);
+  await reopened.close();
 });
