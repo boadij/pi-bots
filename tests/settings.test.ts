@@ -119,7 +119,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
 });
 
 test("global-only selection saves independently; save rebases draft to clean", async () => {
-  const views = [keys(up, enter), keys(enter), keys(down, enter), keys(save), keys(save, esc)];
+  const views = [keys(up, enter), keys(up, enter), keys(down, enter), keys(esc), keys(save), keys(save, esc)];
   const { ctx, draft, controller } = fixture(views);
   let saveCalls = 0;
   await editSettings(ctx, draft, {
@@ -209,16 +209,19 @@ test("unresolved handle is labeled automatic, and Esc preserves it while Enter c
   assert.equal(draft.botDirty, false);
 });
 
-test("the provider row opens Telegram settings without saving a GitHub draft", async () => {
-  const { ctx, draft, controller } = fixture([keys(enter)]);
-  let selected = false;
-  const original = structuredClone(draft);
-  await editSettings(ctx, draft, { signal: controller.signal, listAccounts: async () => assert.fail("must not enumerate GitHub accounts"),
-    save: async () => assert.fail("must not save GitHub config"), telegram: async () => { selected = true; } });
-  assert.equal(selected, true);
-  assert.deepEqual(draft, original);
+test("the provider chooser displays both providers, selects the current provider and cancels without mutation", async () => {
+  const { ctx, controller } = fixture([component => {
+    const lines = component.render(60).map(stripVTControlCharacters);
+    assert.equal(lines[0], "─".repeat(60));
+    assert.equal(lines.at(-1), "─".repeat(60));
+    assert.match(lines.join("\n"), /GitHub.*Not configured/);
+    assert.match(lines.join("\n"), /Telegram.*Current/);
+    keys(enter)(component);
+  }, keys(esc)]);
+  const rows = [{ id: "github", label: "GitHub", value: "Not configured" }, { id: "telegram", label: "Telegram", value: "Current · paused" }];
+  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Choose provider", rows, "telegram"), "telegram");
+  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Choose provider", rows), undefined);
 });
-
 
 test("native immediate settings rows return stable IDs and Escape cancels", async () => {
   const rows = [{ id: "account", label: "Account", value: "@reviewer_bot" }, { id: "chats", label: "Chats", value: "1 authorized" }];
@@ -233,11 +236,12 @@ test("native immediate settings rows return stable IDs and Escape cancels", asyn
 
 test("editing one GitHub thread filter preserves the other configured filters", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(up, up, enter), // Advanced
+    keys(up, enter), // Advanced
     keys(down, enter), // Thread filters
     keys(down, enter), // Pull requests for owner/repo
     keys("9", enter),
-    keys(esc), // Back to main settings
+    keys(esc), // Back to Advanced
+    keys(esc), // Back to GitHub settings
     keys(save),
     keys(esc),
   ]);

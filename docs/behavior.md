@@ -132,7 +132,7 @@ independent tools or GitHub permissions.
 
 ## Settings saves and account identity
 
-Both providers use the native settings list. The GitHub editor edits a draft. Ctrl+S from the main list validates
+`/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. Ctrl+S from the main list validates
 and applies changes; a failed save keeps unapplied edits in the draft. Closing
 a dirty list requires confirmation to discard. Editing alone does not restart
 polling. Saving a new bot configuration activates it; saving an existing
@@ -140,7 +140,7 @@ paused bot keeps it paused. Esc cancels an individual field edit; return to
 the main list before saving. Listening sources, thread filters, polling
 interval and receipt label are under **Advanced**. Select a repository and
 thread kind to edit its filter, or explicitly clear all filters. The profile
-default is under **Manage accounts** from either provider.
+default is under **GitHub → Advanced → Default account (profile)**.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -458,7 +458,7 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
 
 ### Setup and controls
 
-1. Open `/bot-config`, select **Provider** to browse Telegram, then **Account**.
+1. Open `/bot-config`, select **Telegram**, then **Account**.
    Select an available bot, **Import existing bot** with its BotFather token,
    or **Create new bot**. Confirm assignment. It stays paused.
 2. Open **Chats → Connect private chat**, follow the five-minute Telegram
@@ -487,10 +487,10 @@ draft. Browsing another provider does not change the current binding.
 Selecting another account or saving a GitHub configuration explicitly confirms
 the switch and releases a bound Telegram account before replacing it. The
 session may remain unbound if a subsequent operation fails; previously
-accepted history is retained. **Account → Unbind Telegram account** releases
-the assignment without deleting the account. **Manage accounts** offers token
+accepted history is retained. **Account → Unbind account** releases
+the assignment without deleting the account. **Account → Manage registered accounts** offers token
 replacement (idle account, same verified ID and role) and removal of idle,
-unbound local credentials. Recovery is under **Advanced**.
+unbound local credentials. Recovery is under **Manage registered accounts**.
 
 ### Optional Managed Bots registration
 
@@ -529,7 +529,7 @@ reservation and credential still match. No webhook is removed automatically.
 These are local locks, not coordination across profiles or machines; using the
 same token with another receiver is unsupported.
 
-Use **Advanced → Recover local ownership** to inspect locks and reservations.
+Use **Account → Manage registered accounts → Recover local ownership** to inspect locks and reservations.
 Locks are not leases and are never reclaimed just because they are old or a
 PID appears absent. Before explicit lock recovery, verify that the old
 operation has stopped; for the registry lock, stop all profile writers first.

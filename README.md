@@ -64,7 +64,7 @@ Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is 
 
 Use a Pi Bots version containing the Telegram integration.
 
-1. Open `/bot-config` → **Provider** → Telegram → **Account**. Select a registered bot, create one or import a token from [BotFather](https://t.me/BotFather).
+1. Open `/bot-config` → **Telegram** → **Account**. Select a registered bot, create one or import a token from [BotFather](https://t.me/BotFather).
 2. Choose **Chats → Connect private chat**. Follow the link and confirm the pairing in Pi.
 3. Choose **Start listening** (or run `/bot`) and send a message to your bot. For groups, first connect the group under **Chats**, then mention the bot by its native username.
 
