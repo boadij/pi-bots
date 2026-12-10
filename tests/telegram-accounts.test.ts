@@ -87,7 +87,7 @@ test('claims survive pause or crash; a second instance needs explicit recovery, 
   assert.equal(operation.fence(), true);
   await assert.rejects(other.open('100', owner), /already claimed/);
   await assert.rejects(other.importToken(token, { replaceBotId: '100' }), /holds this bot/);
-  assert.throws(() => other.recoverReservation('100', owner), /holds this bot/);
+  await assert.rejects(() => other.recoverReservation('100', owner, async () => true), /holds this bot/);
   const observed = other.staleLocks()[0]!;
   assert.equal(observed.name, 'runtime-100');
   // Simulate recovery after an old receiver has stopped all work.
@@ -98,7 +98,8 @@ test('claims survive pause or crash; a second instance needs explicit recovery, 
   assert.equal(replacement.fence(), true);
   assert.throws(() => other.recoverLock(observed), /lock changed/);
   await replacement.close();
-  other.recoverReservation('100', owner);
+  await assert.rejects(() => other.recoverReservation('100', owner, async () => false), /still has this binding/);
+  await other.recoverReservation('100', owner, async () => true);
   other.reserve('100', otherOwner);
   f.activeWebhook();
   await assert.rejects(other.open('100', otherOwner), /webhook is active/);
@@ -283,7 +284,7 @@ test('reservation inspection and explicit recovery do not require a readable cre
   writeFileSync(join(root, 'account-100'), 'damaged', { mode: 0o600 });
   assert.throws(() => accounts.list(), /invalid|unsafe/);
   assert.deepEqual(accounts.reservations(), [{ botId: '100', reservation: owner }]);
-  accounts.recoverReservation('100', owner);
+  await accounts.recoverReservation('100', owner, async () => true);
   assert.deepEqual(accounts.reservations(), []);
 });
 

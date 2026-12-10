@@ -637,6 +637,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (b.activation && !b.activation.signal.aborted) return "connecting…";
     const s = b.state;
     if (!s) return undefined;
+    if (s.provider === "telegram" && s.config.botId && !s.activatedAt) return "finish setup";
     if (!s.active) return "paused";
     if (b.initialVerificationPending) return "connecting…";
     if (condition) return condition;
@@ -1956,6 +1957,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         });
         if (saved && bound(b)) b.ctx.ui.notify(manager ? "Bot creation account connected." :
           "Telegram chat connected." + (b.state?.active ? " Listening starts after verification." : " This bot remains paused."), "info");
+        else if (signal.aborted && !commandSignal.aborted && !cancelled.signal.aborted && bound(b)) {
+          b.ctx.ui.notify("Telegram pairing expired. Open the bot to try again.", "warning");
+        }
       } finally { await operation.close(); }
     } finally { if (!manager && !commandSignal.aborted && b.state?.active) startTelegram(b); }
   }
@@ -2092,6 +2096,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     };
     const currentBinding = (botId: string, reservation = accounts.reservation(botId)) =>
       boundTelegram(b.state) && b.state.config.botId === botId && matchesTelegramOwner(reservation, owner(b)) ? b.state : undefined;
+    const sameSession = (assignment: TelegramOwner | undefined) => !!assignment && assignment.sessionId === b.id &&
+      (!assignment.sessionFile || assignment.sessionFile === b.file);
     const runtimeStatus = (state: BoundTelegramState) => !state.activatedAt ? "Finish setup" :
       b.problem ? "Attention required" : !state.active ? "Paused" : telegramLive(b, b.telegram) ? "Listening" : "Connecting";
     const recoverLock = async (lock: ReturnType<TelegramAccounts["staleLocks"]>[number]) => {
@@ -2103,8 +2109,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     };
     const useBot = async (account: TelegramAccount) => {
       const observed = accounts.reservation(account.botId);
-      if (currentBinding(account.botId, observed)) {
-        if (!telegramReady(b.state as BoundTelegramState)) await pairTelegram(b, account, "private", signal);
+      const current = currentBinding(account.botId, observed);
+      if (current) {
+        if (!telegramReady(current)) await pairTelegram(b, account, "private", signal);
         return;
       }
       let reuse: BoundTelegramState | undefined;
@@ -2125,17 +2132,19 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const scope = reuse ? "\nAuthorized chats: " + Object.keys(reuse.config.chats).join(", ") +
           "\nAuthorized senders: " + Object.keys(reuse.config.senders).join(", ") +
           "\nReplies & feedback: " + (reuse.config.writesEnabled ? "Enabled" : "Disabled") : "\nConnect and confirm a private chat again.";
-        if (!await confirm("Move @" + account.username + " to this session?", "Previous assignment: " +
+        if (!await confirm(sameSession(observed) ? "Finish interrupted setup for @" + account.username + "?" :
+          "Move @" + account.username + " to this session?", "Previous assignment: " +
           oneLine(observed.sessionFile ?? observed.sessionId) + ". Its inbox and history stay there; new requests use a fresh reception cutoff." +
           (replaces ? " This session's previous binding will stop." : "") + scope)) return;
       } else if (replaces && !await confirm("Use @" + account.username + " for this session?",
         "Replace the current binding; its inbox and reply history stay here. Connect a chat to start listening.")) return;
       guard();
       if (boundTelegram(b.state) && matchesTelegramOwner(accounts.reservation(b.state.config.botId), owner(b)) &&
-          !await unbindTelegram(b, signal)) return;
+          !await unbindTelegram(b, signal)) throw new ConfigError("Could not disconnect the current bot. Reopen settings and retry.");
       guard();
-      if (await linkTelegram(b, account, signal, observed, reuse) && !telegramReady(b.state as BoundTelegramState)) {
-        await pairTelegram(b, account, "private", signal);
+      if (await linkTelegram(b, account, signal, observed, reuse)) {
+        const assigned = currentBinding(account.botId);
+        if (assigned && !telegramReady(assigned)) await pairTelegram(b, account, "private", signal);
       }
     };
     const creationAccounts = async () => {
@@ -2171,19 +2180,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (await confirm("Create a bot with BotFather", "Open https://t.me/BotFather, use /newbot and copy the new token. Continue to import it.")) return importAccount("agent");
         }
         if (method !== "managed") return;
-        let manager = managers[0];
+        let manager: TelegramAccount | undefined = managers[0];
         if (managers.length > 1) {
           const id = await choose("Select bot creation account", managers.map(account => ({ id: account.botId, label: "@" + account.username })));
-          manager = managers.find(account => account.botId === id)!;
+          manager = managers.find(account => account.botId === id);
         }
         if (!managers.length && await confirm("One-time bot creation setup",
           "Create a separate bot with https://t.me/BotFather and copy its token. It can obtain tokens for bots you create through it; it does not relay messages.")) {
-          manager = (await importAccount("manager"))!;
+          manager = await importAccount("manager");
         }
         if (!manager) return;
         if (!manager.managerCreatorId) {
+          const managerId = manager.botId;
           await pairTelegram(b, manager, "private", signal);
-          manager = accounts.list().find(account => account.botId === manager.botId)!;
+          manager = accounts.list().find(account => account.botId === managerId);
         }
         if (!manager?.managerCreatorId) return;
         const registered = await registerManaged(b, manager, signal);
@@ -2239,7 +2249,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const blocked = !!lock && !(state && b.telegram);
         const moved = boundTelegram(b.state) && b.state.config.botId === botId && !state;
         const title = "Telegram › " + name + " · " + (blocked ? "Operation locked" : !account ? "Missing credential" :
-          account.needsAttention ? "Replace token" : state ? runtimeStatus(state) : moved ? "Moved" : reservation ? "Assigned elsewhere" : "Available");
+          account.needsAttention ? "Replace token" : state ? runtimeStatus(state) : sameSession(reservation) ? "Incomplete assignment" :
+          moved ? "Moved" : reservation ? "Assigned elsewhere" : "Available");
         const rows: SettingsRow[] = [];
         if (blocked) {
           rows.push({ id: "recover", label: "Recover stopped operation", description: "Stop the owning listener first. Only recover an abandoned lock." });
@@ -2254,7 +2265,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }
           rows.push({ id: "advanced", label: "Advanced", value: "›" });
         } else if (account && !account.needsAttention) {
-          rows.push({ id: "use", label: reservation ? "Move to this session" : "Use this bot",
+          rows.push({ id: "use", label: sameSession(reservation) ? "Finish setup" : reservation ? "Move to this session" : "Use this bot",
             description: reservation ? "The previous session keeps its history; no other operation may hold the bot." : "Connect this bot and start listening." });
         }
         if (reservation && !state) rows.push({ id: "assignment", label: "View assignment", value: oneLine(reservation.sessionId) });
@@ -2262,9 +2273,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!blocked && (!state || !account || account.needsAttention)) {
           if (account && !lock) rows.push({ id: "replace", label: "Replace token" });
           if (account && !reservation && !lock) rows.push({ id: "remove", label: "Remove from Pi Bots" });
-          if (state || moved) rows.push({ id: "disconnect", label: "Disconnect from this session" });
+          if (state) rows.push({ id: "disconnect", label: "Disconnect from this session" });
           if (!account && reservation && !state) rows.push({ id: "repair", label: "Repair incomplete assignment" });
         }
+        if (moved && !sameSession(reservation)) rows.push({ id: "disconnect", label: "Forget old assignment", description: "Remove only this session's obsolete binding." });
         const action = await choose(title, rows);
         if (!action) return;
         try {
@@ -2292,15 +2304,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (advanced === "replace" && account && await importAccount("agent", account)) {
             if (currentBinding(botId)?.active) startTelegram(b);
           }
-          if (advanced === "disconnect" && await confirm("Disconnect " + name + " from this session?",
-            "Stop listening and retain this session's history. The bot itself stays registered.")) { await unbindTelegram(b, signal); return; }
+          if (advanced === "disconnect" && await confirm(moved ? "Forget old assignment?" : "Disconnect " + name + " from this session?",
+            moved ? "Clear only this session's obsolete binding. The bot's new owner and this session's history are unchanged." :
+              "Stop listening and retain this session's history. The bot itself stays registered.")) {
+            if (!await unbindTelegram(b, signal)) throw new ConfigError("Could not disconnect the bot. Reopen settings and retry.");
+            return;
+          }
           if (action === "remove" && account && await confirm("Remove " + name + " from Pi Bots?", "Remove the local token only; the Telegram bot and session history stay intact.")) {
             accounts.remove(botId); return;
           }
           if (action === "repair" && reservation) {
             if (await assignedTelegram(botId, reservation)) throw new ConfigError("The saved assignment still exists. Import its bot token or disconnect the original session.");
             if (await confirm("Release incomplete assignment?", "No matching saved binding was found. Confirm the original operation has stopped.")) {
-              accounts.recoverReservation(botId, reservation); return;
+              await accounts.recoverReservation(botId, reservation, async () => !(await assignedTelegram(botId, reservation)), signal);
+              return;
             }
           }
         } catch (error) { report(error); }
@@ -2324,7 +2341,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           const moved = boundTelegram(b.state) && b.state.config.botId === botId && !state;
           return { id: botId, label: account ? "@" + account.username : "Bot " + botId,
             value: held ? "Operation locked" : !account ? "Missing credential" : account.needsAttention ? "Replace token" :
-              state ? runtimeStatus(state) : moved ? "Moved" : reservation ? "Assigned elsewhere" : "Available" };
+              state ? runtimeStatus(state) : sameSession(reservation) ? "Incomplete assignment" :
+                moved ? "Moved" : reservation ? "Assigned elsewhere" : "Available" };
         });
         const action = await choose("Pi Bots settings › Telegram", [
           ...rows, { id: "create", label: "Create new bot" }, { id: "import", label: "Import existing bot" },
@@ -2333,14 +2351,16 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           })),
         ], boundTelegram(b.state) ? b.state.config.botId : undefined);
         if (!action) return;
-        if (ids.includes(action)) await botMenu(action);
-        else if (action === "create" || action === "import") {
-          const account = action === "create" ? await createBot() : await importAccount("agent");
-          if (account) { await useBot(account); await botMenu(account.botId); }
-        } else {
-          const lock = locks.find(l => l.name === action);
-          if (lock) await recoverLock(lock);
-        }
+        try {
+          if (ids.includes(action)) await botMenu(action);
+          else if (action === "create" || action === "import") {
+            const account = action === "create" ? await createBot() : await importAccount("agent");
+            if (account) { await useBot(account); await botMenu(account.botId); }
+          } else {
+            const lock = locks.find(l => l.name === action);
+            if (lock) await recoverLock(lock);
+          }
+        } catch (error) { report(error); }
       } catch (error) { report(error); return; }
     }
   }
@@ -2387,8 +2407,18 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (arg) { ctx.ui.notify("Usage: /bot-status", "warning"); return; }
         if (b.state?.provider === "telegram") {
           const state = b.state;
-          ctx.ui.notify("Telegram: " + (!state.config.botId ? "unbound" : state.active ? telegramLive(b, b.telegram) ? "listening" : "not verified/listening" : "paused") +
-            " · " + (b.telegram?.operation?.identity.username ?? state.config.botId ?? "no account") +
+          let connection = !state.config.botId ? "unbound" : !state.activatedAt ? "finish setup" :
+            state.active ? telegramLive(b, b.telegram) ? "listening" : "not verified/listening" : "paused";
+          let name = b.telegram?.operation?.identity.username ?? state.config.botId ?? "no bot";
+          if (state.config.botId) {
+            try {
+              const accounts = registry();
+              if (!matchesTelegramOwner(accounts.reservation(state.config.botId), owner(b))) connection = "moved or disconnected";
+              const account = accounts.list().find(a => a.botId === state.config.botId);
+              if (account) name = "@" + account.username;
+            } catch { connection = "ownership/credential unavailable"; }
+          }
+          ctx.ui.notify("Telegram: " + connection + " · " + name +
             "\nAuthorized chats: " + (Object.keys(state.config.chats).join(", ") || "none") +
             "\nAuthorized senders: " + (Object.keys(state.config.senders).join(", ") || "none") +
             "\nInbox: " + Object.values(state.messages).filter(record => record.status === "pending" || record.status === "dispatching").length +

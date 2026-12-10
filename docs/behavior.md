@@ -133,9 +133,9 @@ independent tools or GitHub permissions.
 ## Settings saves and account identity
 
 `/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. Escape from the GitHub settings page validates
-and applies changes; a failed save keeps unapplied edits in the draft. Closing
-a dirty list requires confirmation to discard. Editing alone does not restart
-polling. Saving a new bot configuration activates it; saving an existing
+and applies changes; a failed save keeps unapplied edits in the draft.
+**Discard changes** explicitly abandons unapplied edits. Editing alone does
+not restart polling. Saving a new bot configuration activates it; saving an existing
 paused bot keeps it paused. Esc cancels an individual field edit; return to
 the main list before saving. Listening sources, thread filters, polling
 interval and receipt label are under **Advanced**. Select a repository and

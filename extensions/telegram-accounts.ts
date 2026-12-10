@@ -325,13 +325,15 @@ export class TelegramAccounts {
     }, signal);
   }
 
-  /** Only after confirming the old session no longer has a binding. */
-  recoverReservation(botId: string, observed: TelegramOwner): void {
-    this.#mutate(() => {
+  /** Recheck the missing binding under the registry lock; no operation may start in between. */
+  async recoverReservation(botId: string, observed: TelegramOwner, isOrphan: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
+    await this.#mutateRuntime(async () => {
       if (!sameAssignment(this.reservation(botId), observed)) throw new TelegramOwnershipError('Bot assignment changed. Inspect it again.');
       this.#idle(botId, 'agent');
+      if (!await isOrphan()) throw new TelegramOwnershipError('The assigned session still has this binding. Move the bot instead.');
+      signal?.throwIfAborted();
       this.#delete('owner-' + botId);
-    });
+    }, signal);
   }
 
   remove(botId: string): void {
