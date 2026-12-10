@@ -106,7 +106,10 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   const settings = new Map<ExtensionContext, SettingsScript[]>();
   registerBot(api, () => dir, () => github, async (ctx, draft, { save, telegram }) => {
     await settings.get(ctx)?.shift()?.(draft, save, telegram);
-  }, telegramFetch);
+  }, telegramFetch, async (ctx, signal, title, rows) => {
+    const selection = await ctx.ui.select(title, rows.map(row => row.label), { signal });
+    return rows.find(row => row.label === selection)?.id;
+  });
   assert.deepEqual([...commandHandlers.keys()], ["bot", "bot-config", "bot-inbox", "bot-status", "bot-stop"]);
   let latest: ExtensionContext | undefined;
   t.after(async () => {
@@ -3397,7 +3400,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await accounts.importToken(telegramToken);
   s = h.session("telegram-native", false);
   await s.start();
-  s.selections.push("Bind Telegram account", 0, "Pair private chat");
+  s.selections.push("Account", 0, "Chats", "Connect private chat");
   await s.configureScript(async (_draft, _save, telegram) => { assert.ok(telegram); await telegram(); });
   const paired = await s.inbox.peekState();
   assert.ok(paired?.provider === "telegram" && !paired.active);
@@ -3409,7 +3412,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await waitFor(() => activePolls === 1);
   phase = "group";
   queued = false;
-  s.selections.push("Authorize group/forum");
+  s.selections.push("Chats", "Connect group / forum");
   await s.command("bot-config");
   await waitFor(() => activePolls === 1);
   await s.command("bot-stop");
@@ -3459,7 +3462,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(sends, 1);
   const pendingWrite = s.reply("settling", undefined, undefined, reference);
   await waitFor(() => Promise.race([mutationEntered.promise.then(() => true), delay(10, false)]));
-  s.selections.push("Unbind Telegram account");
+  s.selections.push("Account", "Unbind Telegram account");
   const unbinding = s.command("bot-config");
   try {
     await waitFor(() => Promise.race([mutationAborted.promise.then(() => true), delay(10, false)]));
@@ -3585,7 +3588,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
     await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
     await s.inbox.saveState({ ...state, config: { ...state.config, senders: { "43": state.activatedAt }, chats: { "43": state.activatedAt } } });
   } finally { await lock.close(); }
-  s.selections.push("Authorize group/forum");
+  s.selections.push("Chats", "Connect group / forum");
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(current?.provider === "telegram");
@@ -3619,14 +3622,15 @@ test("GitHub → Telegram → GitHub retains published reply provenance with a f
   assert.ok(initial?.provider === "github");
   const target = initial.reactionTargets["posted-1"];
   assert.ok(target);
-  s.selections.push("Bind Telegram account", 0);
+  s.selections.push("Account", 0);
   await s.configureScript(async (_draft, _save, telegram) => { assert.ok(telegram); await telegram(); });
   assert.equal((await s.inbox.peekState())?.provider, "telegram");
-  s.selections.push("Unbind Telegram account", "Configure GitHub");
+  s.selections.push("Provider");
   resumed = true;
   await s.configure({ handle: "@bot", sources: ["issue_comment"], authors: [account], repositories: [repository] });
   const restored = await s.inbox.peekState();
   assert.ok(restored?.provider === "github");
+  assert.equal(accounts.reservation("710"), undefined);
   assert.deepEqual(restored.replies["published-before-switch"], initial.replies["published-before-switch"]);
   assert.deepEqual({ ...restored.reactionTargets["posted-1"], checkpointAt: undefined }, { ...target, checkpointAt: undefined });
   assert.ok(restored.reactionSince > initial.reactionSince);

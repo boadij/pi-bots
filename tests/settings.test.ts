@@ -3,7 +3,7 @@ import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, isFocusable, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { editSettings, promptSecret, type SettingsDraft } from "../extensions/settings.ts";
+import { editSettings, promptSecret, selectSettingsAction, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
 const theme = { fg: (_token: string, value: string) => value, bold: (value: string) => value } as Theme;
@@ -119,7 +119,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
 });
 
 test("global-only selection saves independently; save rebases draft to clean", async () => {
-  const views = [keys(up, enter), keys(down, enter), keys(save), keys(save, esc)];
+  const views = [keys(up, enter), keys(enter), keys(down, enter), keys(save), keys(save, esc)];
   const { ctx, draft, controller } = fixture(views);
   let saveCalls = 0;
   await editSettings(ctx, draft, {
@@ -217,4 +217,15 @@ test("the provider row opens Telegram settings without saving a GitHub draft", a
     save: async () => assert.fail("must not save GitHub config"), telegram: async () => { selected = true; } });
   assert.equal(selected, true);
   assert.deepEqual(draft, original);
+});
+
+
+test("native immediate settings rows return stable IDs and Escape cancels", async () => {
+  const rows = [{ id: "account", label: "Account", value: "@reviewer_bot" }, { id: "chats", label: "Chats", value: "1 authorized" }];
+  const { ctx, controller } = fixture([component => {
+    assert.match(component.render(72).map(stripVTControlCharacters).join(" "), /@reviewer_bot/);
+    keys(down, enter)(component);
+  }, keys(esc)]);
+  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), "chats");
+  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), undefined);
 });

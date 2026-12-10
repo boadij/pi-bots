@@ -26,13 +26,14 @@ export type SettingsDraft = {
 };
 type Options = {
   signal: AbortSignal;
-  telegram?: () => Promise<void>;
+  telegram?: (page?: "accounts") => Promise<void>;
+  lifecycle?: { label(): string | undefined; run(draft: SettingsDraft): Promise<string | undefined> };
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
 type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount";
-type Action = { kind: "save" | "close" | "telegram" } | { kind: "edit"; field: Field };
+type Action = { kind: "save" | "close" | "telegram" | "advanced" | "accounts" | "lifecycle" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
 const summary = (items: readonly string[], fallback: string) => items.length ? items[0] + (items.length > 1 ? " +" + (items.length - 1) : "") : fallback;
@@ -96,6 +97,20 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
   });
 }
 
+export type SettingsRow = { id: string; label: string; value?: string; description?: string };
+
+// Use the same native list for immediate operations and draft submenus.
+export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortSignal, title: string, rows: readonly SettingsRow[]): Promise<string | undefined> {
+  if (!rows.length) return undefined;
+  return view<string>(ctx, signal, title, (theme, finish, height) => {
+    const list = new SettingsList(rows.map(row => ({
+      id: row.id, label: display(row.label), currentValue: display(row.value ?? ""), description: row.description,
+      submenu: () => { finish(row.id); return new Container(); },
+    })), height, getSettingsListTheme(), () => {}, () => finish(), { enableSearch: true });
+    return panel(theme, display(title), list, "↑↓ Navigate · Enter Select · Esc Back");
+  });
+}
+
 // Pass a non-secret title. Use the accepted value directly, not as part of a settings draft.
 export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, title: string): Promise<string | undefined> {
   const pasteStart = "\x1b[200~";
@@ -146,11 +161,11 @@ export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, t
   }
 }
 
-export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, telegram }: Options): Promise<void> {
+export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, telegram, lifecycle }: Options): Promise<void> {
   let baseline = botValues(draft);
   let defaultBaseline = draft.defaultAccount;
   let diagnostic: string | undefined;
-  let selected: Field | "writes" | undefined;
+  let selected: Field | "writes" | "advanced" | "accounts" | "lifecycle" | undefined;
   const updateDirty = () => {
     draft.botDirty = !isDeepStrictEqual(baseline, botValues(draft));
     draft.globalDirty = draft.defaultAccount !== defaultBaseline;
@@ -288,11 +303,12 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           return new Container();
         },
       });
-      const threads = draft.threadEdit?.kind === "replace" ? draft.threadEdit.groups.reduce((count, group) => count + csv(group.numbers).length, 0)
-        : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
+      const actionRow = (id: "advanced" | "accounts" | "lifecycle", label: string, currentValue = "", description?: string): SettingItem => ({
+        id, label, currentValue, description, submenu: () => { selected = id; finish({ kind: id }); return new Container(); },
+      });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
       const items: SettingItem[] = [
-        ...(telegram ? [{ id: "provider", label: "Provider", currentValue: "GitHub", description: "Open Telegram account and binding settings.",
+        ...(telegram ? [{ id: "provider", label: "Provider", currentValue: "GitHub", description: "Browse Telegram settings. The current binding stays unchanged until you confirm a change.",
           submenu: () => { finish({ kind: "telegram" }); return new Container(); } }] : []),
         field("handle", "Handle", draft.handle === undefined ? "Automatic (GitHub login)" : draft.handle, "Literal address recognized in GitHub messages."),
         field("account", "GitHub account", accountLabel(draft.account, draft.defaultAccount), "Credential for this bot only. Does not change authorized senders."),
@@ -300,13 +316,11 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         field("authors", "Authorized senders", senderPending ? "Verified normal CLI identity, if available" : summary(csv(authorLogins()), "None"),
           senderPending ? "On save, use the verified normal CLI identity if available. Enter to choose senders instead."
             : "Separate from the bot account. Enter explicitly replaces saved senders."),
-        field("sources", "Listening sources", draft.sources.length === SOURCE_KINDS.length ? "All" : summary(draft.sources, "None"), "GitHub content types monitored in this session."),
-        field("threads", "Thread filters", threads === undefined ? "All threads" : threads + " restricted", "Restrict by repository and thread kind. Explicitly select repositories before saving replacement filters if discovery has not happened."),
-        field("interval", "Polling interval", draft.pollIntervalSeconds + "s", "Primary polling interval in seconds (1–86400)."),
-        { id: "writes", label: "GitHub writes", currentValue: draft.writesEnabled ? "Enabled" : "Disabled",
+        { id: "writes", label: "Replies & feedback", currentValue: draft.writesEnabled ? "Enabled" : "Disabled",
           values: ["Enabled", "Disabled"], description: "Allow replies and delivery feedback on GitHub." },
-        field("label", "Receipt label", draft.receiptLabelSuffix ? RECEIPT_PREFIX + draft.receiptLabelSuffix : "Disabled", "Optional suffix for a delivery receipt label."),
-        field("defaultAccount", "Global default account", draft.defaultAccount ?? cli, "Profile preference for new bots. Does not change existing bots."),
+        actionRow("advanced", "Advanced", "", "Listening sources, thread filters, polling interval and receipt label."),
+        ...(!draft.botDirty && !draft.globalDirty && lifecycle?.label() ? [actionRow("lifecycle", lifecycle.label()!)] : []),
+        actionRow("accounts", "Manage accounts", "", "Profile-wide account settings."),
       ];
       const header = new Text("", 0, 0);
       const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings")) + " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"));
@@ -320,7 +334,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
-      container.addChild(new Text(theme.fg("dim", "Ctrl+S Save · Esc Close"), 0, 0));
+      container.addChild(new Text(theme.fg("dim", "Ctrl+S " + (draft.botDirty && lifecycle?.label() === "Start listening" ? "Save & start" : "Save") + " · Esc Close"), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
       container.addChild(list);
       return Object.assign(container, {
@@ -346,6 +360,33 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       if (action.kind === "edit") {
         await edit(action.field);
         updateDirty();
+      } else if (action.kind === "advanced") {
+        for (;;) {
+          const threads = draft.threadEdit?.kind === "replace" ? draft.threadEdit.groups.reduce((count, group) => count + csv(group.numbers).length, 0)
+            : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
+          const fields: (SettingsRow & { id: Field })[] = [
+            { id: "sources", label: "Listening sources", value: draft.sources.length === SOURCE_KINDS.length ? "All" : summary(draft.sources, "None") },
+            { id: "threads", label: "Thread filters", value: threads === undefined ? "All threads" : threads + " restricted" },
+            { id: "interval", label: "Polling interval", value: draft.pollIntervalSeconds + "s" },
+            { id: "label", label: "Receipt label", value: draft.receiptLabelSuffix ? RECEIPT_PREFIX + draft.receiptLabelSuffix : "Disabled" },
+          ];
+          const choice = await selectSettingsAction(ctx, signal, "GitHub · Advanced", fields);
+          const field = fields.find(row => row.id === choice);
+          if (!field) break;
+          await edit(field.id);
+          updateDirty();
+        }
+      } else if (action.kind === "accounts") {
+        const choice = await selectSettingsAction(ctx, signal, "Manage accounts", [
+          { id: "default", label: "Default GitHub account", value: draft.defaultAccount ?? cli },
+          ...(telegram ? [{ id: "telegram", label: "Telegram accounts" }] : []),
+        ]);
+        if (choice === "default") { await accountField(true); updateDirty(); }
+        if (choice === "telegram") await telegram?.("accounts");
+      } else if (action.kind === "lifecycle" && lifecycle) {
+        diagnostic = await lifecycle.run(draft);
+        baseline = botValues(draft);
+        defaultBaseline = draft.defaultAccount;
       } else if (draft.botDirty || draft.globalDirty) {
         diagnostic = await save(draft);
         signal.throwIfAborted();
