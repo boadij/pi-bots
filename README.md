@@ -60,13 +60,13 @@ Post a new GitHub comment:
 
 Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is idle. The 👀 reaction confirms delivery, not task completion.
 
-### Telegram (draft integration)
+### Telegram
 
-The draft implementation is in this branch, not the npm quick start above. The setup and reply paths have offline fixture coverage, not live Telegram verification.
+Use a Pi Bots version containing the Telegram integration.
 
-1. Create a dedicated bot with [BotFather](https://t.me/BotFather). In Pi, open `/bot-config`, choose **Provider** to open Telegram settings, then choose **Import agent token**. Enter the token at the masked prompt.
-2. Choose **Bind Telegram account**, then **Pair private chat**. Follow the Telegram link, start the bot and confirm the observed sender and chat in Pi. Run bare `/bot` to start listening.
-3. Send a private message, or use **Authorize group/forum** in Pi before posting `@reviewer_bot Please review this and reply here.` in a group or forum topic. To publish a reply the agent uses `bot_reply`; ordinary Pi output stays local.
+1. Open `/bot-config` → **Telegram** → **Account**. Select a registered bot, create one or import a token from [BotFather](https://t.me/BotFather).
+2. Choose **Chats → Connect private chat**. Follow the link and confirm the pairing in Pi.
+3. Choose **Start listening** (or run `/bot`) and send a message to your bot. For groups, first connect the group under **Chats**, then mention the bot by its native username.
 
 See [Telegram setup, limits and verification](docs/behavior.md#telegram) for group privacy, optional Managed Bots registration and recovery.
 
@@ -105,7 +105,7 @@ Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-h
 | `/bot-inbox` | Inspect and manage unresolved requests |
 | `/bot-stop` | Pause |
 
-New bots listen for new requests, not historical messages. Accepted requests are stored locally, and resuming the same saved Pi session can recover verifiable missed requests. GitHub writes are enabled by default; disable them in settings for read-only listening.
+New bots listen for new requests, not historical messages. Accepted requests are stored locally, and resuming the same saved Pi session can recover verifiable missed requests. Replies and delivery feedback are enabled by default; disable them in settings for read-only listening.
 
 ## Learn more
 

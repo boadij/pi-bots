@@ -132,12 +132,15 @@ independent tools or GitHub permissions.
 
 ## Settings saves and account identity
 
-The native settings list edits a draft. Ctrl+S from the main list validates
+`/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. Ctrl+S from the main list validates
 and applies changes; a failed save keeps unapplied edits in the draft. Closing
 a dirty list requires confirmation to discard. Editing alone does not restart
 polling. Saving a new bot configuration activates it; saving an existing
 paused bot keeps it paused. Esc cancels an individual field edit; return to
-the main list before saving.
+the main list before saving. Listening sources, thread filters, polling
+interval and receipt label are under **Advanced**. Select a repository and
+thread kind to edit its filter, or explicitly clear all filters. The profile
+default is under **GitHub → Advanced → Default account (profile)**.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -145,7 +148,7 @@ credential lookup, including inherited token variables. Named mode looks up
 the saved login in GitHub CLI storage without inherited token overrides.
 Pi Bots does not save tokens, switch the active CLI account or change the
 environment for ordinary `gh` or Git commands. Polling, reply publication and
-receipt writes all use the bot's selected credential. In the **GitHub account**
+receipt writes all use the bot's selected credential. In the GitHub **Account**
 row, choose normal CLI credentials or a stored named account. Browsing named
 accounts requires a `gh` version supporting `gh auth status --json hosts`;
 older versions (for example, 2.46.0) must be upgraded. Normal CLI credentials
@@ -451,64 +454,58 @@ does not mean the agent completed the request.
 
 ## Telegram
 
-Telegram is implemented in the draft integration for [#42](https://github.com/boadij/pi-bots/issues/42).
-The workflows below describe the implementation, not live verification. See
-[development evidence](#development-evidence) for the distinction.
+Telegram uses a dedicated bot per session. See [development evidence](#development-evidence) for verification scope.
 
 ### Setup and controls
 
-1. In interactive Pi, run `/bot-config` and open Telegram from the **Provider**
-   row if starting from GitHub settings. Choose **Import agent token** and
-   enter the dedicated bot's BotFather token in the masked prompt.
-2. Choose **Bind Telegram account** and confirm the account. This reserves it
-   for this session and leaves it paused. Choose **Pair private chat**, follow
-   the five-minute Telegram link, start the bot and confirm the observed human
-   and chat IDs in Pi. Pairing is single-use and does not deliver a request.
-3. Run bare `/bot` to activate. Telegram uses its native username, not a
-   `/bot @handle` argument. First activation sets a cutoff for ordinary requests.
-4. To add a group or forum, have an already paired human follow **Authorize
-   group/forum** and confirm the observed IDs in Pi. This explicitly opts in
-   to full group reception; Pi requests the Telegram setting if needed and
-   verifies the capability. Check BotFather group/privacy settings and remove
-   and re-add the bot if needed. Local acceptance still requires both an
+1. Open `/bot-config`, select **Telegram**, then **Account**.
+   Select an available bot, **Import existing bot** with its BotFather token,
+   or **Create new bot**. Confirm assignment. It stays paused.
+2. Open **Chats → Connect private chat**, follow the five-minute Telegram
+   link, start the bot and confirm the observed human and chat IDs in Pi.
+   Pairing is single-use and does not deliver a request.
+3. Choose **Start listening** or run bare `/bot`. First activation sets a
+   cutoff for ordinary requests.
+4. To add a group or forum, have an already paired human follow
+   **Chats → Connect group / forum** and confirm the observed IDs in Pi.
+   This explicitly opts in to full group reception; Pi requests and verifies
+   the capability. Check BotFather group/privacy settings and remove and
+   re-add the bot if needed. Local acceptance still requires both an
    authorized sender and chat, plus native addressing. Group authorization
    covers its topics; there is no separate per-topic allowlist.
 
-Use the same pairing flow for more humans, or **Remove authorized sender or
-chat** to narrow scope. Continuously authorized IDs retain their reception
-cutoffs; new or re-added IDs have a new cutoff. Use `/bot-status` to check
-listening state, account, authorized IDs, inbox counts, write setting, last
-contact and reported problems. Use `/bot-inbox` for held or uncertain deliveries
-and `/bot-stop` to pause without releasing the account or clearing history.
+Use **Authorized senders** to pair another human or remove a sender; use
+**Chats** to remove a chat. Continuously authorized IDs retain their reception
+cutoffs; new or re-added IDs have a new cutoff. Use `/bot-status` for diagnostics,
+`/bot-inbox` for held or uncertain deliveries and **Pause listening** or
+`/bot-stop` to pause without releasing the account or clearing history.
 If the binding was activated before, resume it before pairing again so setup
 can preserve its eligible backlog.
 
-Telegram menu actions apply on confirmation, separately from the GitHub
-Ctrl+S draft. Exiting the menu does not undo committed changes. Binding from
-GitHub replaces the current provider configuration, not the inbox history.
-To change Telegram accounts or return to GitHub, **Unbind Telegram account**
-first. Unbind settles in-flight work, clears the binding and retains history
-and the locally registered account. Then bind another Telegram account or
-choose **Configure GitHub** and save a GitHub configuration. **Replace account
-token** requires an idle account and verifies the same bot ID and role; pause
-a running listener first and resume after replacement. **Remove local
-account** requires an idle, unbound account and removes only its local
-credential, not the Telegram bot or session history.
+Telegram operations apply on confirmation, separately from the GitHub Ctrl+S
+draft. Browsing another provider does not change the current binding.
+Selecting another account or saving a GitHub configuration explicitly confirms
+the switch and releases a bound Telegram account before replacing it. The
+session may remain unbound if a subsequent operation fails; previously
+accepted history is retained. **Account → Unbind account** releases
+the assignment without deleting the account. **Account → Manage registered accounts** offers token
+replacement (idle account, same verified ID and role) and removal of idle,
+unbound local credentials. Recovery is under **Manage registered accounts**.
 
 ### Optional Managed Bots registration
 
-Direct token import does not require a manager. To use Telegram's Managed
-Bots flow, choose **Import management token** for a separate, restricted bot,
-then **Pair management human**. Choose **Create or recover a managed bot**,
-confirm enabling management if prompted, and follow the Telegram creation
-link. The manager can retrieve credentials for its managed bots. Pi Bots polls
-it during explicit setup, checks the creator and bot IDs, and registers the
-result locally before acknowledging the update. Registration does not bind or
-activate the account. Existing-account events can require explicit credential
-replacement; they do not silently rotate a token or transfer ownership. If
-an unfinished registration's update is still pending, reopen the registration
-flow; if it has expired, use direct token import. The manager does not relay
-messages for agent bots.
+**Account → Create new bot** offers BotFather or Managed Bots. For Managed
+Bots, select an existing management bot or import a separate restricted
+management token when needed. Pair its human if not already paired, confirm
+enabling management if prompted, and follow the Telegram creation link.
+The manager can retrieve credentials for its managed bots. Pi Bots polls
+it during explicit setup, checks creator and bot IDs, and registers the
+result locally before acknowledging the update. Select the verified agent
+account explicitly after registration; it is not automatically bound.
+Existing-account events can require explicit credential replacement; they do
+not silently rotate a token or transfer ownership. If an unfinished
+registration's update is still pending, reopen creation; if it has expired,
+use direct token import. The manager does not relay messages for agent bots.
 
 ### Credentials, ownership and recovery
 
@@ -532,7 +529,7 @@ reservation and credential still match. No webhook is removed automatically.
 These are local locks, not coordination across profiles or machines; using the
 same token with another receiver is unsupported.
 
-Use **Recover local Telegram ownership** to inspect locks and reservations.
+Use **Account → Manage registered accounts → Recover local ownership** to inspect locks and reservations.
 Locks are not leases and are never reclaimed just because they are old or a
 PID appears absent. Before explicit lock recovery, verify that the old
 operation has stopped; for the registry lock, stop all profile writers first.
@@ -685,11 +682,9 @@ validation. Fixture observations are not proof of all end-to-end behaviors.
 Telegram offline fixtures cover pairing and persistence before ACK, exclusive
 ownership, admission while Pi is busy, transcript receipt checks, exact topic
 reply parameters and unbind waiting for an in-flight write. Fake API responses
-are not observed Telegram behavior. Live verification is still pending for
-private setup, Managed Bots creation and recovery, group privacy/re-add,
-independent receivers and conflicts, General and explicit forum routing,
-rich/document replies and reaction availability. The fixture tests are not
-an integrated native Pi smoke test; report native smoke separately.
+are not observed Telegram behavior. See [PR #55](https://github.com/boadij/pi-bots/pull/55) for exact-revision live Telegram and native Pi evidence and its limits.
+Later changes do not inherit claims of rerun verification. The fixture tests
+are not an integrated native Pi smoke test; report native smoke separately.
 
 ## Distribution policy
 
