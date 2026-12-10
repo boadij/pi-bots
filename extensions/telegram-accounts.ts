@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
@@ -17,7 +18,7 @@ export type TelegramOperation = {
   readonly identity: TelegramIdentity;
   readonly client: TelegramClient;
   fence(): boolean;
-  close(): void;
+  close(): Promise<void>;
 };
 
 const positiveId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
@@ -25,6 +26,10 @@ const username = (value: unknown): value is string => typeof value === 'string' 
 const validToken = (value: unknown): value is string => typeof value === 'string' && /^\d{1,16}:[A-Za-z0-9_-]{1,128}$/.test(value);
 const nonce = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+class RegistryBusy extends Error {}
+export class TelegramLockCleanupError extends Error {
+  constructor() { super('Telegram runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }
+}
 const storageError = () => new Error('Telegram account storage is invalid, unsafe or unavailable.');
 
 function protect(stat: Stats, directory: boolean, forbidden: number) {
@@ -125,7 +130,10 @@ export class TelegramAccounts {
       syncDirectory(this.#root);
     } catch (error) {
       try { unlinkSync(temp); } catch { /* No temporary file or storage unavailable. */ }
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('Telegram account or operation is already claimed.');
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        if (name === 'registry.lock') throw new RegistryBusy('Telegram registry is busy; check local ownership if it persists.');
+        throw new Error('Telegram account or operation is already claimed.');
+      }
       throw storageError();
     }
   }
@@ -168,6 +176,18 @@ export class TelegramAccounts {
     this.#ensure();
     const lock = this.#lock('registry.lock');
     try { return action(); } finally { lock.release(); }
+  }
+
+  async #mutateRuntime<T>(action: () => T, signal?: AbortSignal): Promise<T> {
+    const deadline = performance.now() + 1000;
+    for (;;) {
+      signal?.throwIfAborted();
+      try { return this.#mutate(action); }
+      catch (error) {
+        if (!(error instanceof RegistryBusy) || performance.now() >= deadline) throw error;
+        await delay(20, undefined, { signal });
+      }
+    }
   }
 
   #idle(botId: string, role: TelegramAccount['role']) {
@@ -279,10 +299,11 @@ export class TelegramAccounts {
           return lock.owns() && stillOwned();
         } catch { return false; }
       },
-      close: () => {
+      close: async () => {
         closed = true;
         // Serialize the ownership check and unlink with recovery and reacquisition.
-        this.#mutate(lock.release);
+        try { await this.#mutateRuntime(lock.release); }
+        catch { throw new TelegramLockCleanupError(); }
       },
     };
   }
@@ -295,19 +316,19 @@ export class TelegramAccounts {
   }
 
   /** Local binding maintenance only; grants no authority to poll or publish. */
-  lockBinding(botId: string, owner: TelegramOwner): { fence(): boolean; close(): void } {
-    return this.#mutate(() => this.#bindingLock(botId, owner));
+  lockBinding(botId: string, owner: TelegramOwner, signal?: AbortSignal): Promise<{ fence(): boolean; close(): Promise<void> }> {
+    return this.#mutateRuntime(() => this.#bindingLock(botId, owner), signal);
   }
 
   async open(botId: string, owner?: TelegramOwner, signal?: AbortSignal): Promise<TelegramOperation> {
-    const { credential, fence: ownsLock, close } = this.#mutate(() => {
+    const { credential, fence: ownsLock, close } = await this.#mutateRuntime(() => {
       const saved = this.#credential(botId);
       if (!saved) throw new Error('Telegram account is not registered.');
       if (saved.needsAttention) throw new Error('Telegram account needs explicit credential revalidation.');
       if (saved.role === 'agent' ? !owner : !!owner) throw new Error('Telegram account is not reserved for this operation.');
       const lock = owner ? this.#bindingLock(botId, owner) : this.#operationLock('management.lock');
       return { credential: saved, ...lock };
-    });
+    }, signal);
     const fence = () => {
       try {
         if (signal?.aborted || !ownsLock()) return false;
@@ -326,7 +347,7 @@ export class TelegramAccounts {
       const operation = { get identity() { return state.identity; }, client, fence, close };
       this.#operations.set(operation, state);
       return operation;
-    } catch (error) { close(); throw error; }
+    } catch (error) { await close(); throw error; }
   }
 
   #operation(operation: TelegramOperation, role: TelegramAccount['role']) {

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -12,8 +13,8 @@ import {
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type InboxRecord, type IncomingMessage,
   type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource,
 } from "./inbox.ts";
-import { TelegramAccounts, createTelegramPairing, isTelegramPairingControl, type TelegramAccount, type TelegramOperation } from "./telegram-accounts.ts";
-import { TelegramError, normalizeTelegramMessage, pollTelegram, selectTelegramPublication, type TelegramUpdate } from "./telegram.ts";
+import { TelegramAccounts, TelegramLockCleanupError, createTelegramPairing, isTelegramPairingControl, type TelegramAccount, type TelegramOperation } from "./telegram-accounts.ts";
+import { TelegramError, normalizeTelegramMessage, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
 import { editSettings, promptSecret, type SettingsDraft } from "./settings.ts";
 
 const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
@@ -330,6 +331,7 @@ type Binding = {
 type TelegramRuntime = {
   controller: AbortController;
   operation?: TelegramOperation;
+  ownerFile?: string;
   task?: Promise<void>;
   ready?: boolean;
   feedback?: boolean;
@@ -396,7 +398,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   function telegramError(b: Binding, error: unknown) {
-    b.problem = error instanceof TelegramError ? error.message + "." :
+    b.problem = error instanceof TelegramLockCleanupError ? error.message : error instanceof TelegramError ? error.message + "." :
       error instanceof Error && error.message === "Telegram webhook is active; polling was not started." ? error.message :
         "Telegram operation stopped; check account credentials, reservation and local runtime locks.";
     status(b);
@@ -419,6 +421,18 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     });
   }
 
+  async function readOwnedTelegram(b: Binding, botId: string, fence: () => void, recover = false) {
+    fence();
+    const observed = await b.inbox.peekState();
+    fence();
+    if (!boundTelegram(observed) || observed.config.botId !== botId) throw new TelegramError("conflict");
+    if (!recover) return observed;
+    const latest = await b.inbox.loadState();
+    fence();
+    if (!boundTelegram(latest) || latest.config.botId !== botId) throw new TelegramError("conflict");
+    return latest;
+  }
+
   function startTelegram(b: Binding, restoring = false) {
     const state = b.state;
     const botId = state?.provider === "telegram" && state.active ? state.config.botId : undefined;
@@ -433,21 +447,41 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const accounts = registry();
         const reservation = accounts.reservation(botId);
         if (b.file && reservation?.sessionId === b.id && !reservation.sessionFile) {
-          const lock = accounts.lockBinding(botId, owner(b));
-          try { accounts.reserve(botId, owner(b)); }
-          finally { lock.close(); }
+          const lock = await accounts.lockBinding(botId, owner(b), signal);
+          try {
+            await serialized(async () => {
+              await readOwnedTelegram(b, botId, () => {
+                signal.throwIfAborted();
+                if (!bound(b) || !lock.fence()) throw new TelegramError("conflict");
+              });
+              accounts.reserve(botId, owner(b));
+            });
+          }
+          finally { await lock.close(); }
         }
-        const operation = await accounts.open(botId, owner(b), signal);
+        let operation: TelegramOperation;
+        for (let failures = 0;; failures++) {
+          signal.throwIfAborted();
+          try {
+            const captured = owner(b);
+            operation = await accounts.open(botId, captured, signal);
+            run.ownerFile = captured.sessionFile;
+            break;
+          }
+          catch (error) {
+            signal.throwIfAborted();
+            if (!(error instanceof TelegramError) || !["unavailable", "rate_limited", "invalid_response"].includes(error.kind)) throw error;
+            telegramError(b, error);
+            await waitTelegramRetry(signal, failures, error);
+          }
+        }
         run.operation = operation;
         const fence = () => { if (!telegramOwns(b, run)) throw new TelegramError("conflict"); };
         await serialized(async () => {
-          fence();
-          const observed = await b.inbox.peekState();
-          fence();
-          if (!boundTelegram(observed) || !observed.active || observed.config.botId !== botId) throw new TelegramError("conflict");
-          const latest = await b.inbox.loadState();
-          fence();
-          if (!boundTelegram(latest) || !latest.active || latest.config.botId !== botId) throw new TelegramError("conflict");
+          const observed = await readOwnedTelegram(b, botId, fence);
+          if (!observed.active) throw new TelegramError("conflict");
+          const latest = await readOwnedTelegram(b, botId, fence, true);
+          if (!latest.active) throw new TelegramError("conflict");
           b.state = latest;
           if (b.file && !latest.sessionFile && !await commit(b, { ...latest })) return;
           run.ready = true;
@@ -467,12 +501,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           onError: error => telegramError(b, error),
         });
       } catch (error) {
+        if (error instanceof TelegramLockCleanupError && signal.aborted) b.ctx.ui.notify(error.message, "warning");
         if (!signal.aborted && bound(b)) telegramError(b, error);
       } finally {
         run.controller.abort();
         await Promise.allSettled(run.writes);
-        try { run.operation?.close(); }
-        catch (error) { if (bound(b)) telegramError(b, error); }
+        try { await run.operation?.close(); }
+        catch (error) {
+          const detail = error instanceof TelegramLockCleanupError ? error.message : new TelegramLockCleanupError().message;
+          if (bound(b)) { b.problem = detail; status(b); }
+          b.ctx.ui.notify(detail, "warning");
+        }
         if (b.telegram === run) b.telegram = undefined;
         b.initialVerificationPending = false;
         status(b);
@@ -1723,14 +1762,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
     void serialized(async () => {
       if (!bound(b)) return;
-      if (b.state && !b.file && ctx.sessionManager.getSessionFile()) {
-        if (b.state.provider === "github") await commit(b, { ...b.state });
-        else if (boundTelegram(b.state) && telegramLive(b, b.telegram)) {
+      if (ctx.sessionManager.getSessionFile()) {
+        if (b.state?.provider === "github" && !b.file) await commit(b, { ...b.state });
+        else if (boundTelegram(b.state) && telegramLive(b, b.telegram) && !b.telegram?.ownerFile) {
           const run = b.telegram!;
           const epoch = b.telegramEpoch;
-          if (await commit(b, { ...b.state }) && telegramLive(b, run)) {
-            // Strengthen the reservation after dropping the lock captured for the
-            // pre-transcript owner. Never revive a paused/replaced generation.
+          if ((b.file || await commit(b, { ...b.state })) && telegramLive(b, run)) {
+            // A concurrent receipt commit may already have bound the file. The
+            // runtime still needs to reopen with the stronger reservation owner.
             run.controller.abort();
             void run.task?.then(() => {
               if (bound(b) && b.telegramEpoch === epoch && b.state?.provider === "telegram" && b.state.active) startTelegram(b);
@@ -1757,7 +1796,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await settleTelegram(b);
     if (!bound(b) || b.blocked || signal?.aborted) return false;
     const accounts = registry();
-    const lock = accounts.lockBinding(state.config.botId, owner(b));
+    const lock = await accounts.lockBinding(state.config.botId, owner(b), signal);
     try {
       return await serialized(async () => {
         if (!bound(b) || b.blocked || signal?.aborted || !lock.fence()) return false;
@@ -1770,7 +1809,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (b.blocked || !bound(b) || !lock.fence() || signal?.aborted) return false;
         return commit(b, change(b.state as BoundTelegramState));
       });
-    } finally { lock.close(); }
+    } finally { await lock.close(); }
   }
 
   async function linkTelegram(b: Binding, account: TelegramAccount, signal: AbortSignal) {
@@ -1779,7 +1818,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const prior = b.state;
     if (boundTelegram(prior)) throw new ConfigError("Unbind the current Telegram account first.");
     accounts.reserve(botId, owner(b));
-    const lock = accounts.lockBinding(botId, owner(b));
+    const lock = await accounts.lockBinding(botId, owner(b), signal);
     try {
       await serialized(async () => {
         signal.throwIfAborted();
@@ -1796,21 +1835,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           status(b);
         }
       });
-    } finally { lock.close(); }
+    } finally { await lock.close(); }
   }
 
   async function pairTelegram(b: Binding, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal) {
     const state = b.state;
     const manager = account.role === "manager";
     if (!manager && (!boundTelegram(state) || state.config.botId !== account.botId)) throw new ConfigError("Select and bind this Telegram account first.");
-    if (!manager && boundTelegram(state) && !state.active && state.activatedAt) {
-      throw new ConfigError("Resume the paused listener with /bot before pairing, so its authorized backlog is preserved.");
-    }
-    if (kind === "group" && (!boundTelegram(state) || !Object.keys(state.config.senders).length)) {
-      throw new ConfigError("Pair a private chat before enrolling a group.");
-    }
-    if (kind === "group" && !await b.ctx.ui.confirm("Enable full Telegram group reception?",
-      "Only authorized, natively addressed messages will be accepted locally. If required, remove and re-add the bot after BotFather privacy changes.", { signal: commandSignal })) return;
     if (!manager) await settleTelegram(b);
     const accounts = registry();
     const cancelled = new AbortController();
@@ -1824,9 +1855,22 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             throw new TelegramError("conflict");
           }
         };
-        fence();
-        if (kind === "group") await accounts.setGroupReception(operation, signal);
-        const pair = createTelegramPairing(operation, { kind, authorizedHumans: kind === "group" && boundTelegram(state) ? Object.keys(state.config.senders) : [] });
+        const refreshed = manager ? undefined : await serialized(async () => {
+          const latest = await readOwnedTelegram(b, account.botId, fence);
+          b.state = latest;
+          return latest;
+        });
+        if (refreshed && !refreshed.active && refreshed.activatedAt) {
+          throw new ConfigError("Resume the paused listener with /bot before pairing, so its authorized backlog is preserved.");
+        }
+        if (kind === "group") {
+          if (!refreshed || !Object.keys(refreshed.config.senders).length) throw new ConfigError("Pair a private chat before enrolling a group.");
+          if (!await b.ctx.ui.confirm("Enable full Telegram group reception?",
+            "Only authorized, natively addressed messages will be accepted locally. If required, remove and re-add the bot after BotFather privacy changes.", { signal })) return;
+          fence();
+          await accounts.setGroupReception(operation, signal);
+        }
+        const pair = createTelegramPairing(operation, { kind, authorizedHumans: kind === "group" && refreshed ? Object.keys(refreshed.config.senders) : [] });
         if (!await b.ctx.ui.confirm("Open the Telegram pairing link", pair.url + " · Continue to wait for the Telegram confirmation (expires in five minutes).", { signal })) return;
         let saved = false;
         await pollTelegram(operation.client, { signal, fence, shouldStop: () => saved, onError: error => telegramError(b, error),
@@ -1840,8 +1884,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               if (!pairingFence()) throw new TelegramError("conflict");
               if (manager) accounts.setManagerCreator(operation, senderId);
               else {
-                const latest = b.state;
-                if (!boundTelegram(latest)) throw new TelegramError("conflict");
+                const latest = await readOwnedTelegram(b, account.botId, fence);
+                if (!pairingFence() || !refreshed || latest.active !== refreshed.active || latest.activatedAt !== refreshed.activatedAt ||
+                    !isDeepStrictEqual(latest.config, refreshed.config) || (kind === "group" && !Object.hasOwn(latest.config.senders, senderId))) {
+                  throw new TelegramError("conflict");
+                }
                 const at = new Date().toISOString();
                 const senders = { ...latest.config.senders, [senderId]: latest.config.senders[senderId] ?? at };
                 const chats = { ...latest.config.chats, [chatId]: latest.config.chats[chatId] ?? at };
@@ -1852,7 +1899,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }, update => manager ? undefined : admitTelegram(b, operation, update, fence)),
         });
         if (saved && bound(b)) b.ctx.ui.notify("Telegram pairing saved." + (!manager && !b.state?.active ? " Use /bot to activate." : ""), "info");
-      } finally { operation.close(); }
+      } finally { await operation.close(); }
     } finally { if (!manager && !commandSignal.aborted && b.state?.active) startTelegram(b); }
   }
 
@@ -1882,7 +1929,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           b.ctx.ui.notify("Telegram account @" + account.username + (account.needsAttention ? " needs credential revalidation." : " registered locally. Select it explicitly to bind."), "info");
         },
       });
-    } finally { operation.close(); }
+    } finally { await operation.close(); }
   }
 
   async function telegramSettings(b: Binding, signal: AbortSignal): Promise<"github" | undefined> {
@@ -1990,7 +2037,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }
         }
       } catch (error) {
-        if (!signal.aborted) ctx.ui.notify(error instanceof ConfigError || error instanceof TelegramError ? error.message :
+        if (!signal.aborted || error instanceof TelegramLockCleanupError) ctx.ui.notify(error instanceof ConfigError || error instanceof TelegramError || error instanceof TelegramLockCleanupError ? error.message :
           "Telegram setup failed. Check account verification, privacy, reservation and local runtime locks.", "warning");
       }
     }
@@ -2221,9 +2268,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const previous = githubState(b);
             const active = quick || (previous?.active ?? true);
             const window = receptionWindow(previous && gitHubView(previous), config);
-            if (previous && previous.account.id !== account.id) {
+            // Keep reply provenance across provider switches, not the old scan window.
+            if ((!previous && b.state) || (previous && previous.account.id !== account.id)) {
               window.checkpoints = {};
-              window.reactionTargets = Object.fromEntries(Object.entries(window.reactionTargets).map(([id, target]) =>
+              window.reactionTargets = Object.fromEntries(Object.entries(b.state?.reactionTargets ?? window.reactionTargets).map(([id, target]) =>
                 [id, { ...target, checkpointAt: undefined }]));
             }
             stopPoll(b);

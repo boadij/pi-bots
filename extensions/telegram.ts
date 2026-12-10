@@ -451,19 +451,21 @@ export type TelegramPollOptions = {
   shouldStop?(): boolean;
 };
 
+export async function waitTelegramRetry(signal: AbortSignal, failures: number, error?: TelegramError): Promise<void> {
+  const retry = error?.retryAfter;
+  const wait = retry === undefined ? Math.min(30_000, 500 * 2 ** Math.min(failures, 6)) : retry * 1000;
+  // Node's timers clamp huge delays to 1ms; honor server cooldown in chunks.
+  for (let remaining = wait; remaining > 0 && !signal.aborted; remaining -= 60_000) {
+    await delay(Math.min(remaining, 60_000), undefined, { signal }).catch(() => undefined);
+  }
+}
+
 export async function pollTelegram(client: TelegramClient, options: TelegramPollOptions): Promise<void> {
   const { signal, fence, handle, onContact, onError, shouldStop, allowedUpdates = ["message"] } = options;
   let prefix: { id: number; wall: number; monotonic: number } | undefined;
   let hold = false;
   let failures = 0;
-  async function backoff(error?: TelegramError): Promise<void> {
-    const retry = error?.retryAfter;
-    const wait = retry === undefined ? Math.min(30_000, 500 * 2 ** Math.min(failures++, 6)) : retry * 1000;
-    // Node's timers clamp huge delays to 1ms; honor server cooldown in chunks.
-    for (let remaining = wait; remaining > 0 && !signal.aborted; remaining -= 60_000) {
-      await delay(Math.min(remaining, 60_000), undefined, { signal }).catch(() => undefined);
-    }
-  }
+  const backoff = (error?: TelegramError) => waitTelegramRetry(signal, error?.retryAfter === undefined ? failures++ : failures, error);
   while (!signal.aborted) {
     await fence();
     if (signal.aborted) return;
