@@ -67,6 +67,7 @@ const reactionBatch = 16;
 const feedbackBatch = 4;
 const reactionCursorLimit = 10_000;
 const receiptGrace = 30_000;
+const receiptRetry = 250;
 const inlineLimit = 128 * 1024;
 const groups: [ScanGroup, SourceKind[], boolean][] = [
   ["issues", ["issue", "pull_request"], false],
@@ -311,6 +312,7 @@ type Binding = {
   life: AbortController;
   poll?: AbortController;
   pollTimer?: ReturnType<typeof setTimeout>;
+  wakeFeedback?: () => void;
   pumpTimer?: ReturnType<typeof setTimeout>;
   command?: AbortController;
   activation?: AbortController;
@@ -614,6 +616,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     b.poll?.abort();
     b.poll = undefined;
     clearTimeout(b.pollTimer);
+    b.pollTimer = undefined;
+    b.wakeFeedback = undefined;
     clearTimeout(b.pumpTimer);
     b.pumpTimer = undefined;
   }
@@ -946,11 +950,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const messages = { ...s.messages };
     let changed = false;
     let newlyUncertain = false;
+    let queuedGitHubFeedback = false;
     for (const r of outstanding) {
       if (has(native, r) && has(persisted, r)) {
         const delivered = { ...r, status: "delivered" as const, deliveredAt: new Date().toISOString() };
         messages[r.messageId] = s.provider === "github" ? await queueGitHubFeedback(b, s, delivered) :
           await queueTelegramFeedback(b, s, delivered);
+        if (isGitHubRecord(messages[r.messageId]) && messages[r.messageId].feedback) queuedGitHubFeedback = true;
       } else if (r.status === "dispatching" && (restoring || (
         b.ctx.isIdle() && !b.ctx.hasPendingMessages() && Date.now() >= Date.parse(r.dispatchedAt ?? "") + receiptGrace
       ))) {
@@ -959,8 +965,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       } else continue;
       changed = true;
     }
-    if (changed && await commit(b, { ...s, messages }) && newlyUncertain && bound(b)) {
-      b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-inbox; it will not be replayed automatically.", "warning");
+    if (changed && await commit(b, { ...s, messages }) && bound(b)) {
+      if (queuedGitHubFeedback) b.wakeFeedback?.();
+      if (newlyUncertain) b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-inbox; it will not be replayed automatically.", "warning");
     }
   }
 
@@ -980,6 +987,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         await reconcile(b);
         await deliver(b);
         telegramFeedback(b);
+        // Retry only while a submitted receipt can still be within its grace window.
+        // Lifecycle events and settlement cover late persistence without an idle poller.
+        const remaining = Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" &&
+          Date.now() < Date.parse(r.dispatchedAt ?? "") + receiptGrace);
+        if (remaining && b.state?.active) schedulePump(b, receiptRetry);
         status(b);
       });
     }, delay);
@@ -992,10 +1004,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const poll = b.poll;
     const authEpoch = b.authEpoch;
     const ordered = Object.values(s.messages).sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
-    if (ordered.some(r => r.status === "dispatching")) {
-      schedulePump(b, receiptGrace);
-      return;
-    }
+    if (ordered.some(r => r.status === "dispatching")) return;
     const run = b.telegram;
     const live = () => s.provider === "telegram" ? telegramLive(b, run) :
       bound(b) && b.poll === poll && b.verification === "verified" && b.authEpoch === authEpoch;
@@ -1054,7 +1063,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       } catch {
         // Even a throwing submission is ambiguous after the durable attempt.
       }
-      schedulePump(b, receiptGrace);
+      schedulePump(b);
       return;
     }
   }
@@ -1084,6 +1093,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const due = new Map<string, number>();
     let failures = 0;
     let maintenanceDue = 0;
+    let feedbackRequested = false;
     let cooldownUntil = 0;
     const { config } = githubState(b)!;
     const primary = config.pollIntervalSeconds * 1000;
@@ -1093,7 +1103,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }) }));
     const groupDue = (key: string) => due.get(key) ?? 0;
     function otherDeadline() {
-      let next = maintenanceDue;
+      let next = feedbackRequested ? 0 : maintenanceDue;
       for (const { entries } of discovery) for (const { key } of entries) next = Math.min(next, groupDue(key));
       return next;
     }
@@ -1366,8 +1376,18 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       b.pollTimer.unref();
     }
 
+    b.wakeFeedback = () => {
+      if (!live()) return;
+      feedbackRequested = true;
+      // Re-arm an idle coordinator, but never start a second concurrent tick.
+      if (b.pollTimer) {
+        clearTimeout(b.pollTimer);
+        arm(cooldownUntil || Date.now());
+      }
+    };
     async function tick() {
       if (!live()) return;
+      b.pollTimer = undefined;
       if (Date.now() < cooldownUntil) { arm(cooldownUntil); return; }
       syncReactionQueue();
       const { account, accountLogin, activatedAt, addressingSince, priorScopes, reactionSince } = githubState(b)!;
@@ -1433,13 +1453,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           status(b);
         }
         schedulePump(b);
-        const maintenance = Date.now() >= maintenanceDue;
+        const maintenance = feedbackRequested || Date.now() >= maintenanceDue;
         const runFeedbackFirst = feedbackFirst;
         feedbackFirst = !feedbackFirst;
         // Alternate ordering so a sweep that exhausts this tick's quota does not always go first.
         const runReactionsFirst = reactionsFirst;
         reactionsFirst = !reactionsFirst;
         const maintain = async () => {
+          feedbackRequested = false;
           await pollFeedback(operation, primary);
           if (checkTurn()) maintenanceDue = Date.now() + primary;
         };
@@ -1756,6 +1777,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await b.telegramSetup;
     await settleTelegram(b);
     await tail;
+  });
+  pi.on("message_end", (event, ctx) => {
+    const b = current;
+    if (!b || !bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
+        !["user", "custom"].includes(event.message.role)) return;
+    if (Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" || r.status === "uncertain")) schedulePump(b);
   });
   pi.on("agent_settled", (_event, ctx) => {
     const b = current;

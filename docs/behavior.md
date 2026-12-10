@@ -451,6 +451,10 @@ active branch. Only the exact custom type for the record’s provider counts as 
 After interruption, a matching receipt confirms delivery without replay; a
 missing or unverified receipt leaves the attempt uncertain. Confirmed receipt
 does not mean the agent completed the request.
+After submission, reconciliation is woken promptly and briefly retried while
+waiting for persisted evidence. A new confirmed GitHub receipt wakes the
+existing polling coordinator; Telegram feedback uses its existing receiver.
+The 30-second uncertainty grace is not a normal acknowledgement delay.
 
 ## Telegram
 

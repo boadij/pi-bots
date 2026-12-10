@@ -699,10 +699,8 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   const entry = customEntry(submission.text);
   session.entries.push(entry);
   await appendFile(session.file, JSON.stringify(entry) + "\n");
-  await session.settled();
-  await waitFor(async () => (await session.state())?.messages.msg.status === "delivered");
-  assert.deepEqual((await session.state())?.messages.msg.feedback, { handle: "@bot", eyes: { status: "queued" } });
-  await session.start();
+  // No agent settlement or restart: the normal receipt path should wake feedback.
+  session.setIdle(false);
   await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes.status === "applied");
   assert.equal((await session.state())?.messages.msg.status, "delivered");
   assert.equal(h.sent.length, 1);
@@ -3441,10 +3439,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   s.entries.push(entry);
   s.bind();
   await appendFile(s.file, JSON.stringify(entry) + "\n");
-  // A command or an already queued pump can reconcile before agent_settled.
-  await s.command("bot-inbox");
-  await s.settled();
+  s.setIdle(false);
+  // Persisted receipt must be acknowledged even while the agent is busy.
   await waitFor(() => reactions === 1);
+  s.setIdle(true);
+  await s.settled();
   await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
   const second = await waitFor(() => h.sent[1]);
   assert.equal(second.message?.customType, "pi-bots-telegram");
@@ -3454,10 +3453,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await s.settled();
   assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:10"].status, "dispatching");
   const receipt = { ...foreign, customType: "pi-bots-telegram" };
+  s.setIdle(false);
   s.entries.push(receipt);
   await appendFile(s.file, JSON.stringify(receipt) + "\n");
-  await s.settled();
   await waitFor(() => reactions === 2);
+  s.setIdle(true);
   assert.deepEqual((await s.reply("bad", undefined, undefined, "telegram:710:-1001:12:9")).structuredContent, { status: "failed", reason: "destination_rejected" });
   const reference = "telegram:710:-1001:13:9";
   const result = await s.reply("native", undefined, undefined, reference);
