@@ -85,14 +85,15 @@ test("secret prompt cancels without accepting buffered text on Escape or abort",
 });
 
 test("account Esc cancels only the field; same selector reselection is explicit; failed save retains draft", async () => {
-  const views = [keys(down, enter), keys(save, esc), keys(save, enter), keys(enter), keys(save, save),
+  const views = [keys(down, enter), keys(esc), keys(enter), keys(enter), keys(esc),
     (component: Component) => {
-      const screen = component.render(60).join(" ");
+      const screen = component.render(90).join(" ");
       assert.match(screen, /Unsaved changes/);
       assert.match(screen, /Credentials unavailable/);
-      keys(esc)(component);
-    }, keys(esc)];
-  const answers = [false, true];
+      assert.match(screen, /Discard changes/);
+      keys(up, up, enter)(component);
+    }];
+  const answers = [true];
   const { ctx, draft, controller } = fixture(views, answers);
   let listCalls = 0;
   let saveCalls = 0;
@@ -119,7 +120,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
 });
 
 test("global-only selection saves independently; save rebases draft to clean", async () => {
-  const views = [keys(up, enter), keys(up, enter), keys(down, enter), keys(esc), keys(save), keys(save, esc)];
+  const views = [keys(up, enter), keys(up, enter), keys(down, enter), keys(esc), keys(esc)];
   const { ctx, draft, controller } = fixture(views);
   let saveCalls = 0;
   await editSettings(ctx, draft, {
@@ -162,7 +163,7 @@ test("pending sender default is presentation only, and explicit input (even blan
         assert.equal(row?.trim().split(/ {2,}/).at(-1), expected);
         draft.defaultSenderPending = false;
         keys(enter)(component);
-      }, keys(esc), keys(save, esc),
+      }, keys(esc), keys(esc),
     ]);
     draft.defaultSenderPending = true;
     draft.authorLogins = authorLogins;
@@ -192,9 +193,8 @@ test("unresolved handle is labeled automatic, and Esc preserves it while Enter c
     component => {
       const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Handle"));
       assert.doesNotMatch(row ?? "", /Automatic/);
-      keys(save)(component);
+      keys(esc)(component);
     },
-    keys(esc),
   ]);
   draft.handle = undefined;
   await editSettings(ctx, draft, {
@@ -242,8 +242,7 @@ test("editing one GitHub thread filter preserves the other configured filters", 
     keys("9", enter),
     keys(esc), // Back to Advanced
     keys(esc), // Back to GitHub settings
-    keys(save),
-    keys(esc),
+    keys(esc), // Save and return
   ]);
   draft.threads = [{ repositoryId: "R_1", kind: "issue", number: 7 }];
   let saves = 0;
@@ -256,6 +255,32 @@ test("editing one GitHub thread filter preserves the other configured filters", 
         { repository: "owner/repo", kind: "pull_request", numbers: "9" },
       ] });
       candidate.botDirty = false;
+      return undefined;
+    },
+  });
+  assert.equal(saves, 1);
+});
+
+
+test("GitHub writes toggle refreshes the draft and saves on Escape", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(down, down, down, down, enter),
+    component => {
+      const screen = component.render(90).join(" ");
+      assert.match(screen, /Replies & feedback.*Disabled/);
+      assert.match(screen, /Esc Save & back/);
+      assert.match(screen, /Discard changes/);
+      keys(esc)(component);
+    },
+  ]);
+  let saves = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
+    save: async candidate => {
+      assert.equal(candidate.writesEnabled, false);
+      assert.equal(candidate.botDirty, true);
+      candidate.botDirty = false;
+      saves++;
       return undefined;
     },
   });

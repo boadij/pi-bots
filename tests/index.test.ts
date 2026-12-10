@@ -3402,23 +3402,22 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await accounts.importToken(telegramToken);
   s = h.session("telegram-native", false);
   await s.start();
-  s.selections.push("Telegram", "Account", 0, "Chats", "Connect private chat");
+  s.selections.push("Telegram", 0, "Use this bot");
   await s.command("bot-config");
   const paired = await s.inbox.peekState();
-  assert.ok(paired?.provider === "telegram" && !paired.active);
-  assert.equal(paired.activatedAt, undefined);
+  assert.ok(paired?.provider === "telegram" && paired.active);
+  assert.ok(paired.activatedAt);
+  assert.ok(paired.config.assignmentId);
   assert.deepEqual(Object.keys(paired.config.chats), ["42"]);
   assert.equal(h.sent.length, 0);
   phase = "listen";
-  s.selections.push("Telegram", "Start listening");
-  await s.command("bot-config");
   await waitFor(() => activePolls === 1);
   phase = "group";
   queued = false;
-  s.selections.push("Telegram", "Chats", "Connect group / forum");
+  s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
   await s.command("bot-config");
   await waitFor(() => activePolls === 1);
-  s.selections.push("Telegram", "Pause listening");
+  s.selections.push("Telegram", 0, "Pause listening");
   await s.command("bot-config");
   assert.equal(activePolls, 0);
   const paused = await s.inbox.peekState();
@@ -3466,7 +3465,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(sends, 1);
   const pendingWrite = s.reply("settling", undefined, undefined, reference);
   await waitFor(() => Promise.race([mutationEntered.promise.then(() => true), delay(10, false)]));
-  s.selections.push("Telegram", "Account", "Unbind account");
+  s.selections.push("Telegram", 0, "Advanced", "Disconnect from this session");
   const unbinding = s.command("bot-config");
   try {
     await waitFor(() => Promise.race([mutationAborted.promise.then(() => true), delay(10, false)]));
@@ -3592,7 +3591,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
     await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
     await s.inbox.saveState({ ...state, config: { ...state.config, senders: { "43": state.activatedAt }, chats: { "43": state.activatedAt } } });
   } finally { await lock.close(); }
-  s.selections.push("Telegram", "Chats", "Connect group / forum");
+  s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(current?.provider === "telegram");
@@ -3636,7 +3635,8 @@ test("GitHub → Telegram → GitHub retains published reply provenance with a f
   assert.ok(browsed?.provider === "github" && browsed.active);
   assert.deepEqual(browsed.config, initial.config);
   assert.deepEqual(browsed.replies, initial.replies);
-  s.selections.push("Telegram", "Account", 0);
+  s.selections.push("Telegram", 0, "Use this bot");
+  s.confirmations.push(true, false); // switch, then cancel initial pairing link
   await s.command("bot-config");
   const telegram = await s.inbox.peekState();
   assert.ok(telegram?.provider === "telegram");
@@ -3665,4 +3665,54 @@ test("GitHub → Telegram → GitHub retains published reply provenance with a f
   assert.equal(request.floor, restored.reactionSince);
   assert.deepEqual((await s.reply("published-before-switch")).structuredContent, reply.structuredContent);
   assert.equal(publications, 1);
+});
+
+
+test("moving a closed session's bot reuses only explicitly confirmed access, keeps old history and fences A → B → A", async t => {
+  let polls = 0;
+  const fakeFetch = telegramFixture(async (method, _body, signal) => {
+    assert.equal(method, "getUpdates");
+    polls++;
+    return untilAborted(signal);
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const a = h.session("move-a");
+  const b = h.session("move-b");
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const original = await seedTelegram(a.inbox, "move-a", a.file, accounts);
+  const originalOwner = accounts.reservation("710")!;
+  const oldLock = await accounts.lockBinding("710", originalOwner);
+  await b.start();
+  try {
+    b.selections.push("Telegram", 0, "Move to this session");
+    await b.command("bot-config");
+    assert.deepEqual(accounts.reservation("710"), originalOwner);
+    assert.equal(await b.inbox.peekState(), undefined);
+  } finally { await oldLock.close(); }
+  b.selections.push("Telegram", 0, "Move to this session", "Reuse authorized access");
+  await b.command("bot-config");
+  await waitFor(() => polls === 1);
+  const moved = await b.inbox.peekState();
+  assert.ok(moved?.provider === "telegram" && moved.active && moved.config.assignmentId);
+  assert.ok(moved.activatedAt > original.activatedAt);
+  assert.deepEqual(Object.keys(moved.config.chats), ["42"]);
+  assert.deepEqual(Object.keys(moved.config.senders), ["42"]);
+  assert.match(b.confirmationMessages.at(-1) ?? "", /Authorized chats: 42/);
+  assert.deepEqual(await a.inbox.peekState(), original);
+  const bOwner = accounts.reservation("710")!;
+  assert.equal(bOwner.assignmentId, moved.config.assignmentId);
+
+  await a.start(); // closes B's receiver; A still holds only a stale saved binding
+  assert.ok(a.statuses.some(status => status?.includes("attention required")));
+  await a.command("bot");
+  assert.equal(polls, 1);
+  assert.deepEqual(accounts.reservation("710"), bOwner);
+  a.selections.push("Telegram", 0, "Move to this session", "Reuse authorized access");
+  await a.command("bot-config");
+  await waitFor(() => polls === 2);
+  const restored = await a.inbox.peekState();
+  assert.ok(restored?.provider === "telegram" && restored.active && restored.config.assignmentId);
+  assert.notEqual(restored.config.assignmentId, moved.config.assignmentId);
+  assert.equal(accounts.reservation("710")?.sessionId, "move-a");
+  assert.deepEqual(await b.inbox.peekState(), moved);
 });
