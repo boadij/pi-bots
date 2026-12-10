@@ -824,6 +824,35 @@ test("aborting a global save after staging preserves settings and removes the te
   assert.deepEqual(await readdir(join(dir, "pi-bots")), ["settings.json"]);
 });
 
+test("atomic settings replacement retries only transient Windows sharing failures", async t => {
+  const { dir } = await fixture(t);
+  const oldSettings = { defaultAccount: "old-bot" };
+  const newSettings = { defaultAccount: "new-bot" };
+  await saveGlobalSettings(dir, oldSettings);
+  const realRename = fs.rename;
+  let attempts = 0;
+  const rename = t.mock.method(fs, "rename", async (...args: Parameters<typeof realRename>) => {
+    if (++attempts === 1) throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+    await realRename(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    if (process.platform === "win32") {
+      await saveGlobalSettings(dir, newSettings);
+      assert.equal(attempts, 2);
+      assert.deepEqual(await readGlobalSettings(dir), newSettings);
+    } else {
+      await assert.rejects(saveGlobalSettings(dir, newSettings), { code: "EPERM" });
+      assert.equal(attempts, 1);
+      assert.deepEqual(await readGlobalSettings(dir), oldSettings);
+    }
+  } finally {
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(await readdir(join(dir, "pi-bots")), ["settings.json"]);
+});
+
 function telegramBinding(state: BotState): BoundTelegramState {
   const { sessionId, sessionFile, activatedAt } = state;
   return { version: 5, provider: "telegram", sessionId, sessionFile, activatedAt, active: true, reactionTargets: {}, messages: {}, replies: {},

@@ -3,6 +3,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { link, lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const SOURCE_KINDS = [
   "issue", "issue_comment", "pull_request", "pull_request_comment",
@@ -726,7 +727,16 @@ async function atomicWrite(path: string, contents: string | Buffer, publish: typ
   const temp = path + "." + randomUUID() + ".tmp";
   try {
     await writeFile(temp, contents, { flag: "wx", mode: 0o600 });
-    await publish(temp, path);
+    // Windows may briefly reject replacement while a reader or scanner holds
+    // the destination open. Retry the same atomic operation, never unlink it.
+    for (let attempt = 0; ; attempt++) {
+      try { await publish(temp, path); break; }
+      catch (error) {
+        if (process.platform !== "win32" || attempt >= 5 ||
+          !["EPERM", "EACCES", "EBUSY"].some(code => errorCode(error, code))) throw error;
+        await delay(10 * 2 ** attempt);
+      }
+    }
   } finally {
     await rm(temp, { force: true });
   }

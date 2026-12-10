@@ -624,6 +624,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!bound(b) || b.blocked) return false;
     try {
       const file = b.ctx.sessionManager.getSessionFile();
+      const run = !b.file && file && next.provider === "telegram" && next.active && telegramLive(b, b.telegram) ? b.telegram : undefined;
+      const epoch = b.telegramEpoch;
       if (!b.file && file) {
         // save validates ownership without migrating legacy state during rebinding.
         b.inbox = new Inbox(agentDir(), b.id, file);
@@ -632,6 +634,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (b.file) next.sessionFile = b.file;
       await b.inbox.saveState(next);
       b.state = next;
+      if (run && telegramLive(b, run)) {
+        // Any first transcript commit (not just agent_settled) must strengthen
+        // the reservation after releasing the pre-transcript runtime owner.
+        run.controller.abort();
+        void run.task?.then(() => {
+          if (bound(b) && b.telegramEpoch === epoch && b.state?.provider === "telegram" && b.state.active) startTelegram(b);
+        });
+      }
       return true;
     } catch {
       if (bound(b)) failStorage(b);
@@ -1723,20 +1733,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
     void serialized(async () => {
       if (!bound(b)) return;
-      if (b.state && !b.file && ctx.sessionManager.getSessionFile()) {
-        if (b.state.provider === "github") await commit(b, { ...b.state });
-        else if (boundTelegram(b.state) && telegramLive(b, b.telegram)) {
-          const run = b.telegram!;
-          const epoch = b.telegramEpoch;
-          if (await commit(b, { ...b.state }) && telegramLive(b, run)) {
-            // Strengthen the reservation after dropping the lock captured for the
-            // pre-transcript owner. Never revive a paused/replaced generation.
-            run.controller.abort();
-            void run.task?.then(() => {
-              if (bound(b) && b.telegramEpoch === epoch && b.state?.provider === "telegram" && b.state.active) startTelegram(b);
-            });
-          }
-        }
+      if (b.state && !b.file && ctx.sessionManager.getSessionFile() &&
+        (b.state.provider === "github" || (boundTelegram(b.state) && telegramLive(b, b.telegram)))) {
+        await commit(b, { ...b.state });
       }
       schedulePump(b);
     });
