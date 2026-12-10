@@ -19,7 +19,10 @@ implementation's guarantees and limitations.
   removing communication accounts and bot bindings easy through native Pi
   commands and settings. Do not require manual configuration file editing.
   Authentication should be performed once and reused where the provider allows
-  it. Make destructive changes explicit and preserve history by default.
+  it. Present reusable identities and their actual state directly. Skip empty
+  or redundant menus and continue through required setup stages after explicit
+  authorization. Keep exceptional recovery contextual, and make destructive
+  changes explicit. Preserve history by default.
 - **Zero additional infrastructure.** Use provider-native outbound connectivity.
   Do not require a separately installed or operated receiver, public endpoint,
   tunnel, webhook server, firewall changes or port forwarding. Provider

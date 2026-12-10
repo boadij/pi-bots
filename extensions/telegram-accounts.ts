@@ -8,7 +8,7 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import { TelegramClient, type TelegramIdentity, type TelegramUpdate } from './telegram.ts';
 
-export type TelegramOwner = { sessionId: string; sessionFile?: string };
+export type TelegramOwner = { sessionId: string; sessionFile?: string; assignmentId?: string };
 export type TelegramAccount = {
   botId: string; username: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
 };
@@ -27,6 +27,7 @@ const validToken = (value: unknown): value is string => typeof value === 'string
 const nonce = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 class RegistryBusy extends Error {}
+export class TelegramOwnershipError extends Error {}
 export class TelegramLockCleanupError extends Error {
   constructor() { super('Telegram runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }
 }
@@ -97,15 +98,21 @@ function read(path: string): Record<string, unknown> | undefined {
 }
 
 function ownerOf(value: Record<string, unknown>): TelegramOwner {
-  const { sessionId, sessionFile } = value;
+  const { sessionId, sessionFile, assignmentId } = value;
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || sessionId.includes('\0') || sessionId.includes('\n') || sessionId.includes('\r') ||
-    (sessionFile !== undefined && (typeof sessionFile !== 'string' || !isAbsolute(sessionFile) || sessionFile.includes('\0')))) throw storageError();
-  return { sessionId, ...(sessionFile === undefined ? {} : { sessionFile }) };
+    (sessionFile !== undefined && (typeof sessionFile !== 'string' || !isAbsolute(sessionFile) || sessionFile.includes('\0'))) ||
+    (assignmentId !== undefined && !nonce(assignmentId))) throw storageError();
+  return { sessionId, ...(sessionFile === undefined ? {} : { sessionFile }), ...(assignmentId === undefined ? {} : { assignmentId }) };
 }
 
-function matchesOwner(actual: TelegramOwner | undefined, expected: TelegramOwner) {
-  return actual?.sessionId === expected.sessionId &&
+export function matchesTelegramOwner(actual: TelegramOwner | undefined, expected: TelegramOwner) {
+  return actual?.sessionId === expected.sessionId && actual.assignmentId === expected.assignmentId &&
     (actual.sessionFile === undefined || actual.sessionFile === expected.sessionFile);
+}
+
+function sameAssignment(actual: TelegramOwner | undefined, expected: TelegramOwner | undefined) {
+  return actual?.sessionId === expected?.sessionId && actual?.sessionFile === expected?.sessionFile &&
+    actual?.assignmentId === expected?.assignmentId;
 }
 
 function publicAccount({ botId, username, role, managerCreatorId, needsAttention }: Credential): TelegramAccount {
@@ -188,21 +195,29 @@ export class TelegramAccounts {
     try { return action(); } finally { lock.release(); }
   }
 
-  async #mutateRuntime<T>(action: () => T, signal?: AbortSignal): Promise<T> {
+  async #mutateRuntime<T>(action: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
     const deadline = performance.now() + 1000;
     for (;;) {
       signal?.throwIfAborted();
-      try { return this.#mutate(action); }
+      this.#ensure();
+      let lock;
+      try { lock = this.#lock('registry.lock'); }
       catch (error) {
         if (!(error instanceof RegistryBusy) || performance.now() >= deadline) throw error;
         await delay(20, undefined, { signal });
+        continue;
       }
+      try {
+        signal?.throwIfAborted();
+        const result = action();
+        return result instanceof Promise ? await result : result;
+      } finally { lock.release(); }
     }
   }
 
   #idle(botId: string, role: TelegramAccount['role']) {
     if (this.#lockInfo('runtime-' + botId) || (role === 'manager' && this.#lockInfo('management.lock'))) {
-      throw new Error('Telegram operation is still owned; stop it or explicitly recover the stale lock.');
+      throw new TelegramOwnershipError('A Telegram operation holds this bot. Stop the other listener before moving or editing it.');
     }
   }
 
@@ -263,21 +278,63 @@ export class TelegramAccounts {
       const actual = this.reservation(botId);
       const name = 'owner-' + botId;
       if (!actual) this.#write(name, expected);
-      else if (!matchesOwner(actual, expected)) throw new Error('Telegram account is reserved by another session.');
+      else if (!matchesTelegramOwner(actual, expected)) throw new Error('Telegram account is reserved by another session.');
       else if (!actual.sessionFile && expected.sessionFile) this.#write(name, expected, true);
     });
   }
 
   unreserve(botId: string, owner: TelegramOwner): void {
     this.#mutate(() => {
-      if (!matchesOwner(this.reservation(botId), ownerOf(owner))) throw new Error('Telegram reservation owner changed.');
+      if (!matchesTelegramOwner(this.reservation(botId), ownerOf(owner))) throw new Error('Telegram reservation owner changed.');
       this.#idle(botId, 'agent');
       this.#delete('owner-' + botId);
     });
   }
 
-  /** Only after confirming the old session no longer has a binding. */
-  recoverReservation(botId: string, observed: TelegramOwner): void { this.unreserve(botId, observed); }
+  /** New assignment (or explicit move), held until the caller persists its new binding. */
+  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, observed: TelegramOwner | undefined, signal?: AbortSignal) {
+    const next = ownerOf({ ...destination, assignmentId: randomUUID() });
+    return this.#mutateRuntime(() => {
+      const account = this.#credential(botId);
+      if (account?.role !== 'agent' || account.needsAttention) throw new TelegramOwnershipError('Select a verified agent bot. Replace its token if verification is required.');
+      const actual = this.reservation(botId);
+      if (!sameAssignment(actual, observed)) throw new TelegramOwnershipError('Bot assignment changed. Select it again.');
+      if (this.reservations().some(r => r.botId !== botId && r.reservation.sessionId === next.sessionId)) {
+        throw new TelegramOwnershipError('This session already has another bot assignment. Disconnect or repair it first.');
+      }
+      this.#idle(botId, 'agent');
+      this.#write('owner-' + botId, next, !!actual);
+      // The registry lock prevents a competing move between replacing the
+      // assignment and acquiring its operation lock. An interrupted write
+      // leaves an inert assignment, never authority for an older binding.
+      return { owner: next, ...this.#bindingLock(botId, next) };
+    }, signal);
+  }
+
+  /** Only for a stale local binding; never edit or release its new owner's state. */
+  async detachMoved<T>(botId: string, former: TelegramOwner, detach: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.#mutateRuntime(async () => {
+      if (matchesTelegramOwner(this.reservation(botId), former) ||
+        this.reservations().some(r => r.reservation.sessionId === former.sessionId)) {
+        throw new TelegramOwnershipError('Session assignment changed. Reopen the session or repair its incomplete assignment.');
+      }
+      // Only local snapshot validation and a durable write may run here.
+      // Holding the registry lock prevents another claim for this session
+      // while detaching its obsolete configuration.
+      return detach();
+    }, signal);
+  }
+
+  /** Recheck the missing binding under the registry lock; no operation may start in between. */
+  async recoverReservation(botId: string, observed: TelegramOwner, isOrphan: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
+    await this.#mutateRuntime(async () => {
+      if (!sameAssignment(this.reservation(botId), observed)) throw new TelegramOwnershipError('Bot assignment changed. Inspect it again.');
+      this.#idle(botId, 'agent');
+      if (!await isOrphan()) throw new TelegramOwnershipError('The assigned session still has this binding. Move the bot instead.');
+      signal?.throwIfAborted();
+      this.#delete('owner-' + botId);
+    }, signal);
+  }
 
   remove(botId: string): void {
     this.#mutate(() => {
@@ -330,8 +387,8 @@ export class TelegramAccounts {
 
   #bindingLock(botId: string, owner: TelegramOwner) {
     const expected = ownerOf(owner);
-    const stillOwned = () => matchesOwner(this.reservation(botId), expected);
-    if (!stillOwned()) throw new Error('Telegram account is not reserved for this operation.');
+    const stillOwned = () => matchesTelegramOwner(this.reservation(botId), expected);
+    if (!stillOwned()) throw new TelegramOwnershipError('Telegram bot was moved or disconnected. Choose a bot in /bot-config.');
     return this.#operationLock('runtime-' + botId, stillOwned);
   }
 

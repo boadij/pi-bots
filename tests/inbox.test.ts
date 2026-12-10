@@ -1022,6 +1022,7 @@ test("unbound Telegram state rejects active bindings, retained authorization, an
     { ...unbound, config: { ...config, chats: { "-10022": cutoff } } },
     { ...unbound, config: { ...config, botId: "not-an-id" } },
     { ...unbound, config: { ...config, botId: null } },
+    { ...unbound, config: { ...config, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" } },
     { ...unbound, checkpoints: {} },
   ]) {
     const raw = JSON.stringify(invalid);

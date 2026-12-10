@@ -132,10 +132,10 @@ independent tools or GitHub permissions.
 
 ## Settings saves and account identity
 
-`/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. Ctrl+S from the main list validates
-and applies changes; a failed save keeps unapplied edits in the draft. Closing
-a dirty list requires confirmation to discard. Editing alone does not restart
-polling. Saving a new bot configuration activates it; saving an existing
+`/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. Escape from the GitHub settings page validates
+and applies changes; a failed save keeps unapplied edits in the draft.
+**Discard changes** explicitly abandons unapplied edits. Editing alone does
+not restart polling. Saving a new bot configuration activates it; saving an existing
 paused bot keeps it paused. Esc cancels an individual field edit; return to
 the main list before saving. Listening sources, thread filters, polling
 interval and receipt label are under **Advanced**. Select a repository and
@@ -462,86 +462,104 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
 
 ### Setup and controls
 
-1. Open `/bot-config`, select **Telegram**, then **Account**.
-   Select an available bot, **Import existing bot** with its BotFather token,
-   or **Create new bot**. Confirm assignment. It stays paused.
-2. Open **Chats → Connect private chat**, follow the five-minute Telegram
-   link, start the bot and confirm the observed human and chat IDs in Pi.
-   Pairing is single-use and does not deliver a request.
-3. Choose **Start listening** or run bare `/bot`. First activation sets a
-   cutoff for ordinary requests.
-4. To add a group or forum, have an already paired human follow
-   **Chats → Connect group / forum** and confirm the observed IDs in Pi.
-   This explicitly opts in to full group reception; Pi requests and verifies
-   the capability. Check BotFather group/privacy settings and remove and
-   re-add the bot if needed. Local acceptance still requires both an
-   authorized sender and chat, plus native addressing. Group authorization
-   covers its topics; there is no separate per-topic allowlist.
+1. Open `/bot-config` → **Telegram**. Select a registered bot, create one
+   or import its BotFather token. All registered communication bots are
+   visible, including bots assigned to other sessions.
+2. Select **Use this bot** for an available bot. Import and creation continue
+   directly into setup. Follow the private pairing link and confirm the
+   observed human and chat IDs in Pi. The first confirmed private pairing
+   persists authorization and activation together; the listener starts
+   automatically after verification. Pairing is single-use, expires in five
+   minutes and does not itself deliver a request.
+3. For groups or forums, open the assigned bot's **Chats → Connect group /
+   forum**. An already paired human must complete pairing. This explicitly
+   opts in to full group reception; Pi requests and verifies the capability.
+   Remove and re-add the bot if needed after BotFather privacy changes.
+   Acceptance still requires both an authorized sender and chat, plus native
+   addressing. Group authorization covers all topics.
+
+Cancelled or interrupted first setup keeps the registered bot and any
+completed assignment. Select **Finish setup** to continue. An intentionally
+paused bot remains paused when browsing its settings. Pairing more chats on a
+previously activated, paused bot with authorized backlog requires an explicit
+resume; if no scope is authorized, pairing can proceed while it remains paused.
 
 Use **Authorized senders** to pair another human or remove a sender; use
 **Chats** to remove a chat. Continuously authorized IDs retain their reception
-cutoffs; new or re-added IDs have a new cutoff. Use `/bot-status` for diagnostics,
-`/bot-inbox` for held or uncertain deliveries and **Pause listening** or
-`/bot-stop` to pause without releasing the account or clearing history.
-If the binding was activated before, resume it before pairing again so setup
-can preserve its eligible backlog.
+cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause listening** or
+`/bot-stop` to pause without releasing the assignment or clearing history.
+Use `/bot-status` for diagnostics and `/bot-inbox` to inspect held deliveries.
 
-Telegram operations apply on confirmation, separately from the GitHub Ctrl+S
-draft. Browsing another provider does not change the current binding.
-Selecting another account or saving a GitHub configuration explicitly confirms
-the switch and releases a bound Telegram account before replacing it. The
-session may remain unbound if a subsequent operation fails; previously
-accepted history is retained. **Account → Unbind account** releases
-the assignment without deleting the account. **Account → Manage registered accounts** offers token
-replacement (idle account, same verified ID and role) and removal of idle,
-unbound local credentials. Recovery is under **Manage registered accounts**.
+Telegram operations are durable on confirmation. Browsing providers does not
+change the binding. **Advanced → Disconnect from this session** releases the
+assignment without deleting the registered bot. Token replacement is available
+for idle credentials and verifies the same bot ID and role. Removing an
+unassigned, idle local credential does not delete the bot on Telegram.
 
-### Optional Managed Bots registration
+### Reuse a bot in a different session
 
-**Account → Create new bot** offers BotFather or Managed Bots. For Managed
-Bots, select an existing management bot or import a separate restricted
-management token when needed. Pair its human if not already paired, confirm
-enabling management if prompted, and follow the Telegram creation link.
-The manager can retrieve credentials for its managed bots. Pi Bots polls
-it during explicit setup, checks creator and bot IDs, and registers the
-result locally before acknowledging the update. Select the verified agent
-account explicitly after registration; it is not automatically bound.
-Existing-account events can require explicit credential replacement; they do
-not silently rotate a token or transfer ownership. If an unfinished
-registration's update is still pending, reopen creation; if it has expired,
-use direct token import. The manager does not relay messages for agent bots.
+Closing or pausing a session preserves its assignment. Select the bot in
+another session and choose **Move to this session** if no operation holds its
+runtime lock. Explicitly confirm moving it. If the previous saved scope is
+verified, choose whether to reuse the displayed authorized chat and sender IDs
+or connect a new private chat. Scope is rechecked after fencing the previous
+assignment; a changed or unreadable scope requires new pairing. A new
+assignment starts with fresh reception cutoffs, and previous accepted inbox
+records and reply history stay with the original session. Unaccepted old
+remote updates may be skipped. Previous writes-disabled policy is retained
+when reusing scope. Opening an old session does not regain bot authority.
+
+An assignment ID ties a new reservation to its saved binding. Existing
+untagged reservations and bindings continue to match each other; new
+assignments always use a fresh ID. A crash between reservation and binding
+persistence can leave an incomplete assignment, not authority for an older
+binding. Select the bot again to complete the assignment. Do not mix older
+Pi Bots versions with this version in one profile.
+
+### Optional automatic bot creation
+
+**Create new bot** offers BotFather and optional automatic registration in
+Telegram using a separate bot creation account. The one-time setup explains
+its credential and creator pairing. Reuse an existing creation account for
+later bots; manage its token and creator under **Create new bot → Creation
+accounts**. The creation account never receives or relays agent traffic.
+Pi Bots checks creator and bot IDs and registers the result before ACK.
+Confirm the exact registered bot before using it, since an older pending
+registration may be recovered. Existing-account events require explicit
+credential revalidation; they do not silently rotate a token or transfer
+ownership. If a pending registration has expired, use direct token import.
 
 ### Credentials, ownership and recovery
 
-The profile registry is under `<agent-dir>/pi-bots/telegram/`. The bot ID is
-verified with Telegram, and the token is stored in the credential record, not
-in the session inbox. Tokens are not encrypted at rest. The registry requests
-owner-only modes (0700 for the directory, 0600 for files), checks ownership
-and permissions on Unix-like systems, and rejects unsafe file types and links.
-On Windows it does not verify equivalent ACLs or sync directories; native
-Windows credential storage remains provisional. See [platform requirements](#platform-requirements).
-These protections are not isolation from other processes running as the same OS user.
+The profile registry is under `<agent-dir>/pi-bots/telegram/`. The verified
+bot ID and credential are stored separately from the session inbox. Tokens
+are not encrypted at rest. The registry requests owner-only modes (0700
+directory, 0600 files), checks ownership and permissions on Unix-like systems,
+and rejects unsafe file types and links. On Windows it does not verify
+equivalent ACLs or sync directories; see [platform requirements](#platform-requirements).
+These protections are not isolation from other processes running as the same
+OS user.
 
-A persistent reservation names one owning session per registered Telegram
-agent bot in a profile, with its transcript path when known. Closing an
-operation releases its runtime lock, not the reservation. Registry changes
-use a separate exclusive lock, and receiving and local binding maintenance
-share the per-bot runtime lock. Maintenance ownership does not grant remote
-authority. Remote operations pin a credential, verify the expected bot ID and
-check for an active webhook. The operation fence checks that the lock,
-reservation and credential still match. No webhook is removed automatically.
-These are local locks, not coordination across profiles or machines; using the
-same token with another receiver is unsupported.
+A persistent reservation names one owning session and assignment per bot.
+An exclusive runtime lock fences reception and binding changes. Closing the
+listener releases its runtime lock, not the assignment. Reassignment compares
+the observed owner and replaces it under the registry lock before saving a
+new binding under its exclusive operation lock. A second session cannot
+reclaim the bot simply because the first is paused. Only an explicit move
+with no held runtime lock changes ownership. A detached old session may clear
+its obsolete binding but cannot clear another assignment. Registry operations
+do not grant remote authority. Remote operations pin the credential, verify
+the expected bot ID and check for an active webhook. The operation fence
+checks the lock, assignment and credential. No webhook is removed automatically.
+Locks are profile-local, not distributed; the same token must not be used by
+another receiver on another profile or machine.
 
-Use **Account → Manage registered accounts → Recover local ownership** to inspect locks and reservations.
-Locks are not leases and are never reclaimed just because they are old or a
-PID appears absent. Before explicit lock recovery, verify that the old
-operation has stopped; for the registry lock, stop all profile writers first.
-Recover only the observed lock identity: a changed lock must be inspected
-again. A reservation can outlive a failed or interrupted binding change.
-Release an orphan only after confirming the old session no longer has the
-binding and no operation retains its runtime lock. Do not delete the inbox
-or reassign a bot to bypass a conflict.
+An operation lock is not proof of process liveness. When the menu reports
+**Operation locked**, stop the other operation first; recover the exact
+observed lock only after confirming it has stopped. For the registry lock,
+stop all profile writers first. An incomplete assignment with no matching
+saved binding can be explicitly repaired. Never recover solely from PID or
+age; never delete the inbox to resolve ownership.
 
 ### Reception, addressing and content
 

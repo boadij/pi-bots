@@ -14,7 +14,13 @@ are not Telegram addressing or reception semantics.
 
 Use one active provider per Pi session and a dedicated Telegram bot per
 Telegram binding. A profile-local reservation binds the stable bot ID to one
-session; an exclusive operation lock protects reception and binding changes.
+session and assignment ID; an exclusive operation lock protects reception
+and binding changes. A user-confirmed move can replace an idle assignment
+with a fresh identity, fencing even A → B → A interrupted transfers. The old
+session retains its history but loses bot authority. Reuse verified previous
+scope only after explicit confirmation and a fenced recheck; otherwise pair
+again. New assignments use fresh cutoffs. Legacy untagged bindings continue
+to match untagged reservations until explicitly replaced.
 Keep credentials in a separate profile registry. Pair human and chat IDs
 explicitly in Pi, and use Telegram's mentions, targeted commands and replies
 rather than virtual handles. A management bot can register accounts during
