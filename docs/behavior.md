@@ -137,7 +137,10 @@ and applies changes; a failed save keeps unapplied edits in the draft. Closing
 a dirty list requires confirmation to discard. Editing alone does not restart
 polling. Saving a new bot configuration activates it; saving an existing
 paused bot keeps it paused. Esc cancels an individual field edit; return to
-the main list before saving. Listening sources, thread filters, polling interval and receipt label are under **Advanced**. The profile default is under **Manage accounts**.
+the main list before saving. Listening sources, thread filters, polling
+interval and receipt label are under **Advanced**. Select a repository and
+thread kind to edit its filter, or explicitly clear all filters. The profile
+default is under **Manage accounts**.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -483,7 +486,7 @@ Telegram operations apply on confirmation, separately from the GitHub Ctrl+S
 draft. Browsing another provider does not change the current binding.
 Selecting another account or saving a GitHub configuration explicitly confirms
 the switch and releases a bound Telegram account before replacing it. The
-new account may remain unbound if a subsequent operation fails; previously
+session may remain unbound if a subsequent operation fails; previously
 accepted history is retained. **Account → Unbind Telegram account** releases
 the assignment without deleting the account. **Manage accounts** offers token
 replacement (idle account, same verified ID and role) and removal of idle,

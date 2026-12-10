@@ -274,3 +274,15 @@ test('brief independent registry contention does not strand a runtime lock', asy
   assert.equal(reopened.fence(), true);
   await reopened.close();
 });
+
+
+test('reservation inspection and explicit recovery do not require a readable credential', async t => {
+  const { root, accounts } = fixture(t);
+  await accounts.importToken(token);
+  accounts.reserve('100', owner);
+  writeFileSync(join(root, 'account-100'), 'damaged', { mode: 0o600 });
+  assert.throws(() => accounts.list(), /invalid|unsafe/);
+  assert.deepEqual(accounts.reservations(), [{ botId: '100', reservation: owner }]);
+  accounts.recoverReservation('100', owner);
+  assert.deepEqual(accounts.reservations(), []);
+});

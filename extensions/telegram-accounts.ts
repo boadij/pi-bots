@@ -221,6 +221,16 @@ export class TelegramAccounts {
     return value && ownerOf(value);
   }
 
+  // Ownership must remain inspectable even when an account credential is missing or damaged.
+  reservations(): { botId: string; reservation: TelegramOwner }[] {
+    this.#ensure();
+    return readdirSync(this.#root).filter(name => /^owner-[1-9]\d*$/.test(name)).sort().flatMap(name => {
+      const botId = name.slice(6);
+      const reservation = this.reservation(botId);
+      return reservation ? [{ botId, reservation }] : [];
+    });
+  }
+
   async importToken(token: string, options: { role?: TelegramAccount['role']; replaceBotId?: string; signal?: AbortSignal } = {}) {
     token = token.trim();
     if (!validToken(token)) throw new Error('Invalid Telegram bot token format.');

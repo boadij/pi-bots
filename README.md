@@ -105,7 +105,7 @@ Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-h
 | `/bot-inbox` | Inspect and manage unresolved requests |
 | `/bot-stop` | Pause |
 
-New bots listen for new requests, not historical messages. Accepted requests are stored locally, and resuming the same saved Pi session can recover verifiable missed requests. GitHub writes are enabled by default; disable them in settings for read-only listening.
+New bots listen for new requests, not historical messages. Accepted requests are stored locally, and resuming the same saved Pi session can recover verifiable missed requests. Replies and delivery feedback are enabled by default; disable them in settings for read-only listening.
 
 ## Learn more
 

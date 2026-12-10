@@ -27,7 +27,7 @@ export type SettingsDraft = {
 type Options = {
   signal: AbortSignal;
   telegram?: (page?: "accounts") => Promise<void>;
-  lifecycle?: { label(): string | undefined; run(draft: SettingsDraft): Promise<string | undefined> };
+  lifecycle?: { label(): string; status(): string; saveStarts(): boolean; run(draft: SettingsDraft): Promise<string | undefined> };
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
@@ -268,26 +268,34 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         }
       }
       case "threads": {
-        const replace = "Replace thread filters";
-        const clear = "Clear thread filters (all threads)";
-        const choice = await select("Thread filters", [replace, clear]);
-        if (choice === clear) draft.threadEdit = { kind: "clear" };
-        if (choice !== replace) return;
         const names = csv(repoNames());
-        if (!names.length) throw new Error("Specify repositories before replacing thread filters.");
-        const groups: ThreadGroup[] = [];
-        for (const repository of names) {
+        if (!names.length) throw new Error("Specify repositories before editing thread filters.");
+        const groups = names.flatMap(repository => {
           const id = draft.repositories.find(repo => repo.nameWithOwner.toLowerCase() === repository.toLowerCase())?.id;
-          for (const kind of ["issue", "pull_request", "discussion"] as const) {
-            const previous = draft.threadEdit?.kind === "replace"
-              ? draft.threadEdit.groups.find(group => group.repository === repository && group.kind === kind)?.numbers
-              : draft.threadEdit?.kind === "clear" ? "" : draft.threads?.filter(thread => thread.repositoryId === id && thread.kind === kind).map(thread => thread.number).join(", ");
-            const numbers = await input(display(repository) + ": " + kind + " numbers (comma-separated; blank for none)", previous ?? "");
-            if (numbers === undefined) return;
-            if (numbers) groups.push({ repository, kind, numbers });
-          }
+          return (["issue", "pull_request", "discussion"] as const).map(kind => ({
+            repository, kind, numbers: draft.threadEdit?.kind === "replace"
+              ? draft.threadEdit.groups.find(group => group.repository === repository && group.kind === kind)?.numbers ?? ""
+              : draft.threadEdit?.kind === "clear" ? "" : draft.threads?.filter(thread => thread.repositoryId === id && thread.kind === kind).map(thread => thread.number).join(", ") ?? "",
+          }));
+        });
+        const choice = await selectSettingsAction(ctx, signal, "GitHub · Thread filters", [
+          ...groups.map((group, index) => ({ id: String(index), label: group.repository + " · " + group.kind.replaceAll("_", " "),
+            value: group.numbers || "None" })),
+          { id: "clear", label: "Clear all filters", value: "Listen to all threads" },
+        ]);
+        if (choice === "clear") { draft.threadEdit = { kind: "clear" }; break; }
+        if (choice === undefined) break;
+        const group = groups[Number(choice)];
+        if (!group) break;
+        const numbers = await input(display(group.repository) + ": " + group.kind + " numbers (comma-separated)", group.numbers);
+        if (numbers === undefined || isDeepStrictEqual(csv(numbers), csv(group.numbers))) break;
+        group.numbers = numbers;
+        const next = groups.filter(entry => csv(entry.numbers).length);
+        if (next.length) draft.threadEdit = { kind: "replace", groups: next };
+        else if (await ctx.ui.confirm("Clear all thread filters?", "Saving will listen to all threads in the selected repositories.", { signal })) {
+          signal.throwIfAborted();
+          draft.threadEdit = { kind: "clear" };
         }
-        draft.threadEdit = { kind: "replace", groups };
         break;
       }
     }
@@ -319,11 +327,12 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         { id: "writes", label: "Replies & feedback", currentValue: draft.writesEnabled ? "Enabled" : "Disabled",
           values: ["Enabled", "Disabled"], description: "Allow replies and delivery feedback on GitHub." },
         actionRow("advanced", "Advanced", "", "Listening sources, thread filters, polling interval and receipt label."),
-        ...(!draft.botDirty && !draft.globalDirty && lifecycle?.label() ? [actionRow("lifecycle", lifecycle.label()!)] : []),
+        ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label())] : []),
         actionRow("accounts", "Manage accounts", "", "Profile-wide account settings."),
       ];
       const header = new Text("", 0, 0);
-      const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings")) + " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"));
+      const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings · GitHub")) +
+        (lifecycle ? " · " + lifecycle.status() : "") + " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"));
       refresh();
       const list = new SettingsList(items, rows, getSettingsListTheme(), (_id, value) => {
         selected = "writes";
@@ -334,7 +343,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
-      container.addChild(new Text(theme.fg("dim", "Ctrl+S " + (draft.botDirty && lifecycle?.label() === "Start listening" ? "Save & start" : "Save") + " · Esc Close"), 0, 0));
+      container.addChild(new Text(theme.fg("dim", "Ctrl+S " + (draft.botDirty && lifecycle?.saveStarts() ? "Save & start" : "Save") + " · Esc Close"), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
       container.addChild(list);
       return Object.assign(container, {

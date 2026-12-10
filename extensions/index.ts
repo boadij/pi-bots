@@ -1970,6 +1970,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       }
       return;
     }
+    // An unbound Telegram snapshot grants no authority to edit a binding.
+    if (b.state?.provider === "telegram") {
+      b.ctx.ui.notify("No listener configured.", "info");
+      return;
+    }
     await serialized(async () => {
       if (!bound(b) || b.blocked || signal?.aborted) return;
       const state = b.state;
@@ -2041,7 +2046,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     };
     const accountSelector = async () => {
       for (;;) {
-        const options = accounts.list().filter(account => account.role === "agent");
+        let options: TelegramAccount[];
+        try { options = accounts.list().filter(account => account.role === "agent"); }
+        catch (error) {
+          if (!boundTelegram(b.state)) throw error;
+          report(error);
+          options = [];
+        }
         const rows = options.flatMap(account => {
           const reservation = accounts.reservation(account.botId);
           const mine = reservation?.sessionId === b.id && (!reservation.sessionFile || reservation.sessionFile === b.file);
@@ -2060,9 +2071,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           return;
         }
         // Managed creation may register a pending older bot. Always select its exact identity explicitly.
-        if (choice === "create") { await createBot(); continue; }
-        const account = choice === "import" ? await importAccount("agent") : options.find(option => option.botId === choice);
-        if (!account) return;
+        const account = choice === "create" ? await createBot() : choice === "import" ? await importAccount("agent") : options.find(option => option.botId === choice);
+        if (!account) {
+          if (choice === "create") continue;
+          return;
+        }
         const current = b.state;
         if (boundTelegram(current) && current.config.botId === account.botId) return;
         if (!await confirm("Use @" + account.username + " for this session?", current?.active || boundTelegram(current) ?
@@ -2108,12 +2121,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     async function recoverOwnership() {
       const currentAccount = boundTelegram(b.state) ? { botId: b.state.config.botId } : undefined;
       const locks = accounts.staleLocks();
-      const reservations = accounts.list().flatMap(account => {
-        const reservation = accounts.reservation(account.botId);
-        return reservation ? [{ account, reservation }] : [];
-      });
+      const reservations = accounts.reservations();
+      let labels = new Map<string, string>();
+      try { labels = new Map(accounts.list().map(account => [account.botId, "@" + account.username])); }
+      catch { /* Ownership recovery does not require readable credentials. */ }
       const choices = [...locks.map((lock, index) => ({ id: String(index), label: lock.name, value: "PID " + lock.pid + " (not proof of liveness)" })),
-        ...reservations.map(({ account, reservation }, index) => ({ id: String(locks.length + index), label: "Reservation @" + account.username, value: oneLine(reservation.sessionId) }))];
+        ...reservations.map(({ botId, reservation }, index) => ({ id: String(locks.length + index), label: "Reservation " + (labels.get(botId) ?? "bot " + botId), value: oneLine(reservation.sessionId) }))];
       const choice = await choose("Inspect Telegram ownership", choices);
       if (choice === undefined) return;
       const selected = Number(choice);
@@ -2121,22 +2134,19 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (currentAccount && b.telegram && locks[selected].name === "runtime-" + currentAccount.botId) {
           throw new ConfigError("Stop the current Telegram listener with /bot-stop before recovering its lock.");
         }
-        if (await ctx.ui.confirm("Recover Telegram lock?", "Confirm the exact owning operation has stopped; for registry.lock, stop all profile writers. PID or age alone is not proof.", { signal })) {
-          signal.throwIfAborted();
+        if (await confirm("Recover Telegram lock?", "Confirm the exact owning operation has stopped; for registry.lock, stop all profile writers. PID or age alone is not proof.")) {
           accounts.recoverLock(locks[selected]);
         }
       } else {
-        const { account, reservation } = reservations[selected - locks.length];
-        if (await ctx.ui.confirm("Release orphan Telegram reservation?", "Confirm the owning session no longer has this binding and no operation is running. Owner: " +
-          oneLine(reservation.sessionFile ?? reservation.sessionId), { signal })) {
-          signal.throwIfAborted();
+        const { botId, reservation } = reservations[selected - locks.length];
+        if (await confirm("Release orphan Telegram reservation?", "Confirm the owning session no longer has this binding and no operation is running. Owner: " +
+          oneLine(reservation.sessionFile ?? reservation.sessionId))) {
           const observed = await new Inbox(agentDir(), reservation.sessionId, reservation.sessionFile).peekState();
-          if (boundTelegram(observed) && observed.config.botId === account.botId) throw new ConfigError("The owning session still has this Telegram binding.");
-          signal.throwIfAborted();
-          accounts.recoverReservation(account.botId, reservation);
+          if (boundTelegram(observed) && observed.config.botId === botId) throw new ConfigError("The owning session still has this Telegram binding.");
+          guard();
+          accounts.recoverReservation(botId, reservation);
         }
       }
-
     }
     if (page === "accounts") { await manageAccounts(); return; }
     for (;;) {
@@ -2150,8 +2160,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       }
       const ready = !!botId && !!Object.keys(state!.config.senders).length && !!Object.keys(state!.config.chats).length;
       const active = !!state?.active;
-      const runtime = b.problem ? "Attention required" : active ? telegramLive(b, b.telegram) ? "Listening" : "Connecting" :
-        botId ? ready ? "Paused" : "Connect a chat" : "Not configured";
+      const runtime = !state && b.state?.provider === "github" ? "GitHub still configured" :
+        state && b.problem ? "Attention required" : active ? telegramLive(b, b.telegram) ? "Listening" : "Connecting" :
+          botId ? ready ? "Paused" : "Connect a chat" : "Not configured";
       try {
         const action = await choose("Pi Bots settings · Telegram · " + runtime, [
           { id: "provider", label: "Provider", value: "Telegram", description: "Browse GitHub settings without changing the current binding." },
@@ -2161,26 +2172,25 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             { id: "senders", label: "Authorized senders", value: Object.keys(state!.config.senders).length + " authorized" },
             { id: "writes", label: "Replies & feedback", value: state!.config.writesEnabled ? "Enabled" : "Disabled" },
           ] : []),
-          ...(ready || active ? [{ id: "lifecycle", label: active ? "Pause listening" : "Start listening" }] : []),
-          { id: "accounts", label: "Manage accounts" }, { id: "advanced", label: "Advanced" },
+          ...(active && ready && !b.telegram ? [{ id: "reconnect", label: "Retry connection" }] : []),
+          ...(ready || active ? [{ id: "lifecycle", label: active ? "Pause listening" : state?.activatedAt ? "Resume listening" : "Start listening" }] : []),
+          { id: "accounts", label: "Manage accounts" }, { id: "advanced", label: "Advanced", description: "Local ownership recovery. Use /bot-status for diagnostics." },
         ]);
         if (!action) return;
         if (action === "provider") return "github";
         if (action === "account") await accountSelector();
         if (action === "accounts") await manageAccounts();
         if (action === "advanced") {
-          const item = await choose("Telegram · Advanced", [{ id: "recovery", label: "Recover local ownership" },
-            { id: "status", label: "Connection diagnostics", description: "Use /bot-status for detailed diagnostics." }]);
-          if (item === "recovery") await recoverOwnership();
-          if (item === "status") ctx.ui.notify("Use /bot-status to inspect the connection, inbox and current authorization.", "info");
+          if (await choose("Telegram · Advanced", [{ id: "recovery", label: "Recover local ownership" }]) === "recovery") await recoverOwnership();
         }
-        if (action === "lifecycle") {
-          if (active) await pauseBinding(b, signal);
+        if (action === "reconnect" || action === "lifecycle") {
+          if (action === "lifecycle" && active) await pauseBinding(b, signal);
           else await activateTelegram(b, signal);
         }
         if (action === "chats" || action === "senders" || action === "writes") {
           if (!boundTelegram(state)) continue;
           let remove: string | undefined;
+          const writesEnabled = !state.config.writesEnabled;
           if (action !== "writes") {
             const chats = action === "chats";
             const entries = Object.keys(chats ? state.config.chats : state.config.senders);
@@ -2196,11 +2206,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             }
             if (!entries.includes(item) || !await confirm("Remove Telegram authorization?", (chats ? "Chat " : "Sender ") + item)) continue;
             remove = item;
-          } else if (!await confirm("Toggle replies & feedback?", "Applies to external replies and receipt feedback, not reception.")) continue;
+          } else if (!await confirm((writesEnabled ? "Enable" : "Disable") + " replies & feedback?", "Applies to external replies and receipt feedback, not reception.")) continue;
           try {
             await editTelegramBinding(b, latest => {
               const config = { ...latest.config, senders: { ...latest.config.senders }, chats: { ...latest.config.chats } };
-              if (action === "writes") config.writesEnabled = !config.writesEnabled;
+              if (action === "writes") config.writesEnabled = writesEnabled;
               else if (remove) delete (action === "senders" ? config.senders : config.chats)[remove];
               return { ...latest, config };
             }, signal);
@@ -2501,63 +2511,67 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           let saving = false;
           let backToGithub = false;
           await openSettings(ctx, draft, {
-          signal,
-          telegram: async page => {
-            const next = await telegramMenu(page);
-            if (!page) backToGithub = next === "github";
-          },
-          lifecycle: {
-            label: () => githubState(b)?.active ? "Pause listening" : "Start listening",
-            run: async candidate => {
-              guard();
-              if (githubState(b)?.active) await pauseBinding(b, signal);
-              else await apply(b, candidate, true);
-              guard();
-              Object.assign(candidate, settingsDraft(githubState(b), candidate.defaultAccount));
-              return undefined;
+            signal,
+            telegram: async page => {
+              const next = await telegramMenu(page);
+              if (!page) backToGithub = next === "github";
             },
-          },
-          listAccounts: async () => {
-            guard();
-            const accounts = await b.gh.listAccounts(signal);
-            guard();
-            return accounts.map(account => account.login);
-          },
-          save: async draft => {
-            guard();
-            if (saving) throw new ConfigError("A settings save is already in progress.");
-            saving = true;
-            try {
-              if (draft.globalDirty && draft.defaultAccount !== undefined) {
-                const { operation, account } = await pinIdentity(draft.defaultAccount);
-                if (await operation.recheck(account, signal) !== "same") throw new ConfigError("Default GitHub credential changed. Retry the save.");
-              }
-              const botApplied = draft.botDirty;
-              if (botApplied) {
-                await apply(b, draft, false);
+            lifecycle: {
+              label: () => githubState(b)?.active ? "Pause listening" : githubState(b) ? "Resume listening" : "Start listening",
+              status: () => b.state?.provider === "telegram" && b.state.config.botId ? "Telegram still configured" :
+                !githubState(b) ? "Not configured" : b.problem ? "Attention required" : !githubState(b)?.active ? "Paused" :
+                  b.verification === "verified" && !b.poll?.signal.aborted && b.poll ? "Listening" : "Connecting",
+              saveStarts: () => !githubState(b),
+              run: async candidate => {
                 guard();
-                Object.assign(draft, settingsDraft(githubState(b), draft.defaultAccount), {
-                  globalDirty: draft.globalDirty, repositoryNames: undefined, authorLogins: undefined, threadEdit: undefined,
-                });
-              }
+                if (githubState(b)?.active) await pauseBinding(b, signal);
+                else await apply(b, candidate, true);
+                guard();
+                Object.assign(candidate, settingsDraft(githubState(b), candidate.defaultAccount));
+                return undefined;
+              },
+            },
+            listAccounts: async () => {
               guard();
-              if (draft.globalDirty) {
-                try { await saveGlobalSettings(profile, { defaultAccount: draft.defaultAccount }, signal); }
-                catch {
+              const accounts = await b.gh.listAccounts(signal);
+              guard();
+              return accounts.map(account => account.login);
+            },
+            save: async draft => {
+              guard();
+              if (saving) throw new ConfigError("A settings save is already in progress.");
+              saving = true;
+              try {
+                if (draft.globalDirty && draft.defaultAccount !== undefined) {
+                  const { operation, account } = await pinIdentity(draft.defaultAccount);
+                  if (await operation.recheck(account, signal) !== "same") throw new ConfigError("Default GitHub credential changed. Retry the save.");
+                }
+                const botApplied = draft.botDirty;
+                if (botApplied) {
+                  await apply(b, draft, false);
                   guard();
-                  return (botApplied ? "Bot configuration saved and applied; " : "") +
-                    "global default was not saved. Check profile settings storage and retry.";
+                  Object.assign(draft, settingsDraft(githubState(b), draft.defaultAccount), {
+                    globalDirty: draft.globalDirty, repositoryNames: undefined, authorLogins: undefined, threadEdit: undefined,
+                  });
                 }
                 guard();
-                draft.globalDirty = false;
-              }
-              if (botApplied) ctx.ui.notify("Bot configuration saved and " + (b.state!.active ? "active." : "paused."), "info");
-              return undefined;
-            } catch (error) {
-              guard();
-              return diagnostic(error);
-            } finally { saving = false; }
-          },
+                if (draft.globalDirty) {
+                  try { await saveGlobalSettings(profile, { defaultAccount: draft.defaultAccount }, signal); }
+                  catch {
+                    guard();
+                    return (botApplied ? "Bot configuration saved and applied; " : "") +
+                      "global default was not saved. Check profile settings storage and retry.";
+                  }
+                  guard();
+                  draft.globalDirty = false;
+                }
+                if (botApplied) ctx.ui.notify("Bot configuration saved and " + (b.state!.active ? "active." : "paused."), "info");
+                return undefined;
+              } catch (error) {
+                guard();
+                return diagnostic(error);
+              } finally { saving = false; }
+            },
           });
           if (!backToGithub) break;
         }
