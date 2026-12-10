@@ -3324,7 +3324,7 @@ const telegramBot = { id: 710, is_bot: true, first_name: "Fixture", username: "R
   can_join_groups: true, can_read_all_group_messages: true };
 const telegramHuman = { id: 42, is_bot: false, first_name: "Human" };
 const privateChat = { id: 42, type: "private" };
-const forum = { id: -1001, type: "supergroup" };
+const forum = { id: -1001, type: "supergroup", title: "Pi Bots", is_forum: true };
 const telegramOk = (result: unknown) => Response.json({ ok: true, result });
 
 function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook = () => telegramOk({ url: "" })): typeof fetch {
@@ -3375,10 +3375,14 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
         }
         if (phase === "listen" || queued) return await untilAborted(signal);
         queued = true;
-        if (phase === "topic") return telegramOk([9, 10].map((id, i) => ({ update_id: 7 + i, message: {
-          ...groupLocation, message_id: id, date: now(), from: telegramHuman, text: "@Review_bot Please inspect " + id,
-          entities: [{ type: "mention", offset: 0, length: 11 }],
-        } })));
+        if (phase === "topic") return telegramOk([
+          { update_id: 5, message: { ...groupLocation, message_id: 7, date: now(), from: telegramHuman, sticker: {} } },
+          { update_id: 6, message: { ...groupLocation, message_id: 8, date: now(), from: telegramHuman, forum_topic_edited: { name: "Development" } } },
+          ...[9, 10].map((id, i) => ({ update_id: 7 + i, message: {
+            ...groupLocation, message_id: id, date: now(), from: telegramHuman, text: "@Review_bot Please inspect " + id,
+            entities: [{ type: "mention", offset: 0, length: 11 }],
+          } })),
+        ]);
         const link = s.confirmationMessages.at(-1)?.match(/https:\/\/t\.me\/[^ ]+/)?.[0];
         assert.ok(link);
         const challenge = new URL(link).searchParams.get(phase === "private" ? "start" : "startgroup");
@@ -3444,6 +3448,12 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   const delivered = await waitFor(() => h.sent[0]);
   assert.equal(delivered.message, undefined, "first turn uses the durable native user-message fallback");
   assert.match(delivered.text, /telegram:710:-1001:13:9/);
+  assert.match(delivered.text, /Pi Bots/);
+  assert.match(delivered.text, /Development/);
+  assert.ok(!s.statuses.some(status => status?.includes("degraded")));
+  await s.command("bot-status");
+  assert.match(s.notifications.at(-1) ?? "", /Pi Bots/);
+  assert.doesNotMatch(s.notifications.at(-1) ?? "", /Unsupported addressed request/);
   assert.equal(reactions, 0);
   const entry = userEntry(delivered.text);
   s.entries.push(entry);
