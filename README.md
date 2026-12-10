@@ -26,6 +26,8 @@
 
 Pi Bots connects to the Pi session you already use. No webhook server or orchestration framework required.
 
+See [platform requirements](docs/behavior.md#platform-requirements) for Linux, macOS and provisional native Windows compatibility.
+
 ## Quick start
 
 ### GitHub

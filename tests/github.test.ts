@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github.ts";
@@ -27,18 +27,14 @@ interface Response {
   stderr?: string;
   token?: string;
 }
-async function fixture(t: TestContext, responses: Response[]) {
-  const dir = await mkdtemp(join(tmpdir(), "pi-bots-gh-"));
-  const previous = process.env.PATH;
-  process.env.PATH = dir + delimiter + previous;
+async function fixtureDirectory(t: TestContext, responses: Response[]) {
+  const dir = await mkdtemp(join(tmpdir(), "pi bots gh-"));
   t.after(async () => {
-    process.env.PATH = previous;
     try { assert.deepEqual(JSON.parse(await readFile(join(dir, "responses.json"), "utf8")), []); }
     finally { await rm(dir, { recursive: true, force: true }); }
   });
   await writeFile(join(dir, "responses.json"), JSON.stringify(responses));
-  await writeFile(join(dir, "gh"), [
-    "#!" + process.execPath,
+  await writeFile(join(dir, "gh.cjs"), [
     'const fs = require("node:fs");',
     'const queue = JSON.parse(fs.readFileSync("responses.json", "utf8"));',
     'const response = queue.shift();',
@@ -65,8 +61,12 @@ async function fixture(t: TestContext, responses: Response[]) {
     'if (response.stderr) console.error(response.stderr);',
     'if (response.overflow) process.stdout.write(Buffer.alloc(33 * 1024 * 1024, 97));',
     'process.exitCode = response.exit ?? 0;',
-  ].join("\n"), { mode: 0o700 });
-  return new Github(dir);
+  ].join("\n"));
+  return dir;
+}
+
+async function fixture(t: TestContext, responses: Response[]) {
+  return new Github(await fixtureDirectory(t, responses), [process.execPath, "gh.cjs"]);
 }
 
 const repo = { id: "R_canonical", nameWithOwner: "example/project" };
@@ -407,21 +407,19 @@ test("named pins and rechecks use the same stored locator independently of activ
 test("child-process debug logging refuses gh before spawn without disclosing credentials", async t => {
   const token = "synthetic-child-debug-token";
   const viewer = { id: "U_sender", login: "sender" };
-  await fixture(t, [
+  const cwd = await fixtureDirectory(t, [
     { args: ["auth", "token"], value: null, plain: true, raw: token },
     { args: ["user"], value: viewer, token },
     { ...gql({ viewer }), token },
   ]);
   const script = [
     "import { Github, GithubError, GithubWriteRejected, validateReplyBody } from " + JSON.stringify(new URL("../extensions/github.ts", import.meta.url).href),
-    "try { console.log((await (await new Github(process.argv[1]).pin()).account()).id); }",
+    "try { console.log((await (await new Github(process.argv[1], [process.execPath, 'gh.cjs']).pin()).account()).id); }",
     "catch (error) { console.error(error instanceof GithubError ? error.message : 'Unexpected error'); process.exitCode = 1; }",
   ].join(String.fromCharCode(10));
-  const path = process.env.PATH!;
-  const cwd = path.split(delimiter)[0];
   for (const mode of ["CHILD_PROCESS", "http,child_*"]) {
     const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, cwd], {
-      encoding: "utf8", env: { PATH: path, NODE_DEBUG: mode, GH_TOKEN: token },
+      encoding: "utf8", env: { ...process.env, NODE_DEBUG: mode, GH_TOKEN: token },
     });
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
@@ -429,7 +427,7 @@ test("child-process debug logging refuses gh before spawn without disclosing cre
     assert.equal(result.stderr.trim(), "GitHub CLI disabled while Node child-process debug logging is enabled");
   }
   const result = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script, cwd], {
-    encoding: "utf8", env: { PATH: path, NODE_DEBUG: "http" },
+    encoding: "utf8", env: { ...process.env, NODE_DEBUG: "http" },
   });
   assert.equal(result.status, 0);
   assert.equal(result.stdout.trim(), viewer.id);

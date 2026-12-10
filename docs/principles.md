@@ -47,6 +47,11 @@ implementation's guarantees and limitations.
   standard library before adding dependencies or abstractions. Prefer clear
   product decisions over speculative options. Minimize implementation, not
   comprehension, validation or necessary correctness safeguards.
+- **Native portability.** Target Linux, macOS and native Windows using Pi's
+  public APIs, Node.js and native provider capabilities. Verify platform
+  behavior in CI without introducing shell dependencies or platform settings.
+  Do not claim platform support where equivalent security, isolation,
+  durability or content integrity remain unverified.
 - **Deterministic mechanics.** Use explicit addressing, stable identities,
   validated schemas and defined state transitions. Routing, authorization,
   deduplication and receipt verification must not depend on model inference.

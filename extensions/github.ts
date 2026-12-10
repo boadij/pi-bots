@@ -447,12 +447,17 @@ const discussionReplyMutation = "mutation($id:ID!,$body:String!,$replyTo:ID!) { 
 
 export class Github {
   readonly #cwd: string;
+  readonly #command: readonly [string, ...string[]];
   #paused = new Map<string, PausedSweep>();
   #token?: string;
   #login?: string;
   readonly #destinations = new WeakMap<ReplyDestination, "reply" | "feedback">();
   readonly #labels = new WeakMap<ReplyDestination, { id: string; name: string }>();
-  constructor(cwd: string) { this.#cwd = cwd; }
+  // Internal seam for real subprocess fixtures.
+  constructor(cwd: string, command: readonly [string, ...string[]] = ["gh"]) {
+    this.#cwd = cwd;
+    this.#command = command;
+  }
 
   async #run(args: string[], signal?: AbortSignal, credentials: "pinned" | "ambient" | "stored" = "pinned", input?: string): Promise<{ stdout: string; stderr: string; failed: boolean }> {
     signal?.throwIfAborted();
@@ -467,7 +472,7 @@ export class Github {
       env.GITHUB_TOKEN = "";
     }
     return new Promise((resolve, reject) => {
-      const child = execFile("gh", args, {
+      const child = execFile(this.#command[0], [...this.#command.slice(1), ...args], {
         cwd: this.#cwd, signal, timeout: 45_000, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024,
         env,
       }, (error, stdout, stderr) => {
@@ -515,7 +520,7 @@ export class Github {
   }
 
   #withToken(token: string, login?: string): Github {
-    const operation = new Github(this.#cwd);
+    const operation = new Github(this.#cwd, this.#command);
     operation.#token = token;
     operation.#login = login;
     operation.#paused = this.#paused;

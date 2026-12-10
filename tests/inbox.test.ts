@@ -771,13 +771,35 @@ test("global settings are profile-local and reject unsafe or unreadable preferen
     await assert.rejects(saveGlobalSettings(dir, settings), { code: "ELOOP" });
     await assert.rejects(stat(target), { code: "ENOENT" });
     await rm(path);
-    await rm(directory, { recursive: true });
-    await mkdir(target);
-    await symlink(target, directory);
-    await assert.rejects(readGlobalSettings(dir), /Invalid inbox directory/);
-    await assert.rejects(saveGlobalSettings(dir, settings), /Invalid inbox directory/);
-    assert.deepEqual(await readdir(target), []);
   }
+  // Directory junctions on Windows require no symbolic-link privilege.
+  const target = join(dir, "target-directory");
+  await rm(directory, { recursive: true });
+  await mkdir(target);
+  await symlink(target, directory, process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(readGlobalSettings(dir), /Invalid inbox directory/);
+  await assert.rejects(saveGlobalSettings(dir, settings), /Invalid inbox directory/);
+  assert.deepEqual(await readdir(target), []);
+});
+
+test("global settings reject existing file links instead of following or overwriting them", async t => {
+  const { dir } = await fixture(t);
+  const target = join(dir, "external.json");
+  const path = join(dir, "pi-bots", "settings.json");
+  await writeFile(target, "{}");
+  await saveGlobalSettings(dir, {});
+  await rm(path);
+  try { await symlink(target, path, "file"); }
+  catch (error) {
+    if (process.platform === "win32" && ["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) {
+      t.skip("Windows runner lacks file symbolic-link privilege");
+      return;
+    }
+    throw error;
+  }
+  await assert.rejects(readGlobalSettings(dir));
+  await assert.rejects(saveGlobalSettings(dir, { defaultAccount: "bot" }));
+  assert.equal(await readFile(target, "utf8"), "{}");
 });
 
 test("aborting a global save after staging preserves settings and removes the temp file", async t => {
