@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, unlinkSync, writeFileSync,
-  type Stats,
+  type BigIntStats,
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { TelegramClient, type TelegramIdentity, type TelegramUpdate } from './telegram.ts';
@@ -32,9 +32,13 @@ export class TelegramLockCleanupError extends Error {
 }
 const storageError = () => new Error('Telegram account storage is invalid, unsafe or unavailable.');
 
-function protect(stat: Stats, directory: boolean, forbidden: number) {
+function protect(stat: BigIntStats, directory: boolean, forbidden: bigint) {
   if ((directory ? !stat.isDirectory() : !stat.isFile()) ||
-    (process.platform !== 'win32' && ((stat.mode & forbidden) !== 0 || stat.uid !== process.getuid?.()))) throw storageError();
+    (process.platform !== 'win32' && ((stat.mode & forbidden) !== 0n || Number(stat.uid) !== process.getuid?.()))) throw storageError();
+}
+
+function sameFile(expected: BigIntStats, actual: BigIntStats) {
+  return actual.isFile() && actual.dev === expected.dev && actual.ino === expected.ino;
 }
 
 function syncDirectory(path: string) {
@@ -47,19 +51,18 @@ function directory(path: string, privateDirectory: boolean) {
   try { mkdirSync(path, { mode: 0o700 }); syncDirectory(dirname(path)); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw storageError();
   }
-  protect(lstatSync(path), true, privateDirectory ? 0o077 : 0o022);
+  protect(lstatSync(path, { bigint: true }), true, privateDirectory ? 0o077n : 0o022n);
 }
 
 // A crash can leave the staging link of a completed no-replace claim. Do not
 // follow links outside the protected directory or require automatic cleanup.
-function localLinks(path: string, stat: Stats) {
-  if (stat.nlink === 1) return true;
+function localLinks(path: string, stat: BigIntStats) {
+  if (stat.nlink === 1n) return true;
   const parent = dirname(path);
-  return stat.nlink === 2 && readdirSync(parent).some(name => {
+  return stat.nlink === 2n && readdirSync(parent).some(name => {
     if (!name.startsWith('.tmp-') || !nonce(name.slice(5))) return false;
     try {
-      const temp = lstatSync(join(parent, name));
-      return temp.isFile() && temp.dev === stat.dev && temp.ino === stat.ino;
+      return sameFile(stat, lstatSync(join(parent, name), { bigint: true }));
     } catch (error) {
       if (absent(error)) return false;
       throw error;
@@ -68,20 +71,27 @@ function localLinks(path: string, stat: Stats) {
 }
 
 function read(path: string): Record<string, unknown> | undefined {
-  let fd: number;
-  try {
-    protect(lstatSync(path), false, 0o077);
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch (error) {
+  let entry: BigIntStats;
+  try { entry = lstatSync(path, { bigint: true }); }
+  catch (error) {
     if (absent(error)) return undefined;
     throw storageError();
   }
+  protect(entry, false, 0o077n);
+  // Windows requires a trusted private profile: Node does not expose ACL
+  // validation or atomic no-follow opens on that platform.
+  const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  let fd: number;
+  try { fd = openSync(path, flags); } catch { throw storageError(); }
   try {
-    const stat = fstatSync(fd);
-    protect(stat, false, 0o077);
-    if (stat.size > 64 * 1024 || (!localLinks(path, stat) && fstatSync(fd).nlink !== 1)) throw storageError();
+    const stat = fstatSync(fd, { bigint: true });
+    protect(stat, false, 0o077n);
+    if (!sameFile(entry, stat) || stat.size > 65536n ||
+      (!localLinks(path, stat) && fstatSync(fd, { bigint: true }).nlink !== 1n)) throw storageError();
     const value: unknown = JSON.parse(readFileSync(fd, 'utf8'));
-    if (!value || typeof value !== 'object' || Array.isArray(value)) throw storageError();
+    const current = lstatSync(path, { bigint: true });
+    protect(current, false, 0o077n);
+    if (!sameFile(stat, current) || !value || typeof value !== 'object' || Array.isArray(value)) throw storageError();
     return value as Record<string, unknown>;
   } catch { throw storageError(); } finally { closeSync(fd); }
 }

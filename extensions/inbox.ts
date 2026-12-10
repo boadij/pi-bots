@@ -3,6 +3,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { link, lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const SOURCE_KINDS = [
   "issue", "issue_comment", "pull_request", "pull_request_comment",
@@ -698,12 +699,21 @@ export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
 }
 
 async function readRegular(path: string, expected?: BigIntStats): Promise<{ bytes: Buffer; stat: BigIntStats }> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  // Windows lacks atomic O_NOFOLLOW. Only use a trusted, private profile;
+  // entry/handle checks detect substitutions but cannot replace that boundary.
+  const entry = process.platform === "win32" ? await lstat(path, { bigint: true }) : undefined;
+  if (entry && !entry.isFile()) throw new Error("Inbox entry is not a regular file");
+  const flags = entry ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const file = await open(path, flags);
   try {
     const stat = await file.stat({ bigint: true });
     if (!stat.isFile()) throw new Error("Inbox entry is not a regular file");
-    if (expected !== undefined && !sameFile(expected, stat)) throw new Error("Inbox artifact conflict");
-    return { stat, bytes: await file.readFile() };
+    if ((expected !== undefined && !sameFile(expected, stat)) || (entry && !sameFile(entry, stat))) throw new Error("Inbox artifact conflict");
+    const bytes = await file.readFile();
+    if (entry && !sameFile(stat, await lstat(path, { bigint: true }).catch(() => { throw new Error("Inbox artifact conflict"); }))) {
+      throw new Error("Inbox artifact conflict");
+    }
+    return { stat, bytes };
   } finally {
     await file.close();
   }
@@ -717,7 +727,16 @@ async function atomicWrite(path: string, contents: string | Buffer, publish: typ
   const temp = path + "." + randomUUID() + ".tmp";
   try {
     await writeFile(temp, contents, { flag: "wx", mode: 0o600 });
-    await publish(temp, path);
+    // Windows may briefly reject replacement while a reader or scanner holds
+    // the destination open. Retry the same atomic operation, never unlink it.
+    for (let attempt = 0; ; attempt++) {
+      try { await publish(temp, path); break; }
+      catch (error) {
+        if (process.platform !== "win32" || attempt >= 5 ||
+          !["EPERM", "EACCES", "EBUSY"].some(code => errorCode(error, code))) throw error;
+        await delay(10 * 2 ** attempt);
+      }
+    }
   } finally {
     await rm(temp, { force: true });
   }

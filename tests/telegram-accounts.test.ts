@@ -55,13 +55,15 @@ test('credentials are protected, redacted, verified, and replace only the same u
     chmodSync(file, 0o644);
     assert.throws(() => f.accounts.list(), /unsafe/);
     chmodSync(file, 0o600);
-    linkSync(file, join(f.dir, 'unexpected-link'));
-    assert.throws(() => f.accounts.list(), /unsafe/);
-    rmSync(join(f.dir, 'unexpected-link'));
-    const staged = join(f.root, '.tmp-01234567-89ab-cdef-0123-456789abcdef');
-    linkSync(file, staged);
-    assert.equal(f.accounts.list()[0]?.botId, '100');
-    rmSync(staged);
+  }
+  linkSync(file, join(f.dir, 'unexpected-link'));
+  assert.throws(() => f.accounts.list(), /unsafe/);
+  rmSync(join(f.dir, 'unexpected-link'));
+  const staged = join(f.root, '.tmp-01234567-89ab-cdef-0123-456789abcdef');
+  linkSync(file, staged);
+  assert.equal(f.accounts.list()[0]?.botId, '100');
+  rmSync(staged);
+  if (process.platform !== 'win32') {
     rmSync(file);
     symlinkSync(join(f.root, 'bogus'), file);
     assert.throws(() => f.accounts.list(), /unsafe/);

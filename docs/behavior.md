@@ -7,6 +7,24 @@ and [architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/ad
 The provider-specific command, settings and status examples below describe
 GitHub unless noted. See [Telegram](#telegram) for its setup and contracts.
 
+## Platform requirements
+
+Use Pi and Node.js on a local filesystem supporting hard links and atomic
+replacement within the same volume. Keep the entire Pi profile private to
+the OS user, including custom agent directories; untrusted/shared writable
+directories and cross-machine shared profiles are unsupported. Linux, macOS
+and native Windows are CI targets. WSL uses the Linux runtime and should use
+its native filesystem for the profile. Moving persisted sessions across OSes
+or profile locations is not a supported migration.
+
+Native Windows remains provisional: Node.js does not expose atomic no-follow
+opens or equivalent POSIX permission checks. Entry/handle identity checks
+reject ordinary file substitutions, but do not protect against a concurrent
+adversary with write access to the profile. Use a private, correctly ACLed
+NTFS profile; Pi Bots does not verify those ACLs. Directory flush semantics
+also differ for Telegram. Do not treat passing functional tests as proof of
+equivalent filesystem security or power-loss durability.
+
 ## Activation and polling
 
 Installation alone does not start monitoring. Run `/bot` in a repository to
@@ -499,9 +517,9 @@ verified with Telegram, and the token is stored in the credential record, not
 in the session inbox. Tokens are not encrypted at rest. The registry requests
 owner-only modes (0700 for the directory, 0600 for files), checks ownership
 and permissions on Unix-like systems, and rejects unsafe file types and links.
-On Windows it does not verify equivalent ACLs or sync directories; use a
-private profile with appropriate filesystem access controls. These protections
-are not isolation from other processes running as the same OS user.
+On Windows it does not verify equivalent ACLs or sync directories; native
+Windows credential storage remains provisional. See [platform requirements](#platform-requirements).
+These protections are not isolation from other processes running as the same OS user.
 
 A persistent reservation names one owning session per registered Telegram
 agent bot in a profile, with its transcript path when known. Closing an

@@ -9,8 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    runs-on: ubuntu-latest
+  platform:
+    name: Platform (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
@@ -22,3 +27,14 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm pack --dry-run
+
+      - name: Native GitHub CLI smoke
+        run: node -e "require('node:child_process').execFileSync('gh', ['--version'], {stdio:'inherit'})"
+
+  # Preserve the existing required-check name when expanding the matrix.
+  check:
+    if: always()
+    needs: platform
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.platform.result }}" = success

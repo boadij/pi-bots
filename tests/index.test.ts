@@ -1195,7 +1195,7 @@ test("scope widening keeps the backlog; re-added scope can dispatch pending but 
   await authors("added");
   await authors("sender, added");
   const readded = (await s.state())!;
-  assert.equal(readded.priorScopes?.length, 3);
+  assert.equal(readded.priorScopes?.length, 3, s.notifications.join("\n"));
   const fresh = original("fresh-after-readd", "@bot fresh", readded.activatedAt);
   candidates = [{ ...old, id: "previously-unseen", contentId: "previously-unseen" }, fresh];
   s.setIdle(true);
@@ -3434,6 +3434,8 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   s.entries.push(entry);
   s.bind();
   await appendFile(s.file, JSON.stringify(entry) + "\n");
+  // A command or an already queued pump can reconcile before agent_settled.
+  await s.command("bot-inbox");
   await s.settled();
   await waitFor(() => reactions === 1);
   await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
