@@ -990,7 +990,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         // Retry only while a submitted receipt can still be within its grace window.
         // Lifecycle events and settlement cover late persistence without an idle poller.
         const remaining = Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" &&
-          Date.now() < Date.parse(r.dispatchedAt ?? "") + receiptGrace);
+          (Date.now() < Date.parse(r.dispatchedAt ?? "") + receiptGrace ||
+            (b.ctx.isIdle() && !b.ctx.hasPendingMessages())));
         if (remaining && b.state?.active) schedulePump(b, receiptRetry);
         status(b);
       });
