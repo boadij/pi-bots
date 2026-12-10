@@ -12,7 +12,7 @@ import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Githu
 import { Check } from "typebox/value";
 import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, digest, envelope, gitHubView, isGitHubRecord, readGlobalSettings, telegramEventId, type BotState, type GitHubState, type IncomingMessage, type ReactionTarget, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
+import { Inbox, digest, envelope, gitHubView, isGitHubRecord, readGlobalSettings, telegramEventId, type BotState, type GitHubState, type IncomingMessage, type ReactionTarget, type ProviderState, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -154,19 +154,24 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       },
     } as unknown as ExtensionToolContext;
     settings.set(ctx, edits);
+    // Observe atomic state snapshots without invoking ownership/entry checks
+    // concurrently with the writer (Windows can reject a legitimate rename).
+    const observeState = async (): Promise<ProviderState | undefined> => {
+      try { return JSON.parse(await readFile(join(dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as ProviderState; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      }
+    };
     return {
-      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, state: async () => {
-        // Observe without running startup recovery while a publication is in flight.
-        try {
-          return gitHubView(JSON.parse(await readFile(join(dir, "pi-bots", "sessions", id, "state.json"), "utf8")) as GitHubState);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-          throw error;
-        }
+      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
+        const observed = await observeState();
+        return observed === undefined ? undefined : gitHubView(observed as GitHubState);
       },
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
+      messageEnded: async (role: "user" | "custom") => { await handlers.get("message_end")!({ message: { role } }, ctx); },
       command: (name: string, arg = "") => commandHandlers.get(name)!(arg, ctx),
       promptSections: async (messageType: "user" | "custom" = "user") => {
         const sections: Record<string, string> = { other: "preserved" };
@@ -697,12 +702,16 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.deepEqual(submission.message, { customType: "pi-bots-github", content: expected, display: true,
     details: { source: { ...attempted.source, provider: "github" }, bodyStart: expected.length - message.body.length } });
   const entry = customEntry(submission.text);
+  session.setIdle(false);
   session.entries.push(entry);
+  await session.messageEnded("custom");
+  // Pi message_end may precede transcript persistence. The event alone cannot
+  // authorize feedback, even if the exact message is in memory.
+  await delay(350);
+  assert.equal((await session.state())?.messages.msg.status, "dispatching");
+  assert.equal((await session.state())?.messages.msg.feedback, undefined);
   await appendFile(session.file, JSON.stringify(entry) + "\n");
-  await session.settled();
-  await waitFor(async () => (await session.state())?.messages.msg.status === "delivered");
-  assert.deepEqual((await session.state())?.messages.msg.feedback, { handle: "@bot", eyes: { status: "queued" } });
-  await session.start();
+  // No agent settlement or restart: the normal receipt path should wake feedback.
   await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes.status === "applied");
   assert.equal((await session.state())?.messages.msg.status, "delivered");
   assert.equal(h.sent.length, 1);
@@ -3427,7 +3436,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   queued = false;
   s.setIdle(false);
   await s.command("bot");
-  await waitFor(async () => (await s.inbox.peekState())?.messages["telegram:710:-1001:9"]);
+  await waitFor(async () => (await s.observeState())?.messages["telegram:710:-1001:9"]);
   assert.equal(h.sent.length, 0);
   assert.match((await s.promptSections()).pi_bots, /"platform":"Telegram"/);
   assert.doesNotMatch((await s.promptSections()).pi_bots, /synthetic_telegram_token/);
@@ -3441,10 +3450,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   s.entries.push(entry);
   s.bind();
   await appendFile(s.file, JSON.stringify(entry) + "\n");
-  // A command or an already queued pump can reconcile before agent_settled.
-  await s.command("bot-inbox");
-  await s.settled();
+  s.setIdle(false);
+  // Persisted receipt must be acknowledged even while the agent is busy.
   await waitFor(() => reactions === 1);
+  s.setIdle(true);
+  await s.settled();
   await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
   const second = await waitFor(() => h.sent[1]);
   assert.equal(second.message?.customType, "pi-bots-telegram");
@@ -3454,10 +3464,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await s.settled();
   assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:10"].status, "dispatching");
   const receipt = { ...foreign, customType: "pi-bots-telegram" };
+  s.setIdle(false);
   s.entries.push(receipt);
   await appendFile(s.file, JSON.stringify(receipt) + "\n");
-  await s.settled();
   await waitFor(() => reactions === 2);
+  s.setIdle(true);
   assert.deepEqual((await s.reply("bad", undefined, undefined, "telegram:710:-1001:12:9")).structuredContent, { status: "failed", reason: "destination_rejected" });
   const reference = "telegram:710:-1001:13:9";
   const result = await s.reply("native", undefined, undefined, reference);
@@ -3552,7 +3563,7 @@ for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram 
   assert.equal(polls, 0);
   assert.deepEqual((await s.reply("preverified", "Reply", undefined, "telegram:710:42:0:7")).structuredContent, { status: "failed", reason: "not_authorized" });
   if (outcome === "retry") {
-    await waitFor(async () => (await s.inbox.peekState())?.messages["telegram:710:42:7"]);
+    await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:7"]);
     assert.equal(attempts, 2);
   } else {
     if (outcome === "pause") await s.command("bot-stop");
