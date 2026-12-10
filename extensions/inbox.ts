@@ -165,6 +165,8 @@ export type TelegramReply = {
 export type ProviderReply = (ReplyIntent & { provider: "github" }) | TelegramReply;
 export type TelegramConfig = {
   botId: string;
+  /** Absent only for bindings created before explicit reassignment. */
+  assignmentId?: string;
   writesEnabled: boolean;
   /** Stable IDs mapped to the cutoff at which they were continuously authorized. */
   senders: Record<string, string>;
@@ -190,9 +192,10 @@ export type UnboundTelegramState = Omit<SessionHistory, "active" | "activatedAt"
   provider: "telegram";
   active: false;
   activatedAt?: never;
-  config: Omit<TelegramConfig, "botId" | "senders" | "chats"> & {
+  config: Omit<TelegramConfig, "botId" | "assignmentId" | "senders" | "chats"> & {
     provider: "telegram";
     botId?: never;
+    assignmentId?: never;
     senders: Record<string, never>;
     chats: Record<string, never>;
   };
@@ -631,12 +634,13 @@ export function telegramReference(target: TelegramTarget): string {
 }
 
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
-  if (!object(v) || !onlyKeys(v, "provider", "botId", "writesEnabled", "senders", "chats") || v.provider !== "telegram" ||
+  if (!object(v) || !onlyKeys(v, "provider", "botId", "assignmentId", "writesEnabled", "senders", "chats") || v.provider !== "telegram" ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
   if (v.botId === undefined) {
-    return !active && activatedAt === undefined && !Object.keys(v.senders).length && !Object.keys(v.chats).length;
+    return v.assignmentId === undefined && !active && activatedAt === undefined && !Object.keys(v.senders).length && !Object.keys(v.chats).length;
   }
-  return telegramId(v.botId) && (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
+  return telegramId(v.botId) && (v.assignmentId === undefined || (typeof v.assignmentId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.assignmentId))) &&
+    (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
     Object.entries(v.senders).every(([id, cutoff]) => telegramId(id) && id !== v.botId && timestamp(cutoff)) &&
     Object.entries(v.chats).every(([id, cutoff]) => telegramChatId(id) && timestamp(cutoff));
 }
@@ -687,7 +691,7 @@ export function resolveTelegramReplyTarget(state: TelegramState, reference: stri
 }
 
 // Optional fields set to undefined are absent after the JSON round trip.
-function samePersistedValue(a: object, b: object): boolean {
+export function samePersistedValue(a: object, b: object): boolean {
   return isDeepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
 }
 
