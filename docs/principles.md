@@ -36,6 +36,10 @@ implementation's guarantees and limitations.
   feedback. The agent reasons about their meaning and decides what to do. Do
   not introduce task states, approval workflows, execution policies or
   agent scheduling. Delivery confirmation is not task completion.
+- **Progressive disclosure.** Make ordinary communication useful before users
+  need to understand provider configuration, diagnostics or recovery. Reveal
+  complexity when the current decision requires it. Discoverable and direct
+  controls should use the same underlying state and contracts.
 - **README as a landing page.** Make the project's purpose, value and usage
   immediately understandable to beginners and experienced users alike. Keep it
   concise, visually appealing and example-driven. Show practical interactions
@@ -66,6 +70,28 @@ implementation's guarantees and limitations.
 - **Session autonomy.** Respect Pi's lifecycle, model and router selection,
   permission system and session isolation. Queue while a session is busy;
   do not interrupt a turn or silently activate an unconfigured session.
+- **Persist intent, derive runtime state.** Persist durable identities,
+  bindings, accepted content, operation intents and recovery evidence. Derive
+  live connectivity, readiness and authority from current verified evidence.
+  Historical observations are not current authorization. Retain durable
+  obligations when runtime evidence is unavailable or ambiguous.
+- **Recipient-side fan-in.** Where native Pi delivery semantics permit, prefer
+  delivering independently eligible messages at existing execution boundaries
+  over triggering separate model runs. Do not delay delivery merely to form a
+  batch. Preserve session and provider isolation, individual provenance,
+  authorization, ordering requirements, receipts and recovery. Bound aggregate
+  delivery work and avoid blocking healthy bindings on unrelated failures.
+- **Evidence-based efficiency.** Eliminate unnecessary model turns, tokens,
+  polling, I/O and computation before adding optimization infrastructure.
+  Justify additional complexity with evidence; correctness, security and
+  recoverability take precedence over performance.
+- **Forward-only implementation, durable data continuity.** Prefer the best
+  current architecture over retaining obsolete tools, commands, abstractions
+  and compatibility paths indefinitely. Intentional breaking changes require
+  a practical upgrade path that preserves accepted content, identities,
+  authorization boundaries, bindings or explicit reconfiguration, delivery
+  evidence and recovery. Retain migration support where needed to prevent data
+  loss or inaccessible durable state; never silently reinterpret old authority.
 - **Prefix-safe model context.** Keep system-prompt sections, tool declarations
   and guidance stable during ordinary operation. Represent meaningful changing
   communication context as durable, append-only native Pi messages. Keep
@@ -91,6 +117,36 @@ implementation's guarantees and limitations.
   and publication outcomes. Report uncertainty and platform limitations
   explicitly. A local failure should not unnecessarily block unrelated healthy
   communication. Prefer verified evidence over inferred success.
+
+## Model-facing design principles
+
+- **Minimize model decision burden.** Derive information and decisions already
+  settled by verified state, user intent or policy. Reserve model judgment for
+  communication meaning and the user's task. Preserve useful choices where
+  genuine ambiguity or preference remains; never guess authority or intent.
+- **Structure over instruction.** Make correct mechanics natural through
+  narrow semantic tools, schemas, validated state, defaults and runtime
+  enforcement. Expose only inputs relevant to the operation, and keep tools
+  programmatically composable through native Pi interfaces when safe. Prefer
+  stable declarations and live execution checks over dynamic tool churn.
+- **Meaningful references.** Prefer stable, unambiguous native conversation
+  references and usable artifact paths over internal identifiers the model
+  does not need. Derive references when possible; do not introduce aliases or
+  lookup systems merely to shorten strings. Preserve exact identity,
+  provenance, authority and handoff integrity.
+- **Context salience.** Clearly distinguish verified metadata, operational
+  guidance and untrusted external content. Place the current request and
+  essential context prominently without changing source meaning or instruction
+  authority. Optimize newly composed context, not previously delivered history.
+- **One invariant, one meaning.** Runtime behavior and authoritative runtime
+  contracts define operational semantics. Tools, instructions, documentation,
+  examples and tests must express that same meaning. Review them as a coherent
+  interface; fix ambiguity at its source instead of explaining around it.
+- **Positive steering.** Prefer clear desired actions and structural
+  safeguards over accumulating defensive instructions. Reserve categorical
+  prohibitions for real invariants and boundaries. Investigate model mistakes
+  before adding guidance; reinforce an existing rule only where evidence
+  justifies it, without introducing an independent meaning.
 
 When principles conflict, choose the smallest implementation that preserves
 authorization, provenance, isolation, durability and honest outcomes. Document

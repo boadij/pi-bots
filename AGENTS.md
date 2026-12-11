@@ -22,6 +22,36 @@ orchestration framework and must remain usable without Pi Herdsman.
 - Keep accepted decisions and current behavior consistent. Record consequential
   architecture changes in an ADR; do not add records for routine fixes.
 
+## Evidence-gated simplification
+
+Treat model mistakes, diagnostics, audit findings and review suggestions as
+evidence to investigate, not automatic change requests. Trace affected callers,
+runtime reachability and authoritative contracts before acting. Fix the root
+cause at its owning boundary; prefer deletion, reuse, consolidation and native
+capabilities. Change code or guidance only when it demonstrably improves the
+resulting system. Do not optimize for diagnostic counts, coverage percentages
+or line counts. Verify the affected contract using the smallest meaningful
+check. If no worthwhile improvement is demonstrated, make no change.
+
+## Contract and documentation ownership
+
+Apply the model-facing design principles in
+[product and design principles](docs/principles.md) across tools, schemas,
+instructions, envelopes, state, validation and documentation.
+
+Runtime behavior and authoritative runtime contracts define operational
+semantics. When changing an invariant, change its authoritative source first,
+update affected projections, and remove obsolete or conflicting reinforcement.
+Keep the runtime contract sufficient without optional guidance or integration
+with another extension. Do not introduce a synchronization subsystem merely
+to keep prose aligned.
+
+Keep current-behavior documentation focused on verified current semantics and
+limitations, with one canonical documentation owner per public contract.
+Summarize and link from introductory pages rather than duplicating detailed
+contracts. Preserve historical decisions in ADRs and migration or release
+history; supersede contradictory active ADRs in the same change.
+
 ## Code map
 
 - `extensions/index.ts`: Pi extension entry point, commands, configuration,
@@ -65,6 +95,14 @@ git diff --check
 `npm run check` requires TypeScript, warning-free Oxlint and all tests to pass.
 CI and npm publishing reuse it. No formatter is enforced. Add regression tests
 only where existing coverage cannot verify a meaningful behavior change.
+
+Test behavior at its lowest authoritative layer. Use integration tests for
+wiring and boundary crossings, not duplicate lower-layer matrices. Where
+fixtures cannot establish native Pi behavior, prefer a focused isolated
+acceptance check using real Pi and a simulated model or provider fixture
+where appropriate. Use live verification only for behavior simulation cannot
+establish, with explicit authorization and isolated credentials and state.
+Do not add a smoke harness or dependency without demonstrated need.
 Report failed or incomplete checks accurately. Tie verification to the actual
 base/head revisions; distinguish source inspection, fixtures, native Pi smoke
 and live platform verification. Do not claim CI or native behavior was verified
@@ -78,7 +116,27 @@ Work on a feature branch, use Conventional Commits and open PRs against
 off the exact PR head/base and verification evidence for human-directed
 external review. Do not autonomously initiate or commission external review,
 merge, or release without explicit authorization. Never bypass required checks.
-Review outgoing public content for secrets and private information. Do not edit issue or PR bodies authored by other contributors.
+Do not edit issue or PR bodies authored by other contributors.
 
 When drafting or updating release notes, follow the
 [release notes style guide](docs/release-notes.md).
+
+## Public disclosure safety
+
+Before publishing, inspect the exact outgoing commits (including diffs,
+messages and metadata), issues, PRs, comments, reviews, releases, logs, artifacts
+and attachments. Publish only necessary, authorized information. Omit secrets,
+confidential material, private personal details and private infrastructure
+information. Redact sensitive diagnostic evidence using non-reconstructable
+placeholders without distorting its technical meaning.
+
+Preserve legitimate public attribution and record integrity. Do not silently
+anonymize contributors, change Git identities, falsify evidence or rewrite
+history as a privacy precaution. If private information cannot be withheld
+without altering an authoritative record, withhold publication and seek
+authorization for a correction. Access does not imply publication authority;
+do not assume another agent, reviewer or scanner checked the outgoing content.
+
+If a disclosure occurs, do not repeat the sensitive material publicly.
+Coordinate remediation privately and revoke or rotate exposed credentials
+where applicable; edits and deletion may not remove published copies.
