@@ -271,7 +271,9 @@ publishing settings, not live readiness. GitHub lists the handle, account,
 repositories and thread restrictions; Telegram lists the stable bot ID and
 authorized chat and sender IDs. Credentials, transient verification state,
 polling health and pending counts are not included. Live diagnostics remain
-available through /bot-status and the footer.
+available through /bot-status and the footer. The configuration notice renders
+as a concise provider summary; expanding it reveals the unchanged model-facing
+payload.
 
 Notices follow normal Pi history, resume and compaction behavior and are
 separate from incoming-message receipts. A notice lost from the active
