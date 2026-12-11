@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { getAgentDir, getMarkdownTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
@@ -439,7 +439,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!Object.hasOwn(state.config.chats, observation.chatId) ||
           Date.parse(observation.triggeredAt) < Math.max(Date.parse(state.activatedAt), Date.parse(state.config.chats[observation.chatId]))) return;
         const config = observeTelegram(state.config, observation);
-        if (!samePersistedValue(config, state.config) && !await commit(b, { ...state, config })) throw new TelegramError("held");
+        if (!samePersistedValue(config, state.config)) {
+          if (!await commit(b, { ...state, config })) throw new TelegramError("held");
+          status(b);
+        }
         return;
       }
       if (update.kind === "unsupported") {
@@ -690,10 +693,51 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   function status(b: Binding) {
     if (!bound(b)) return;
     const s = b.state;
-    const handle = s?.provider === "github" ? s.config.handle : s ? (b.telegram?.operation?.identity.username ?? "Telegram") : undefined;
-    const text = statusLabel(b);
-    b.ctx.ui.setStatus("bot", text ? (text === "paused" ? "○" : "●") + " bot: " + (handle ? handle + " · " : "") + text :
-      s?.active ? "● bot: " + handle : undefined);
+    let text = statusLabel(b);
+    if ((!s || (s.provider === "telegram" && !s.config.botId)) &&
+        text !== "attention required" && text !== "connecting…") {
+      b.ctx.ui.setStatus("bot", undefined);
+      return;
+    }
+    const provider = s?.provider === "telegram" ? "TG" : s || text === "connecting…" ? "GH" : "Bots";
+    let handle: string | undefined;
+    let destination: string | undefined;
+    let count = 0;
+    if (s?.provider === "github") {
+      handle = s.config.handle;
+      destination = s.config.repositories[0]?.nameWithOwner;
+      count = s.config.repositories.length;
+      if (!text && s.active && b.verification === "unverified") text = "connecting…";
+    } else if (s?.provider === "telegram" && s.config.botId) {
+      let username = b.telegram?.operation?.identity.username;
+      // The saved username is descriptive only, not evidence of live authority.
+      if (!username) {
+        try { username = registry().list().find(account => account.botId === s.config.botId)?.username; }
+        catch { /* Missing or damaged credentials must not prevent status rendering. */ }
+      }
+      handle = username ? "@" + username : "#" + s.config.botId;
+      const ids = Object.keys(s.config.chats);
+      const id = ids.find(id => id.startsWith("-") && s.config.metadata?.chats[id]?.name) ??
+        ids.find(id => id.startsWith("-")) ?? ids[0];
+      if (id) {
+        const chat = s.config.metadata?.chats[id];
+        destination = peerLabel(chat?.name ? { name: chat.name } : chat, id, id.startsWith("-") ? "Group" : "Private", false);
+      }
+      count = ids.length;
+      if (!text && s.active) {
+        if (!b.telegram?.ready || b.telegram.controller.signal.aborted) text = "connecting…";
+        else if (!ids.length) text = "no chats";
+        else if (!Object.keys(s.config.senders).length) text = "no senders";
+      }
+    }
+    const fg = (color: Parameters<ExtensionContext["ui"]["theme"]["fg"]>[0], value: string) =>
+      b.ctx.mode === "tui" ? b.ctx.ui.theme.fg(color, value) : value;
+    const tone = text === "attention required" ? "error" : text === "paused" ? "dim" :
+      text === "connecting…" ? "muted" : text && !text.endsWith(" pending") ? "warning" : "success";
+    const identity = fg(tone, text === "paused" ? "○" : "●") + " " + fg("accent", provider) + (handle ? " " + oneLine(handle) : "");
+    // Preserve the operational condition before optional scope on narrow terminals.
+    const scope = destination ? truncateToWidth(oneLine(destination), 30, "…") + (count > 1 ? " +" + (count - 1) : "") : "";
+    b.ctx.ui.setStatus("bot", identity + (text ? fg(tone, " · " + text) : "") + (scope ? fg("muted", " · " + scope) : ""));
   }
 
   function failStorage(b: Binding) {

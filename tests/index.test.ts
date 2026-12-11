@@ -130,6 +130,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
+    const footerColors: [string, string][] = [];
     const autocompleteProviders: AutocompleteProviderFactory[] = [];
     let idle = true;
     const ctx = {
@@ -139,6 +140,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       ui: {
         addAutocompleteProvider: (factory: AutocompleteProviderFactory) => { autocompleteProviders.push(factory); },
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
+        theme: { fg: (token: string, value: string) => { footerColors.push([token, value]); return value; } },
         notify: (message: string) => { notifications.push(message); },
         input: async () => undefined,
         select: async (title: string, options: string[]) => {
@@ -164,7 +166,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       }
     };
     return {
-      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
+      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, footerColors, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
         const observed = await observeState();
         return observed === undefined ? undefined : gitHubView(observed as GitHubState);
       },
@@ -369,7 +371,7 @@ test("activation shows connecting before validation and completes while the firs
   const command = s.command("bot", "@bot").then(() => { completed = true; });
   try {
     await waitFor(() => checking);
-    assert.equal(statusAtValidation, "● bot: connecting…");
+    assert.equal(statusAtValidation, "● GH · connecting…");
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Runtime status: connecting…; checking GitHub credentials/);
     assert.equal(await s.state(), undefined);
@@ -382,7 +384,8 @@ test("activation shows connecting before validation and completes while the firs
     assert.equal(activated.config.writesEnabled, true);
     assert.equal(activated.config.receiptLabelSuffix, undefined);
     assert.equal(activated.reactionSince, activated.activatedAt);
-    assert.equal(s.statuses.at(-1), "● bot: @bot");
+    assert.equal(s.statuses.at(-1), "● GH @bot · owner/repo");
+    assert.deepEqual(s.footerColors.slice(-3), [["success", "●"], ["accent", "GH"], ["muted", " · owner/repo"]]);
     assert.match(s.notifications.at(-1) ?? "", /^Activated as @bot/);
     firstScan.release();
     await waitFor(async () => (await s.state())?.messages.received?.status === "pending");
@@ -407,7 +410,7 @@ test("restored active sessions remain connecting until their first identity and 
   await s.start();
   try {
     await waitFor(() => identityStarted);
-    assert.equal(s.statuses.at(-1), "● bot: @bot · connecting…");
+    assert.equal(s.statuses.at(-1), "● GH @bot · connecting… · owner/repo");
     assert.match((await s.promptSections()).pi_bots, /"status":"unverified".*"publishing":"unavailable"/);
     const pins = h.pinCalls();
     await s.command("bot-status");
@@ -417,8 +420,8 @@ test("restored active sessions remain connecting until their first identity and 
     assert.match(s.notifications.at(-1) ?? "", /Already active as @bot · connecting…/);
     assert.equal(h.pinCalls(), pins, "repeated activation must not pin again");
     identityGate.release(account);
-    await waitFor(() => s.statuses.at(-1) === "● bot: @bot");
-    assert.equal(s.statuses.at(-1), "● bot: @bot");
+    await waitFor(() => s.statuses.at(-1) === "● GH @bot · owner/repo");
+    assert.equal(s.statuses.at(-1), "● GH @bot · owner/repo");
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Runtime status: (?:active|degraded|attention required)/);
     assert.ok((s.notifications.at(-1) ?? "").includes("Listening as @bot"), s.notifications.at(-1));
@@ -614,7 +617,8 @@ test("failed label discovery does not advance its checkpoint while later sources
     await s.command("bot", "@bot");
     assert.match(s.notifications.at(-1) ?? "", /^Activated as @bot/);
     await waitFor(() => laterStarted);
-    assert.equal(s.statuses.at(-1), "● bot: @bot · degraded");
+    assert.equal(s.statuses.at(-1), "● GH @bot · degraded · owner/repo");
+    assert.deepEqual(s.footerColors.slice(-4), [["warning", "●"], ["accent", "GH"], ["warning", " · degraded"], ["muted", " · owner/repo"]]);
     laterScan.release();
     const updated = await waitFor(async () => {
       const saved = await s.state();
@@ -626,6 +630,17 @@ test("failed label discovery does not advance its checkpoint while later sources
   } finally { laterScan.release(); }
 });
 
+test("footer summarizes additional repositories and uses plain status outside the TUI", async t => {
+  const h = await harness(t, async () => assert.fail("Paused scope must not poll"));
+  const s = h.session("footer-scope", true, "rpc");
+  const saved = state("footer-scope", s.file, false);
+  saved.config.repositories.push({ id: "another", nameWithOwner: "owner/another" });
+  await s.inbox.save(saved);
+  await s.start();
+  assert.equal(s.statuses.at(-1), "○ GH @bot · paused · owner/repo +1");
+  assert.deepEqual(s.footerColors, []);
+});
+
 test("opening configuration without saving never connects or changes paused state", async t => {
   const h = await harness(t, async () => noMessages);
   const s = h.session("config-cancelled");
@@ -633,7 +648,8 @@ test("opening configuration without saving never connects or changes paused stat
   await s.inbox.save(saved);
   await s.start();
   await s.command("bot-config"); // No save is requested.
-  assert.deepEqual(s.statuses, ["○ bot: @bot · paused"]);
+  assert.deepEqual(s.statuses, ["○ GH @bot · paused · owner/repo"]);
+  assert.deepEqual(s.footerColors.slice(-4), [["dim", "○"], ["accent", "GH"], ["dim", " · paused"], ["muted", " · owner/repo"]]);
   assert.deepEqual(await s.state(), saved);
 });
 
@@ -650,7 +666,7 @@ for (const interruption of ["stop", "replacement"] as const) {
     const command = s.command("bot", "@bot");
     try {
       await waitFor(() => checking);
-      assert.equal(s.statuses.at(-1), "● bot: @bot · connecting…");
+      assert.equal(s.statuses.at(-1), "● GH @bot · connecting… · owner/repo");
       const current = interruption === "replacement" ? h.session("replacement") : s;
       if (interruption === "replacement") await current.start();
       else await current.command("bot-stop");
@@ -664,7 +680,7 @@ for (const interruption of ["stop", "replacement"] as const) {
         assert.equal(s.statuses.length, previousStatusCount);
         assert.deepEqual(current.statuses, statuses);
         assert.equal(await current.state(), undefined);
-      } else assert.equal(s.statuses.at(-1), "○ bot: @bot · paused");
+      } else assert.equal(s.statuses.at(-1), "○ GH @bot · paused · owner/repo");
     } finally { validation.release(account); await command; }
   });
 }
@@ -1272,7 +1288,7 @@ for (const switchedAccount of [false, true]) {
     assert.equal(credential, "replacement");
     assert.deepEqual(await s.state(), saved);
     assert.match(s.notifications.at(-1) ?? "", switchedAccount ? /authentication changed/i : /retry/i);
-    assert.notEqual(s.statuses.at(-1), "● bot: connecting…");
+    assert.notEqual(s.statuses.at(-1), "● GH · connecting…");
   });
 }
 
@@ -1630,7 +1646,7 @@ test("unresolved reactions retain their checkpoint and history without degrading
   assert.match(initial, /Reaction targets unresolved: 1\n  owner\/repo#1 \(issue, issue_comment\) missing/);
   assert.ok(initial.includes("null node; retry scheduled: " + new Date(start + 300_000).toISOString()));
   assert.doesNotMatch(initial, /Reaction coverage degraded/);
-  assert.equal(s.statuses.at(-1), "● bot: @bot");
+  assert.equal(s.statuses.at(-1), "● GH @bot · owner/repo");
   const known = (await s.state())!.messages["reaction:known"];
   assert.equal(known.status, "delivered");
   for (let turn = 0; turn < 30; turn++) {
@@ -1646,10 +1662,10 @@ test("unresolved reactions retain their checkpoint and history without degrading
       assert.match(mixed, /^Runtime status: degraded\b/);
       assert.match(mixed, /Reaction coverage degraded: 0 unavailable, 1 incomplete, 0 behind polling cadence/);
       assert.match(mixed, /Reaction targets unresolved: 1/);
-      assert.equal(s.statuses.at(-1), "● bot: @bot · degraded");
+      assert.equal(s.statuses.at(-1), "● GH @bot · degraded · owner/repo");
     }
     if (turn >= 3) assert.equal(current.reactionTargets.healthy.checkpointAt, new Date(Date.now()).toISOString());
-    if (turn === 3) assert.equal(s.statuses.at(-1), "● bot: @bot");
+    if (turn === 3) assert.equal(s.statuses.at(-1), "● GH @bot · owner/repo");
   }
   recovering = true;
 // Simulate a late wakeup, then quota prevents the overdue recheck from clearing the observation.
@@ -1678,7 +1694,7 @@ test("unresolved reactions retain their checkpoint and history without degrading
   assert.deepEqual(Object.keys(recovered.messages), ["reaction:known", "reaction:new"]);
   assert.deepEqual(recovered.replies, saved.replies);
   assert.doesNotMatch(await status(), /Reaction targets unresolved|Reaction coverage degraded/);
-  assert.equal(s.statuses.at(-1), "● bot: @bot · 1 pending");
+  assert.equal(s.statuses.at(-1), "● GH @bot · 1 pending · owner/repo");
 
   recovering = false;
   await clock.tick();
@@ -2700,7 +2716,7 @@ test("bot_reply distinguishes rejected and uncertain nested outcomes, never repo
   assert.equal(calls, 2);
   assert.deepEqual((await s.reply("parent/0", "Changed body")).structuredContent, { status: "failed", reason: "call_id_conflict" });
   assert.equal(calls, 2);
-  assert.equal(s.statuses.at(-1), "● bot: @bot · attention required");
+  assert.equal(s.statuses.at(-1), "● GH @bot · attention required · owner/repo");
   await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /1 failed, 1 uncertain/);
   await s.command("bot-stop");
@@ -2798,7 +2814,7 @@ test("bot_reply reports a verified URL if the atomic outcome write fails, withou
   assert.equal(result.isError, true);
   assert.match(JSON.stringify(result.content), /Local registration failed/);
   await s.start();
-  await waitFor(() => s.statuses.at(-1) === "● bot: @bot · attention required");
+  await waitFor(() => s.statuses.at(-1) === "● GH @bot · attention required · owner/repo");
   await nextTurn();
   assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "uncertain" });
   assert.equal(calls, 1);
@@ -3439,11 +3455,14 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
   await s.command("bot-config");
   await waitFor(() => activePolls === 1);
+  assert.equal(s.statuses.at(-1), "● TG @Review_bot · Pi Bots +1");
+  assert.deepEqual(s.footerColors.slice(-3), [["success", "●"], ["accent", "TG"], ["muted", " · Pi Bots +1"]]);
   s.selections.push("Telegram", 0, "Pause listening");
   await s.command("bot-config");
   assert.equal(activePolls, 0);
   const paused = await s.inbox.peekState();
   assert.ok(paused?.provider === "telegram" && !paused.active && paused.activatedAt);
+  assert.equal(s.statuses.at(-1), "○ TG @Review_bot · paused · Pi Bots +1");
   phase = "topic";
   queued = false;
   s.setIdle(false);
@@ -3473,6 +3492,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   // Persisted receipt must be acknowledged even while the agent is busy.
   await waitFor(() => reactions === 1);
   await waitFor(() => s.statuses.some(status => status?.includes("feedback issue")));
+  assert.equal(s.statuses.at(-1), "● TG @Review_bot · feedback issue · Pi Bots +1");
   s.setIdle(true);
   await s.settled();
   await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
@@ -3517,6 +3537,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(accounts.reservation("710"), undefined);
   const unbound = await s.inbox.peekState();
   assert.ok(unbound?.provider === "telegram" && !unbound.active && !unbound.config.botId);
+  assert.equal(s.statuses.at(-1), undefined);
   assert.equal(unbound.messages["telegram:710:-1001:9"].status, "delivered");
   assert.equal(unbound.replies.native.status, "published");
   assert.ok(polls > 5);
