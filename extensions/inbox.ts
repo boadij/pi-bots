@@ -116,10 +116,7 @@ export type InboxRecord = RecordBase & {
   feedback?: DeliveryFeedback;
   historicalReceiptLabel?: true;
 };
-export type BotState = {
-  version: 4;
-  sessionId: string;
-  sessionFile?: string;
+export type GitHubBinding = {
   account: GitHubIdentity;
   accountLogin?: string;
   active: boolean;
@@ -129,6 +126,13 @@ export type BotState = {
   priorScopes?: ScopeSnapshot[];
   checkpoints: Record<string, string>;
   reactionSince: string;
+};
+
+// Historical formats are read only at migration boundaries.
+export type BotState = GitHubBinding & {
+  version: 4;
+  sessionId: string;
+  sessionFile?: string;
   reactionTargets: Record<string, ReactionTarget>;
   replies: Record<string, ReplyIntent>;
   messages: Record<string, InboxRecord>;
@@ -185,63 +189,74 @@ export type TelegramConfig = {
   chats: Record<string, string>;
   metadata?: TelegramMetadata;
 };
-type SessionHistory = Pick<BotState, "sessionId" | "sessionFile" | "active" | "activatedAt" | "reactionTargets"> & {
-  version: 5;
+type SessionHistory = {
+  sessionId: string;
+  sessionFile?: string;
   messages: Record<string, ProviderRecord>;
   replies: Record<string, ProviderReply>;
+  reactionTargets: Record<string, ReactionTarget>;
 };
-export type GitHubState = SessionHistory & Omit<BotState, keyof SessionHistory | "config"> & {
-  provider: "github";
-  config: BotConfig & { provider: "github" };
-};
-export type BoundTelegramState = Omit<SessionHistory, "active" | "activatedAt"> & {
-  provider: "telegram";
-  config: TelegramConfig & { provider: "telegram" };
-} & (
+export type TelegramBinding = { config: TelegramConfig } & (
   | { active: false; activatedAt?: never }
   | { active: boolean; activatedAt: string }
 );
-export type UnboundTelegramState = Omit<SessionHistory, "active" | "activatedAt"> & {
-  provider: "telegram";
-  active: false;
-  activatedAt?: never;
+export type ProviderState = SessionHistory & {
+  version: 6;
+  github?: GitHubBinding;
+  telegram?: TelegramBinding;
+};
+export type GitHubState = ProviderState & { github: GitHubBinding };
+export type TelegramState = ProviderState & { telegram: TelegramBinding };
+export type BoundTelegramState = TelegramState;
+export const hasGitHub = (state: ProviderState | undefined): state is GitHubState => !!state?.github;
+export const hasTelegram = (state: ProviderState | undefined): state is TelegramState => !!state?.telegram;
+
+// v5 used a mutually exclusive provider at the session level.
+type V5GitHubState = SessionHistory & Omit<GitHubBinding, "config"> & {
+  version: 5; provider: "github"; config: BotConfig & { provider: "github" };
+};
+type V5BoundTelegramState = SessionHistory & Omit<TelegramBinding, "config"> & {
+  version: 5; provider: "telegram"; config: TelegramConfig & { provider: "telegram" };
+};
+export type UnboundTelegramState = SessionHistory & {
+  version: 5; provider: "telegram"; active: false; activatedAt?: never;
   config: Omit<TelegramConfig, "botId" | "assignmentId" | "senders" | "chats" | "metadata"> & {
-    provider: "telegram";
-    botId?: never;
-    assignmentId?: never;
-    metadata?: never;
-    senders: Record<string, never>;
-    chats: Record<string, never>;
+    provider: "telegram"; botId?: never; assignmentId?: never; metadata?: never;
+    senders: Record<string, never>; chats: Record<string, never>;
   };
 };
-export type TelegramState = BoundTelegramState | UnboundTelegramState;
-export type UnboundState = Omit<SessionHistory, "active" | "activatedAt"> & { provider: null; active: false };
-export type ProviderState = GitHubState | TelegramState | UnboundState;
+type V5State = V5GitHubState | V5BoundTelegramState | UnboundTelegramState |
+  (SessionHistory & { version: 5; provider: null; active: false });
 
-export function unboundHistory(state: ProviderState): UnboundState {
-  const { version, sessionId, sessionFile, messages, replies, reactionTargets } = state;
-  return { version, provider: null, active: false, sessionId, sessionFile, messages, replies, reactionTargets };
-}
-
-function normalizeUnbound(state: ProviderState): ProviderState {
-  return state.provider === "telegram" && !state.config.botId ? unboundHistory(state) : state;
+function upgradeV5(state: V5State): ProviderState {
+  const { sessionId, sessionFile, messages, replies, reactionTargets } = state;
+  const root: ProviderState = { version: 6, sessionId, sessionFile, messages, replies, reactionTargets };
+  if (state.provider === "github") {
+    const { provider: _tag, ...config } = state.config;
+    const { account, accountLogin, active, activatedAt, addressingSince, priorScopes, checkpoints, reactionSince } = state;
+    root.github = { config, account, accountLogin, active, activatedAt, addressingSince, priorScopes, checkpoints, reactionSince };
+  } else if (state.provider === "telegram" && state.config.botId) {
+    const { provider: _tag, ...config } = state.config;
+    root.telegram = state.activatedAt === undefined
+      ? { config, active: false } : { config, active: state.active, activatedAt: state.activatedAt };
+  }
+  return root;
 }
 export const isGitHubRecord = (record: ProviderRecord): record is GitHubRecord => record.source.provider === "github";
 
-function upgradeGitHub({ messages, replies, ...state }: BotState): GitHubState {
+function upgradeGitHub({ messages, replies, sessionId, sessionFile, reactionTargets, version: _version, ...github }: BotState): GitHubState {
   return {
-    ...state, version: 5, provider: "github", config: { ...state.config, provider: "github" },
+    version: 6, sessionId, sessionFile, github, reactionTargets,
     messages: Object.fromEntries(Object.entries(messages).map(([id, record]) =>
       [id, { ...record, source: { ...record.source, provider: "github" } }])),
     replies: Object.fromEntries(Object.entries(replies).map(([id, reply]) => [id, { ...reply, provider: "github" }])),
   };
 }
 
-/** GitHub policy view; use the shared history when looking up a tool-call ID. */
-export function gitHubView({ provider: _provider, config, messages, replies, ...state }: GitHubState): BotState {
-  const { provider: _configProvider, ...legacyConfig } = config;
+/** Temporary legacy fixture access; no production policy uses this projection. */
+export function gitHubView({ github, sessionId, sessionFile, reactionTargets, messages, replies }: GitHubState): BotState {
   return {
-    ...state, version: 4, config: legacyConfig,
+    ...github, version: 4, sessionId, sessionFile, reactionTargets,
     messages: Object.fromEntries(Object.entries(messages).filter((entry): entry is [string, GitHubRecord] =>
       isGitHubRecord(entry[1])).map(([id, { source, ...record }]) => {
       const { provider: _sourceProvider, ...legacySource } = source;
@@ -385,15 +400,15 @@ function bindsReply(reply: ReplyIntent, target: Omit<IncomingMessage, "body"> | 
 
 export function matchingOwnedReply(
   snapshot: ReactionTarget & Pick<IncomingMessage, "sender" | "body"> & { publishedAt: string; revisionAt?: string },
-  state: Pick<GitHubState, "replies"> & { config: BotConfig },
+  config: BotConfig, replies: ProviderState["replies"],
 ): Extract<GitHubReply, { status: "published" }> | undefined {
   const publishedAt = Date.parse(snapshot.publishedAt);
   // revisionAt represents any verified post-publication edit, including an edit at the same timestamp.
   if (!Number.isFinite(publishedAt) || snapshot.revisionAt !== undefined) return undefined;
   const bodyDigest = digest(snapshot.body);
-  return Object.values(state.replies).find((reply): reply is Extract<GitHubReply, { status: "published" }> =>
+  return Object.values(replies).find((reply): reply is Extract<GitHubReply, { status: "published" }> =>
     reply.provider === "github" && bindsReply(reply, snapshot, bodyDigest) && reply.accountId === snapshot.sender.id &&
-    reply.handle === state.config.handle && Date.parse(reply.publishedAt) === publishedAt);
+    reply.handle === config.handle && Date.parse(reply.publishedAt) === publishedAt);
 }
 
 function reactionReply(message: Omit<IncomingMessage, "body">, bodyDigest: string, replies: Record<string, ProviderReply>) {
@@ -416,16 +431,16 @@ export function matches(message: IncomingMessage, config: ReceptionScope): boole
   return matchesAddressed(message, config);
 }
 
-export function matchesDelivery(record: InboxRecord, body: string, state: Pick<GitHubState, "replies"> & { config: BotConfig }): boolean {
+export function matchesDelivery(record: InboxRecord, body: string, config: BotConfig, replies: ProviderState["replies"]): boolean {
   const message = { ...record.source, body };
-  const reply = message.trigger.kind === "reacted" && message.trigger.reply ? reactionReply(message, digest(body), state.replies) : undefined;
-  return matchesAddressed(message, state.config, reply,
+  const reply = message.trigger.kind === "reacted" && message.trigger.reply ? reactionReply(message, digest(body), replies) : undefined;
+  return matchesAddressed(message, config, reply,
     record.historicalReceiptLabel === true);
 }
 
-export function matchesReception(message: IncomingMessage, state: Pick<GitHubState, "replies" | "activatedAt" | "priorScopes" | "addressingSince" | "reactionSince"> & { config: BotConfig }): boolean {
+export function matchesReception(message: IncomingMessage, state: GitHubBinding, replies: ProviderState["replies"]): boolean {
   const reply = message.trigger.kind === "reacted" && message.trigger.reply ?
-    reactionReply(message, digest(message.body), state.replies) : undefined;
+    reactionReply(message, digest(message.body), replies) : undefined;
   if (!matchesAddressed(message, state.config, reply)) return false;
   let cutoff = state.activatedAt;
   const history = state.priorScopes ?? [];
@@ -439,12 +454,13 @@ export function matchesReception(message: IncomingMessage, state: Pick<GitHubSta
   return Date.parse(message.triggeredAt) >= Math.max(Date.parse(cutoff), floor === undefined ? -Infinity : Date.parse(floor));
 }
 
-type ReceptionWindow = Pick<GitHubState, "activatedAt" | "addressingSince" | "priorScopes" | "checkpoints" | "reactionSince" | "reactionTargets">;
+type ReceptionWindow = Pick<GitHubBinding, "activatedAt" | "addressingSince" | "priorScopes" | "checkpoints" | "reactionSince"> &
+  Pick<ProviderState, "reactionTargets">;
 
-export function receptionWindow(previous: (ReceptionWindow & { config: BotConfig }) | undefined, config: BotConfig, now = new Date()): ReceptionWindow {
+export function receptionWindow(previous: GitHubBinding | undefined, reactionTargets: ProviderState["reactionTargets"], config: BotConfig, now = new Date()): ReceptionWindow {
   const cutoff = receptionCutoff(now);
   if (!previous) return { activatedAt: cutoff, addressingSince: cutoff, checkpoints: {}, reactionSince: cutoff, reactionTargets: {} };
-  const { addressingSince, reactionSince, reactionTargets } = previous;
+  const { addressingSince, reactionSince } = previous;
   const activatedAt = new Date(Math.max(Date.parse(cutoff), Date.parse(previous.activatedAt))).toISOString();
   const clearedTargets = () => Object.fromEntries(Object.entries(reactionTargets).map(([id, target]) => [id, { ...target, checkpointAt: undefined }]));
   if (previous.config.handle !== config.handle) return { activatedAt, addressingSince, checkpoints: {}, reactionSince, reactionTargets: clearedTargets() };
@@ -685,11 +701,11 @@ function validTelegramMetadata(v: unknown, senders: object, chats: object): bool
         Object.entries(entry.topics).every(([topicId, topic]) => telegramId(topicId) && object(topic) &&
           onlyKeys(topic, "name", "messageId") && telegramName(topic.name) && positiveInteger(topic.messageId)))));
 }
-function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
-  if (!object(v) || !onlyKeys(v, "provider", "botId", "assignmentId", "writesEnabled", "senders", "chats", "metadata") || v.provider !== "telegram" ||
+function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown, legacy = true): boolean {
+  if (!object(v) || !onlyKeys(v, ...(legacy ? ["provider"] : []), "botId", "assignmentId", "writesEnabled", "senders", "chats", "metadata") || (legacy && v.provider !== "telegram") ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
   if (v.botId === undefined) {
-    return v.assignmentId === undefined && v.metadata === undefined && !active && activatedAt === undefined && !Object.keys(v.senders).length && !Object.keys(v.chats).length;
+    return legacy && v.assignmentId === undefined && v.metadata === undefined && !active && activatedAt === undefined && !Object.keys(v.senders).length && !Object.keys(v.chats).length;
   }
   return telegramId(v.botId) && (v.assignmentId === undefined || (typeof v.assignmentId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.assignmentId))) &&
     (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
@@ -723,16 +739,16 @@ function validTelegramReply(v: unknown, id: string): v is TelegramReply {
 }
 
 type TelegramAddressed = Pick<TelegramSource, "senderId" | "target" | "addressing" | "triggeredAt">;
-function matchesTelegramScope({ senderId, target, addressing }: TelegramAddressed, state: TelegramState, usernames: readonly string[]): boolean {
+function matchesTelegramScope({ senderId, target, addressing }: TelegramAddressed, state: TelegramBinding, usernames: readonly string[]): boolean {
   return state.active && state.activatedAt !== undefined && target.botId === state.config.botId && Object.hasOwn(state.config.senders, senderId) &&
     Object.hasOwn(state.config.chats, target.chatId) && (addressing.kind !== "username" ||
       usernames.some(username => username.toLowerCase() === addressing.username.toLowerCase()));
 }
 
-export function matchesTelegramDelivery(record: TelegramRecord, state: TelegramState, usernames: readonly string[]): boolean {
+export function matchesTelegramDelivery(record: TelegramRecord, state: TelegramBinding, usernames: readonly string[]): boolean {
   return matchesTelegramScope(record.source, state, usernames);
 }
-export function matchesTelegramReception(source: TelegramAddressed, state: TelegramState, usernames: readonly string[]): boolean {
+export function matchesTelegramReception(source: TelegramAddressed, state: TelegramBinding, usernames: readonly string[]): boolean {
   return state.activatedAt !== undefined && matchesTelegramScope(source, state, usernames) &&
     Date.parse(source.triggeredAt) >= Math.max(Date.parse(state.activatedAt), Date.parse(state.config.senders[source.senderId]),
       Date.parse(state.config.chats[source.target.chatId]));
@@ -763,14 +779,15 @@ export function observeTelegram<T extends TelegramConfig>(config: T, { chatId, s
   return { ...config, metadata };
 }
 
-export function resolveTelegramReplyTarget(state: TelegramState, reference: string): TelegramTarget | undefined {
-  if (!state.active) return undefined;
+export function resolveTelegramReplyTarget(state: ProviderState, reference: string): TelegramTarget | undefined {
+  const telegram = state.telegram;
+  if (!telegram?.active) return undefined;
   const match = /^telegram:([0-9]+):(-?[0-9]+):([0-9]+):([0-9]+)(?![\s\S])/.exec(reference);
   if (!match) return undefined;
   const [, botId, chatId, topic, message] = match;
   const target = { botId, chatId, ...(topic === "0" ? {} : { topicId: Number(topic) }), messageId: Number(message) };
   if (!validTelegramTarget(target) || telegramReference(target) !== reference ||
-    botId !== state.config.botId || !Object.hasOwn(state.config.chats, chatId)) return undefined;
+    botId !== telegram.config.botId || !Object.hasOwn(telegram.config.chats, chatId)) return undefined;
   const id = telegramEventId(target);
   const record = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
   if (record && !isGitHubRecord(record) && telegramReference(record.source.target) === reference) return target;
@@ -1011,18 +1028,34 @@ export class Inbox {
     return directoriesReady(create, paths);
   }
 
-  private validate(state: unknown): asserts state is ProviderState | BotState | V3State | V2State | LegacyState {
-    if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3 && state.version !== 4 && state.version !== 5) ||
-      typeof state.active !== "boolean" || !object(state.messages)) {
+  private validate(state: unknown): asserts state is ProviderState | V5State | BotState | V3State | V2State | LegacyState {
+    if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3 && state.version !== 4 && state.version !== 5 && state.version !== 6) ||
+      (state.version !== 6 && typeof state.active !== "boolean") || !object(state.messages)) {
       throw new Error("Invalid inbox state");
     }
-    const tagged = state.version === 5;
-    if (tagged && state.provider === null) {
+    const tagged = state.version >= 5;
+    if (state.version === 6) {
+      if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "messages", "replies", "reactionTargets")) {
+        throw new Error("Invalid inbox state");
+      }
+      const gh = state.github;
+      if (gh !== undefined && (!object(gh) || !onlyKeys(gh, "account", "accountLogin", "active", "config", "activatedAt",
+          "addressingSince", "priorScopes", "checkpoints", "reactionSince") || typeof gh.active !== "boolean" ||
+          !identity(gh.account) || (gh.accountLogin !== undefined && !validAccountLogin(gh.accountLogin)) ||
+          !timestamp(gh.activatedAt) || !timestamp(gh.addressingSince) || !timestamp(gh.reactionSince) ||
+          !validConfig(gh.config, true) || !validScopeHistory(gh.priorScopes, gh.config, gh.activatedAt) ||
+          !object(gh.checkpoints) || !Object.values(gh.checkpoints).every(timestamp))) throw new Error("Invalid GitHub inbox binding");
+      const tg = state.telegram;
+      if (tg !== undefined && (!object(tg) || !onlyKeys(tg, "config", "active", "activatedAt") ||
+          typeof tg.active !== "boolean" || !validTelegramConfig(tg.config, tg.active, tg.activatedAt, false))) {
+        throw new Error("Invalid Telegram inbox state");
+      }
+    } else if (tagged && state.provider === null) {
       if (state.active || !onlyKeys(state, "version", "provider", "sessionId", "sessionFile", "active", "messages", "replies", "reactionTargets")) {
         throw new Error("Invalid unbound inbox state");
       }
     } else if (tagged && state.provider === "telegram") {
-      if (!validTelegramConfig(state.config, state.active, state.activatedAt) || !onlyKeys(state, "version", "provider", "sessionId", "sessionFile",
+      if (!validTelegramConfig(state.config, state.active === true, state.activatedAt) || !onlyKeys(state, "version", "provider", "sessionId", "sessionFile",
         "active", "activatedAt", "config", "replies", "messages", "reactionTargets")) throw new Error("Invalid Telegram inbox state");
     } else if ((tagged && (state.provider !== "github" || !object(state.config) || state.config.provider !== "github")) ||
       !timestamp(state.activatedAt) || (state.version !== 1 && !timestamp(state.addressingSince)) || !identity(state.account) ||
@@ -1126,7 +1159,7 @@ export class Inbox {
     }
   }
 
-  private async readState(): Promise<ProviderState | BotState | V3State | V2State | LegacyState | undefined> {
+  private async readState(): Promise<ProviderState | V5State | BotState | V3State | V2State | LegacyState | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     let contents: Buffer;
     try { ({ bytes: contents } = await readRegular(this.statePath)); }
@@ -1148,7 +1181,7 @@ export class Inbox {
   }
 
   private legacyView(state: ProviderState): BotState {
-    if (state.provider !== "github" || Object.values(state.messages).some(record => !isGitHubRecord(record)) ||
+    if (!hasGitHub(state) || state.telegram || Object.values(state.messages).some(record => !isGitHubRecord(record)) ||
       Object.values(state.replies).some(reply => reply.provider !== "github")) throw new Error("Inbox requires provider-aware access");
     return gitHubView(state);
   }
@@ -1157,17 +1190,17 @@ export class Inbox {
   async peekState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
     if (!stored) return undefined;
-    if (stored.version === 5) return normalizeUnbound(stored);
-    const projected = await this.projectLegacy(stored);
+    if (stored.version === 6) return stored;
+    const projected = stored.version === 5 ? upgradeV5(stored) : await this.projectLegacy(stored);
     this.validate(projected);
     return projected;
   }
 
-  // Use only on binding startup inside the serialized boundary, with Telegram runtime ownership if bound.
+  // Use only on session startup under exclusive session writer ownership.
   async loadState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
     if (!stored) return undefined;
-    const state = stored.version === 5 ? normalizeUnbound(stored) : await this.projectLegacy(stored);
+    const state = stored.version === 6 ? stored : stored.version === 5 ? upgradeV5(stored) : await this.projectLegacy(stored);
     const interrupted = Object.values(state.replies).some(reply => reply.status === "publishing");
     if (stored === state && !interrupted) return state;
     const replies = Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, ProviderReply] =>
@@ -1225,7 +1258,7 @@ export class Inbox {
 
   private async currentState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
-    if (stored && stored.version !== 5) throw new Error("Reload inbox before writing state");
+    if (stored && stored.version !== 6) throw new Error("Reload inbox before writing state");
     return stored;
   }
 
@@ -1246,8 +1279,8 @@ export class Inbox {
     }
     for (const [id, reply] of Object.entries(state.replies)) {
       if (reply.provider !== "telegram" || (stored && Object.hasOwn(stored.replies, id))) continue;
-      if (reply.status !== "publishing" || stored?.provider !== "telegram" || state.provider !== "telegram" ||
-        !stored.config.writesEnabled || !state.config.writesEnabled ||
+      if (reply.status !== "publishing" || !stored?.telegram || !state.telegram ||
+        !stored.telegram.config.writesEnabled || !state.telegram.config.writesEnabled ||
         !resolveTelegramReplyTarget(stored, telegramReference(reply.target)) ||
         !resolveTelegramReplyTarget(state, telegramReference(reply.target))) throw new Error("Invalid new Telegram reply intent");
     }
@@ -1276,7 +1309,7 @@ export class Inbox {
 
   async saveState(state: ProviderState): Promise<void> {
     this.validate(state);
-    if (state.version !== 5) throw new Error("Invalid inbox state");
+    if (state.version !== 6) throw new Error("Invalid inbox state");
     const stored = await this.currentState();
     this.checkHistory(state, stored);
     await this.writeState(state, this.sessionFile);
@@ -1285,7 +1318,7 @@ export class Inbox {
 
   private async writeState(state: ProviderState, sessionFile = state.sessionFile): Promise<void> {
     this.validate(state);
-    if (state.version !== 5) throw new Error("Invalid inbox state");
+    if (state.version !== 6) throw new Error("Invalid inbox state");
     await this.directoriesReady(true);
     await atomicWrite(this.statePath, JSON.stringify({ ...state, sessionFile }), rename);
   }
@@ -1336,20 +1369,22 @@ export class Inbox {
 
   private async admitGitHub(state: GitHubState, message: IncomingMessage, stored: ProviderState | undefined): Promise<boolean> {
     const { body, ...source } = message;
-    if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
-      !validSource(source, message.id) || !matchesReception(message, state)) return false;
-    if (stored && (stored.provider !== "github" || stored.addressingSince !== state.addressingSince || stored.reactionSince !== state.reactionSince)) {
+    const github = state.github;
+    if (!github.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
+      !validSource(source, message.id) || !matchesReception(message, github, state.replies)) return false;
+    if (stored && (!stored.github || stored.github.addressingSince !== github.addressingSince || stored.github.reactionSince !== github.reactionSince ||
+        !samePersistedValue(stored.telegram ?? {}, state.telegram ?? {}))) {
       throw new Error("Reload inbox before writing state");
     }
     if (stored && Object.hasOwn(stored.messages, message.id)) return false;
     if (source.trigger.kind === "reacted" && source.trigger.reply) {
-      if (!stored || stored.account.id !== state.account.id || stored.config.handle !== state.config.handle) return false;
+      if (!stored?.github || stored.github.account.id !== github.account.id || stored.github.config.handle !== github.config.handle) return false;
       const bodyDigest = digest(body);
       const reply = reactionReply(source, bodyDigest, stored.replies);
       if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, state.replies))) return false;
     }
     await this.admit(state, { ...source, provider: "github" }, body,
-      semanticStem(body, message.source.replace(/_/g, "-") + "-" + message.thread.number, state.config.handle, message.title), stored);
+      semanticStem(body, message.source.replace(/_/g, "-") + "-" + message.thread.number, github.config.handle, message.title), stored);
     return true;
   }
 
@@ -1369,11 +1404,12 @@ export class Inbox {
     }
     this.validate(state);
     const stored = await this.currentState();
-    if (stored?.provider !== "telegram" || stored.active !== state.active || stored.activatedAt !== state.activatedAt ||
-      !samePersistedValue(stored.config, state.config) || !samePersistedValue(stored.messages, state.messages)) {
+    const telegram = state.telegram;
+    if (!stored?.telegram || !samePersistedValue(stored.telegram, telegram) ||
+      !samePersistedValue(stored.github ?? {}, state.github ?? {}) || !samePersistedValue(stored.messages, state.messages)) {
       throw new Error("Reload inbox before writing state");
     }
-    if (!state.active || state.activatedAt === undefined || source.target.botId !== state.config.botId) {
+    if (!telegram.active || telegram.activatedAt === undefined || source.target.botId !== telegram.config.botId) {
       throw new Error("Telegram inbox binding is not active");
     }
     if (Object.hasOwn(stored.messages, source.id)) {
@@ -1387,13 +1423,13 @@ export class Inbox {
       return "duplicate";
     }
     const { target, senderId, addressing } = source;
-    if (!matchesTelegramReception(source, state, usernames)) return "irrelevant";
-    const next = source.context ? { ...state, config: observeTelegram(state.config, {
+    if (!matchesTelegramReception(source, telegram, usernames)) return "irrelevant";
+    const next = source.context ? { ...state, telegram: { ...telegram, config: observeTelegram(telegram.config, {
       chatId: target.chatId, senderId, triggeredAt: source.triggeredAt, context: source.context,
       topic: topic?.id === target.topicId ? topic : undefined,
-    }) } : state;
+    }) } } : state;
     if (source.context && target.topicId !== undefined) {
-      const known = next.config.metadata?.chats[target.chatId]?.topics?.[target.topicId];
+      const known = next.telegram.config.metadata?.chats[target.chatId]?.topics?.[target.topicId];
       if (known && known.messageId <= target.messageId) source.context = { ...source.context, topicName: known.name };
     }
     const stem = "telegram-" + (source.format === "rich" ? "rich-" : "") + target.messageId;
