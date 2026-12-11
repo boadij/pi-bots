@@ -189,16 +189,17 @@ function configurationSummary(content: string): string[] | undefined {
     if (typeof binding.receptionConfigured !== "boolean" || typeof binding.publishingConfigured !== "boolean") return;
     const capabilities = "Reception: " + (binding.receptionConfigured ? "enabled" : "paused") +
       " · Publishing: " + (binding.publishingConfigured ? "enabled" : "disabled");
+    if (lines.length) lines.push("");
     if (binding.platform === "GitHub" && typeof binding.handle === "string" && typeof binding.account === "string" &&
         Array.isArray(binding.repositories) && binding.repositories.every(repo => typeof repo === "string") &&
         (binding.threads === "all" || Array.isArray(binding.threads))) {
-      const threads = binding.threads === "all" ? "All threads" : binding.threads.length + " restricted threads";
+      const threads = binding.threads === "all" ? "All threads" : "Restricted threads: " + binding.threads.length;
       lines.push("GitHub · " + binding.handle + " · Account: " + binding.account,
         binding.repositories.join(", ") + " · " + threads, capabilities);
     } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
         Array.isArray(binding.chats) && Array.isArray(binding.authorizedSenders)) {
       lines.push("Telegram · Bot " + binding.botId,
-        binding.chats.length + " authorized chats · " + binding.authorizedSenders.length + " authorized senders", capabilities);
+        "Authorized chats: " + binding.chats.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
     } else return;
   }
   return lines.map(line => oneLine(line).replace(/\p{Bidi_Control}/gu, ""));
