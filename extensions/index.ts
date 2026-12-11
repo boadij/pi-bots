@@ -520,7 +520,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         addressing: { kind: "reaction" } }, b.state.telegram, operation.identity.usernames) &&
         !knownTelegramMessage(b.state, locator) && Object.values(b.state.replies).some(reply =>
           reply.provider === "telegram" && reply.status === "publishing" && reply.target.botId === locator.botId &&
-          reply.target.chatId === locator.chatId)) await Promise.allSettled([...b.telegram.writes]);
+          reply.target.chatId === locator.chatId)) await Promise.allSettled(b.telegram.writes);
     }
     await serialized(async () => {
       fence();
@@ -1892,7 +1892,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const r = b.state?.messages[selected.messageId];
     if (!r || r.status !== selected.status || r.deliveryId !== selected.deliveryId) return;
     const inspect = !isGitHubRecord(r) && r.source.format === "rich" ? "Inspect received JSON" : "Inspect Markdown";
-    const actions = [inspect];
+    const inspectContext = "Inspect communication context";
+    const actions = [inspect, ...(!isGitHubRecord(r) && r.source.reference ? [inspectContext] : [])];
     const canEdit = !!b.writer?.fence() && !b.blocked;
     if (canEdit && r.status !== "dispatching") actions.push("Discard");
     if (canEdit && r.status === "uncertain") actions.push("Retry");
@@ -1904,15 +1905,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!bound(b) || signal.aborted || b.state?.messages[r.messageId] !== r) return;
     const action = await ctx.ui.select(path === undefined ? "Artifact unavailable" : "Artifact: " + path, actions, { signal });
     if (!bound(b) || signal.aborted) return;
-    if (action === inspect) {
+    if (action === inspect || action === inspectContext && actions.includes(inspectContext)) {
       try {
         const body = await b.inbox.readArtifact(r);
+        const artifact = b.inbox.exposedPath(r);
+        const text = action === inspectContext ? envelope(r, "", body, artifact, await b.inbox.readTelegramReference(r)) : body;
         // Pi's read-only inspection has no abortable editor API. It owns no
         // mutation authority, so do not make command settlement await its UI.
-        if (bound(b) && !signal.aborted) void ctx.ui.editor("Read-only inspection (edits ignored): " + b.inbox.exposedPath(r), body)
+        if (bound(b) && !signal.aborted) void ctx.ui.editor("Read-only inspection (edits ignored): " + artifact, text)
           .catch(() => { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to display the original artifact.", "error"); });
       }
-      catch { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to verify or display the original artifact.", "error"); }
+      catch { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to verify or display the selected content.", "error"); }
       return;
     }
     if (!actions.includes(action ?? "") || (action !== "Discard" && action !== "Retry")) return;
