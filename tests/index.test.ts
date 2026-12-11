@@ -1834,6 +1834,7 @@ test("cross-page repeats of filtered reaction IDs invalidate coverage without lo
 });
 
 test("only an unchanged reply verified against its historical author and current handle receives an unmentioned reaction", async t => {
+  const clock = pollClock(t);
   const named = { id: "named-id", login: "named" };
   const unchanged = target("owned"), edited = target("edited"), otherHandle = target("other-handle"), otherAccount = target("other-account");
   const body = "Plain reply\r\n末尾\n";
@@ -1857,12 +1858,15 @@ test("only an unchanged reply verified against its historical author and current
   }
   await s.inbox.save(saved);
   await s.start();
-  const record = await waitFor(async () => {
-    const current = (await s.state())!;
-    if (!current.reactionTargets[otherAccount.contentId].checkpointAt) return;
-    assert.deepEqual(Object.keys(current.messages), ["reaction:owned"]);
-    return current.messages["reaction:owned"];
-  });
+  // Observe after the coordinator finishes its initial turn, not during atomic
+  // inbox replacements. This also fails immediately if any target was skipped.
+  await clock.scheduled();
+  const current = (await s.state())!;
+  for (const locator of [unchanged, edited, otherHandle, otherAccount]) {
+    assert.ok(current.reactionTargets[locator.contentId].checkpointAt, "Missing checkpoint for " + locator.contentId + ": " + s.statuses.at(-1) + " " + s.notifications.join("\n"));
+  }
+  assert.deepEqual(Object.keys(current.messages), ["reaction:owned"]);
+  const record = current.messages["reaction:owned"];
   assert.deepEqual(record.source.trigger, { kind: "reacted", reactionId: "owned", reaction: "HEART", reply: { id: "call-owned", handle: "@bot" } });
   assert.equal(await s.inbox.readArtifact(record), body);
 });
