@@ -3848,7 +3848,7 @@ test("GitHub removal cancels cleanly, preserves history, and does not restore au
   assert.equal(h.pinCalls(), pins);
   assert.deepEqual((await s.reply("after-remove")).structuredContent, { status: "failed", reason: "not_authorized" });
   await s.command("bot", "@bot");
-  const restored = await s.inbox.peekState();
+  const restored = await s.observeState();
   assert.ok(restored?.provider === "github");
   assert.ok(restored.addressingSince > initial.addressingSince);
   assert.equal(restored.messages.pending.deliveryId, initial.messages.pending.deliveryId);
@@ -3861,7 +3861,9 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.pathname.split("/")[1] === "bot" + otherToken) {
-      assert.equal(url.pathname.split("/")[2], "getMe");
+      const method = url.pathname.split("/")[2];
+      if (method === "getWebhookInfo") return telegramOk({ url: "" });
+      assert.equal(method, "getMe");
       return telegramOk({ ...telegramBot, id: 711, username: "Second_bot" });
     }
     return firstFetch(input, init);
