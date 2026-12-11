@@ -670,7 +670,7 @@ function validTelegramSource(v: unknown, id: string): v is TelegramSource {
   if (v.addressing.kind === "reaction") return onlyKeys(v.addressing, "kind") && validTelegramReaction(v.reaction) &&
     id === telegramReactionEventId(v.target.botId, v.reaction.updateId, v.triggeredAt as string) &&
     validTelegramReferenceContext(v.reference) && v.reference.messageId === v.target.messageId &&
-    v.reference.origin !== "telegram" && v.reference.content === undefined && v.reference.quote === undefined &&
+    v.reference.origin !== "telegram" && v.reference.content === undefined && v.reference.quote === undefined && v.entities === undefined &&
     (!v.target.chatId.startsWith("-") ? v.target.chatId === v.senderId : true);
   if (v.reaction !== undefined || telegramEventId(v.target) !== id ||
     (v.reference !== undefined && (!validTelegramReferenceContext(v.reference) ||
@@ -1048,7 +1048,9 @@ export class Inbox {
     }
     const replies = new Map<string, GitHubReply>();
     const telegramReplies: TelegramReply[] = [];
-    const telegramTargets = new Set<string>();
+    const telegramTargets = new Map<string, { origin: "received" | "published"; digest: string;
+      available: boolean; authorId: string; format: "text" | "rich" }>();
+    const telegramReactions: { source: TelegramSource; contentDigest: string }[] = [];
     if (!object(state.reactionTargets) || !object(state.replies)) {
       throw new Error("Invalid inbox state");
     }
@@ -1064,7 +1066,8 @@ export class Inbox {
           const key = telegramEventId(reply.result);
           if (ownedContent.has(key)) throw new Error("Invalid Telegram reply ownership");
           ownedContent.add(key);
-          telegramTargets.add(telegramReference(reply.result));
+          telegramTargets.set(telegramReference(reply.result), { origin: "published", digest: reply.bodyDigest,
+            available: reply.bodyStored === true, authorId: reply.result.botId, format: "text" });
         }
         continue;
       }
@@ -1090,7 +1093,7 @@ export class Inbox {
       if (!id || !object(record) || record.messageId !== id || !nonempty(record.deliveryId) ||
         deliveryIds.has(record.deliveryId) || record.artifactPath !== this.artifactPath(id) ||
         (!validFileName(record.fileName) || fileNames.has(record.fileName)) ||
-        !sha256(record.contentDigest) || !timestamp(record.receivedAt) ||
+        typeof record.contentDigest !== "string" || !sha256(record.contentDigest) || !timestamp(record.receivedAt) ||
         (record.dispatchedAt !== undefined && !timestamp(record.dispatchedAt)) ||
         (record.deliveredAt !== undefined && !timestamp(record.deliveredAt)) ||
         (record.envelopeDigest !== undefined && !sha256(record.envelopeDigest)) ||
@@ -1109,16 +1112,12 @@ export class Inbox {
             !onlyKeys(feedback, "status") || !["queued", "attempted", "applied"].some(status => status === feedback.status)))) {
           throw new Error("Invalid Telegram inbox record");
         }
-        if (record.source.reaction) {
-          const known = knownTelegramMessage(state, record.source.target);
-          if (!known || telegramReference("source" in known ? known.source.target : known.result) !== telegramReference(record.source.target) ||
-            record.source.reference?.origin !== ("source" in known ? "received" : "published") ||
-            record.contentDigest !== (record.source.reaction.contentAvailable ?
-              ("source" in known ? known.contentDigest : known.bodyDigest) : digest("")) ||
-            record.source.reaction.contentAvailable !== ("source" in known || known.bodyStored === true)) {
-            throw new Error("Invalid Telegram reaction target");
-          }
-        } else telegramTargets.add(telegramReference(record.source.target));
+        if (record.source.reaction) telegramReactions.push({ source: record.source, contentDigest: record.contentDigest });
+        else {
+          if (ownedContent.has(telegramEventId(record.source.target))) throw new Error("Invalid Telegram message ownership");
+          telegramTargets.set(telegramReference(record.source.target), { origin: "received", digest: record.contentDigest,
+            available: true, authorId: record.source.senderId, format: record.source.format });
+        }
         continue;
       }
       if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id) ||
@@ -1129,6 +1128,14 @@ export class Inbox {
           (record.source.trigger.kind === "reacted" && record.source.trigger.reply &&
             (typeof record.contentDigest !== "string" || !reactionReply(record.source, record.contentDigest, replyIndex)))) {
         throw new Error("Invalid inbox record");
+      }
+    }
+    for (const { source, contentDigest } of telegramReactions) {
+      const known = telegramTargets.get(telegramReference(source.target));
+      if (!known || source.reference?.origin !== known.origin || source.reference.author?.id !== known.authorId ||
+        source.reference.author.bot !== (known.origin === "published") || source.format !== known.format ||
+        source.reaction?.contentAvailable !== known.available || contentDigest !== (known.available ? known.digest : digest(""))) {
+        throw new Error("Invalid Telegram reaction target");
       }
     }
     if (telegramReplies.some(reply => !telegramTargets.has(telegramReference(reply.target)))) {
