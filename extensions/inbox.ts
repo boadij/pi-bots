@@ -1108,7 +1108,7 @@ export class Inbox {
         if (!onlyKeys(record, "messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
           "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest", "feedback") ||
           (record.status === "delivered" && (!timestamp(record.deliveredAt) || !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
-          (feedback !== undefined && (record.source.reaction !== undefined || record.status !== "delivered" || !object(feedback) ||
+          (feedback !== undefined && (record.status !== "delivered" || !object(feedback) ||
             !onlyKeys(feedback, "status") || !["queued", "attempted", "applied"].some(status => status === feedback.status)))) {
           throw new Error("Invalid Telegram inbox record");
         }
