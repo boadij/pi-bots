@@ -316,6 +316,7 @@ function queuedFeedback(previous: GitHubRecord, kind: FeedbackReservation["kind"
 
 type Verification = "unverified" | "verified" | "revalidating";
 
+type BotOperation = "activate" | "config" | "inbox" | "status" | "stop";
 type Binding = {
   ctx: ExtensionContext;
   id: string;
@@ -333,7 +334,7 @@ type Binding = {
   pollTimer?: ReturnType<typeof setTimeout>;
   wakeFeedback?: () => void;
   pumpTimer?: ReturnType<typeof setTimeout>;
-  command?: AbortController & { settled: Promise<void> };
+  command?: AbortController & { settled: Promise<void>; operation: BotOperation };
   activation?: AbortController;
   blocked: boolean;
   verification: Verification;
@@ -2503,7 +2504,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
   }
 
-  type BotOperation = "activate" | "config" | "inbox" | "status" | "stop";
   async function execute(op: BotOperation, args: string, ctx: ExtensionContext): Promise<void> {
       const b = current;
       if (!b || !bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
@@ -2594,15 +2594,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           return;
         }
         const previous = b.command;
-        previous.abort();
+        // A pause already in progress must finish before reopening settings.
+        if (previous.operation !== "stop") previous.abort();
         if (op === "stop") stopPoll(b);
-        ctx.ui.notify("Cancelling previous bot command…", "info");
+        ctx.ui.notify(previous.operation === "stop" ? "Waiting for bot to pause…" : "Cancelling previous bot command…", "info");
         await previous.settled;
         if (!bound(b) || b.blocked) return;
         replaced = true;
       }
-      const completion = Promise.withResolvers<void>();
-      const command = Object.assign(new AbortController(), { settled: completion.promise });
+      let settle!: () => void;
+      const settled = new Promise<void>(resolve => { settle = resolve; });
+      const command = Object.assign(new AbortController(), { settled, operation: op });
       b.command = command;
       const { signal } = command;
       const live = () => bound(b) && b.command === command && !signal.aborted;
@@ -2904,7 +2906,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           status(b);
         }
         if (b.command === command) b.command = undefined;
-        completion.resolve();
+        settle();
       }
   }
   const commands: [string, BotOperation, string][] = [
