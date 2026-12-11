@@ -3669,6 +3669,59 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   return state;
 }
 
+test("Telegram reply authority survives metadata admission while awaiting intent reservation", async t => {
+  let polls = 0;
+  let sends = 0;
+  const entered = gate<void>();
+  const resume = gate<void>();
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      if (++polls === 1) return telegramOk([{ update_id: 1, message: { chat: privateChat, message_id: 8,
+        date: 1_800_000_000, from: { ...telegramHuman, first_name: "Renamed" }, text: "New request" } }]);
+      if (body.offset !== undefined) return telegramOk([]);
+      return untilAborted(signal);
+    }
+    assert.equal(method, "sendRichMessage");
+    assert.equal(body.chat_id, 42);
+    sends++;
+    return telegramOk({ chat: privateChat, date: 1_800_000_000, message_id: 90, from: telegramBot,
+      rich_message: { blocks: [] }, reply_to_message: { chat: privateChat, message_id: 7, date: 1_800_000_000 } });
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-metadata-reply";
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const saved = await seedTelegram(s.inbox, id, s.file, accounts);
+  const target = { botId: "710", chatId: "42", messageId: 7 };
+  assert.equal(await s.inbox.acceptTelegram(saved, { provider: "telegram", id: telegramEventId(target), target,
+    senderId: "42", triggeredAt: saved.activatedAt, format: "text", addressing: { kind: "private" }, body: "Original request" },
+    ["review_bot"]), "accepted");
+  const accept = Inbox.prototype.acceptTelegram;
+  t.mock.method(Inbox.prototype, "acceptTelegram", async function (this: Inbox, ...args: Parameters<Inbox["acceptTelegram"]>) {
+    if (args[1].target.messageId === 8) {
+      entered.release();
+      await resume.promise;
+    }
+    return accept.apply(this, args);
+  });
+  s.setIdle(false);
+  await s.start();
+  try {
+    await waitFor(() => Promise.race([entered.promise.then(() => true), delay(10, false)]));
+    const reply = s.reply("metadata-overlap", undefined, undefined, "telegram:710:42:0:7");
+    resume.release();
+    assert.deepEqual((await reply).structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    const after = await s.inbox.peekState();
+    assert.ok(after?.provider === "telegram");
+    assert.equal(after.config.metadata?.senders["42"]?.name, "Renamed");
+    assert.equal(after.replies["metadata-overlap"].status, "published");
+    assert.equal(sends, 1);
+    assert.deepEqual((await s.reply("metadata-overlap", undefined, undefined, "telegram:710:42:0:7")).structuredContent,
+      { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    assert.equal(sends, 1);
+  } finally { resume.release(); }
+});
+
 for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram initial verification: " + outcome, async t => {
   let attempts = 0;
   let polls = 0;
