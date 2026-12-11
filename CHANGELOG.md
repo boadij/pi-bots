@@ -1,5 +1,45 @@
 # Changelog
 
+## [0.9.0](https://github.com/boadij/pi-bots/compare/v0.8.0...v0.9.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* Stop all Pi Bots runtimes, archive the profile's existing `pi-bots/` storage directory outside that path, and configure bindings again. No older state, accepted inbox history, delivery receipts or reply intents are imported. Native Pi transcripts remain untouched. Reimport Telegram credentials and pair chats. Deduplication history from archived state is not available in the new state. Do not retry old uncertain publications without inspecting the external conversation first.
+
+### Features
+
+* fan in queued bot requests at native startup ([#83](https://github.com/boadij/pi-bots/issues/83)) ([94895b3](https://github.com/boadij/pi-bots/commit/94895b364dc86c10c473ee40d887126cc601fb42))
+* simplify GitHub and Telegram bot removal ([#70](https://github.com/boadij/pi-bots/issues/70)) ([64d6745](https://github.com/boadij/pi-bots/commit/64d6745f2f0badb78670d649c9e505569f58ac39))
+* support independent GitHub and Telegram bindings ([#79](https://github.com/boadij/pi-bots/issues/79)) ([acc0b42](https://github.com/boadij/pi-bots/commit/acc0b4203a9ab92f7b150844d70fa3b983f94d32))
+* **telegram:** acknowledge confirmed reaction deliveries ([#87](https://github.com/boadij/pi-bots/issues/87)) ([fe6c0e7](https://github.com/boadij/pi-bots/commit/fe6c0e7d1de56dc6aab3659dc6faa6248138cace))
+* **telegram:** preserve native reply context and receive reactions ([#86](https://github.com/boadij/pi-bots/issues/86)) ([80954e4](https://github.com/boadij/pi-bots/commit/80954e4eb7d8e3d7ea2289fb9cc0b52cdfc06445))
+
+
+### Fixes
+
+* allow fresh communication setup in an existing Pi session ([#80](https://github.com/boadij/pi-bots/issues/80)) ([31a2acb](https://github.com/boadij/pi-bots/commit/31a2acb33e42ce64c699e235a19d87b127bffc35))
+* **context:** preserve model prefix across communication changes ([#66](https://github.com/boadij/pi-bots/issues/66)) ([d673715](https://github.com/boadij/pi-bots/commit/d673715ebb6c49d006b77d4e12a0b18c1ee42cf1))
+* **deps:** coordinate Pi SDK updates ([#90](https://github.com/boadij/pi-bots/issues/90)) ([7edcd8b](https://github.com/boadij/pi-bots/commit/7edcd8b285809680061c2c448cbe06c707dddd3c))
+* improve configuration notices and settings layout ([#81](https://github.com/boadij/pi-bots/issues/81)) ([4c4aa83](https://github.com/boadij/pi-bots/commit/4c4aa83105d71f683682aa692688fb007f7ac222))
+* preserve Telegram write authority and unify operational status ([#78](https://github.com/boadij/pi-bots/issues/78)) ([be3b70e](https://github.com/boadij/pi-bots/commit/be3b70e9383fa5d9aad8c1af6e831081c0c48d91))
+* **settings:** make bot setup cancellable and recoverable ([#69](https://github.com/boadij/pi-bots/issues/69)) ([8514f06](https://github.com/boadij/pi-bots/commit/8514f067ada583e36475d354ded2028b4e1799e8))
+
+
+### Documentation
+
+* strengthen agent-facing design and engineering principles ([#71](https://github.com/boadij/pi-bots/issues/71)) ([43fc3b6](https://github.com/boadij/pi-bots/commit/43fc3b63f0d069ed3abc66a6e55adbeeae7eef10))
+
+
+### Tests
+
+* verify durable bot delivery with the native Pi runtime ([#82](https://github.com/boadij/pi-bots/issues/82)) ([c59adfd](https://github.com/boadij/pi-bots/commit/c59adfd411e958c21e533de4487b32e38402ac84))
+
+
+### Other Changes
+
+* **deps:** update pi sdk to v1.10.0 ([#89](https://github.com/boadij/pi-bots/issues/89)) ([9af9019](https://github.com/boadij/pi-bots/commit/9af90198794e26a30f9742154deb5a7e0fae2b00))
+
 ## [0.8.0](https://github.com/boadij/pi-bots/compare/v0.7.0...v0.8.0) (2026-12-11)
 
 
