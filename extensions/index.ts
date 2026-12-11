@@ -9,8 +9,8 @@ import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
   isGitHubRecord, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
-  type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type InboxRecord, type IncomingMessage,
-  hasGitHub, hasTelegram, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
+  type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
+  hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
 import { TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing, isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type TelegramOperation, type TelegramOwner } from "./telegram-accounts.ts";
 import { TelegramError, normalizeTelegramMessage, telegramAddressedSource, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
@@ -79,7 +79,7 @@ const groups: [ScanGroup, SourceKind[], boolean][] = [
 const githubMessageType = "pi-bots-github";
 const telegramMessageType = "pi-bots-telegram";
 type TelegramMessageDetails = { source: TelegramSource; bodyStart: number };
-type GithubMessageDetails = { source: InboxRecord["source"]; bodyStart: number };
+type GithubMessageDetails = { source: GitHubRecord["source"]; bodyStart: number };
 
 function displayText(text: string): string {
   // oxlint-disable-next-line no-control-regex -- Strip residual C0/C1 controls, preserving LF and TAB for Markdown.
@@ -209,10 +209,10 @@ function csv(input: string): string[] {
 
 class ConfigError extends Error {}
 
-function validateHandle(handle: string, previous?: string): void {
+function validateHandle(handle: string): void {
   // oxlint-disable-next-line no-control-regex -- Literal handles intentionally reject ASCII control characters and DEL.
   if (!handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new ConfigError("Invalid literal handle.");
-  if (handle !== previous && isReceiptLabel(handle)) throw new ConfigError("Bot handles cannot start with the reserved " + RECEIPT_PREFIX + " prefix.");
+  if (isReceiptLabel(handle)) throw new ConfigError("Bot handles cannot start with the reserved " + RECEIPT_PREFIX + " prefix.");
 }
 
 function heldFeedback(state: GitHubState): number {
@@ -241,7 +241,7 @@ function settingsDraft(state?: GitHubState, defaultAccount?: string): SettingsDr
 async function resolveConfig(gh: Github, draft: SettingsDraft, previous: GitHubState | undefined, signal: AbortSignal) {
   const { handle, sources, writesEnabled } = draft;
   if (handle === undefined) throw new ConfigError("Bot handle is required.");
-  validateHandle(handle, previous?.github.config.handle);
+  validateHandle(handle);
   if (!sources.length || sources.some(kind => !SOURCE_KINDS.includes(kind))) throw new ConfigError("Enable at least one valid source.");
   const pollIntervalSeconds = Number(draft.pollIntervalSeconds);
   if (!/^[0-9]+$/.test(draft.pollIntervalSeconds) || !Number.isSafeInteger(pollIntervalSeconds) || pollIntervalSeconds < 1 || pollIntervalSeconds > 86_400) {
@@ -793,7 +793,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (!await claimWriter(b)) return false;
       const file = b.ctx.sessionManager.getSessionFile();
       if (!b.file && file) {
-        // save validates ownership without migrating legacy state during rebinding.
+        // Bind the inbox to the first persisted Pi transcript.
         b.inbox = new Inbox(agentDir(), b.id, file);
         b.file = file;
       }
@@ -1000,7 +1000,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!isGitHubRecord(record) || !s.github.config.writesEnabled || !record.dispatchedAt) return record;
     try {
       const body = await b.inbox.readArtifact(record);
-      // Legacy or differently addressed receipts prove delivery, but cannot authorize new feedback.
+      // A receipt proves delivery, not necessarily current feedback authority.
       if (matchesDelivery(record, body, s.github.config, s.replies) &&
           record.envelopeDigest === digest(envelope(record, s.github.config.handle, body, b.inbox.exposedPath(record)))) {
         const name = record.source.thread.kind === "discussion" ? undefined : receiptLabelName(s.github.config.receiptLabelSuffix);
@@ -1914,6 +1914,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             b.writerBusy = error;
             b.blocked = true;
             b.problem = error.message + " Use /bot-config to inspect ownership.";
+            status(b);
+          } else if (error instanceof UnsupportedInboxVersion) {
+            b.blocked = true;
+            b.problem = error.message;
+            b.ctx.ui.notify(b.problem, "error");
             status(b);
           } else failStorage(b);
         }
@@ -2954,7 +2959,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (arg || b.state?.github || !b.state?.telegram) {
             command.provider = "github";
             try {
-              if (arg) validateHandle(arg, s?.github.config.handle);
+              if (arg) validateHandle(arg);
               if (arg || !b.state?.github?.active || !b.poll || b.poll.signal.aborted) {
                 const draft = settingsDraft(s, s ? undefined : (await readGlobalSettings(agentDir())).defaultAccount);
                 if (arg) draft.handle = arg;
