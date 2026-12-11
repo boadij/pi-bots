@@ -3420,7 +3420,7 @@ const privateChat = { id: 42, type: "private" };
 const forum = { id: -1001, type: "supergroup", title: "Pi Bots", is_forum: true };
 const telegramOk = (result: unknown) => Response.json({ ok: true, result });
 
-function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook = () => telegramOk({ url: "" })): typeof fetch {
+function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook: () => Response | Promise<Response> = () => telegramOk({ url: "" })): typeof fetch {
   return async (input, init) => {
     const url = new URL(String(input));
     assert.equal(url.origin, "https://api.telegram.org");
@@ -4133,4 +4133,52 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     assert.equal(removed.replies["telegram-reply"].status, "published");
     assert.equal(removed.messages["telegram:710:42:7"].status, "pending");
   } finally { resume.release(); }
+});
+
+test("startup reconciles a confirmed Telegram receipt before verification and later acknowledges it", async t => {
+  let reactions = 0;
+  const verification = gate<void>();
+  const entered = gate<void>();
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") return untilAborted(signal);
+    assert.equal(method, "setMessageReaction");
+    assert.equal(body.message_id, 7);
+    reactions++;
+    return telegramOk(true);
+  }, async () => {
+    entered.release();
+    await verification.promise;
+    return telegramOk({ url: "" });
+  });
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "shared-receipt-recovery";
+  const s = h.session(id);
+  await s.inbox.save(state(id, s.file, true));
+  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const target = { botId: "710", chatId: "42", messageId: 7 };
+  const incoming = { provider: "telegram", id: telegramEventId(target), target, senderId: "42", format: "text",
+    addressing: { kind: "private" }, triggeredAt: saved.telegram.activatedAt!, body: "Original request" } as const;
+  assert.equal(await s.inbox.acceptTelegram(saved, incoming, ["review_bot"]), "accepted");
+  const record = saved.messages[incoming.id];
+  const text = envelope(record, "", incoming.body, s.inbox.exposedPath(record));
+  const receipt = { ...customEntry(text), customType: "pi-bots-telegram" };
+  s.entries.push(receipt);
+  await appendFile(s.file, JSON.stringify(receipt) + "\n");
+  await s.inbox.saveState({ ...saved, messages: { ...saved.messages, [record.messageId]: {
+    ...record, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text),
+  } } });
+  try {
+    await s.start();
+    await entered.promise;
+    const current = await s.inbox.peekState();
+    assert.equal(current?.messages[incoming.id].status, "delivered");
+    assert.equal(reactions, 0);
+    verification.release();
+    await waitFor(async () => {
+      const r = (await s.inbox.peekState())?.messages[incoming.id];
+      return r && !isGitHubRecord(r) && r.feedback?.status === "applied";
+    });
+    assert.equal(reactions, 1);
+    assert.equal(h.sent.length, 0);
+  } finally { verification.release(); }
 });

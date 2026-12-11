@@ -722,10 +722,14 @@ function validTelegramReply(v: unknown, id: string): v is TelegramReply {
 }
 
 type TelegramAddressed = Pick<TelegramSource, "senderId" | "target" | "addressing" | "triggeredAt">;
-function matchesTelegramScope({ senderId, target, addressing }: TelegramAddressed, state: TelegramBinding, usernames: readonly string[]): boolean {
-  return state.active && state.activatedAt !== undefined && target.botId === state.config.botId && Object.hasOwn(state.config.senders, senderId) &&
-    Object.hasOwn(state.config.chats, target.chatId) && (addressing.kind !== "username" ||
-      usernames.some(username => username.toLowerCase() === addressing.username.toLowerCase()));
+export function matchesTelegramBinding({ senderId, target }: TelegramAddressed, state: TelegramBinding): boolean {
+  return state.active && state.activatedAt !== undefined && target.botId === state.config.botId &&
+    Object.hasOwn(state.config.senders, senderId) && Object.hasOwn(state.config.chats, target.chatId);
+}
+function matchesTelegramScope(source: TelegramAddressed, state: TelegramBinding, usernames: readonly string[]): boolean {
+  const { addressing } = source;
+  return matchesTelegramBinding(source, state) && (addressing.kind !== "username" ||
+    usernames.some(username => username.toLowerCase() === addressing.username.toLowerCase()));
 }
 
 export function matchesTelegramDelivery(record: TelegramRecord, state: TelegramBinding, usernames: readonly string[]): boolean {

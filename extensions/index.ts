@@ -8,7 +8,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, kn
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  isGitHubRecord, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
+  isGitHubRecord, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type InboxRecord, type IncomingMessage,
   hasGitHub, hasTelegram, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
@@ -1012,12 +1012,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   async function queueTelegramFeedback(b: Binding, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-    const run = b.telegram;
-    if (isGitHubRecord(r) || !state.telegram.config.writesEnabled || !telegramLive(b, run) || !r.dispatchedAt ||
-        !matchesTelegramDelivery(r, state.telegram, run!.operation!.identity.usernames)) return r;
+    if (isGitHubRecord(r) || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+        !matchesTelegramBinding(r.source, state.telegram)) return r;
+    // Receipt reconciliation can precede Telegram verification at session startup.
+    // Queue only the durable receipt intent; actual feedback still requires live
+    // account ownership and full current addressing/username validation.
     try {
       const body = await b.inbox.readArtifact(r);
-      if (telegramLive(b, run) && r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r)))) {
+      if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r)))) {
         return { ...r, feedback: { status: "queued" } };
       }
     } catch { /* Receipt proof does not depend on continued artifact availability. */ }
