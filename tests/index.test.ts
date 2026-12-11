@@ -225,7 +225,7 @@ function state(id: string, file: string, active: boolean): GitHubTestState {
     github: {
       account, active, config: {
         handle: "@bot", sources: ["issue_comment"], repositories: [{ id: repository.id, nameWithOwner: repository.nameWithOwner }], authors: [account], pollIntervalSeconds: 30, writesEnabled: true,
-      }, activatedAt: cutoff, addressingSince: cutoff, checkpoints: {}, reactionSince: cutoff,
+      }, activatedAt: cutoff, checkpoints: {},
     },
   };
 }
@@ -414,7 +414,6 @@ test("activation shows connecting before validation and completes while the firs
     assert.equal(activated.version, 6);
     assert.equal(activated.github.config.writesEnabled, true);
     assert.equal(activated.github.config.receiptLabelSuffix, undefined);
-    assert.equal(activated.github.reactionSince, activated.github.activatedAt);
     assert.equal(s.statuses.at(-1), "● GH @bot");
     assert.deepEqual(s.footerColors.slice(-2), [["success", "●"], ["accent", "GH"]]);
     assert.match(s.notifications.at(-1) ?? "", /^Activated as @bot/);
@@ -491,7 +490,7 @@ test("write settings can be changed and cleared without resetting reception; act
 
   await s.configure({ writesEnabled: false, receiptLabelSuffix: "seen" });
   const configured = (await s.state())!;
-  assert.deepEqual(configured, { ...saved, github: { ...saved.github, config: { ...saved.config, writesEnabled: false, receiptLabelSuffix: "seen" } } });
+  assert.deepEqual(configured, { ...saved, github: { ...saved.github, config: { ...saved.github.config, writesEnabled: false, receiptLabelSuffix: "seen" } } });
   await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /GitHub writes: disabled; receipt label: pi-bots:received:seen/);
 
@@ -503,7 +502,7 @@ test("write settings can be changed and cleared without resetting reception; act
   assert.deepEqual((await s.state())?.github.config, configured.github.config);
 
   await s.configure({ receiptLabelSuffix: undefined });
-  assert.deepEqual((await s.state())?.github.config, { ...saved.config, writesEnabled: false });
+  assert.deepEqual((await s.state())?.github.config, { ...saved.github.config, writesEnabled: false });
   await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /GitHub writes: disabled; receipt label: off/);
 });
@@ -987,7 +986,6 @@ for (const kind of ["edited", "labeled"] as const) {
       return saved?.github.checkpoints[repository.id + ":" + group] ? saved : undefined;
     });
     assert.equal(handle, "@bot");
-    assert.equal(admitted.github.addressingSince, admitted.github.activatedAt);
     assert.deepEqual(Object.keys(admitted.messages), [message.id]);
     const record = admitted.messages[message.id];
     assert.equal(record.status, "pending");
@@ -1294,7 +1292,7 @@ test("editing only poll interval can explicitly keep existing thread restriction
   assert.equal(updated.github.activatedAt, saved.github.activatedAt);
   assert.equal(updated.github.priorScopes, undefined);
   await s.configure({ threadEdit: { kind: "replace", groups: [{ repository: repository.nameWithOwner, kind: "issue", numbers: "123" }] } });
-  assert.deepEqual((await s.state())?.github.config.threads, [{ ...saved.config.threads[0], number: 123 }]);
+  assert.deepEqual((await s.state())?.github.config.threads, [{ ...saved.github.config.threads[0], number: 123 }]);
   await s.configure({ threadEdit: { kind: "clear" } });
   assert.equal((await s.state())?.github.config.threads, undefined);
 });
@@ -1461,9 +1459,8 @@ test("coordinator uses a durable label floor but admission still rejects old-sco
   const saved = state("label-floor", s.file, true);
   saved.github.config.sources = ["issue"];
   const { pollIntervalSeconds: _, writesEnabled: _writes, ...previousScope } = saved.github.config;
-  saved.github.priorScopes = [{ cutoff: saved.github.activatedAt, scope: previousScope }];
+  saved.github.priorScopes = [{ cutoff: "2026-01-02T00:00:00.000Z", scope: previousScope }];
   saved.github.config.authors = [account, newSender];
-  saved.github.addressingSince = "2026-01-02T00:00:00.000Z";
   saved.github.activatedAt = "2026-01-04T00:00:00.000Z";
   const key = repository.id + ":issues";
   saved.github.checkpoints[key] = "2026-01-05T00:00:00.000Z";
@@ -1560,7 +1557,7 @@ test("durable discovery, fair reaction slices and same-credential quota continua
   assert.equal(partial.reactionTargets.hot.checkpointAt, undefined);
   assert.deepEqual(calls[0].map(r => r.target.contentId), Object.keys(partial.reactionTargets));
   assert.equal(partial.reactionTargets.other.checkpointAt, sweepStart);
-  assert.equal(calls[0][0].floor, saved.github.reactionSince);
+  assert.equal(calls[0][0].floor, saved.github.activatedAt);
   await clock.tick();
   await clock.scheduled();
   assert.equal(calls[1].length, 1);
@@ -2976,7 +2973,7 @@ test("an active GitHub binding holds Telegram history and cannot reuse its reply
   const { activatedAt } = github.github;
   const telegram: TelegramState = {
     ...github, telegram: { active: true, activatedAt,
-      config: { botId: target.botId, chats: { [target.chatId]: activatedAt }, senders: { "22": activatedAt }, writesEnabled: true } },
+      config: { botId: target.botId, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41", chats: { [target.chatId]: activatedAt }, senders: { "22": activatedAt }, writesEnabled: true } },
   };
   await s.inbox.saveState(telegram);
   const incomingId = telegramEventId(target);
@@ -3053,8 +3050,6 @@ test("selector changes retain checkpoints only when the verified stable account 
   assert.deepEqual(switched.github.checkpoints, {});
   assert.deepEqual(switched.reactionTargets.old, target("old"));
   assert.equal(switched.github.activatedAt, before.github.activatedAt);
-  assert.equal(switched.github.reactionSince, before.github.reactionSince);
-  assert.equal(switched.github.addressingSince, before.github.addressingSince);
   assert.deepEqual(switched.messages, before.messages);
   assert.deepEqual(switched.github.config.authors, before.github.config.authors);
 });
@@ -3584,11 +3579,11 @@ test("Telegram startup under another runtime owner does not recover its publishi
   await accounts.importToken(telegramToken);
   const sessionId = "telegram-competing-runtime";
   const s = h.session(sessionId);
-  const owner = { sessionId, sessionFile: s.file };
+  const owner = { sessionId, sessionFile: s.file, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" };
   accounts.reserve("710", owner);
   const at = "2026-01-01T00:00:00.000Z";
-  const state: TelegramState = { version: 6, ...owner, telegram: { active: true, activatedAt: at,
-    config: { botId: "710", writesEnabled: true, senders: { "42": at }, chats: { "42": at } } },
+  const state: TelegramState = { version: 6, sessionId, sessionFile: s.file, telegram: { active: true, activatedAt: at,
+    config: { botId: "710", assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41", writesEnabled: true, senders: { "42": at }, chats: { "42": at } } },
     messages: {}, replies: {}, reactionTargets: {} };
   await s.inbox.saveState(state);
   const target = { botId: "710", chatId: "42", messageId: 7 };
@@ -3611,11 +3606,11 @@ test("Telegram startup under another runtime owner does not recover its publishi
 
 async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string, accounts: TelegramAccounts) {
   await accounts.importToken(telegramToken);
-  accounts.reserve("710", { sessionId, sessionFile });
+  accounts.reserve("710", { sessionId, sessionFile, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" });
   const at = "2026-01-01T00:00:00.000Z";
   const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     ...(await inbox.peekState()), telegram: { active: true, activatedAt: at,
-      config: { botId: "710", writesEnabled: true, senders: { "42": at }, chats: { "42": at } } } };
+      config: { botId: "710", assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41", writesEnabled: true, senders: { "42": at }, chats: { "42": at } } } };
   await inbox.saveState(state);
   return state;
 }
@@ -3749,7 +3744,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
   const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
   const id = "telegram-stale-pair";
   const s = h.session(id);
-  const owner = { sessionId: id, sessionFile: s.file };
+  const owner = { sessionId: id, sessionFile: s.file, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" };
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   const state = await seedTelegram(s.inbox, id, s.file, accounts);
   const lock = await accounts.lockBinding("710", owner);
@@ -3831,9 +3826,9 @@ test("adding Telegram retains GitHub reply provenance and explicit GitHub remova
   assert.ok(hasTelegram(restored));
   assert.deepEqual(restored.replies["published-before-switch"], initial.replies["published-before-switch"]);
   assert.deepEqual({ ...restored.reactionTargets["posted-1"], checkpointAt: undefined }, { ...target, checkpointAt: undefined });
-  assert.ok(restored.github.reactionSince > initial.github.reactionSince);
+  assert.ok(restored.github.activatedAt > initial.github.activatedAt);
   const request = await waitFor(() => requestsAfterSwitch.find(request => request.target.contentId === "posted-1"));
-  assert.equal(request.floor, restored.github.reactionSince);
+  assert.equal(request.floor, restored.github.activatedAt);
   assert.deepEqual((await s.reply("published-before-switch")).structuredContent, reply.structuredContent);
   assert.equal(publications, 1);
 });
@@ -3924,7 +3919,7 @@ test("GitHub removal cancels cleanly, preserves history, and does not restore au
   await s.command("bot", "@bot");
   const restored = await s.observeState();
   assert.ok(hasGitHub(restored));
-  assert.ok(restored.github.addressingSince > initial.github.addressingSince);
+  assert.ok(restored.github.activatedAt > initial.github.activatedAt);
   assert.equal(restored.messages.pending.deliveryId, initial.messages.pending.deliveryId);
   assert.equal(h.sent.length, 0);
 });

@@ -365,8 +365,10 @@ type TelegramRuntime = {
   writes: Set<Promise<unknown>>;
 };
 
-const telegramOwner = (b: Binding): TelegramOwner => ({ sessionId: b.id, sessionFile: b.file,
-  assignmentId: b.state?.telegram?.config.assignmentId });
+const telegramOwner = (b: Binding): TelegramOwner => {
+  if (!b.state?.telegram) throw new TelegramError("conflict");
+  return { sessionId: b.id, sessionFile: b.file, assignmentId: b.state.telegram.config.assignmentId };
+};
 
 function githubState(b: Binding): GitHubState | undefined {
   return hasGitHub(b.state) ? b.state : undefined;
@@ -1529,14 +1531,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       b.pollTimer = undefined;
       if (Date.now() < cooldownUntil) { arm(cooldownUntil); return; }
       syncReactionQueue();
-      const { account, accountLogin, activatedAt, addressingSince, priorScopes, reactionSince } = githubState(b)!.github;
+      const { account, accountLogin, activatedAt, priorScopes } = githubState(b)!.github;
       // REST's since is exclusive; admission still applies the inclusive cutoff.
       const scopeFloor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt);
       const floor = scopeFloor - 1000;
       // A root that moves ahead of the cursor may reappear only next sweep.
       // Its application can predate the root's newer updated_at (e.g. unlabeling).
-      const labelSince = new Date(Math.max(scopeFloor, Date.parse(addressingSince))).toISOString();
-      const reactionFloor = Math.max(scopeFloor, Date.parse(reactionSince));
+      const labelSince = new Date(scopeFloor).toISOString();
       const authEpoch = b.authEpoch;
       if (b.verification === "verified") b.verification = "revalidating";
       const authorized = () => live() && b.authEpoch === authEpoch;
@@ -1607,7 +1608,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         let budget = reactionBatch;
         const react = async () => {
           if (!checkTurn()) return false;
-          const attempted = await pollReactions(operation, recheck, reactionFloor, authEpoch, budget);
+          const attempted = await pollReactions(operation, recheck, scopeFloor, authEpoch, budget);
           budget -= attempted;
           return checkTurn() && attempted > 0;
         };
@@ -2662,7 +2663,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           (held ? "\n" + held + " feedback operations held: attempted by another GitHub account." : "") +
           "\nGitHub writes: " + (config.writesEnabled ? "enabled" : "disabled") + "; receipt label: " + (receiptLabelName(config.receiptLabelSuffix) ?? "off") +
           "\nSource availability is determined during polling. Initial source discovery continues after activation." +
-          (isReceiptLabel(config.handle) ? "\nThis saved handle uses the reserved receipt prefix and cannot receive new label-addressed requests." : "") +
           "\nScope window starts " + state.github.activatedAt + " (unchanged scope keeps its earlier window)" +
           (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
           (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +

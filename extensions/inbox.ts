@@ -115,10 +115,8 @@ export type GitHubBinding = {
   active: boolean;
   config: BotConfig;
   activatedAt: string;
-  addressingSince: string;
   priorScopes?: ScopeSnapshot[];
   checkpoints: Record<string, string>;
-  reactionSince: string;
 };
 
 export type TelegramTarget = { botId: string; chatId: string; topicId?: number; messageId: number };
@@ -164,8 +162,7 @@ export type GitHubReply = ReplyIntent & { provider: "github" };
 export type ProviderReply = GitHubReply | TelegramReply;
 export type TelegramConfig = {
   botId: string;
-  /** Absent only for bindings created before explicit reassignment. */
-  assignmentId?: string;
+  assignmentId: string;
   writesEnabled: boolean;
   /** Stable IDs mapped to the cutoff at which they were continuously authorized. */
   senders: Record<string, string>;
@@ -354,21 +351,18 @@ export function matchesReception(message: IncomingMessage, state: GitHubBinding,
     if (!matchesAddressed(message, prior.scope, reply)) break;
     cutoff = prior.cutoff;
   }
-  const existingCapability = message.trigger.kind === "published" && containsHandle(message.body, state.config.handle);
-  const floor = message.trigger.kind === "reacted" ? state.reactionSince : existingCapability ? undefined : state.addressingSince;
-  return Date.parse(message.triggeredAt) >= Math.max(Date.parse(cutoff), floor === undefined ? -Infinity : Date.parse(floor));
+  return Date.parse(message.triggeredAt) >= Date.parse(cutoff);
 }
 
-type ReceptionWindow = Pick<GitHubBinding, "activatedAt" | "addressingSince" | "priorScopes" | "checkpoints" | "reactionSince"> &
+type ReceptionWindow = Pick<GitHubBinding, "activatedAt" | "priorScopes" | "checkpoints"> &
   Pick<ProviderState, "reactionTargets">;
 
 export function receptionWindow(previous: GitHubBinding | undefined, reactionTargets: ProviderState["reactionTargets"], config: BotConfig, now = new Date()): ReceptionWindow {
   const cutoff = receptionCutoff(now);
-  if (!previous) return { activatedAt: cutoff, addressingSince: cutoff, checkpoints: {}, reactionSince: cutoff, reactionTargets: {} };
-  const { addressingSince, reactionSince } = previous;
+  if (!previous) return { activatedAt: cutoff, checkpoints: {}, reactionTargets: {} };
   const activatedAt = new Date(Math.max(Date.parse(cutoff), Date.parse(previous.activatedAt))).toISOString();
   const clearedTargets = () => Object.fromEntries(Object.entries(reactionTargets).map(([id, target]) => [id, { ...target, checkpointAt: undefined }]));
-  if (previous.config.handle !== config.handle) return { activatedAt, addressingSince, checkpoints: {}, reactionSince, reactionTargets: clearedTargets() };
+  if (previous.config.handle !== config.handle) return { activatedAt, checkpoints: {}, reactionTargets: clearedTargets() };
   const { handle, repositories, authors, sources, threads } = previous.config;
   const scope = { handle, repositories, authors, sources, threads };
   const keys = (value: ReceptionScope) => JSON.stringify([
@@ -378,12 +372,10 @@ export function receptionWindow(previous: GitHubBinding | undefined, reactionTar
     value.threads && [...new Set(value.threads.map(t => JSON.stringify([t.repositoryId, t.kind, t.number])))].sort(),
   ]);
   if (keys(scope) === keys(config)) {
-    return { activatedAt: previous.activatedAt, addressingSince, reactionSince, reactionTargets, priorScopes: previous.priorScopes, checkpoints: previous.checkpoints };
+    return { activatedAt: previous.activatedAt, reactionTargets, priorScopes: previous.priorScopes, checkpoints: previous.checkpoints };
   }
   return {
     activatedAt,
-    addressingSince,
-    reactionSince,
     reactionTargets: Object.fromEntries(Object.entries(reactionTargets).map(([id, target]) =>
       [id, target.checkpointAt && Date.parse(target.checkpointAt) > Date.parse(activatedAt) ?
         { ...target, checkpointAt: activatedAt } : target])),
@@ -591,7 +583,7 @@ function validTelegramMetadata(v: unknown, senders: object, chats: object): bool
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
   if (!object(v) || !onlyKeys(v, "botId", "assignmentId", "writesEnabled", "senders", "chats", "metadata") ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
-  return telegramId(v.botId) && (v.assignmentId === undefined || (typeof v.assignmentId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.assignmentId))) &&
+  return telegramId(v.botId) && typeof v.assignmentId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.assignmentId) &&
     (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
     Object.entries(v.senders).every(([id, cutoff]) => telegramId(id) && id !== v.botId && timestamp(cutoff)) &&
     Object.entries(v.chats).every(([id, cutoff]) => telegramChatId(id) && timestamp(cutoff)) &&
@@ -936,9 +928,9 @@ export class Inbox {
     }
     const gh = state.github;
     if (gh !== undefined && (!object(gh) || !onlyKeys(gh, "account", "accountLogin", "active", "config", "activatedAt",
-        "addressingSince", "priorScopes", "checkpoints", "reactionSince") || typeof gh.active !== "boolean" ||
+        "priorScopes", "checkpoints") || typeof gh.active !== "boolean" ||
         !identity(gh.account) || (gh.accountLogin !== undefined && !validAccountLogin(gh.accountLogin)) ||
-        !timestamp(gh.activatedAt) || !timestamp(gh.addressingSince) || !timestamp(gh.reactionSince) ||
+        !timestamp(gh.activatedAt) ||
         !validConfig(gh.config) || !validScopeHistory(gh.priorScopes, gh.config, gh.activatedAt) ||
         !object(gh.checkpoints) || !Object.values(gh.checkpoints).every(timestamp))) throw new Error("Invalid GitHub inbox binding");
     const tg = state.telegram;
@@ -1124,7 +1116,7 @@ export class Inbox {
     const github = state.github;
     if (!github.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
       !validSource(source, message.id) || !matchesReception(message, github, state.replies)) return false;
-    if (stored && (!stored.github || stored.github.addressingSince !== github.addressingSince || stored.github.reactionSince !== github.reactionSince ||
+    if (stored && (!stored.github || stored.github.activatedAt !== github.activatedAt ||
         !samePersistedValue(stored.telegram ?? {}, state.telegram ?? {}))) {
       throw new Error("Reload inbox before writing state");
     }
