@@ -253,23 +253,6 @@ function upgradeGitHub({ messages, replies, sessionId, sessionFile, reactionTarg
   };
 }
 
-/** Temporary legacy fixture access; no production policy uses this projection. */
-export function gitHubView({ github, sessionId, sessionFile, reactionTargets, messages, replies }: GitHubState): BotState {
-  return {
-    ...github, version: 4, sessionId, sessionFile, reactionTargets,
-    messages: Object.fromEntries(Object.entries(messages).filter((entry): entry is [string, GitHubRecord] =>
-      isGitHubRecord(entry[1])).map(([id, { source, ...record }]) => {
-      const { provider: _sourceProvider, ...legacySource } = source;
-      return [id, { ...record, source: legacySource }];
-    })),
-    replies: Object.fromEntries(Object.entries(replies).flatMap(([id, reply]) => {
-      if (reply.provider !== "github") return [];
-      const { provider: _replyProvider, ...legacyReply } = reply;
-      return [[id, legacyReply] as const];
-    })),
-  };
-}
-
 type LegacySource = Pick<IncomingMessage, "id" | "repository" | "source" | "thread" | "url"> & {
   author: GitHubIdentity;
   publishedAt: string;
@@ -1176,18 +1159,6 @@ export class Inbox {
     return state;
   }
 
-  /** GitHub-only compatibility entry point. Mixed history requires loadState(). */
-  async load(): Promise<BotState | undefined> {
-    const state = await this.loadState();
-    return state === undefined ? undefined : this.legacyView(state);
-  }
-
-  private legacyView(state: ProviderState): BotState {
-    if (!hasGitHub(state) || state.telegram || Object.values(state.messages).some(record => !isGitHubRecord(record)) ||
-      Object.values(state.replies).some(reply => reply.provider !== "github")) throw new Error("Inbox requires provider-aware access");
-    return gitHubView(state);
-  }
-
   /** Validated snapshot for inspection before ownership. Legacy data is projected, not migrated on disk. */
   async peekState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
@@ -1293,22 +1264,6 @@ export class Inbox {
     }
   }
 
-  async save(state: BotState): Promise<void> {
-    this.validate(state);
-    if (state.version !== 4) throw new Error("Invalid inbox state");
-    const stored = await this.currentState();
-    if (stored) {
-      const prior = this.legacyView(stored);
-      if (prior.addressingSince !== state.addressingSince || prior.reactionSince !== state.reactionSince) {
-        throw new Error("Reload inbox before writing state");
-      }
-    }
-    const next = upgradeGitHub(state);
-    this.checkHistory(next, stored);
-    await this.writeState(next, this.sessionFile);
-    if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
-  }
-
   async saveState(state: ProviderState): Promise<void> {
     this.validate(state);
     if (state.version !== 6) throw new Error("Invalid inbox state");
@@ -1354,22 +1309,8 @@ export class Inbox {
     throw new Error("Inbox artifact filenames exhausted");
   }
 
-  async accept(state: BotState, message: IncomingMessage): Promise<boolean> {
-    this.validate(state);
-    if (state.version !== 4) throw new Error("Invalid inbox state");
-    const next = upgradeGitHub(state);
-    const stored = await this.currentState();
-    if (stored) this.legacyView(stored);
-    if (!await this.admitGitHub(next, message, stored)) return false;
-    Object.assign(state, gitHubView(next));
-    return true;
-  }
-
   async acceptGitHub(state: GitHubState, message: IncomingMessage): Promise<boolean> {
-    return this.admitGitHub(state, message, await this.currentState());
-  }
-
-  private async admitGitHub(state: GitHubState, message: IncomingMessage, stored: ProviderState | undefined): Promise<boolean> {
+    const stored = await this.currentState();
     const { body, ...source } = message;
     const github = state.github;
     if (!github.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||

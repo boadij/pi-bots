@@ -12,7 +12,9 @@ import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Githu
 import { Check } from "typebox/value";
 import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, digest, envelope, hasGitHub, hasTelegram, gitHubView, isGitHubRecord, readGlobalSettings, telegramEventId, type BotState, type GitHubState, type IncomingMessage, type ReactionTarget, type ProviderState, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
+import { Inbox, digest, envelope, hasGitHub, hasTelegram, isGitHubRecord, readGlobalSettings, telegramEventId, type BotState, type GitHubState, type IncomingMessage, type ReactionTarget, type ProviderState, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
+
+import { FixtureInbox, githubFixture } from "./github-fixture.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -119,7 +121,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   const session = (id: string, initiallyBound = true, mode: "tui" | "rpc" = "tui") => {
     const file = join(dir, id + ".jsonl");
     let sessionFile = initiallyBound ? file : undefined;
-    const inbox = new Inbox(dir, id, file);
+    const inbox = new FixtureInbox(dir, id, file);
     const entries: unknown[] = [];
     const projectedMessages: CustomSubmission[] = [];
     const selections: (string | number | undefined)[] = [];
@@ -180,7 +182,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     return {
       file, inbox, entries, projectedMessages, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, telegramWaits, cancelTelegramWaits, edited, notifications, statuses, footerColors, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
         const observed = await observeState();
-        return hasGitHub(observed) ? gitHubView(observed) : undefined;
+        return hasGitHub(observed) ? githubFixture(observed) : undefined;
       },
       start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
       bind: () => { sessionFile = file; },
@@ -1101,7 +1103,7 @@ test("startup durably recovers a current-state publishing intent without resubmi
   const recovered = JSON.parse(await readFile(path, "utf8")) as GitHubState;
   assert.equal(recovered.version, 6);
   assert.deepEqual(recovered.replies[reply.id], { ...reply, provider: "github", status: "uncertain" });
-  assert.deepEqual(gitHubView(recovered), { ...saved, replies: { [reply.id]: { ...reply, status: "uncertain" } } });
+  assert.deepEqual(githubFixture(recovered), { ...saved, replies: { [reply.id]: { ...reply, status: "uncertain" } } });
   assert.equal(h.sent.length, 0);
 });
 
@@ -1150,7 +1152,7 @@ test("startup reconciles a migrated v1 dispatch receipt without replaying the me
     const snapshot = await s.state();
     return snapshot?.checkpoints[repository.id + ":issue_comments"] ? snapshot : undefined;
   });
-  assert.deepEqual(polled.messages, gitHubView(restored).messages);
+  assert.deepEqual(polled.messages, githubFixture(restored).messages);
   assert.equal(h.sent.length, 0);
 });
 

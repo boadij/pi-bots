@@ -4,7 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import { FixtureInbox as Inbox, githubFixture } from "./github-fixture.ts";
 import type { BotState, BoundTelegramState, GitHubReply, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, ProviderState, GitHubBinding } from "../extensions/inbox.ts";
 
 // Historical fixtures still exercise the legacy persistence entry points.
@@ -378,7 +379,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   const persisted = await inbox.loadState();
   assert.ok(hasGitHub(persisted));
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
-  assert.deepEqual(gitHubView(persisted), loaded);
+  assert.deepEqual(githubFixture(persisted), loaded);
   assert.deepEqual(loaded.config, { ...legacy.config, writesEnabled: true });
   assert.equal(loaded.reactionSince, loaded.addressingSince);
   assert.deepEqual(loaded.replies, {});
@@ -397,7 +398,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
     assert.equal(await inbox.accept(loaded, { ...source, body }), false);
   }
   assert.deepEqual(await inbox.load(), loaded);
-  await assert.rejects(inbox.save({ ...loaded, addressingSince: cutoff }), /Reload inbox/);
+  await assert.rejects(inbox.accept({ ...loaded, addressingSince: cutoff }, { ...message, id: "stale", contentId: "stale", triggeredAt: new Date().toISOString() }), /Reload inbox/);
 });
 
 test("legacy validation and current source validation fail closed without rewriting state", async t => {
@@ -733,7 +734,7 @@ test("v3 migration preserves original feedback owners and recovers interrupted p
   const persisted = await inbox.loadState();
   assert.ok(hasGitHub(persisted));
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
-  assert.deepEqual(gitHubView(persisted), recovered);
+  assert.deepEqual(githubFixture(persisted), recovered);
   await assert.rejects(inbox.save({ ...recovered, reactionTargets: { [contentId]: { contentId, repository: reply.repository,
     thread: reply.thread, source: message.source } }, replies: { [reply.id]: reply } }), /Cannot replace reply intent/);
   reply.id = "separate-publication";
@@ -1025,7 +1026,6 @@ test("independent provider bindings preserve mixed history and session-global in
   await inbox.saveState(neutral);
   assert.deepEqual(await inbox.peekState(), neutral);
   assert.deepEqual(await inbox.loadState(), neutral);
-  await assert.rejects(inbox.load(), /provider-aware access/);
   assert.equal(resolveTelegramReplyTarget(neutral, reference), undefined);
   await assert.rejects(inbox.acceptTelegram(published, telegramMessage, ["review_bot"]), /Reload inbox/);
 });
@@ -1124,4 +1124,30 @@ test("session writer claims are exclusive, exact-marker recovery fences the old 
     const third = await inbox.claimWriter();
     await third.close();
   } finally { await first.close(); }
+});
+
+test("v5 migration preserves the saved provider's authority without creating another binding", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  await inbox.accept(state, message);
+  const github = await inbox.peekState();
+  assert.ok(hasGitHub(github));
+  const { github: binding, ...shared } = github;
+  const oldGitHub = { ...shared, ...binding, version: 5, provider: "github",
+    config: { ...binding.config, provider: "github" } };
+  await writeFile(statePath, JSON.stringify(oldGitHub));
+  assert.deepEqual(await inbox.peekState(), github);
+  assert.equal(JSON.parse(await readFile(statePath, "utf8")).version, 5);
+  assert.deepEqual(await inbox.loadState(), github);
+  assert.equal(await inbox.readArtifact(github.messages[message.id]), message.body);
+  const telegram = telegramBinding(state).telegram;
+  assert.ok(telegram.activatedAt);
+  const oldTelegram = { ...shared, version: 5, provider: "telegram", ...telegram,
+    config: { ...telegram.config, provider: "telegram", assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" } };
+  await writeFile(statePath, JSON.stringify(oldTelegram));
+  const migrated = await inbox.loadState();
+  assert.ok(hasTelegram(migrated));
+  assert.equal(migrated.github, undefined);
+  assert.deepEqual(migrated.telegram, { ...telegram, config: { ...telegram.config, assignmentId: oldTelegram.config.assignmentId } });
+  assert.deepEqual(migrated.messages, github.messages);
+  assert.deepEqual(migrated.reactionTargets, github.reactionTargets);
 });
