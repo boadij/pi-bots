@@ -27,6 +27,7 @@ See [principles](../principles.md) for enduring goals and
 | [0012: Native Telegram communication](0012-native-telegram-communication.md) | Accepted |
 | [0013: Prefix-safe model context](0013-prefix-safe-model-context.md) | Accepted |
 | [0014: Independent provider bindings](0014-independent-provider-bindings.md) | Accepted |
+| [0015: Recipient-side fan-in](0015-recipient-side-fan-in.md) | Accepted |
 
 Capture new decisions when a concrete problem and evidence justify them.
 Use the next numeric ID, a descriptive filename, status (Proposed, Accepted,

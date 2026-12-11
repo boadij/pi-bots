@@ -18,6 +18,10 @@ either path and never retry through the other path after ambiguous submission.
 Preserve model selection and routing configuration; presentation must not
 change the envelope.
 
+[ADR 0015](0015-recipient-side-fan-in.md) retains the ordinary user-message
+fallback for the trigger, with additional requests entering the same startup
+as native custom messages.
+
 ## Consequences
 
 Fresh sessions have different presentation. Native virtual-model routing may

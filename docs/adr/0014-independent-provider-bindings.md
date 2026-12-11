@@ -18,6 +18,9 @@ The oldest eligible pending record can be delivered without waiting for a
 paused or unavailable provider. Keep the existing single-outstanding-dispatch
 and exact-receipt rules; fan-in is a separate change.
 
+The single-outstanding-dispatch restriction is superseded by
+[ADR 0015](0015-recipient-side-fan-in.md). The other decisions remain in force.
+
 Use an exclusive profile-local session writer lock for startup recovery
 and inbox mutations. Retain the independent Telegram account
 reservation and operation lock. Reconnecting a provider does not perform
