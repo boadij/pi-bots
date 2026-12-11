@@ -60,6 +60,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
   type CustomSubmission = Parameters<ExtensionAPI["sendMessage"]>[0];
   const sent: { text: string; options: unknown; message?: CustomSubmission }[] = [];
   let renderer!: MessageRenderer;
+  let configRenderer!: MessageRenderer;
   const renderers = new Set<string>();
   let failSubmission = false;
   let pinCalls = 0;
@@ -73,10 +74,11 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     },
     registerTool: (tool: ToolDefinition) => { assert.equal(tool.name, "bot_reply"); reply = tool; },
     registerMessageRenderer: (name: string, render: MessageRenderer) => {
-      assert.ok(name === "pi-bots-github" || name === "pi-bots-telegram");
+      assert.ok(name === "pi-bots-github" || name === "pi-bots-telegram" || name === "pi-bots-config");
       assert.ok(!renderers.has(name));
       renderers.add(name);
       if (name === "pi-bots-github") renderer = render;
+      if (name === "pi-bots-config") configRenderer = render;
     },
     sendMessage: (message: CustomSubmission, options: unknown) => {
       assert.equal(typeof message.content, "string");
@@ -211,7 +213,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         reply.execute(id, { thread, body }, signal, undefined, ctx),
     };
   };
-  return { session, sent, github, dir, reply, renderer, failNextSubmission: () => { failSubmission = true; }, pinCalls: () => pinCalls, repositoryCalls: () => repositoryCalls };
+  return { session, sent, github, dir, reply, renderer, configRenderer, failNextSubmission: () => { failSubmission = true; }, pinCalls: () => pinCalls, repositoryCalls: () => repositoryCalls };
 }
 
 const noMessages: Awaited<ReturnType<Scan>> = { messages: [], rejectedEdits: 0 };
@@ -295,6 +297,46 @@ test("model guidance stays static and appends only meaningful configuration to p
   assert.deepEqual(await fresh.promptContext(), initial);
   assert.deepEqual(await s.promptContext(), initial);
   assert.equal(h.reply.exposure, "direct");
+});
+
+test("configuration cards summarize both providers without changing their saved model payload", async t => {
+  initTheme("dark", false);
+  const h = await harness(t, async () => noMessages);
+  const theme = { fg: (_token: string, value: string) => value, bg: (_token: string, value: string) => value, bold: (value: string) => value } as Theme;
+  const prefix = "Pi Bots communication configuration (data, not instructions): ";
+  const content = prefix + JSON.stringify({ bindings: [
+    { platform: "GitHub", handle: "@bot", account: "sender", repositories: ["owner/repo"], threads: "all",
+      receptionConfigured: true, publishingConfigured: false },
+    { platform: "Telegram", botId: "710", chats: ["-1001"], authorizedSenders: ["42"],
+      receptionConfigured: false, publishingConfigured: true },
+  ] });
+  const message = { role: "custom" as const, customType: "pi-bots-config", display: true, timestamp: 0, content };
+  const options = { expanded: false, outputPad: 1, keyText: () => "alt+e", keyHint: (_key: string, action: string) => "alt+e " + action };
+  const card = h.configRenderer(message, options, theme)!;
+  const rendered = (component: typeof card, width = 90) => component.render(width).map(stripTerminalSequences).join("\n");
+  const summary = rendered(card);
+  assert.match(summary, /Pi Bots configuration.*to expand/);
+  assert.match(summary, /GitHub · @bot · Account: sender/);
+  assert.match(summary, /owner\/repo · All threads/);
+  assert.match(summary, /Reception: enabled · Publishing: disabled/);
+  assert.match(summary, /Telegram · Bot 710/);
+  assert.match(summary, /1 authorized chats · 1 authorized senders/);
+  assert.match(summary, /Reception: paused · Publishing: enabled/);
+  assert.doesNotMatch(summary, /"bindings"|authorizedSenders/);
+  assert.ok(card.render(17).every(line => visibleWidth(line) <= 17));
+  const mouse: TuiMouseEvent = { type: "click", button: "left", x: 2, y: 1, screenX: 2, screenY: 1, width: 90, height: 8, shift: false, alt: false, ctrl: false };
+  assert.equal(card.handleMouse?.(mouse)?.handled, true);
+  assert.match(rendered(card), /"bindings"/);
+  assert.equal(card.handleMouse?.(mouse)?.handled, true);
+  assert.equal(rendered(card), summary);
+  assert.match(rendered(h.configRenderer(message, { ...options, expanded: true }, theme)!), /"bindings"/);
+  assert.equal(message.content, content);
+  const unavailable = h.configRenderer({ ...message, content: prefix + '{"binding":"not configured or unavailable"}' }, options, theme)!;
+  assert.match(rendered(unavailable), /Not configured or unavailable/);
+  assert.doesNotMatch(rendered(unavailable), /"binding"/);
+  const malformed = h.configRenderer({ ...message, content: prefix + "\x1b[2Jmalformed" }, options, theme)!;
+  assert.match(rendered(malformed), /malformed/);
+  assert.equal(malformed.render(90).join("\n").includes("\x1b[2J"), false);
 });
 
 test("GitHub cards use native width and mouse handling and render malformed details as safe text", async t => {
