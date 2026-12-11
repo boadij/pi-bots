@@ -490,7 +490,7 @@ test("reaction window follows continuously eligible identity scopes", async t =>
     return { ...previous, reactionTargets, github: { ...previous.github, config, ...next } };
   };
   assert.deepEqual(window(state, { ...state.github.config, writesEnabled: false, receiptLabelSuffix: "seen" }).reactionTargets, state.reactionTargets);
-  assert.equal(window({ ...state, github: { ...state.github, active: false } }, state.github.config).activatedAt, state.github.activatedAt);
+  assert.equal(window({ ...state, github: { ...state.github, active: false } }, state.github.config).github.activatedAt, state.github.activatedAt);
   for (const config of [
     { ...state.github.config, authors: [] }, { ...state.github.config, sources: [] },
     { ...state.github.config, repositories: [] }, { ...state.github.config, threads: [] },
