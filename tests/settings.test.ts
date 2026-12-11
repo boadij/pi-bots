@@ -286,3 +286,21 @@ test("GitHub writes toggle refreshes the draft and saves on Escape", async () =>
   });
   assert.equal(saves, 1);
 });
+
+test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
+  const { ctx, draft, controller } = fixture([
+    component => {
+      assert.match(component.render(90).join(" "), /Remove from Pi Bots/);
+      keys(down, down, down, down, down, down, enter)(component);
+    },
+    keys(enter),
+  ]);
+  let removes = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
+    save: async () => assert.fail("removal must not save the draft"),
+    remove: async () => ++removes === 2,
+  });
+  assert.equal(removes, 2);
+  assert.equal(draft.botDirty, false);
+});

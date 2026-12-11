@@ -3818,8 +3818,11 @@ test("GitHub removal cancels cleanly, preserves history, and does not restore au
   const h = await harness(t, async () => noMessages);
   const id = "github-remove";
   const s = h.session(id);
-  const initial = state(id, s.file, false);
+  const initial = state(id, s.file, true);
+  assert.equal(await s.inbox.accept(initial, original("pending")), true);
+  initial.active = false;
   await s.inbox.save(initial);
+  s.setIdle(false);
   await s.start();
   s.confirmations.push(false);
   await s.configureScript(async (_draft, _save, remove) => {
@@ -3834,11 +3837,49 @@ test("GitHub removal cancels cleanly, preserves history, and does not restore au
   });
   const unbound = await s.inbox.peekState();
   assert.ok(unbound?.provider === null);
-  assert.deepEqual(unbound.messages, initial.messages);
+  assert.equal(unbound.messages.pending.status, "pending");
+  assert.equal(unbound.messages.pending.deliveryId, initial.messages.pending.deliveryId);
+  assert.equal(await s.inbox.readArtifact(unbound.messages.pending), original("pending").body);
+  assert.equal(h.sent.length, 0);
   assert.equal(s.statuses.at(-1), undefined);
   const pins = h.pinCalls();
   await s.start();
   assert.deepEqual(await s.inbox.peekState(), unbound);
   assert.equal(h.pinCalls(), pins);
   assert.deepEqual((await s.reply("after-remove")).structuredContent, { status: "failed", reason: "not_authorized" });
+  await s.command("bot", "@bot");
+  const restored = await s.inbox.peekState();
+  assert.ok(restored?.provider === "github");
+  assert.ok(restored.addressingSince > initial.addressingSince);
+  assert.equal(restored.messages.pending.deliveryId, initial.messages.pending.deliveryId);
+  assert.equal(h.sent.length, 0);
+});
+
+test("replacing a read-only Telegram binding keeps its disabled write policy", async t => {
+  const otherToken = "711:synthetic_second_token";
+  const firstFetch = telegramFixture(() => assert.fail("Paused bot must not poll"));
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.split("/")[1] === "bot" + otherToken) {
+      assert.equal(url.pathname.split("/")[2], "getMe");
+      return telegramOk({ ...telegramBot, id: 711, username: "Second_bot" });
+    }
+    return firstFetch(input, init);
+  };
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-readonly-replace";
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const first = await seedTelegram(s.inbox, id, s.file, accounts);
+  await s.inbox.saveState({ ...first, active: false, config: { ...first.config, writesEnabled: false } });
+  await accounts.importToken(otherToken);
+  await s.start();
+  s.selections.push("Telegram", "@Second_bot", "Use this bot");
+  s.confirmations.push(true, false); // replace, then cancel initial pairing
+  await s.command("bot-config");
+  const current = await s.inbox.peekState();
+  assert.ok(current?.provider === "telegram" && current.config.botId === "711");
+  assert.equal(current.config.writesEnabled, false);
+  assert.equal(accounts.reservation("710"), undefined);
+  assert.equal(accounts.reservation("711")?.sessionId, id);
 });

@@ -349,3 +349,17 @@ test('confirmed removal fences reassignment and active operations, and removes a
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
 });
+
+test('removal of an interrupted assignment does not need a credential and rejects a replaced credential', async t => {
+  const f = fixture(t);
+  await f.accounts.importToken(token);
+  const old = f.accounts.removalSnapshot('100');
+  await f.accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
+  await assert.rejects(f.accounts.removeRegistration('100', old, async () => assert.fail('must not remove a replacement token')), /changed/);
+  f.accounts.reserve('100', owner);
+  rmSync(join(f.root, 'account-100'));
+  const incomplete = f.accounts.removalSnapshot('100');
+  assert.equal(await f.accounts.removeRegistration('100', incomplete, async () => true), true);
+  assert.equal(f.accounts.reservation('100'), undefined);
+  assert.deepEqual(f.accounts.list(), []);
+});

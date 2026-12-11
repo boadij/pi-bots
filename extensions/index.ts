@@ -1950,7 +1950,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     return boundTelegram(saved) && saved.config.botId === botId && saved.config.assignmentId === assignment.assignmentId ? saved : undefined;
   }
 
-  async function linkTelegram(b: Binding, account: TelegramAccount, signal: AbortSignal,
+  async function linkTelegram(b: Binding, account: TelegramAccount, signal: AbortSignal, writesEnabled: boolean,
     observed?: TelegramOwner, reuse?: BoundTelegramState) {
     const accounts = registry();
     const botId = account.botId;
@@ -1983,7 +1983,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const at = new Date().toISOString();
         const floors = (entries: Record<string, string>) => Object.fromEntries(Object.keys(entries).map(id => [id, at]));
         const config = { provider: "telegram" as const, botId, assignmentId: claim.owner.assignmentId,
-          writesEnabled: (b.state && b.state.provider !== null ? b.state.config.writesEnabled : true) && (retained?.config.writesEnabled ?? true),
+          writesEnabled: writesEnabled && (retained?.config.writesEnabled ?? true),
           senders: retained ? floors(retained.config.senders) : {}, chats: retained ? floors(retained.config.chats) : {},
           metadata: retained?.config.metadata };
         const next: BoundTelegramState = retained
@@ -2348,7 +2348,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (boundTelegram(b.state) && matchesTelegramOwner(accounts.reservation(b.state.config.botId), owner(b)) &&
           !await unbindTelegram(b, signal)) throw new ConfigError("Could not disconnect the current bot. Reopen settings and retry.");
       guard();
-      if (await linkTelegram(b, account, signal, observed, reuse)) {
+      // A direct replacement keeps the current write policy; explicit removal clears it.
+      if (await linkTelegram(b, account, signal, previous && previous.provider !== null ? previous.config.writesEnabled : true, observed, reuse)) {
         const assigned = currentBinding(account.botId);
         if (assigned && !telegramReady(assigned)) await pairTelegram(b, account, "private", signal);
       }
