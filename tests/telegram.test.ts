@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TelegramClient, TelegramError, normalizeTelegramMessage, pollTelegram, selectTelegramPublication } from "../extensions/telegram.ts";
+import { TelegramClient, TelegramError, normalizeTelegramMessage, telegramAddressedSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram.ts";
 
 const token = "123:synthetic_test_token";
@@ -104,7 +104,7 @@ void test("private provenance, same-topic replies, and gated messages", async ()
   assert.deepEqual(sources.map(source => source?.addressing.kind), ["private", "reply", ...Array(7).fill(undefined)]);
   assert.equal(sources[0]?.body, privateMessage.text);
   assert.deepEqual(sources[0]?.entities, privateMessage.entities);
-  assert.deepEqual(received[8], { updateId: 9, kind: "ignored", unsupportedContent: true });
+  assert.equal(received[8].kind, "unsupported");
 });
 
 void test("rich native entities use visible boundaries and preserve complete JSON", async () => {
@@ -253,4 +253,33 @@ void test("document reply may omit size but still requires document and destinat
     await assert.rejects(fixture(() => ok(response)).publish(target, markdown, "document"),
       error => error instanceof TelegramError && error.kind === "invalid_response" && !error.definitive);
   }
+});
+
+void test("native context and topic observations do not turn service activity into requests", async () => {
+  const named = { ...base, chat: { ...chat, title: "Pi Bots", is_forum: true },
+    from: { ...human, first_name: "Jeffrey", last_name: "Boadi", username: "boadij" } };
+  const creation = { ...named, message_id: 13, forum_topic_created: { name: "Development", icon_color: 1 } };
+  const [created, ordinary, addressed, media, other, service, renamed] = await receive([
+    creation, { ...named, text: "@alias", entities: [entity("mention", 0, 6)], reply_to_message: creation },
+    { ...named, photo: [], caption: "@alias", caption_entities: [entity("mention", 0, 6)] },
+    { ...named, sticker: {} }, { ...named, photo: [], caption: "@other", caption_entities: [entity("mention", 0, 6)] },
+    { ...named, new_chat_members: [human] }, { ...named, forum_topic_edited: { name: "Review" } },
+  ].map((message, index) => update(index + 1, message)));
+  assert.equal(created.kind, "topic");
+  assert.deepEqual(created.observation.topic, { id: 13, name: "Development", messageId: 13 });
+  assert.equal(ordinary.kind, "message");
+  assert.equal(ordinary.message.topic?.name, "Development");
+  const source = normalizeTelegramMessage(identity, ordinary.message)!;
+  assert.equal(source.context?.chat.name, "Pi Bots");
+  assert.equal(source.context?.sender?.name, "Jeffrey Boadi");
+  assert.equal(source.context?.botUsername, "Review_bot");
+  assert.equal(addressed.kind, "unsupported");
+  assert.equal(telegramAddressedSource(identity, addressed.message)?.addressing.kind, "username");
+  assert.equal(media.kind, "unsupported");
+  assert.equal(telegramAddressedSource(identity, media.message), undefined);
+  assert.equal(other.kind, "unsupported");
+  assert.equal(telegramAddressedSource(identity, other.message), undefined);
+  assert.equal(service.kind, "ignored");
+  assert.equal(renamed.kind, "topic");
+  assert.equal(renamed.observation.topic?.name, "Review");
 });

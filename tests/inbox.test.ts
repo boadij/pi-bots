@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { BotState, BoundTelegramState, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
 
 const cutoff = "2026-11-30T12:00:01.000Z";
@@ -914,13 +914,39 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   assert.equal(matchesTelegramDelivery(record, binding, ["review_bot"]), true);
   assert.equal(matchesTelegramDelivery(record, { ...binding, config: { ...binding.config, senders: {} } }, ["review_bot"]), false);
   assert.equal(matchesTelegramDelivery(record, binding, ["renamed_bot"]), false);
+  const legacyEnvelope = envelope(record, "", telegramMessage.body);
+  const context = { botUsername: "Review_bot", sender: { name: "Jeffrey" }, chat: { type: "supergroup" as const, name: "Pi Bots", isForum: true } };
+  assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, context }, []), "duplicate");
+  assert.equal(envelope(binding.messages[telegramMessage.id], "", telegramMessage.body), legacyEnvelope);
   assert.equal(await inbox.acceptTelegram(binding, telegramMessage, []), "duplicate");
   const target = { ...telegramTarget, messageId: 43 };
-  const rich: TelegramIncoming = { ...telegramMessage, id: telegramEventId(target), target, format: "rich", body: '{"text":"🌲"}' };
-  assert.equal(await inbox.acceptTelegram(binding, rich, ["review_bot"]), "accepted");
+  const rich: TelegramIncoming = { ...telegramMessage, id: telegramEventId(target), target, context, format: "rich", body: '{"text":"🌲"}' };
+  assert.equal(await inbox.acceptTelegram(binding, rich, ["review_bot"], { id: 7, name: "Development", messageId: 7 }), "accepted");
   const richRecord = binding.messages[rich.id];
   assert.equal(await inbox.readArtifact(richRecord), rich.body);
-  assert.match(envelope(richRecord, "", rich.body), /Received rich message JSON/);
+  const richEnvelope = envelope(richRecord, "", rich.body);
+  assert.match(richEnvelope, /Received rich message JSON/);
+  assert.match(richEnvelope, /Pi Bots/);
+  assert.match(richEnvelope, /Development/);
+  assert.equal(binding.config.metadata?.chats["-10022"].topics?.["7"].name, "Development");
+  assert.equal(await inbox.acceptTelegram(binding, { ...rich, context: { ...context, chat: { ...context.chat, name: "Renamed" } } }, []), "duplicate");
+  assert.equal(envelope(binding.messages[rich.id], "", rich.body), richEnvelope);
+  const rename = { chatId: target.chatId, triggeredAt: cutoff, context, topic: { id: 7, name: "Review", messageId: 44 } };
+  const renamed = observeTelegram(binding.config, rename);
+  const replayed = observeTelegram(renamed, { ...rename, topic: { id: 7, name: "Old", messageId: 7 } });
+  assert.equal(replayed.metadata?.chats[target.chatId].topics?.["7"].name, "Review");
+  assert.equal(binding.config.metadata?.chats[target.chatId].topics?.["7"].name, "Development");
+  const outside = observeTelegram(replayed, { ...rename, chatId: "-999" });
+  assert.equal(outside.metadata?.chats["-999"], undefined);
+  assert.deepEqual(pruneTelegramMetadata({ ...outside, chats: {} })?.chats, {});
+  const updated = { ...binding, config: replayed };
+  await inbox.saveState(updated);
+  Object.assign(binding, updated);
+  const laterTarget = { ...target, messageId: 45 };
+  const later = { ...rich, target: laterTarget, id: telegramEventId(laterTarget) };
+  assert.equal(await inbox.acceptTelegram(binding, later, ["review_bot"]), "accepted");
+  assert.match(envelope(binding.messages[later.id], "", later.body), /"Review"/);
+  assert.equal(envelope(binding.messages[rich.id], "", rich.body), richEnvelope);
   await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, target: { ...telegramTarget, topicId: 8 } }, []), /duplicate conflict/);
   await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, body: "changed" }, []), /duplicate conflict/);
   await writeFile(record.artifactPath, "damaged");
@@ -1022,6 +1048,7 @@ test("unbound Telegram state rejects active bindings, retained authorization, an
     { ...unbound, config: { ...config, chats: { "-10022": cutoff } } },
     { ...unbound, config: { ...config, botId: "not-an-id" } },
     { ...unbound, config: { ...config, botId: null } },
+    { ...unbound, config: { ...config, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" } },
     { ...unbound, checkpoints: {} },
   ]) {
     const raw = JSON.stringify(invalid);

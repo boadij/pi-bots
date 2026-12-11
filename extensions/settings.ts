@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, matchesKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type ThreadFilter } from "./inbox.ts";
 
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
@@ -32,7 +32,7 @@ type Options = {
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
 type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount";
-type Action = { kind: "save" | "close" | "advanced" | "lifecycle" } | { kind: "edit"; field: Field };
+type Action = { kind: "close" | "discard" | "refresh" | "advanced" | "lifecycle" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
 const summary = (items: readonly string[], fallback: string) => items.length ? items[0] + (items.length > 1 ? " +" + (items.length - 1) : "") : fallback;
@@ -168,7 +168,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
   let baseline = botValues(draft);
   let defaultBaseline = draft.defaultAccount;
   let diagnostic: string | undefined;
-  let selected: Field | "writes" | "advanced" | "lifecycle" | undefined;
+  let selected: Field | "writes" | "advanced" | "lifecycle" | "discard" | undefined;
   const updateDirty = () => {
     draft.botDirty = !isDeepStrictEqual(baseline, botValues(draft));
     draft.globalDirty = draft.defaultAccount !== defaultBaseline;
@@ -180,7 +180,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     field.setValue(display(value));
     field.onSubmit = text => finish(text.trim());
     field.onEscape = () => finish();
-    const container = panel(theme, title, field, "Enter Accept · Esc Cancel · Return to settings to save");
+    const container = panel(theme, title, field, "Enter Accept · Esc Cancel · Esc from settings saves changes");
     return Object.defineProperty(container, "focused", {
       get: () => field.focused,
       set: (focused: boolean) => { field.focused = focused; },
@@ -218,7 +218,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       list.onSelect = item => finish(choices[Number(item.value)]);
       list.onCancel = () => finish();
       return panel(theme, title + " · Current: " + display(accountLabel(current, draft.defaultAccount)), list,
-        "Enter Select · Esc Cancel · Return to settings to save", warning);
+        "Enter Select · Esc Cancel · Esc from settings saves changes", warning);
     });
     if (!chosen) return;
     if (global) draft.defaultAccount = chosen.kind === "named" ? chosen.login : undefined;
@@ -315,7 +315,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           return new Container();
         },
       });
-      const actionRow = (id: "advanced" | "lifecycle", label: string, currentValue = "", description?: string): SettingItem => ({
+      const actionRow = (id: "advanced" | "lifecycle" | "discard", label: string, currentValue = "", description?: string): SettingItem => ({
         id, label, currentValue, description, submenu: () => { selected = id; finish({ kind: id }); return new Container(); },
       });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
@@ -330,6 +330,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           values: ["Enabled", "Disabled"], description: "Allow replies and delivery feedback on GitHub." },
         ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label())] : []),
         actionRow("advanced", "Advanced", "›", "Listening sources, thread filters, polling interval, receipt label and profile default account."),
+        ...(draft.botDirty || draft.globalDirty ? [actionRow("discard", "Discard changes", "", "Leave without applying the remaining changes.")] : []),
       ];
       const header = new Text("", 0, 0);
       const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
@@ -339,32 +340,29 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         selected = "writes";
         draft.writesEnabled = value === "Enabled";
         updateDirty();
-        refresh();
+        finish({ kind: "refresh" });
       }, () => finish({ kind: "close" }), { enableSearch: true });
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
-      container.addChild(new Text(theme.fg("dim", "Ctrl+S " + (draft.botDirty && lifecycle?.saveStarts() ? "Save & start" : "Save") + " · Esc Back"), 0, 0));
+      container.addChild(new Text(theme.fg("dim", draft.botDirty || draft.globalDirty ?
+        draft.botDirty && lifecycle?.saveStarts() ? "Esc Save & start" : "Esc Save & back" : "Esc Back"), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
       container.addChild(list);
       return Object.assign(container, {
         capturesViewportInput: list.capturesViewportInput,
-        handleInput(data: string) {
-          if (matchesKey(data, "ctrl+s")) {
-            if (draft.botDirty || draft.globalDirty) finish({ kind: "save" });
-          } else list.handleInput(data);
-        },
+        handleInput(data: string) { list.handleInput(data); },
       });
     });
     if (!action) return;
-    if (action.kind === "close") {
-      if (draft.botDirty || draft.globalDirty) {
-        const discard = await ctx.ui.confirm("Discard unsaved Pi Bots settings?", "Applied settings will not change.", { signal });
-        signal.throwIfAborted();
-        if (!discard) continue;
-      }
-      return;
+    if (action.kind === "refresh") continue;
+    if (action.kind === "discard") {
+      const discard = await ctx.ui.confirm("Discard unapplied changes?", "Already applied settings will not change.", { signal });
+      signal.throwIfAborted();
+      if (discard) return;
+      continue;
     }
+    if (action.kind === "close" && !draft.botDirty && !draft.globalDirty) return;
     try {
       if (action.kind === "edit") {
         await edit(action.field);
@@ -394,12 +392,13 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       } else if (draft.botDirty || draft.globalDirty) {
         diagnostic = await save(draft);
         signal.throwIfAborted();
+        if (!diagnostic && !draft.botDirty && !draft.globalDirty) return;
       }
     } catch (error) {
       signal.throwIfAborted();
       diagnostic = error instanceof Error ? error.message : String(error);
     } finally {
-      if (action.kind === "save" && !signal.aborted) {
+      if (action.kind === "close" && !signal.aborted) {
         if (!draft.botDirty) baseline = botValues(draft);
         if (!draft.globalDirty) defaultBaseline = draft.defaultAccount;
       }
