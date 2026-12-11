@@ -4420,12 +4420,16 @@ test("Telegram native context and reactions share durable admission, including p
     assert.equal(await s.inbox.readArtifact(current.messages["telegram:710:42:8"]), "Proceed");
     assert.equal(await s.inbox.readTelegramReference(current.messages["telegram:710:42:8"]), parent.text);
     assert.equal(await s.inbox.readArtifact(current.messages[reactionId]), "Exact outgoing Markdown");
+    s.selections.push(0, "Inspect communication context");
+    await s.command("bot-inbox");
+    assert.match(s.edited.at(-1)?.body ?? "", /First proposal/);
     s.setIdle(true);
     await s.settled();
     const first = await waitFor(() => h.sent[0]);
     assert.match(first.text, /In reply to: telegram:710:42:0:6/);
     assert.match(first.text, /First proposal/);
     assert.ok(first.text.endsWith("Proceed"));
+    s.setIdle(false);
     await s.promptContext("custom", first);
     const second = await waitFor(() => h.sent[1]);
     assert.match(second.text, /Incoming Telegram reaction/);
