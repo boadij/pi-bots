@@ -1199,7 +1199,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     b.pumpTimer.unref();
   }
 
-  async function deliver(b: Binding, startup?: { text: string; customType?: string }) {
+  type StartupTrigger = { text: string; customType?: string };
+  const matchesStartup = (r: ProviderRecord, startup: StartupTrigger) => r.status === "dispatching" &&
+    (startup.customType === undefined || startup.customType === (isGitHubRecord(r) ? githubMessageType : telegramMessageType)) &&
+    r.envelopeDigest === digest(startup.text);
+
+  async function deliver(b: Binding, startup?: StartupTrigger) {
     const s = b.state;
     const canSubmit = () => bound(b) && !b.blocked &&
       (startup ? !b.ctx.isIdle() : b.ctx.isIdle() && !b.ctx.hasPendingMessages());
@@ -1208,11 +1213,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const authEpoch = b.authEpoch;
     const ordered = Object.values(s.messages).sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
     const outstanding = ordered.filter(r => r.status === "dispatching");
-    const trigger = outstanding[0];
     if (startup) {
       // Only the startup of our sole outstanding trigger may extend its delivery.
-      if (outstanding.length !== 1 || trigger.envelopeDigest !== digest(startup.text) ||
-          (startup.customType !== undefined && startup.customType !== (isGitHubRecord(trigger) ? githubMessageType : telegramMessageType))) return;
+      if (outstanding.length !== 1 || !matchesStartup(outstanding[0], startup)) return;
     } else if (outstanding.length) return;
     const selected: { record: ProviderRecord; attempt: ProviderRecord; text: string; bodyStart: number }[] = [];
     let bytes = startup ? Buffer.byteLength(startup.text) : 0;
@@ -1915,7 +1918,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       ? { text: event.message.content, customType: event.message.customType }
       : event.messageType === "user" && typeof event.prompt === "string" && !event.images?.length
         ? { text: event.prompt } : undefined;
-    if (startup) await serialized(() => deliver(b, startup));
+    if (startup && Object.values(b.state?.messages ?? {}).some(r => matchesStartup(r, startup))) {
+      // Unrelated prompts never wait on inbox mutations.
+      await serialized(() => deliver(b, startup));
+    }
     if (!bound(b)) return;
     const gh = b.state?.github;
     const tg = b.state?.telegram;

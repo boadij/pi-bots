@@ -482,8 +482,8 @@ its own durable attempt, exact envelope, reply destination and receipt. A native
 submission may remain queued if startup fails; missing receipts are uncertain, not
 proof that replay is safe.
 
-Resuming the exact saved session restores its listener; forks start inactive. Independent sessions can
-listen in the same directory, but opening the same transcript in multiple
+Resuming the exact saved session restores its listener; forks start inactive.
+Independent sessions can listen in the same directory, but opening the same transcript in multiple
 processes is unsupported. Pi Bots cannot restart a terminated Pi process or
 restore a listener whose session was never saved.
 

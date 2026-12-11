@@ -802,6 +802,7 @@ test("startup fan-in preserves ordering, byte budget and independent uncertain r
     original("b", "@bot " + "b".repeat(90 * 1024)),
     original("c", "@bot " + "c".repeat(80 * 1024)),
     original("d", "@bot small"),
+    ...Array.from({ length: 32 }, (_, i) => original("small-" + i, "@bot small " + i)),
   ];
   for (const message of incoming) assert.equal(await s.inbox.acceptGitHub(saved, message), true);
   await s.start();
@@ -837,7 +838,11 @@ test("startup fan-in preserves ordering, byte budget and independent uncertain r
   s.setIdle(false);
   await s.promptContext("custom", next);
   assert.ok(h.sent[3].text.endsWith(incoming[3].body));
-  assert.equal(h.sent.length, 4);
+  assert.equal(h.sent.length, 34); // two earlier attempts and 32 in the next startup
+  const remaining = (await s.state())!.messages;
+  assert.equal(remaining["small-29"].status, "dispatching");
+  assert.equal(remaining["small-30"].status, "pending");
+  assert.equal(remaining["small-31"].status, "pending");
 });
 
 test("uses the fallback until a nonempty regular transcript exists", async t => {
@@ -4143,6 +4148,73 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     assert.equal(removed.messages["telegram:710:42:7"].status, "pending");
   } finally { resume.release(); }
 });
+
+for (const pause of [false, true]) {
+  test("mixed provider fan-in " + (pause ? "fences Telegram during the durable attempt" : "preserves independent destinations"), async t => {
+    let polling = false;
+    let stopped = false;
+    const fakeFetch = telegramFixture(async (method, body, signal) => {
+      assert.equal(method, "getUpdates");
+      if (body.offset !== undefined) return telegramOk([]);
+      polling = true;
+      return untilAborted(signal).finally(() => { stopped = true; });
+    });
+    const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, undefined, fakeFetch);
+    const id = "mixed-fan-in";
+    const s = h.session(id);
+    await writeFile(s.file, JSON.stringify(userEntry("local prompt")) + "\n");
+    await s.inbox.saveState(state(id, s.file, true));
+    const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+    assert.ok(hasGitHub(saved));
+    assert.equal(await s.inbox.acceptGitHub(saved, original("first")), true);
+    const target = { botId: "710", chatId: "42", messageId: 7 };
+    const tgId = telegramEventId(target);
+    assert.equal(await s.inbox.acceptTelegram(saved, { provider: "telegram", id: tgId, target, senderId: "42",
+      triggeredAt: saved.telegram.activatedAt!, format: "text", addressing: { kind: "private" }, body: "Telegram request" },
+    ["review_bot"]), "accepted");
+    assert.equal(await s.inbox.acceptGitHub(saved, original("last")), true);
+    s.setIdle(false);
+    await s.start();
+    await waitFor(async () => polling && (await s.observeState())?.github?.checkpoints[repository.id + ":issue_comments"]);
+    s.setIdle(true);
+    await s.settled();
+    const first = await waitFor(() => h.sent[0]);
+    assert.equal(first.message?.customType, "pi-bots-github");
+    s.setIdle(false);
+    let saving = false;
+    const resume = gate<void>();
+    const save = Inbox.prototype.saveState;
+    if (pause) t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState) {
+      if (!saving && next.messages[tgId]?.status === "dispatching") {
+        saving = true;
+        await resume.promise;
+      }
+      return save.call(this, next);
+    });
+    const startup = s.promptContext("custom", first);
+    let command: Promise<void> | undefined;
+    try {
+      if (pause) {
+        await waitFor(() => saving);
+        s.selections.push("Telegram", 0, "Pause listening");
+        command = s.command("bot-config");
+        await waitFor(() => stopped);
+      }
+    } finally { resume.release(); }
+    await startup;
+    await command;
+    assert.deepEqual(h.sent.map(x => x.message?.customType), pause
+      ? ["pi-bots-github", "pi-bots-github"]
+      : ["pi-bots-github", "pi-bots-telegram", "pi-bots-github"]);
+    const after = await s.observeState();
+    assert.equal(after?.messages[tgId].status, pause ? "pending" : "dispatching");
+    assert.equal(after?.messages.last.status, "dispatching");
+    assert.equal(after?.messages.first.status, "dispatching");
+    assert.equal(after?.telegram?.active, !pause);
+    assert.ok(after?.github?.active);
+    if (!pause) assert.match(h.sent[1].text, /Reply reference: telegram:710:42:0:7/);
+  });
+}
 
 test("startup reconciles a confirmed Telegram receipt before verification and later acknowledges it", async t => {
   let reactions = 0;
