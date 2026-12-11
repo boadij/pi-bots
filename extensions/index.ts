@@ -326,6 +326,7 @@ type Binding = {
   state?: ProviderState;
   writer?: SessionWriter;
   writerBusy?: SessionWriterBusy;
+  unsupportedInbox?: boolean;
   telegram?: TelegramRuntime;
   telegramContact?: string;
   telegramFeedbackProblems?: Map<string, string>;
@@ -1886,6 +1887,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   async function restore(b: Binding) {
       if (!bound(b)) return;
+      b.writerBusy = undefined;
+      b.unsupportedInbox = false;
       try {
         let snapshot = await b.inbox.peekState();
         if (!bound(b)) return;
@@ -1895,7 +1898,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           snapshot = await b.inbox.peekState();
           if (!bound(b)) return;
         }
-        b.writerBusy = undefined;
         b.blocked = false;
         b.problem = undefined;
         const restored = snapshot ? await b.inbox.loadState() : undefined;
@@ -1917,9 +1919,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             b.problem = error.message + " Use /bot-config to inspect ownership.";
             status(b);
           } else if (error instanceof UnsupportedInboxVersion) {
+            b.unsupportedInbox = true;
             b.blocked = true;
             b.problem = error.message;
-            b.ctx.ui.notify(b.problem, "error");
+            b.ctx.ui.notify(b.problem, "warning");
             status(b);
           } else failStorage(b);
         }
@@ -2731,7 +2734,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!b.blocked) ctx.ui.notify("Session ownership acquired. Reopen /bot-config to manage the bots.", "info");
         return;
       }
-      if (b.blocked) { ctx.ui.notify(b.problem ?? "Inbox storage is blocked.", "error"); return; }
+      const canReset = () => op === "config" && b.unsupportedInbox;
+      if (b.blocked && !canReset()) { ctx.ui.notify(b.problem ?? "Inbox storage is blocked.", "error"); return; }
       if (op === "activate" && ["config", "inbox", "stop"].includes(arg)) {
         ctx.ui.notify("Use /bot-" + arg + " instead.", "warning");
         return;
@@ -2752,7 +2756,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (op === "stop") { stopPoll(b); stopTelegram(b); }
         ctx.ui.notify(previous.operation === "stop" ? "Waiting for bot to pause…" : "Cancelling previous bot command…", "info");
         await previous.settled;
-        if (!bound(b) || b.blocked) return;
+        if (!bound(b) || (b.blocked && !canReset())) return;
         replaced = true;
       }
       let settle!: () => void;
@@ -2927,13 +2931,40 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
       }
       try {
-        if ((op === "config" || op === "activate") && !b.writer) {
+        if (canReset() || ((op === "config" || op === "activate") && !b.writer)) {
           try {
-            if (!await claimWriter(b)) return;
-            if (await b.inbox.peekState()) {
-              await serialized(() => restore(b));
-              if (live()) ctx.ui.notify("Session state changed. Reopen the command to continue.", "warning");
-              return;
+            if (canReset()) {
+              if (!ctx.hasUI) { ctx.ui.notify("Starting fresh requires interactive Pi.", "warning"); return; }
+              if (!await ctx.ui.confirm("Start fresh in this Pi session?",
+                "Archive the incompatible inbox and configure the bots again. The Pi conversation, other sessions and credentials stay intact. Previous delivery and reply history will not be available in the new inbox. Stop any older Pi Bots runtimes before continuing.", { signal }) || !live()) return;
+              await serialized(async () => {
+                if (!live() || !canReset() || !await claimWriter(b) || !live()) return;
+                const archive = await b.inbox.archiveUnsupported(b.writer!);
+                if (archive && bound(b)) {
+                  ctx.ui.notify("Previous inbox archived at " + oneLine(archive), "info");
+                  // Recover only this session's now-incomplete assignment, using
+                  // the existing registry lock and exact observed owner checks.
+                  try {
+                    const accounts = registry();
+                    for (const { botId, reservation } of accounts.reservations()) {
+                      if (reservation.sessionId !== b.id || (reservation.sessionFile && reservation.sessionFile !== b.file)) continue;
+                      await accounts.recoverReservation(botId, reservation,
+                        async () => bound(b) && !(await b.inbox.peekState()), signal);
+                    }
+                  } catch {
+                    if (bound(b)) ctx.ui.notify("Inbox archived; Telegram assignment cleanup incomplete. Check Telegram settings before binding a bot.", "warning");
+                  }
+                }
+                await restore(b);
+              });
+              if (!live() || b.blocked) return;
+            } else {
+              if (!await claimWriter(b)) return;
+              if (await b.inbox.peekState()) {
+                await serialized(() => restore(b));
+                if (live()) ctx.ui.notify("Session state changed. Reopen the command to continue.", "warning");
+                return;
+              }
             }
           } catch (error) {
             if (error instanceof SessionWriterBusy) {

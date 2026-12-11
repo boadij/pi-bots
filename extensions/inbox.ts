@@ -787,7 +787,7 @@ export async function saveGlobalSettings(agentDir: string, settings: GlobalSetti
 // Mutations are serialized by the session coordinator.
 export type SessionWriterInfo = { nonce: string; pid: number };
 export class UnsupportedInboxVersion extends Error {
-  constructor() { super("Unsupported inbox version. Start a new Pi session to configure bots; existing data was not modified."); }
+  constructor() { super("Unsupported inbox version. Use /bot-config to start fresh in this session; existing data was not modified."); }
 }
 export class SessionWriterBusy extends Error {
   readonly observed: SessionWriterInfo;
@@ -1032,6 +1032,31 @@ export class Inbox {
     catch { throw new Error("Malformed inbox state"); }
     this.validate(state);
     return state;
+  }
+
+  /** Archive incompatible storage without interpreting its contents or moving the writer lock. */
+  async archiveUnsupported(writer: SessionWriter): Promise<string | undefined> {
+    const fence = () => {
+      if (!writer.fence()) throw new Error("Session writer ownership changed");
+    };
+    fence();
+    try { await this.peekState(); return undefined; }
+    catch (error) { if (!(error instanceof UnsupportedInboxVersion)) throw error; }
+    const { stat } = await readRegular(this.statePath);
+    const artifacts = await this.directoriesReady(false, [...this.directories, this.artifacts]);
+    const archive = join(this.directories.at(-1)!, "archive-" + randomUUID());
+    fence();
+    await mkdir(archive, { mode: 0o700 });
+    // Preserve the exact state before moving artifacts. Removing the active
+    // state is the last step; interruption leaves the inbox blocked or empty.
+    await link(this.statePath, join(archive, "state.json"));
+    if (!sameFile(stat, await lstat(join(archive, "state.json"), { bigint: true }))) throw new Error("Inbox state changed");
+    fence();
+    if (artifacts) await rename(this.artifacts, join(archive, "artifacts"));
+    fence();
+    if (!sameFile(stat, await lstat(this.statePath, { bigint: true }))) throw new Error("Inbox state changed");
+    await unlink(this.statePath);
+    return archive;
   }
 
   // Use only on session startup under exclusive session writer ownership.

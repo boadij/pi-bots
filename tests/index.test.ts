@@ -1,6 +1,6 @@
 import type { SettingsDraft } from "../extensions/settings.ts";
 import assert from "node:assert/strict";
-import fs, { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fs, { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -4116,4 +4116,69 @@ test("unsupported inbox version blocks the session without rewriting its state",
   await session.command("bot", "@bot");
   assert.equal(h.sent.length, 0);
   assert.equal(await readFile(path, "utf8"), raw);
+});
+
+test("start fresh archives only the incompatible inbox and keeps the existing Pi session", async t => {
+  const fakeFetch = telegramFixture(() => assert.fail("Reset must not contact Telegram"));
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "reset-inbox";
+  const s = h.session(id);
+  const other = h.session("unrelated");
+  const otherState = state("unrelated", other.file, false);
+  await other.inbox.saveState(otherState);
+  const originalState = state(id, s.file, true);
+  await s.inbox.acceptGitHub(originalState, original("old-message"));
+  const old = originalState.messages["old-message"];
+  const directory = join(h.dir, "pi-bots", "sessions", id);
+  const path = join(directory, "state.json");
+  const raw = JSON.stringify({ ...originalState, version: 5 });
+  await writeFile(path, raw);
+  const entry = userEntry("Keep my conversation");
+  s.entries.push(entry);
+  const transcript = JSON.stringify(entry) + "\n";
+  await writeFile(s.file, transcript);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  const assignment = { sessionId: id, sessionFile: s.file, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" };
+  accounts.reserve("710", assignment);
+  await s.start();
+  s.confirmations.push(false);
+  await s.command("bot-config");
+  assert.equal(await readFile(path, "utf8"), raw);
+  assert.deepEqual(accounts.reservation("710"), assignment);
+  assert.equal((await readdir(directory)).filter(name => name.startsWith("archive-")).length, 0);
+  assert.equal(h.pinCalls(), 0);
+
+  const writer = await s.inbox.claimWriter();
+  try {
+    await s.command("bot-config");
+    assert.equal(await readFile(path, "utf8"), raw);
+    assert.equal(writer.fence(), true);
+    assert.deepEqual(accounts.reservation("710"), assignment);
+    assert.match(s.notifications.at(-1) ?? "", /Another Pi Bots runtime owns this session/);
+  } finally { await writer.close(); }
+  // Existing stopped-owner recovery claims the lock but does not reset storage.
+  await s.command("bot-config");
+  assert.equal(await readFile(path, "utf8"), raw);
+
+  s.setIdle(false);
+  await s.configure({ handle: "@bot" });
+  assert.match(s.confirmationTitles.at(-1) ?? "", /Start fresh in this Pi session/);
+  const current = await s.inbox.peekState();
+  assert.ok(hasGitHub(current));
+  assert.equal(current.sessionFile, s.file);
+  assert.equal(current.sessionId, id);
+  assert.equal(current.github.config.handle, "@bot");
+  assert.deepEqual(current.messages, {});
+  assert.deepEqual(current.replies, {});
+  assert.equal(accounts.reservation("710"), undefined);
+  assert.equal(accounts.list().find(a => a.botId === "710")?.username, "Review_bot");
+  const archives = (await readdir(directory)).filter(name => name.startsWith("archive-"));
+  assert.equal(archives.length, 1);
+  assert.equal(await readFile(join(directory, archives[0], "state.json"), "utf8"), raw);
+  assert.equal(await readFile(s.inbox.exposedPath(old), "utf8"), original("old-message").body);
+  assert.equal(await readFile(s.file, "utf8"), transcript);
+  assert.deepEqual(s.entries, [entry]);
+  assert.deepEqual(await other.inbox.peekState(), otherState);
+  assert.equal(h.sent.length, 0);
 });
