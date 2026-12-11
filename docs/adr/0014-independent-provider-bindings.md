@@ -18,8 +18,8 @@ The oldest eligible pending record can be delivered without waiting for a
 paused or unavailable provider. Keep the existing single-outstanding-dispatch
 and exact-receipt rules; fan-in is a separate change.
 
-Use an exclusive profile-local session writer lock for migration, startup
-recovery and inbox mutations. Retain the independent Telegram account
+Use an exclusive profile-local session writer lock for startup recovery
+and inbox mutations. Retain the independent Telegram account
 reservation and operation lock. Reconnecting a provider does not perform
 startup recovery on shared publication history. Stop older runtimes before
 upgrading. Local locks do not provide distributed ownership.
@@ -35,13 +35,17 @@ append-only configuration notices.
 
 Both bindings share model context; they do not isolate confidential content.
 Provider-specific failures do not normally stop the other receiver, but
-shared storage failure fences both. Forward migration retains historical
-messages, exact artifact paths and receipt evidence, and existing provider
-authority. Downgrade is unsupported. Recovery of an abandoned lock requires
-confirmation that the observed owner stopped.
+shared storage failure fences both. Version 6 is an intentional hard cutover:
+older inbox formats are rejected without rewriting or deleting them, and no
+compatibility readers or migration adapters are retained. The user must archive
+old Pi Bots storage and configure bindings again; only current-format history
+is available to the extension. Assignment IDs and semantic artifact filenames
+are required, and all GitHub actions use the same continuously authorized
+scope cutoff. Recovery of an abandoned lock requires confirmation that the
+observed owner stopped.
 
-This supersedes only the exclusive-provider and inbox-version decisions of
-ADR 0012. Native Telegram addressing, acknowledgement and assignment rules
+This supersedes the exclusive-provider, inbox-version and untagged-assignment
+compatibility decisions of ADR 0012. Native Telegram addressing, acknowledgement and assignment rules
 remain in force.
 
 ## References

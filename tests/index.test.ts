@@ -4099,3 +4099,21 @@ test("startup reconciles a confirmed Telegram receipt before verification and la
     assert.equal(h.sent.length, 0);
   } finally { verification.release(); }
 });
+
+test("unsupported inbox version blocks the session without rewriting its state", async t => {
+  const h = await harness(t, async () => assert.fail("Unsupported state must not start reception"));
+  const id = "unsupported-inbox";
+  const session = h.session(id);
+  const directory = join(h.dir, "pi-bots", "sessions", id);
+  const path = join(directory, "state.json");
+  const raw = JSON.stringify({ version: 5, sessionId: id, sessionFile: session.file });
+  await mkdir(directory, { recursive: true });
+  await writeFile(path, raw);
+  await session.start();
+  assert.match(session.statuses.at(-1) ?? "", /attention required/);
+  await session.command("bot-status");
+  assert.match(session.notifications.at(-1) ?? "", /Unsupported inbox version/);
+  await session.command("bot", "@bot");
+  assert.equal(h.sent.length, 0);
+  assert.equal(await readFile(path, "utf8"), raw);
+});

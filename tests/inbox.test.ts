@@ -288,7 +288,7 @@ test("reception history rejects malformed, mismatched and out-of-order snapshots
     [snapshot, { ...snapshot, cutoff: "2026-01-01T00:00:00Z" }],
   ]) {
     await writeFile(statePath, JSON.stringify({ ...state, github: { ...state.github, priorScopes } }));
-    await assert.rejects(inbox.loadState(), /Invalid inbox state/);
+    await assert.rejects(inbox.loadState(), /Invalid GitHub inbox binding/);
   }
 });
 

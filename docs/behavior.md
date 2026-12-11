@@ -130,8 +130,7 @@ they match the current filters again. This also applies if a previously accepted
 partial handle match becomes ineligible under qualified address matching. In configuration,
 choose explicitly whether to keep, replace, or clear existing thread filters.
 
-GitHub write settings do not reset reception windows. Writes default to on
-for new and upgraded bots;
+GitHub write settings do not reset reception windows. Writes default to on;
 turn them off in `/bot-config` to disable receipt feedback and `bot_reply`
 without disabling reaction reception. This does not change the agent's
 independent tools or GitHub permissions.
@@ -241,8 +240,7 @@ suffix in `/bot-config` selects an existing `pi-bots:received:<suffix>` label
 on the containing issue or PR. Blank disables labeling. The complete label name must be at most 50 characters and contain no control
 characters. Pi Bots never creates or removes labels and does not apply them
 to Discussions. The prefix is reserved case-insensitively:
-new handles cannot use it, and reserved labels do not trigger new requests even
-for pre-upgrade handles. Already accepted historical requests are preserved.
+handles cannot use it, and reserved labels do not trigger requests.
 
 Eyes and labels are verified and recorded independently. Each eligible queued
 action is durably marked attempted under the sending account before submission.
@@ -287,8 +285,7 @@ configuration context; stopping or reconfiguring still fences writes immediately
 Ordinary Pi Bots operations do not rewrite earlier model context or change
 tool declarations. Cache hits remain provider-dependent; Pi compaction,
 history navigation, provider changes and other extensions may change the
-prefix independently. Upgrading from dynamic system-prompt snapshots may
-cause a one-time cache miss.
+prefix independently.
 
 ## Publishing replies
 
@@ -378,34 +375,21 @@ from inbound coverage.
 
 ## Inbox and recovery
 
-Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
-listeners must be configured again. Previously stored artifacts are not deleted.
+Pi Bots accepts only version 6 inbox state. There is no migration or backward
+compatibility. Older and unknown inbox formats fail closed without modifying
+or deleting the saved state or artifacts.
 
-Within that directory, valid version 1–5 inboxes upgrade atomically to version 6
-on startup under exclusive session writer ownership. Read-only inspection can project the new format without writing or
-marking in-flight replies uncertain. Migration validates before replacement and
-fails closed on invalid state. It identifies existing history as GitHub without
-inventing account attribution, and preserves message keys, canonical and exposed
-artifact paths, bytes, delivery IDs, original receipt digests and reply
-fingerprints. Legacy normal CLI bindings keep their credential selection.
-Version 4 bindings retain their saved selection. Version 3 pending feedback becomes attempted
-under its original account because the mutation might already have reached
-GitHub; applied feedback keeps its original attribution.
-For version 1, title-only publications, edits (including renames), and label
-applications become eligible from the upgrade cutoff; body-based publication
-eligibility is unchanged. For versions 1 and 2, reactions start at the next
-whole second after upgrade. Verified existing mention artifacts can seed
-reaction targets, but reactions before the cutoff are not replayed. Prior
-deliveries do not gain feedback intents. Writes default to enabled for future
-confirmed deliveries, with no receipt label configured by default. Older
-extensions that do not understand v6 cannot read it, even for a GitHub-only
-session. Downgrading the extension does not convert the inbox back.
+For a clean cutover, stop all Pi Bots runtimes, archive the profile's existing
+`<agent-dir>/pi-bots/` directory outside that path, and configure the bots again.
+This includes reimporting Telegram credentials and pairing chats. The native
+Pi transcripts are unaffected. Previously accepted inbox records, delivery
+receipts and publication intents are not imported, and their deduplication
+history is not available in the new state. Do not retry an old uncertain
+publication without inspecting the external conversation first.
 
 Each v6 inbox has optional independent GitHub and Telegram bindings and shared
-message history, reaction targets and reply intents. Version 5 migration keeps
-the saved provider's authority, reception cutoffs and assignment unchanged.
-An unbound v5 state migrates with neither binding configured. Removing either
-binding retains accepted history and does not grant authority over old sources.
+message history, reaction targets and reply intents. Removing either binding
+retains its accepted v6 history without granting authority over old sources.
 Reply intent IDs are session-wide, not provider-specific: changing or removing
 a binding does not free an ID for reuse. Startup recovery changes saved in-flight
 reply intents to uncertain, not to pending publication. Provider reconnection
@@ -438,7 +422,7 @@ filesystem. A private, persistent hard-link reservation in the Pi profile
 prevents another artifact from reusing a public name even if the public link
 is removed. Treat received artifacts as read-only: editing either name changes
 the same file. Paths are stable across worktrees, listener restarts, pause,
-reconfiguration, delivery, and discard. Older artifacts keep their original paths.
+reconfiguration, delivery, and discard.
 Pi receives source metadata (including the sender, trigger, and verified title
 when available), the absolute artifact path, and the original body. Forward
 the artifact itself when delegating. Messages over 128 KiB are
@@ -481,8 +465,7 @@ restore a listener whose session was never saved.
 Use `/bot-inbox` to inspect or discard held messages and resolve uncertain
 delivery. A retry can execute a message that already ran, so retries require
 explicit confirmation. Persistent reception and conservative duplicate
-prevention are not exactly-once execution. Both submission paths (and ordinary
-user entries from older versions) require the exact envelope digest in both
+prevention are not exactly-once execution. Both submission paths require the exact envelope digest in both
 native Pi history and the persisted transcript, even if the entry is outside the
 active branch. Only the exact custom type for the record’s provider counts as a custom receipt.
 After interruption, a matching receipt confirms delivery without replay; a
@@ -558,8 +541,7 @@ records and reply history stay with the original session. Unaccepted old
 remote updates may be skipped. Previous writes-disabled policy is retained
 when reusing scope. Opening an old session does not regain bot authority.
 
-An assignment ID ties a new reservation to its saved binding. Existing
-untagged reservations and bindings continue to match each other; new
+A required assignment ID ties each reservation to its saved binding. New
 assignments always use a fresh ID. A crash between reservation and binding
 persistence can leave an incomplete assignment, not authority for an older
 binding. Select the bot again to complete the assignment. Do not mix older

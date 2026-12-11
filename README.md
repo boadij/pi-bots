@@ -30,6 +30,9 @@ See [platform requirements](docs/behavior.md#platform-requirements) for Linux, m
 
 ## Quick start
 
+> [!IMPORTANT]
+> Inbox v6 is a breaking cutover. Stop all Pi Bots runtimes, archive previous Pi Bots storage and configure the bots again. No older state is migrated. See [inbox and recovery](docs/behavior.md#inbox-and-recovery).
+
 ### GitHub
 
 You'll need Pi 1.7+, Node.js (24 used in CI) and an authenticated [GitHub CLI](https://cli.github.com/) with access to your repository.
