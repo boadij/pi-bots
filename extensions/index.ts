@@ -2678,6 +2678,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           (b.problem ?? (operational.readiness === "connecting…" ? "Runtime status: connecting…; checking GitHub credentials." :
             "Inactive. Use /bot to activate or /bot-config to configure.")) +
           (b.state?.provider === null ? historyDetails(operational) +
+            (operational.inbox.pending || operational.inbox.dispatching ? "\nInspect unresolved messages in /bot-inbox." : "") +
             (operational.label ? "\nRuntime status: " + operational.label : "") : ""), "info");
         return;
       }

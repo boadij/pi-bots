@@ -3727,9 +3727,10 @@ test("Telegram reply authority survives metadata admission while awaiting intent
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Runtime status: attention required\nTelegram: listening/);
     assert.match(s.notifications.at(-1) ?? "", /Uncertain replies: GitHub 0, Telegram 1/);
+    const navigationStart = s.selectionTitles.length;
     s.selections.push("Telegram", 0);
     await s.command("bot-config");
-    assert.match(s.selectionTitles.at(-2) ?? "", /Listening · attention required/);
+    assert.ok(s.selectionTitles.slice(navigationStart).some(title => title.includes("Listening · attention required")));
     s.selections.push("Telegram", 0, "Remove from Pi Bots");
     await s.command("bot-config");
     assert.match(s.statuses.at(-1) ?? "", /Bots · attention required/);
