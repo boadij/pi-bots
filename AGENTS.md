@@ -67,6 +67,8 @@ history; supersede contradictory active ADRs in the same change.
   management, reservations and operation ownership.
 - `tests/{github,inbox,index,settings,telegram,telegram-accounts}.test.ts`:
   corresponding Node.js test suites.
+- `tests/native.test.ts`: real Pi SDK acceptance with native faux inference and
+  a simulated Telegram transport; included in the normal test suite.
 - `docs/principles.md`: product and engineering principles.
 - `docs/adr/`: architecture decisions, rationale and open design questions.
 - `docs/behavior.md`: detailed behavior, invariants and recovery semantics.

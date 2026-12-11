@@ -1,0 +1,202 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test } from "node:test";
+import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai";
+import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
+import { Inbox, digest, envelope, isGitHubRecord, telegramEventId, type ProviderState, type TelegramState } from "../extensions/inbox.ts";
+import { registerBot } from "../extensions/index.ts";
+import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
+
+async function until<T>(check: () => T | Promise<T>, description: string): Promise<NonNullable<T>> {
+  const deadline = performance.now() + 10_000;
+  do {
+    const value = await check();
+    if (value) return value;
+    await delay(10);
+  } while (performance.now() < deadline);
+  throw new Error("Timed out: " + description);
+}
+
+test("native Pi persists first and subsequent bot deliveries and deduplicates after reopening", { timeout: 60_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-"));
+  const agentDir = join(dir, "agent");
+  const sessions = join(dir, "sessions");
+  await mkdir(agentDir);
+  const manager = SessionManager.create(dir, sessions);
+  const sessionId = manager.getSessionId();
+  const sessionFile = manager.getSessionFile()!;
+  assert.ok(sessionFile);
+  assert.equal(existsSync(sessionFile), false);
+  const inbox = new Inbox(agentDir, sessionId, sessionFile);
+  const botId = "710";
+  const chatId = "42";
+  const token = "710:synthetic_native_fixture";
+  const assignmentId = randomUUID();
+  const cutoff = new Date(Date.now() - 60_000).toISOString();
+  const message = (id: number, text: string) => ({
+    update_id: id, message: { message_id: id, date: Math.floor(Date.now() / 1000), text,
+      chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Fixture" } },
+  });
+  const a = message(1, "Request A\r\nUnicode: café 雪\n  ");
+  const b = message(2, "Request B\n");
+  const c = message(3, "Request C");
+  const pending = [a];
+  const acknowledgements: number[] = [];
+  const reactions: number[] = [];
+  const errors: string[] = [];
+  const ok = (result: unknown) => Response.json({ ok: true, result });
+  const telegramFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.telegram.org");
+    assert.equal(url.pathname.split("/")[1], "bot" + token);
+    const method = url.pathname.split("/")[2];
+    if (method === "getMe") return ok({ id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot",
+      can_join_groups: true, can_read_all_group_messages: true });
+    if (method === "getWebhookInfo") return ok({ url: "" });
+    const body = JSON.parse(String(init?.body));
+    if (method === "setMessageReaction") {
+      assert.equal(String(body.chat_id), chatId);
+      reactions.push(body.message_id);
+      return ok(true);
+    }
+    if (method === "getUpdates") {
+      if (body.offset !== undefined) {
+        acknowledgements.push(body.offset);
+        return ok([]);
+      }
+      while (!pending.length) await delay(10, undefined, { signal: init?.signal ?? undefined });
+      return ok(pending.splice(0));
+    }
+    errors.push("Unexpected Telegram method: " + method);
+    return assert.fail("Unexpected Telegram method");
+  };
+  // No actual external network calls are part of this acceptance test.
+  t.mock.method(globalThis, "fetch", async () => {
+    errors.push("Unexpected network request");
+    return assert.fail("Unexpected network request");
+  });
+  const accounts = new TelegramAccounts(agentDir, telegramFetch);
+  const faux = fauxProvider();
+  const modelInputs: string[][] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let runtime: AgentSessionRuntime | undefined;
+  t.after(async () => {
+    release();
+    try { await runtime?.dispose(); }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  const response = (hold = false): FauxResponseFactory => async context => {
+    modelInputs.push(context.messages.flatMap(message => message.role === "user" ?
+      (typeof message.content === "string" ? [message.content] : message.content.flatMap(part => part.type === "text" ? [part.text] : [])) : []));
+    if (hold) await gate;
+    return fauxAssistantMessage("Fixture response");
+  };
+  faux.setResponses([response(true), response(), response()]);
+  async function open(sessionManager: SessionManager) {
+    const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+      allowModelNetwork: false, refreshOnCreate: false });
+    modelRuntime.registerNativeProvider(faux.provider);
+    const created = await createAgentSessionRuntime(async options => {
+      const services = await createAgentSessionServices({
+        cwd: options.cwd, agentDir: options.agentDir, modelRuntime,
+        settingsManager: SettingsManager.inMemory({ cacheWarming: "off" }),
+        resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+          disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
+          extensionFactories: [pi => registerBot(pi, () => agentDir, undefined, undefined, telegramFetch)] },
+      });
+      assert.deepEqual(services.diagnostics, []);
+      return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager,
+        sessionStartEvent: options.sessionStartEvent, model: faux.getModel(), tools: [] })), services, diagnostics: services.diagnostics };
+    }, { cwd: dir, agentDir, sessionManager });
+    runtime = created;
+    await created.session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.event + ": " + error.error) });
+    return created.session;
+  }
+  await accounts.importToken(token);
+  accounts.reserve(botId, { sessionId, sessionFile, assignmentId });
+  const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
+      senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff } } } };
+  await inbox.saveState(state);
+  // Observe atomically replaced state snapshots without taking ownership or
+  // running validation concurrently with the writer (particularly on Windows).
+  const snapshot = async () => JSON.parse(await readFile(join(agentDir, "pi-bots", "sessions", sessionId, "state.json"), "utf8")) as ProviderState;
+  const recordId = (id: number) => telegramEventId({ botId, chatId, messageId: id });
+  const record = async (id: number) => (await snapshot()).messages[recordId(id)];
+  const delivered = (id: number) => until(async () => {
+    const value = await record(id);
+    return value?.status === "delivered" && !isGitHubRecord(value) && value.feedback?.status === "applied" ? value : undefined;
+  }, "delivery and feedback " + id);
+  const exactEnvelope = async (id: number, body: string) => {
+    const value = await record(id);
+    assert.ok(value);
+    assert.deepEqual(await readFile(value.artifactPath), Buffer.from(body));
+    assert.equal(value.contentDigest, digest(body));
+    const text = envelope(value, "", body, inbox.exposedPath(value));
+    assert.equal(value.envelopeDigest, digest(text));
+    return text;
+  };
+  const receipts = (entries: readonly unknown[]) => entries.flatMap(entry => {
+    const e = entry as { type?: string; customType?: string; content?: string; message?: { role: string; content: string | { type: string; text?: string }[] } };
+    if (e.type === "custom_message" && e.customType === "pi-bots-telegram") return [{ kind: "custom", text: e.content }];
+    if (e.type === "message" && e.message?.role === "user") {
+      const content = e.message.content;
+      const text = typeof content === "string" ? content : content.length === 1 && content[0].type === "text" ? content[0].text : undefined;
+      if (text?.startsWith("Incoming Telegram message\n")) return [{ kind: "user", text }];
+    }
+    return [];
+  });
+  const diskReceipts = async () => receipts((await readFile(sessionFile, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)));
+  const session = await open(manager);
+  await until(() => modelInputs.length === 1, "first model invocation");
+  assert.equal(session.isIdle, false);
+  const textA = await exactEnvelope(1, a.message.text);
+  assert.ok(modelInputs[0].includes(textA));
+  assert.deepEqual(await diskReceipts(), [{ kind: "user", text: textA }]);
+  assert.deepEqual(receipts(manager.getEntries()), [{ kind: "user", text: textA }]);
+  pending.push(b);
+  await until(async () => (await record(2))?.status === "pending", "second admission while busy");
+  await until(() => acknowledgements.includes(3), "second admission acknowledged");
+  assert.equal(faux.state.callCount, 1);
+  assert.deepEqual(await diskReceipts(), [{ kind: "user", text: textA }]);
+  release();
+  const first = await delivered(1);
+  const second = await delivered(2);
+  await session.waitForIdle();
+  const textB = await exactEnvelope(2, b.message.text);
+  const expected = [{ kind: "user", text: textA }, { kind: "custom", text: textB }];
+  assert.deepEqual(await diskReceipts(), expected);
+  assert.deepEqual(receipts(manager.getEntries()), expected);
+  assert.ok(modelInputs[1].includes(textB));
+  assert.equal(faux.state.callCount, 2);
+  await runtime!.dispose();
+  runtime = undefined;
+  const writer = await inbox.claimWriter();
+  await writer.close();
+  assert.ok(!accounts.staleLocks().some(lock => lock.name === "runtime-" + botId));
+
+  pending.push(a, b, c);
+  const reopened = SessionManager.open(sessionFile, sessions);
+  assert.equal(reopened.getSessionId(), sessionId);
+  const resumed = await open(reopened);
+  await delivered(3);
+  await resumed.waitForIdle();
+  await until(() => acknowledgements.includes(4), "replayed batch acknowledged");
+  const textC = await exactEnvelope(3, c.message.text);
+  expected.push({ kind: "custom", text: textC });
+  assert.deepEqual(await diskReceipts(), expected);
+  assert.deepEqual(receipts(reopened.getEntries()), expected);
+  assert.deepEqual(await record(1), first);
+  assert.deepEqual(await record(2), second);
+  assert.ok(modelInputs[2].includes(textC));
+  assert.equal(faux.state.callCount, 3);
+  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3]);
+  assert.equal(faux.getPendingResponseCount(), 0);
+  assert.deepEqual(errors, []);
+});
