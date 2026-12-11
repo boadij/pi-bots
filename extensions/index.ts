@@ -1798,8 +1798,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       receptionConfigured: state.active, publishingConfigured: state.config.writesEnabled,
     } : undefined;
     // The projected context, not the inbox or raw history, owns announcement deduplication.
-    const previous = ctx.sessionManager.buildSessionProjection().messages
-      .findLast(message => message.role === "custom" && message.customType === "pi-bots-config");
+    const previous = ctx.sessionManager.buildSessionProjection().messages.slice().reverse()
+      .find(message => message.role === "custom" && message.customType === "pi-bots-config");
     if (!config && !previous) return;
     const data = JSON.stringify(config ?? { binding: "not configured or unavailable" })
       .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
