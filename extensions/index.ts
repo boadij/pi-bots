@@ -10,7 +10,7 @@ import {
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
   gitHubView, isGitHubRecord, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type InboxRecord, type IncomingMessage,
-  type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
+  unboundHistory, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
 import { TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing, isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type TelegramOperation, type TelegramOwner } from "./telegram-accounts.ts";
 import { TelegramError, normalizeTelegramMessage, telegramAddressedSource, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
@@ -679,7 +679,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (condition === "attention required") return condition;
     if (b.activation && !b.activation.signal.aborted) return "connecting…";
     const s = b.state;
-    if (!s) return undefined;
+    if (!s || s.provider === null) return undefined;
     if (s.provider === "telegram" && s.config.botId && !s.activatedAt) return "finish setup";
     if (!s.active) return "paused";
     if (b.initialVerificationPending) return "connecting…";
@@ -694,12 +694,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!bound(b)) return;
     const s = b.state;
     let text = statusLabel(b);
-    if ((!s || (s.provider === "telegram" && !s.config.botId)) &&
+    if ((!s || s.provider === null || (s.provider === "telegram" && !s.config.botId)) &&
         text !== "attention required" && text !== "connecting…") {
       b.ctx.ui.setStatus("bot", undefined);
       return;
     }
-    const provider = s?.provider === "telegram" ? "TG" : s || text === "connecting…" ? "GH" : "Bots";
+    const provider = s?.provider === "telegram" ? "TG" : s?.provider === "github" || text === "connecting…" ? "GH" : "Bots";
     let handle: string | undefined;
     let destination: string | undefined;
     let count = 0;
@@ -1050,7 +1050,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (has(native, r) && has(persisted, r)) {
         const delivered = { ...r, status: "delivered" as const, deliveredAt: new Date().toISOString() };
         messages[r.messageId] = s.provider === "github" ? await queueGitHubFeedback(b, s, delivered) :
-          await queueTelegramFeedback(b, s, delivered);
+          s.provider === "telegram" ? await queueTelegramFeedback(b, s, delivered) : delivered;
         if (isGitHubRecord(messages[r.messageId]) && messages[r.messageId].feedback) queuedGitHubFeedback = true;
       } else if (r.status === "dispatching" && (restoring || (
         b.ctx.isIdle() && !b.ctx.hasPendingMessages() && Date.now() >= Date.parse(r.dispatchedAt ?? "") + receiptGrace
@@ -1403,7 +1403,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (action.status === "applied") { feedbackQueue.delete(key); continue; }
         const reservationKey = work.kind + ":" + r.deliveryId;
         const exactRecord = (expected: FeedbackAction) =>
-          exactFeedbackRecord(githubState(b)!.messages, { record: r, kind: work.kind, action: expected });
+          exactFeedbackRecord(b.state?.messages ?? {}, { record: r, kind: work.kind, action: expected });
         const update = (expected: FeedbackAction, next: FeedbackAction, requireLive: boolean) => serialized(async () => {
           if (!authority.sameSession() || (requireLive && !authority.live())) return;
           const latest = exactRecord(expected);
@@ -1891,7 +1891,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     void serialized(async () => {
       if (!bound(b)) return;
       if (ctx.sessionManager.getSessionFile()) {
-        if (b.state?.provider === "github" && !b.file) await commit(b, { ...b.state });
+        if (b.state && b.state.provider !== "telegram" && !b.file) await commit(b, { ...b.state });
         else if (boundTelegram(b.state) && telegramLive(b, b.telegram) && !b.telegram?.ownerFile) {
           const run = b.telegram!;
           const epoch = b.telegramEpoch;
@@ -1918,7 +1918,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       reactionTargets: b.state?.reactionTargets ?? {}, messages: b.state?.messages ?? {}, replies: b.state?.replies ?? {} };
   }
 
-  async function editTelegramBinding(b: Binding, change: (state: BoundTelegramState) => TelegramState, signal?: AbortSignal) {
+  async function editTelegramBinding(b: Binding, change: (state: BoundTelegramState) => ProviderState, signal?: AbortSignal) {
     const state = b.state;
     if (!boundTelegram(state)) return false;
     await settleTelegram(b);
@@ -1950,7 +1950,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     return boundTelegram(saved) && saved.config.botId === botId && saved.config.assignmentId === assignment.assignmentId ? saved : undefined;
   }
 
-  async function linkTelegram(b: Binding, account: TelegramAccount, signal: AbortSignal,
+  async function linkTelegram(b: Binding, account: TelegramAccount, signal: AbortSignal, writesEnabled: boolean,
     observed?: TelegramOwner, reuse?: BoundTelegramState) {
     const accounts = registry();
     const botId = account.botId;
@@ -1983,7 +1983,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const at = new Date().toISOString();
         const floors = (entries: Record<string, string>) => Object.fromEntries(Object.keys(entries).map(id => [id, at]));
         const config = { provider: "telegram" as const, botId, assignmentId: claim.owner.assignmentId,
-          writesEnabled: (b.state?.config.writesEnabled ?? true) && (retained?.config.writesEnabled ?? true),
+          writesEnabled: writesEnabled && (retained?.config.writesEnabled ?? true),
           senders: retained ? floors(retained.config.senders) : {}, chats: retained ? floors(retained.config.chats) : {},
           metadata: retained?.config.metadata };
         const next: BoundTelegramState = retained
@@ -2123,9 +2123,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!boundTelegram(state)) return false;
     const accounts = registry();
     const former = owner(b);
-    const disconnected = (latest: BoundTelegramState): TelegramState => ({ ...telegramHistory(b), active: false, config: {
-      provider: "telegram", writesEnabled: latest.config.writesEnabled, senders: {}, chats: {},
-    } });
+    const disconnected = unboundHistory;
     let saved: boolean;
     if (matchesTelegramOwner(accounts.reservation(state.config.botId), former)) {
       saved = await editTelegramBinding(b, disconnected, signal);
@@ -2140,13 +2138,93 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         return commit(b, disconnected(observed));
       }, signal));
     }
-    if (saved) {
-      b.problem = undefined;
-      b.telegramFeedbackProblems = undefined;
-      b.telegramUnsupported = undefined;
-    }
+    if (saved) clearBindingDiagnostics(b);
     status(b);
     return saved;
+  }
+
+  function clearBindingDiagnostics(b: Binding) {
+    b.problem = undefined;
+    b.feedbackProblem = undefined;
+    b.telegramFeedbackProblems = undefined;
+    b.telegramUnsupported = undefined;
+    b.telegramContact = undefined;
+    b.initialVerificationPending = false;
+    b.coverage.clear();
+    b.rejected.clear();
+    b.unverifiedPublications.clear();
+    b.holds.clear();
+  }
+
+  async function removeGitHub(b: Binding, signal: AbortSignal) {
+    if (!githubState(b)) return false;
+    stopPoll(b);
+    b.authEpoch++;
+    return serialized(async () => {
+      if (!bound(b) || b.blocked || signal.aborted || !githubState(b)) return false;
+      await reconcile(b);
+      if (!bound(b) || b.blocked || signal.aborted) return false;
+      const state = githubState(b)!;
+      const messages = { ...state.messages };
+      for (const reservation of b.feedbackReservations.values()) {
+        const record = exactFeedbackRecord(messages, reservation);
+        if (record) messages[record.messageId] = queuedFeedback(record, reservation.kind);
+      }
+      if (!await commit(b, unboundHistory({ ...state, messages }))) return false;
+      b.feedbackReservations.clear();
+      clearBindingDiagnostics(b);
+      status(b);
+      return true;
+    });
+  }
+
+  async function removeTelegram(b: Binding, botId: string, observed: ReturnType<TelegramAccounts["removalSnapshot"]>, signal: AbortSignal) {
+    const accounts = registry();
+    const local = boundTelegram(b.state) && b.state.config.botId === botId ? b.state : undefined;
+    if (local) {
+      stopPoll(b);
+      await settleTelegram(b);
+    }
+    let detached = false;
+    try {
+      return await serialized(() => accounts.removeRegistration(botId, observed, async () => {
+        if (!bound(b) || b.blocked || signal.aborted) return false;
+        if (!local) {
+          // A reservation for this session without a matching binding is interrupted setup.
+          if (observed.reservation?.sessionId === b.id && await assignedTelegram(botId, observed.reservation)) {
+            throw new ConfigError("Saved session changed; reopen it before removing this bot.");
+          }
+          return bound(b) && !signal.aborted;
+        }
+        const snapshot = await b.inbox.peekState();
+        if (!boundTelegram(snapshot) || snapshot.config.botId !== botId ||
+            snapshot.config.assignmentId !== local.config.assignmentId || !bound(b) || signal.aborted) {
+          throw new ConfigError("Saved session changed; reopen it before removing this bot.");
+        }
+        if (accounts.reservations().some(r => r.botId !== botId && r.reservation.sessionId === b.id)) {
+          throw new ConfigError("Session assignment changed. Reopen the session or repair its incomplete assignment.");
+        }
+        const latest = await b.inbox.loadState();
+        if (!boundTelegram(latest) || latest.config.botId !== botId || latest.config.assignmentId !== local.config.assignmentId ||
+            !bound(b) || signal.aborted) return false;
+        b.state = latest;
+        await reconcile(b);
+        if (!bound(b) || b.blocked || signal.aborted) return false;
+        detached = await commit(b, unboundHistory(b.state!));
+        if (detached) {
+          clearBindingDiagnostics(b);
+          status(b);
+        }
+        return detached;
+      }, signal));
+    } catch (error) {
+      if (detached) throw new ConfigError("Session disconnected; registry cleanup failed. Select the bot again to finish removal.");
+      if (local && bound(b) && !b.blocked) {
+        b.problem = "Removal did not complete; check the assignment and retry.";
+        status(b);
+      }
+      throw error;
+    }
   }
 
   async function activateTelegram(b: Binding, signal: AbortSignal) {
@@ -2176,7 +2254,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       return;
     }
     // An unbound Telegram snapshot grants no authority to edit a binding.
-    if (b.state?.provider === "telegram") {
+    if (b.state?.provider === "telegram" || b.state?.provider === null) {
       b.ctx.ui.notify("No listener configured.", "info");
       return;
     }
@@ -2270,7 +2348,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (boundTelegram(b.state) && matchesTelegramOwner(accounts.reservation(b.state.config.botId), owner(b)) &&
           !await unbindTelegram(b, signal)) throw new ConfigError("Could not disconnect the current bot. Reopen settings and retry.");
       guard();
-      if (await linkTelegram(b, account, signal, observed, reuse)) {
+      // A direct replacement keeps the current write policy; explicit removal clears it.
+      if (await linkTelegram(b, account, signal, previous && previous.provider !== null ? previous.config.writesEnabled : true, observed, reuse)) {
         const assigned = currentBinding(account.botId);
         if (assigned && !telegramReady(assigned)) await pairTelegram(b, account, "private", signal);
       }
@@ -2377,6 +2456,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         catch { /* Keep assignment repair available without a readable token. */ }
         const name = account ? "@" + account.username : "Bot " + botId;
         const reservation = accounts.reservation(botId);
+        let removal: ReturnType<TelegramAccounts["removalSnapshot"]> | undefined;
+        try { removal = accounts.removalSnapshot(botId); } catch { /* Invalid storage remains fail-closed. */ }
         const state = currentBinding(botId, reservation);
         const lock = accounts.staleLocks().find(l => l.name === "runtime-" + botId);
         const blocked = !!lock && !(state && b.telegram);
@@ -2405,11 +2486,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (account) rows.push({ id: "link", label: "Telegram link", value: "https://t.me/" + account.username });
         if (!blocked && (!state || !account || account.needsAttention)) {
           if (account && !lock) rows.push({ id: "replace", label: "Replace token" });
-          if (account && !reservation && !lock) rows.push({ id: "remove", label: "Remove from Pi Bots" });
           if (state) rows.push({ id: "disconnect", label: "Disconnect from this session" });
           if (!account && reservation && !state) rows.push({ id: "repair", label: "Repair incomplete assignment" });
         }
         if (moved && !sameSession(reservation)) rows.push({ id: "disconnect", label: "Forget old assignment", description: "Remove only this session's obsolete binding." });
+        rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Stop and disconnect the bot, then remove its local token." });
         const action = await choose(title, rows);
         if (!action) return;
         try {
@@ -2443,8 +2524,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             if (!await unbindTelegram(b, signal)) throw new ConfigError("Could not disconnect the bot. Reopen settings and retry.");
             return;
           }
-          if (action === "remove" && account && await confirm("Remove " + name + " from Pi Bots?", "Remove the local token only; the Telegram bot and session history stay intact.")) {
-            accounts.remove(botId); return;
+          if (action === "remove") {
+            if (!removal) throw new ConfigError("Cannot verify the local registration. Check storage before retrying.");
+            const assignment = removal.reservation;
+            const elsewhere = assignment && !sameSession(assignment);
+            if (await confirm("Remove " + name + " from Pi Bots?", (elsewhere ?
+              "Revoke the assignment in " + oneLine(assignment.sessionFile ?? assignment.sessionId) + ". " :
+              "Stop listening and disconnect from this session. ") + "Remove the local token; the Telegram bot and communication history stay intact.")) {
+              if (!await removeTelegram(b, botId, removal, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
+              ctx.ui.notify("Removed " + name + " from Pi Bots.", "info");
+              return;
+            }
           }
           if (action === "repair" && reservation) {
             if (await assignedTelegram(botId, reservation)) throw new ConfigError("The saved assignment still exists. Import its bot token or disconnect the original session.");
@@ -2569,7 +2659,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         ctx.ui.notify(s ? "Runtime status: " + (statusLabel(b) ?? "active") + "\n" + describe(s) :
           b.problem ?? (statusLabel(b) === "connecting…" ? "Runtime status: connecting…; checking GitHub credentials." :
-            "Inactive. Use /bot to activate or /bot-config to configure."), "info");
+            "Inactive. Use /bot to activate or /bot-config to configure." + (b.state?.provider === null ? "\nInbox: " + Object.values(b.state.messages).filter(r => ["pending", "dispatching", "uncertain"].includes(r.status)).length + " unresolved; inspect /bot-inbox." : "")), "info");
         return;
       }
       if (op !== "activate" && arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }
@@ -2827,6 +2917,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           let saving = false;
           await openSettings(ctx, draft, {
             signal,
+            remove: githubState(b) ? async () => {
+              if (!await ctx.ui.confirm("Remove GitHub bot from Pi Bots?", "Stop listening and remove session settings. History, CLI credentials and the profile default are preserved. Unapplied changes are discarded.", { signal })) return false;
+              guard();
+              if (!await removeGitHub(b, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
+              ctx.ui.notify("Removed GitHub bot from Pi Bots.", "info");
+              return true;
+            } : undefined,
             lifecycle: {
               label: () => githubState(b)?.active ? "Pause listening" : githubState(b) ? "Resume listening" : "Start listening",
               status: () => b.state?.provider === "telegram" && b.state.config.botId ? "Telegram still configured" :

@@ -998,11 +998,13 @@ test("provider switch preserves mixed history and session-global intent ownershi
   const unbound: UnboundTelegramState = { ...history, active: false,
     config: { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } };
   await inbox.saveState(unbound);
-  assert.deepEqual(await inbox.peekState(), unbound);
-  assert.deepEqual(await inbox.loadState(), unbound);
+  const { config: _config, ...shared } = unbound;
+  const neutral = { ...shared, provider: null };
+  assert.deepEqual(await inbox.peekState(), neutral);
+  assert.deepEqual(await inbox.loadState(), neutral);
   await assert.rejects(inbox.load(), /provider-aware access/);
   assert.equal(resolveTelegramReplyTarget(unbound, reference), undefined);
-  await assert.rejects(inbox.acceptTelegram(unbound, telegramMessage, ["review_bot"]), /binding is not active/);
+  await assert.rejects(inbox.acceptTelegram(unbound, telegramMessage, ["review_bot"]), /Reload inbox/);
 });
 
 test("bound Telegram preserves preactivation scopes but requires activation for reception and delivery", async t => {
@@ -1055,5 +1057,17 @@ test("unbound Telegram state rejects active bindings, retained authorization, an
     await writeFile(statePath, raw);
     await assert.rejects(inbox.peekState(), /Invalid Telegram inbox state/);
     assert.equal(await readFile(statePath, "utf8"), raw);
+  }
+});
+
+test("provider-neutral unbound state rejects configuration and active authority", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  const unbound = { version: 5, provider: null, active: false, sessionId: state.sessionId, sessionFile: state.sessionFile,
+    messages: {}, replies: {}, reactionTargets: {} } as const;
+  await inbox.saveState(unbound);
+  assert.deepEqual(await inbox.loadState(), unbound);
+  for (const invalid of [{ ...unbound, active: true }, { ...unbound, config: {} }, { ...unbound, activatedAt: cutoff }]) {
+    await writeFile(statePath, JSON.stringify(invalid));
+    await assert.rejects(inbox.peekState(), /Invalid unbound inbox state/);
   }
 });

@@ -329,3 +329,37 @@ test('moved session cannot detach a newer assignment and claims for one session 
   await assert.rejects(accounts.claimBinding('100', owner, moved.owner), /another bot assignment/);
   assert.deepEqual(accounts.reservation('100'), moved.owner);
 });
+
+test('confirmed removal fences reassignment and active operations, and removes an idle reservation and credential', async t => {
+  const f = fixture(t);
+  await f.accounts.importToken(token);
+  f.accounts.reserve('100', owner);
+  const observed = f.accounts.removalSnapshot('100');
+  const lock = await f.accounts.lockBinding('100', owner);
+  try {
+    await assert.rejects(f.accounts.removeRegistration('100', observed, async () => assert.fail('must not detach a locked bot')), /holds this bot/);
+  } finally { await lock.close(); }
+  f.accounts.unreserve('100', owner);
+  f.accounts.reserve('100', otherOwner);
+  await assert.rejects(f.accounts.removeRegistration('100', observed, async () => assert.fail('must not detach a changed assignment')), /changed/);
+  const current = f.accounts.removalSnapshot('100');
+  assert.equal(await f.accounts.removeRegistration('100', current, async () => false), false);
+  assert.deepEqual(f.accounts.reservation('100'), otherOwner);
+  assert.equal(await f.accounts.removeRegistration('100', current, async () => true), true);
+  assert.equal(f.accounts.reservation('100'), undefined);
+  assert.deepEqual(f.accounts.list(), []);
+});
+
+test('removal of an interrupted assignment does not need a credential and rejects a replaced credential', async t => {
+  const f = fixture(t);
+  await f.accounts.importToken(token);
+  const old = f.accounts.removalSnapshot('100');
+  await f.accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
+  await assert.rejects(f.accounts.removeRegistration('100', old, async () => assert.fail('must not remove a replacement token')), /changed/);
+  f.accounts.reserve('100', owner);
+  rmSync(join(f.root, 'account-100'));
+  const incomplete = f.accounts.removalSnapshot('100');
+  assert.equal(await f.accounts.removeRegistration('100', incomplete, async () => true), true);
+  assert.equal(f.accounts.reservation('100'), undefined);
+  assert.deepEqual(f.accounts.list(), []);
+});
