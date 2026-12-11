@@ -116,7 +116,8 @@ export async function waitForTelegram(ctx: ExtensionContext, parent: AbortSignal
     error => { dialogError = error; cancelled.abort(); },
   );
   try {
-    await work(signal, () => cancelled.abort());
+    try { await work(signal, () => cancelled.abort()); }
+    catch (error) { if (!signal.aborted || error !== signal.reason) throw error; }
     if (dialogError !== undefined) throw dialogError;
     return expired.aborted && !parent.aborted;
   } finally {

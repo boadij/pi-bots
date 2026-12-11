@@ -1736,7 +1736,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (action === inspect) {
       try {
         const body = await b.inbox.readArtifact(r);
-        if (bound(b) && !signal.aborted) await ctx.ui.editor("Read-only inspection (edits ignored): " + b.inbox.exposedPath(r), body);
+        // Pi's read-only inspection has no abortable editor API. It owns no
+        // mutation authority, so do not make command settlement await its UI.
+        if (bound(b) && !signal.aborted) void ctx.ui.editor("Read-only inspection (edits ignored): " + b.inbox.exposedPath(r), body)
+          .catch(() => { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to display the original artifact.", "error"); });
       }
       catch { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to verify or display the original artifact.", "error"); }
       return;

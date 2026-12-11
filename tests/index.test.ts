@@ -3233,7 +3233,10 @@ for (const stage of ["before rename", "after rename"] as const) {
     });
     try {
       await waitFor(() => waiting);
-      await replacement.start();
+      const replacing = replacement.start();
+      await nextTurn();
+      resume.release();
+      await replacing;
     } finally {
       resume.release();
       try { await command; }
