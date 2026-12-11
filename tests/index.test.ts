@@ -3689,10 +3689,9 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   await accounts.importToken(telegramToken);
   accounts.reserve("710", { sessionId, sessionFile });
   const at = "2026-01-01T00:00:00.000Z";
-  const state: TelegramState = { version: 6, sessionId, sessionFile,
+  const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     ...(await inbox.peekState()), telegram: { active: true, activatedAt: at,
-      config: { botId: "710", writesEnabled: true, senders: { "42": at }, chats: { "42": at } } } ,
-    messages: {}, replies: {}, reactionTargets: {} };
+      config: { botId: "710", writesEnabled: true, senders: { "42": at }, chats: { "42": at } } } };
   await inbox.saveState(state);
   return state;
 }
@@ -3833,7 +3832,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
   try {
     await s.start();
     await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
-    await s.inbox.saveState({ ...state, config: { ...state.config, senders: { "43": state.telegram.activatedAt }, chats: { "43": state.telegram.activatedAt } } });
+    await s.inbox.saveState({ ...state, telegram: { ...state.telegram, config: { ...state.telegram.config, senders: { "43": state.telegram.activatedAt! }, chats: { "43": state.telegram.activatedAt! } } } });
   } finally { await lock.close(); }
   await s.start(); // reload the changed scope under the session writer
   s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
@@ -4024,7 +4023,7 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   const s = h.session(id);
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   const first = await seedTelegram(s.inbox, id, s.file, accounts);
-  await s.inbox.saveState({ ...first, active: false, config: { ...first.config, writesEnabled: false } });
+  await s.inbox.saveState({ ...first, telegram: { ...first.telegram, active: false, config: { ...first.telegram.config, writesEnabled: false } } });
   await accounts.importToken(otherToken);
   await s.start();
   s.selections.push("Telegram", "@Second_bot", "Use this bot");
