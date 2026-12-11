@@ -102,10 +102,10 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     author: async (login: string) => login === account.login ? account : { id: login, login },
     scan, reactionPages, ...feedback, ...replyTransport,
   } as unknown as Github;
-  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>) => Promise<void>;
+  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>, remove?: () => Promise<boolean>) => Promise<void>;
   const settings = new Map<ExtensionContext, SettingsScript[]>();
-  registerBot(api, () => dir, () => github, async (ctx, draft, { save }) => {
-    await settings.get(ctx)?.shift()?.(draft, save);
+  registerBot(api, () => dir, () => github, async (ctx, draft, { save, remove }) => {
+    await settings.get(ctx)?.shift()?.(draft, save, remove);
   }, telegramFetch, async (ctx, signal, title, rows) => {
     const selection = await ctx.ui.select(title, rows.map(row => row.label), { signal });
     return rows.find(row => row.label === selection)?.id;
@@ -3443,7 +3443,7 @@ test("reopening settings cancels pending Telegram pairing and releases its opera
   assert.deepEqual(await s.inbox.peekState(), saved);
 });
 
-test("Telegram settings pair and activate, admit while busy, publish one exact topic reply, settle and unbind", async t => {
+test("Telegram settings pair and activate, admit while busy, publish one exact topic reply, settle and remove", async t => {
   type TestSession = ReturnType<Awaited<ReturnType<typeof harness>>["session"]>;
   let s: TestSession;
   let phase: "private" | "group" | "listen" | "topic" = "private";
@@ -3606,7 +3606,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(sends, 1);
   const pendingWrite = s.reply("settling", undefined, undefined, reference);
   await waitFor(() => Promise.race([mutationEntered.promise.then(() => true), delay(10, false)]));
-  s.selections.push("Telegram", 0, "Advanced", "Disconnect from this session");
+  s.selections.push("Telegram", 0, "Remove from Pi Bots");
   const unbinding = s.command("bot-config");
   try {
     await waitFor(() => Promise.race([mutationAborted.promise.then(() => true), delay(10, false)]));
@@ -3618,7 +3618,8 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(activePolls, 0);
   assert.equal(accounts.reservation("710"), undefined);
   const unbound = await s.inbox.peekState();
-  assert.ok(unbound?.provider === "telegram" && !unbound.active && !unbound.config.botId);
+  assert.ok(unbound?.provider === null && !unbound.active);
+  assert.equal(accounts.list().length, 0);
   assert.equal(s.statuses.at(-1), undefined);
   assert.equal(unbound.messages["telegram:710:-1001:9"].status, "delivered");
   assert.equal(unbound.replies.native.status, "published");
@@ -3858,4 +3859,77 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.notEqual(restored.config.assignmentId, moved.config.assignmentId);
   assert.equal(accounts.reservation("710")?.sessionId, "move-a");
   assert.deepEqual(await b.inbox.peekState(), moved);
+});
+
+test("GitHub removal cancels cleanly, preserves history, and does not restore authority on reload", async t => {
+  const h = await harness(t, async () => noMessages);
+  const id = "github-remove";
+  const s = h.session(id);
+  const initial = state(id, s.file, true);
+  assert.equal(await s.inbox.accept(initial, original("pending")), true);
+  initial.active = false;
+  await s.inbox.save(initial);
+  s.setIdle(false);
+  await s.start();
+  s.confirmations.push(false);
+  await s.configureScript(async (_draft, _save, remove) => {
+    assert.ok(remove);
+    assert.equal(await remove(), false);
+  });
+  assert.equal((await s.inbox.peekState())?.provider, "github");
+  await s.command("bot");
+  await s.configureScript(async (_draft, _save, remove) => {
+    assert.ok(remove);
+    assert.equal(await remove(), true);
+  });
+  const unbound = await s.inbox.peekState();
+  assert.ok(unbound?.provider === null);
+  assert.equal(unbound.messages.pending.status, "pending");
+  assert.equal(unbound.messages.pending.deliveryId, initial.messages.pending.deliveryId);
+  assert.equal(await s.inbox.readArtifact(unbound.messages.pending), original("pending").body);
+  assert.equal(h.sent.length, 0);
+  assert.equal(s.statuses.at(-1), undefined);
+  const pins = h.pinCalls();
+  await s.start();
+  assert.deepEqual(await s.inbox.peekState(), unbound);
+  assert.equal(h.pinCalls(), pins);
+  assert.deepEqual((await s.reply("after-remove")).structuredContent, { status: "failed", reason: "not_authorized" });
+  await s.command("bot", "@bot");
+  const restored = await s.observeState();
+  assert.ok(restored?.provider === "github");
+  assert.ok(restored.addressingSince > initial.addressingSince);
+  assert.equal(restored.messages.pending.deliveryId, initial.messages.pending.deliveryId);
+  assert.equal(h.sent.length, 0);
+});
+
+test("replacing a read-only Telegram binding keeps its disabled write policy", async t => {
+  const otherToken = "711:synthetic_second_token";
+  const firstFetch = telegramFixture(() => assert.fail("Paused bot must not poll"));
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.split("/")[1] === "bot" + otherToken) {
+      const method = url.pathname.split("/")[2];
+      if (method === "getWebhookInfo") return telegramOk({ url: "" });
+      assert.equal(method, "getMe");
+      return telegramOk({ ...telegramBot, id: 711, username: "Second_bot" });
+    }
+    return firstFetch(input, init);
+  };
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-readonly-replace";
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const first = await seedTelegram(s.inbox, id, s.file, accounts);
+  await s.inbox.saveState({ ...first, active: false, config: { ...first.config, writesEnabled: false } });
+  await accounts.importToken(otherToken);
+  await s.start();
+  s.selections.push("Telegram", "@Second_bot", "Use this bot");
+  s.confirmations.push(true); // replace, then cancel initial pairing
+  s.cancelTelegramWaits.push(true);
+  await s.command("bot-config");
+  const current = await s.inbox.peekState();
+  assert.ok(current?.provider === "telegram" && current.config.botId === "711");
+  assert.equal(current.config.writesEnabled, false);
+  assert.equal(accounts.reservation("710"), undefined);
+  assert.equal(accounts.reservation("711")?.sessionId, id);
 });

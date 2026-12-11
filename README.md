@@ -103,6 +103,8 @@ Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-h
 | `/bot-inbox` | Inspect and manage unresolved requests |
 | `/bot-stop` | Pause |
 
+Remove a bot directly in `/bot-config` to stop listening and clear its local configuration. Telegram removal also removes its locally registered token; communication history and remote accounts stay intact.
+
 New bots listen for new requests, not historical messages. Accepted requests are stored locally, and resuming the same saved Pi session can recover verifiable missed requests. Replies and delivery feedback are enabled by default; disable them in settings for read-only listening.
 
 ## Learn more

@@ -108,6 +108,11 @@ scopes can each receive a matching authorized request. Sessions sharing a
 GitHub account share its visible author identity and account-level reactions;
 registered replies retain their session-specific ownership.
 
+**Remove from Pi Bots** in GitHub settings stops monitoring and clears the
+session binding without changing `gh` credentials or the profile default.
+Accepted history stays available in `/bot-inbox`. Reconfiguration starts new
+reception windows; no provider is active after removal until configured again.
+
 `/bot-stop` pauses monitoring and delivery without deleting the backlog.
 Running `/bot` again with unchanged configuration resumes and catches up on
 surviving, verifiable requests. An already-active listener with a live poll
@@ -398,8 +403,10 @@ session. Downgrading the extension does not convert the inbox back.
 Each v5 inbox has one current provider configuration and can retain messages
 and reply intents from both providers. Changing provider or unbinding Telegram
 does not erase accepted history or grant authority over historical sources.
-An unbound Telegram configuration is inactive, with no bot ID or activation
-cutoff and empty sender and chat scopes; it does not fall back to GitHub.
+An unbound session has no provider, configuration or activation cutoff. Older
+unbound Telegram snapshots normalize to this state when loaded. Neither
+provider gains authority until explicitly configured again; older versions
+cannot read the provider-neutral state.
 Reply intent IDs are session-wide, not provider-specific: switching providers
 does not free an ID for reuse. Startup recovery changes saved in-flight reply
 intents to uncertain, not to pending publication.
@@ -513,9 +520,14 @@ Use `/bot-status` for diagnostics and `/bot-inbox` to inspect held deliveries.
 
 Telegram operations are durable on confirmation. Browsing providers does not
 change the binding. **Advanced → Disconnect from this session** releases the
-assignment without deleting the registered bot. Token replacement is available
-for idle credentials and verifies the same bot ID and role. Removing an
-unassigned, idle local credential does not delete the bot on Telegram.
+assignment without deleting the registered bot. **Remove from Pi Bots** is
+available directly in the bot menu: confirm once to disconnect the current
+session and remove its local token. An idle assignment elsewhere may be
+revoked after explicit confirmation; an operation lock must not be broken.
+Removal never deletes the actual Telegram bot. Token replacement is available
+for idle credentials and verifies the same bot ID and role. An interrupted
+removal may leave a residual registration or assignment; retry removal after
+checking local ownership. History is preserved.
 
 ### Reuse a bot in a different session
 
