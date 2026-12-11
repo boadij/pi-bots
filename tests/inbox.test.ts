@@ -5,7 +5,14 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
-import type { BotState, BoundTelegramState, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
+import type { BotState, BoundTelegramState, GitHubReply, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
+
+// Historical fixtures still exercise the legacy persistence entry points.
+// Policy checks use the provider-tagged reply representation directly.
+function policy<T extends BotState>(state: T) {
+  return { ...state, replies: Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, GitHubReply] =>
+    [id, { ...reply, provider: "github" }])) };
+}
 
 const cutoff = "2026-11-30T12:00:01.000Z";
 const message: IncomingMessage = {
@@ -82,8 +89,8 @@ test("qualified pending requests remain subject to the current address", async (
   assert.equal(await inbox.accept(state, request), true);
   const loaded = (await inbox.load())!;
   const record = loaded.messages[request.id];
-  assert.equal(matchesDelivery(record, request.body, loaded), true);
-  assert.equal(matchesDelivery(record, request.body, { ...loaded, config: { ...loaded.config, handle: "@bot" } }), false);
+  assert.equal(matchesDelivery(record, request.body, policy(loaded)), true);
+  assert.equal(matchesDelivery(record, request.body, policy({ ...loaded, config: { ...loaded.config, handle: "@bot" } })), false);
   assert.equal(await inbox.readArtifact(record), request.body);
 });
 
@@ -307,12 +314,12 @@ test("feature cutoff combines with continuous historical scopes without clipping
   const config = { ...state.config, authors: [...state.config.authors, sender] };
   const next = { ...state, config, ...receptionWindow(state, config, new Date(since)) };
   assert.equal(next.addressingSince, since);
-  assert.equal(matchesReception({ ...issue, body: "@bot" }, next), true);
+  assert.equal(matchesReception({ ...issue, body: "@bot" }, policy(next)), true);
   for (const action of [issue, edit("E"), label("E")]) {
-    assert.equal(matchesReception(action, next), false);
-    assert.equal(matchesReception({ ...action, triggeredAt: since }, next), true);
-    assert.equal(matchesReception({ ...action, triggeredAt: since, sender }, next), false);
-    assert.equal(matchesReception({ ...action, triggeredAt: next.activatedAt, sender }, next), true);
+    assert.equal(matchesReception(action, policy(next)), false);
+    assert.equal(matchesReception({ ...action, triggeredAt: since }, policy(next)), true);
+    assert.equal(matchesReception({ ...action, triggeredAt: since, sender }, policy(next)), false);
+    assert.equal(matchesReception({ ...action, triggeredAt: next.activatedAt, sender }, policy(next)), true);
   }
   assert.equal(receptionWindow(next, { ...next.config, handle: "@replacement" }).addressingSince, since);
   assert.equal(receptionWindow(next, next.config).activatedAt, next.activatedAt);
@@ -577,8 +584,8 @@ test("reaction window uses the reaction floor and continuously eligible identity
   state.addressingSince = "2026-11-30T12:00:20.000Z";
   state.reactionTargets[action.contentId] = { contentId: action.contentId, repository: action.repository,
     source: action.source, thread: action.thread, checkpointAt: state.addressingSince };
-  assert.equal(matchesReception(action, state), false);
-  assert.equal(matchesReception({ ...action, triggeredAt: at }, state), true);
+  assert.equal(matchesReception(action, policy(state)), false);
+  assert.equal(matchesReception({ ...action, triggeredAt: at }, policy(state)), true);
   const window = (previous: BotState, config: BotState["config"], now = at) =>
     ({ ...previous, config, ...receptionWindow(previous, config, new Date(now)) });
   assert.deepEqual(window(state, { ...state.config, writesEnabled: false, receiptLabelSuffix: "seen" }).reactionTargets, state.reactionTargets);
@@ -589,14 +596,14 @@ test("reaction window uses the reaction floor and continuously eligible identity
   ]) {
     const restricted = window(state, config);
     const restored = window(restricted, state.config, "2026-11-30T12:00:05.000Z");
-    assert.equal(matchesReception({ ...action, triggeredAt: at }, restored), false);
-    assert.equal(matchesReception({ ...action, triggeredAt: restored.activatedAt }, restored), true);
+    assert.equal(matchesReception({ ...action, triggeredAt: at }, policy(restored)), false);
+    assert.equal(matchesReception({ ...action, triggeredAt: restored.activatedAt }, policy(restored)), true);
     assert.equal(restricted.reactionTargets[action.contentId].checkpointAt, restricted.activatedAt);
   }
   const replaced = window(state, { ...state.config, handle: "#next" });
   assert.equal(replaced.priorScopes, undefined);
   assert.equal(replaced.reactionTargets[action.contentId].checkpointAt, undefined);
-  assert.equal(matchesReception({ ...action, body: "#next", triggeredAt: replaced.activatedAt }, replaced), true);
+  assert.equal(matchesReception({ ...action, body: "#next", triggeredAt: replaced.activatedAt }, policy(replaced)), true);
 });
 
 test("v2 upgrade retains reserved-label deliveries without allowing new reserved-label actions", async t => {
@@ -622,8 +629,8 @@ test("v2 upgrade retains reserved-label deliveries without allowing new reserved
   assert.ok(Date.parse(loaded.reactionSince) > Date.parse(cutoff));
   assert.deepEqual(loaded.reactionTargets, {});
   assert.equal(loaded.config.writesEnabled, true);
-  assert.equal(matchesDelivery(migrated, await inbox.readArtifact(migrated), loaded), true);
-  assert.equal(matchesDelivery(migrated, "", { ...loaded, config: { ...loaded.config, handle: "@other" } }), false);
+  assert.equal(matchesDelivery(migrated, await inbox.readArtifact(migrated), policy(loaded)), true);
+  assert.equal(matchesDelivery(migrated, "", policy({ ...loaded, config: { ...loaded.config, handle: "@other" } })), false);
   assert.equal(await inbox.accept(loaded, { ...label("new", reserved), triggeredAt: loaded.reactionSince }), false);
   await inbox.save(loaded);
 });
@@ -650,35 +657,42 @@ test("owned reply routing requires a durable, unchanged, session-owned original 
     contentId: reply.contentId, source: target.source };
   assert.equal(await inbox.accept(state, action), false);
   await inbox.save(state);
-  assert.deepEqual(matchingOwnedReply(snapshot, state), reply);
-  assert.equal(matchingOwnedReply({ ...snapshot, revisionAt: cutoff }, state), undefined);
-  assert.equal(matchingOwnedReply({ ...snapshot, body: target.body.trim() }, state), undefined);
-  assert.equal(matchingOwnedReply({ ...snapshot, sender: { id: "different", login: "sender" } }, state), undefined);
+  assert.deepEqual(matchingOwnedReply(snapshot, policy(state)), { ...reply, provider: "github" });
+  const unrelated: TelegramReply = { provider: "telegram", id: reply.id, target: { botId: "710", chatId: "42", messageId: 7 },
+    status: "publishing", bodyDigest: reply.bodyDigest, startedAt: reply.startedAt };
+  const mixed = { ...policy(state), replies: { unrelated, [reply.id]: { ...reply, provider: "github" as const } } };
+  assert.deepEqual(matchingOwnedReply(snapshot, mixed), { ...reply, provider: "github" });
+  const foreign = { ...mixed, replies: { [reply.id]: unrelated } };
+  assert.equal(matchingOwnedReply(snapshot, foreign), undefined);
+  assert.equal(matchesReception(action, foreign), false);
+  assert.equal(matchingOwnedReply({ ...snapshot, revisionAt: cutoff }, policy(state)), undefined);
+  assert.equal(matchingOwnedReply({ ...snapshot, body: target.body.trim() }, policy(state)), undefined);
+  assert.equal(matchingOwnedReply({ ...snapshot, sender: { id: "different", login: "sender" } }, policy(state)), undefined);
   assert.equal(await inbox.accept(state, { ...action, thread: { ...target.thread, number: 125 } }), false);
   assert.equal(await inbox.accept(state, { ...action, body: "Different" }), false);
   await assert.rejects(new Inbox(dir, "other-session", sessionFile).accept(state, action), /different Pi session/);
   const pendingAction = { ...action, id: "reaction:Pending", trigger: { ...action.trigger, reactionId: "Pending" } };
   assert.equal(await inbox.accept(state, pendingAction), true);
   const switched = { ...state, accountLogin: "new-bot", account: { login: "new-bot", id: "new" } };
-  assert.deepEqual(matchingOwnedReply(snapshot, switched), reply);
-  assert.equal(matchingOwnedReply({ ...snapshot, sender: switched.account }, switched), undefined);
-  assert.equal(matchingOwnedReply({ ...snapshot, publishedAt: "2026-11-30T12:00:00Z" }, switched), undefined);
+  assert.deepEqual(matchingOwnedReply(snapshot, policy(switched)), { ...reply, provider: "github" });
+  assert.equal(matchingOwnedReply({ ...snapshot, sender: switched.account }, policy(switched)), undefined);
+  assert.equal(matchingOwnedReply({ ...snapshot, publishedAt: "2026-11-30T12:00:00Z" }, policy(switched)), undefined);
   assert.equal(await inbox.accept(switched, action), false); // Current authority has not been persisted yet.
   await inbox.save(switched);
   assert.equal(await inbox.accept(state, action), false);
   assert.equal(await inbox.accept({ ...switched, replies: { [reply.id]: { ...reply, accountId: "forged" } } }, action), false);
   assert.equal(await inbox.accept(switched, action), true);
   const loaded = (await inbox.load())!;
-  assert.equal(matchesDelivery(loaded.messages[pendingAction.id], target.body, loaded), true);
+  assert.equal(matchesDelivery(loaded.messages[pendingAction.id], target.body, policy(loaded)), true);
   const record = loaded.messages[action.id];
   assert.equal(await inbox.readArtifact(record), target.body);
-  assert.equal(matchesDelivery(record, target.body, loaded), true);
+  assert.equal(matchesDelivery(record, target.body, policy(loaded)), true);
   assert.equal(loaded.accountLogin, "new-bot");
   assert.deepEqual(loaded.config.authors, state.config.authors);
-  assert.equal(matchesDelivery(record, target.body, { ...loaded, config: { ...loaded.config, authors: [] } }), false);
+  assert.equal(matchesDelivery(record, target.body, policy({ ...loaded, config: { ...loaded.config, authors: [] } })), false);
   const other = { ...loaded, config: { ...loaded.config, handle: "@other" } };
-  assert.equal(matchesDelivery(record, target.body, other), false);
-  assert.equal(matchesReception(reacted("R2", { ...target, body: "@other" }), other), true);
+  assert.equal(matchesDelivery(record, target.body, policy(other)), false);
+  assert.equal(matchesReception(reacted("R2", { ...target, body: "@other" }), policy(other)), true);
 });
 
 test("v3 migration preserves original feedback owners and recovers interrupted publications", async t => {

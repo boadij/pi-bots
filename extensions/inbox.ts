@@ -173,7 +173,8 @@ export type TelegramReply = {
   | { status: "publishing" | "failed" | "uncertain" }
   | { status: "published"; result: TelegramTarget; publishedAt: string }
 );
-export type ProviderReply = (ReplyIntent & { provider: "github" }) | TelegramReply;
+export type GitHubReply = ReplyIntent & { provider: "github" };
+export type ProviderReply = GitHubReply | TelegramReply;
 export type TelegramConfig = {
   botId: string;
   /** Absent only for bindings created before explicit reassignment. */
@@ -384,22 +385,22 @@ function bindsReply(reply: ReplyIntent, target: Omit<IncomingMessage, "body"> | 
 
 export function matchingOwnedReply(
   snapshot: ReactionTarget & Pick<IncomingMessage, "sender" | "body"> & { publishedAt: string; revisionAt?: string },
-  state: BotState,
-): Extract<ReplyIntent, { status: "published" }> | undefined {
+  state: Pick<GitHubState, "replies"> & { config: BotConfig },
+): Extract<GitHubReply, { status: "published" }> | undefined {
   const publishedAt = Date.parse(snapshot.publishedAt);
   // revisionAt represents any verified post-publication edit, including an edit at the same timestamp.
   if (!Number.isFinite(publishedAt) || snapshot.revisionAt !== undefined) return undefined;
   const bodyDigest = digest(snapshot.body);
-  return Object.values(state.replies).find((reply): reply is Extract<ReplyIntent, { status: "published" }> =>
-    bindsReply(reply, snapshot, bodyDigest) && reply.accountId === snapshot.sender.id &&
+  return Object.values(state.replies).find((reply): reply is Extract<GitHubReply, { status: "published" }> =>
+    reply.provider === "github" && bindsReply(reply, snapshot, bodyDigest) && reply.accountId === snapshot.sender.id &&
     reply.handle === state.config.handle && Date.parse(reply.publishedAt) === publishedAt);
 }
 
-function reactionReply(message: Omit<IncomingMessage, "body">, bodyDigest: string, replies: BotState["replies"]) {
+function reactionReply(message: Omit<IncomingMessage, "body">, bodyDigest: string, replies: Record<string, ProviderReply>) {
   const origin = message.trigger.kind === "reacted" ? message.trigger.reply : undefined;
   if (!origin || !Object.hasOwn(replies, origin.id)) return undefined;
   const reply = replies[origin.id];
-  return reply.handle === origin.handle && bindsReply(reply, message, bodyDigest) &&
+  return reply.provider === "github" && reply.handle === origin.handle && bindsReply(reply, message, bodyDigest) &&
     Date.parse(reply.publishedAt) <= Date.parse(message.triggeredAt) ? reply : undefined;
 }
 
@@ -415,14 +416,14 @@ export function matches(message: IncomingMessage, config: ReceptionScope): boole
   return matchesAddressed(message, config);
 }
 
-export function matchesDelivery(record: InboxRecord, body: string, state: BotState): boolean {
+export function matchesDelivery(record: InboxRecord, body: string, state: Pick<GitHubState, "replies"> & { config: BotConfig }): boolean {
   const message = { ...record.source, body };
   const reply = message.trigger.kind === "reacted" && message.trigger.reply ? reactionReply(message, digest(body), state.replies) : undefined;
   return matchesAddressed(message, state.config, reply,
     record.historicalReceiptLabel === true);
 }
 
-export function matchesReception(message: IncomingMessage, state: BotState): boolean {
+export function matchesReception(message: IncomingMessage, state: Pick<GitHubState, "replies" | "activatedAt" | "priorScopes" | "addressingSince" | "reactionSince"> & { config: BotConfig }): boolean {
   const reply = message.trigger.kind === "reacted" && message.trigger.reply ?
     reactionReply(message, digest(message.body), state.replies) : undefined;
   if (!matchesAddressed(message, state.config, reply)) return false;
@@ -438,8 +439,9 @@ export function matchesReception(message: IncomingMessage, state: BotState): boo
   return Date.parse(message.triggeredAt) >= Math.max(Date.parse(cutoff), floor === undefined ? -Infinity : Date.parse(floor));
 }
 
-export function receptionWindow(previous: BotState | undefined, config: BotConfig, now = new Date()):
-  Pick<BotState, "activatedAt" | "addressingSince" | "priorScopes" | "checkpoints" | "reactionSince" | "reactionTargets"> {
+type ReceptionWindow = Pick<GitHubState, "activatedAt" | "addressingSince" | "priorScopes" | "checkpoints" | "reactionSince" | "reactionTargets">;
+
+export function receptionWindow(previous: (ReceptionWindow & { config: BotConfig }) | undefined, config: BotConfig, now = new Date()): ReceptionWindow {
   const cutoff = receptionCutoff(now);
   if (!previous) return { activatedAt: cutoff, addressingSince: cutoff, checkpoints: {}, reactionSince: cutoff, reactionTargets: {} };
   const { addressingSince, reactionSince, reactionTargets } = previous;
@@ -471,7 +473,7 @@ export function receptionWindow(previous: BotState | undefined, config: BotConfi
   };
 }
 
-function clampCheckpoints(checkpoints: BotState["checkpoints"], cutoff: string): BotState["checkpoints"] {
+function clampCheckpoints(checkpoints: ReceptionWindow["checkpoints"], cutoff: string): ReceptionWindow["checkpoints"] {
   return Object.fromEntries(Object.entries(checkpoints).map(([key, at]) =>
     [key, Date.parse(at) > Date.parse(cutoff) ? cutoff : at]));
 }
@@ -950,7 +952,7 @@ export class Inbox {
       (state.version >= 3 && !timestamp(state.reactionSince))) {
       throw new Error("Invalid inbox state");
     }
-    const replies = new Map<string, ReplyIntent>();
+    const replies = new Map<string, GitHubReply>();
     const telegramReplies: TelegramReply[] = [];
     const telegramTargets = new Set<string>();
     if (state.version >= 3) {
@@ -985,7 +987,7 @@ export class Inbox {
           }
           ownedContent.add(key);
         }
-        replies.set(id, reply);
+        replies.set(id, { ...reply, provider: "github" });
       }
     }
     if (state.sessionId !== this.sessionId ||
@@ -1253,9 +1255,8 @@ export class Inbox {
 
   private async admitGitHub(state: GitHubState, message: IncomingMessage, stored: ProviderState | undefined): Promise<boolean> {
     const { body, ...source } = message;
-    const view = gitHubView(state);
     if (!state.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
-      !validSource(source, message.id) || !matchesReception(message, view)) return false;
+      !validSource(source, message.id) || !matchesReception(message, state)) return false;
     if (stored && (stored.provider !== "github" || stored.addressingSince !== state.addressingSince || stored.reactionSince !== state.reactionSince)) {
       throw new Error("Reload inbox before writing state");
     }
@@ -1263,8 +1264,8 @@ export class Inbox {
     if (source.trigger.kind === "reacted" && source.trigger.reply) {
       if (!stored || stored.account.id !== state.account.id || stored.config.handle !== state.config.handle) return false;
       const bodyDigest = digest(body);
-      const reply = reactionReply(source, bodyDigest, gitHubView(stored).replies);
-      if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, view.replies))) return false;
+      const reply = reactionReply(source, bodyDigest, stored.replies);
+      if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, state.replies))) return false;
     }
     await this.admit(state, { ...source, provider: "github" }, body,
       semanticStem(body, message.source.replace(/_/g, "-") + "-" + message.thread.number, state.config.handle, message.title), stored);

@@ -8,7 +8,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, kn
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  gitHubView, isGitHubRecord, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
+  isGitHubRecord, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type InboxRecord, type IncomingMessage,
   unboundHistory, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
@@ -979,7 +979,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     try {
       const body = await b.inbox.readArtifact(record);
       // Legacy or differently addressed receipts prove delivery, but cannot authorize new feedback.
-      if (matchesDelivery(record, body, gitHubView(s)) &&
+      if (matchesDelivery(record, body, s) &&
           record.envelopeDigest === digest(envelope(record, s.config.handle, body, b.inbox.exposedPath(record)))) {
         const name = record.source.thread.kind === "discussion" ? undefined : receiptLabelName(s.config.receiptLabelSuffix);
         return { ...record, feedback: { handle: s.config.handle, eyes: { status: "queued" },
@@ -1122,7 +1122,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const live = () => s.provider === "telegram" ? telegramLive(b, run) :
       bound(b) && b.poll === poll && b.verification === "verified" && b.authEpoch === authEpoch;
     if (!live()) return;
-    let policy: ReturnType<typeof gitHubView> | undefined;
     for (const r of ordered) {
       if (r.status !== "pending") continue;
       if (r.source.provider !== s.provider) {
@@ -1141,7 +1140,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         continue;
       }
       if (!live()) return;
-      const eligible = s.provider === "github" && isGitHubRecord(r) ? matchesDelivery(r, body, policy ??= gitHubView(s)) :
+      const eligible = s.provider === "github" && isGitHubRecord(r) ? matchesDelivery(r, body, s) :
         s.provider === "telegram" && !isGitHubRecord(r) && matchesTelegramDelivery(r, s, run!.operation!.identity.usernames);
       if (!eligible) {
         b.holds.set(r.messageId, "excluded by current configuration");
@@ -1338,7 +1337,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }
           const { snapshot, next } = result;
           const mentioned = addressesTarget(snapshot, config.handle);
-          const reply = !mentioned && snapshot.sender && matchingOwnedReply({ ...snapshot, sender: snapshot.sender }, gitHubView(githubState(b)!));
+          const reply = !mentioned && snapshot.sender && matchingOwnedReply({ ...snapshot, sender: snapshot.sender }, githubState(b)!);
           try {
             if (mentioned || reply) for (const { id, content, createdAt, sender } of result.reactions) {
               if (!authorized()) return false;
@@ -1436,7 +1435,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         try {
           const body = await b.inbox.readArtifact(r);
           authority.assertLive();
-          if (!matchesDelivery(r, body, gitHubView(githubState(b)!))) { feedbackQueue.delete(key); continue; }
+          if (!matchesDelivery(r, body, githubState(b)!)) { feedbackQueue.delete(key); continue; }
           const destination = await gh.verifyTarget(r.source, signal);
           authority.assertLive(destination);
           const labelId = work.kind === "label" ? await gh.resolveReceiptLabel(destination, intent.label!.name, signal) : undefined;
@@ -2844,7 +2843,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             guard();
             const previous = githubState(b);
             const active = quick || (previous?.active ?? true);
-            const window = receptionWindow(previous && gitHubView(previous), config);
+            const window = receptionWindow(previous, config);
             // Keep reply provenance across provider switches, not the old scan window.
             if ((!previous && b.state) || (previous && previous.account.id !== account.id)) {
               window.checkpoints = {};
