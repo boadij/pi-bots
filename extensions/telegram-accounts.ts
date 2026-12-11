@@ -8,7 +8,7 @@ import {
 import { dirname, isAbsolute, join } from 'node:path';
 import { TelegramClient, type TelegramIdentity, type TelegramUpdate } from './telegram.ts';
 
-export type TelegramOwner = { sessionId: string; sessionFile?: string; assignmentId?: string };
+export type TelegramOwner = { sessionId: string; sessionFile?: string; assignmentId: string };
 export type TelegramAccount = {
   botId: string; username: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
 };
@@ -101,8 +101,8 @@ function ownerOf(value: Record<string, unknown>): TelegramOwner {
   const { sessionId, sessionFile, assignmentId } = value;
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 256 || sessionId.includes('\0') || sessionId.includes('\n') || sessionId.includes('\r') ||
     (sessionFile !== undefined && (typeof sessionFile !== 'string' || !isAbsolute(sessionFile) || sessionFile.includes('\0'))) ||
-    (assignmentId !== undefined && !nonce(assignmentId))) throw storageError();
-  return { sessionId, ...(sessionFile === undefined ? {} : { sessionFile }), ...(assignmentId === undefined ? {} : { assignmentId }) };
+    !nonce(assignmentId)) throw storageError();
+  return { sessionId, ...(sessionFile === undefined ? {} : { sessionFile }), assignmentId };
 }
 
 export function matchesTelegramOwner(actual: TelegramOwner | undefined, expected: TelegramOwner) {

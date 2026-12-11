@@ -30,6 +30,9 @@ See [platform requirements](docs/behavior.md#platform-requirements) for Linux, m
 
 ## Quick start
 
+> [!IMPORTANT]
+> Inbox v6 is a breaking cutover. Stop all Pi Bots runtimes, archive previous Pi Bots storage and configure the bots again. No older state is migrated. See [inbox and recovery](docs/behavior.md#inbox-and-recovery).
+
 ### GitHub
 
 You'll need Pi 1.7+, Node.js (24 used in CI) and an authenticated [GitHub CLI](https://cli.github.com/) with access to your repository.
@@ -68,6 +71,8 @@ Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is 
 
 See [Telegram setup, limits and verification](docs/behavior.md#telegram) for group privacy, optional Managed Bots registration and recovery.
 
+GitHub and Telegram can both be configured in the same Pi session. Pause or remove either independently. They share the agent's context and inbox, not separate confidentiality compartments; replies are never forwarded automatically.
+
 ## More ways to communicate on GitHub
 
 | Action | Example |
@@ -97,11 +102,11 @@ Use them independently or alongside [Pi Herdsman](https://github.com/boadij/pi-h
 
 | In Pi | What it does |
 | --- | --- |
-| `/bot [handle]` | Start or resume |
+| `/bot [handle]` | Resume configured listeners, or configure GitHub with an explicit handle |
 | `/bot-config` | Choose a provider and configure accounts and authorized scope |
 | `/bot-status` | Check status and diagnostics |
 | `/bot-inbox` | Inspect and manage unresolved requests |
-| `/bot-stop` | Pause |
+| `/bot-stop` | Pause all configured listeners |
 
 Remove a bot directly in `/bot-config` to stop listening and clear its local configuration. Telegram removal also removes its locally registered token; communication history and remote accounts stay intact.
 

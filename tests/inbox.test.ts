@@ -4,8 +4,29 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
-import type { BotState, BoundTelegramState, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
+
+type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
+
+async function readGitHub(inbox: Inbox): Promise<GitHubTestState> {
+  const state = await inbox.loadState();
+  assert.ok(hasGitHub(state));
+  return state as GitHubTestState;
+}
+
+function matchesDelivery(record: GitHubRecord, body: string, state: GitHubState) {
+  return currentDelivery(record, body, state.github.config, state.replies);
+}
+function matchesReception(message: IncomingMessage, state: GitHubState) {
+  return currentReception(message, state.github, state.replies);
+}
+function matchingOwnedReply(snapshot: Parameters<typeof currentOwnedReply>[0], state: GitHubState) {
+  return currentOwnedReply(snapshot, state.github.config, state.replies);
+}
+function receptionWindow(previous: GitHubState | undefined, config: GitHubBinding["config"], now?: Date) {
+  return currentWindow(previous?.github, previous?.reactionTargets ?? {}, config, now);
+}
 
 const cutoff = "2026-11-30T12:00:01.000Z";
 const message: IncomingMessage = {
@@ -27,13 +48,15 @@ async function fixture(t: TestContext) {
   const statePath = join(sessionDir, "state.json");
   const artifactPath = join(sessionDir, "artifacts", digest(message.id) + ".md");
   const sessionFile = join(dir, "session.jsonl");
-  const state: BotState = {
-    version: 4, sessionId, sessionFile, account: message.sender, active: true,
-    config: {
-      handle: "@bot", sources: [message.source], repositories: [message.repository],
-      authors: [message.sender], pollIntervalSeconds: 30, writesEnabled: true,
+  const state: GitHubTestState = {
+    version: 6, sessionId, sessionFile, reactionTargets: {}, replies: {}, messages: {},
+    github: {
+      account: message.sender, active: true, activatedAt: cutoff, checkpoints: {},
+      config: {
+        handle: "@bot", sources: [message.source], repositories: [message.repository],
+        authors: [message.sender], pollIntervalSeconds: 30, writesEnabled: true,
+      },
     },
-    activatedAt: cutoff, addressingSince: cutoff, reactionSince: cutoff, reactionTargets: {}, replies: {}, checkpoints: {}, messages: {},
   };
   return { dir, sessionId, sessionDir, statePath, artifactPath, sessionFile, state, inbox: new Inbox(dir, sessionId, sessionFile) };
 }
@@ -77,18 +100,18 @@ test("qualified handles do not address their prefixes or suffixes", () => {
 
 test("qualified pending requests remain subject to the current address", async (t) => {
   const { inbox, state } = await fixture(t);
-  state.config.handle = "@bot:manager";
+  state.github.config.handle = "@bot:manager";
   const request = { ...message, body: "@bot:manager Review this." };
-  assert.equal(await inbox.accept(state, request), true);
-  const loaded = (await inbox.load())!;
+  assert.equal(await inbox.acceptGitHub(state, request), true);
+  const loaded = (await readGitHub(inbox));
   const record = loaded.messages[request.id];
   assert.equal(matchesDelivery(record, request.body, loaded), true);
-  assert.equal(matchesDelivery(record, request.body, { ...loaded, config: { ...loaded.config, handle: "@bot" } }), false);
+  assert.equal(matchesDelivery(record, request.body, { ...loaded, github: { ...loaded.github, config: { ...loaded.github.config, handle: "@bot" } } }), false);
   assert.equal(await inbox.readArtifact(record), request.body);
 });
 
 test("matching requires every category and uses immutable identities", async (t) => {
-  const { state: { config } } = await fixture(t);
+  const { state: { github: { config } } } = await fixture(t);
   assert.equal(matches({ ...message, sender: { ...message.sender, login: "renamed" } }, config), true);
   for (const candidate of [
     { ...message, sender: { ...message.sender, id: "other" } },
@@ -119,16 +142,15 @@ test("cutoff excludes activation-second history and malformed actions are not pe
     { ...message, id: "label:E", trigger: { kind: "labeled", eventId: "E", label: "@bot" } } as const,
     { ...message, id: "rename:E", trigger: { kind: "renamed", eventId: "E" } } as const,
     { ...message, body: undefined } as unknown as IncomingMessage,
-  ]) assert.equal(await inbox.accept(state, rejected), false);
+  ]) assert.equal(await inbox.acceptGitHub(state, rejected), false);
   assert.deepEqual(await readdir(dir), []);
-  assert.equal(await inbox.accept(state, message), true);
+  assert.equal(await inbox.acceptGitHub(state, message), true);
 });
 
 test("artifacts are exact, privately stored, and deduplicated after reload", async (t) => {
   const { inbox, state, artifactPath, statePath, sessionDir } = await fixture(t);
-  assert.equal(await inbox.accept(state, message), true);
-  const loaded = await inbox.load();
-  assert.ok(loaded);
+  assert.equal(await inbox.acceptGitHub(state, message), true);
+  const loaded = await readGitHub(inbox);
   const record = loaded.messages[message.id];
   assert.equal(record.status, "pending");
   assert.equal(record.artifactPath, artifactPath);
@@ -140,19 +162,19 @@ test("artifacts are exact, privately stored, and deduplicated after reload", asy
     for (const path of [artifactPath, statePath, sessionDir]) assert.equal((await stat(path)).mode & 0o077, 0);
   }
   record.status = "discarded";
-  await inbox.save(loaded);
-  assert.equal(await inbox.accept(loaded, { ...message, body: "@bot changed" }), false);
+  await inbox.saveState(loaded);
+  assert.equal(await inbox.acceptGitHub(loaded, { ...message, body: "@bot changed" }), false);
   assert.equal(await inbox.readArtifact(record), message.body);
-  assert.equal((await inbox.load())?.messages[message.id].deliveryId, record.deliveryId);
+  assert.equal((await inbox.loadState())?.messages[message.id].deliveryId, record.deliveryId);
 });
 
 test("orphaned artifacts are reused only when bytes match", async (t) => {
   const { dir, state, inbox, artifactPath } = await fixture(t);
   await mkdir(dirname(artifactPath), { recursive: true });
   await writeFile(artifactPath, "conflict");
-  await assert.rejects(inbox.accept(state, message), /artifact conflict/);
+  await assert.rejects(inbox.acceptGitHub(state, message), /artifact conflict/);
   assert.equal(await readFile(artifactPath, "utf8"), "conflict");
-  assert.equal(await inbox.load(), undefined);
+  assert.equal(await inbox.loadState(), undefined);
   assert.deepEqual(state.messages, {});
   await writeFile(artifactPath, message.body);
   const files = join(dir, "pi-bots", "files");
@@ -162,7 +184,7 @@ test("orphaned artifacts are reused only when bytes match", async (t) => {
   await writeFile(occupied, message.body); // Identical bytes but a different inode.
   await link(artifactPath, alias); // Publication interrupted before state save.
   const previous = await stat(artifactPath);
-  assert.equal(await inbox.accept(state, message), true);
+  assert.equal(await inbox.acceptGitHub(state, message), true);
   assert.equal((await stat(artifactPath)).ino, previous.ino);
   assert.equal(inbox.exposedPath(state.messages[message.id]), alias);
   assert.equal((await stat(alias)).ino, previous.ino);
@@ -172,53 +194,53 @@ test("orphaned artifacts are reused only when bytes match", async (t) => {
 
 test("dispatch identity survives a handle change and artifact corruption", async (t) => {
   const { inbox, state, artifactPath } = await fixture(t);
-  await inbox.accept(state, message);
+  await inbox.acceptGitHub(state, message);
   const record = state.messages[message.id];
   const exposed = inbox.exposedPath(record);
-  const original = envelope(record, state.config.handle, await inbox.readArtifact(record), exposed);
+  const original = envelope(record, state.github.config.handle, await inbox.readArtifact(record), exposed);
   assert.ok(original.endsWith("\n\n" + message.body));
   assert.ok(original.includes("Delivery ID: " + record.deliveryId));
   assert.ok(original.includes("Artifact: " + exposed));
   record.status = "dispatching";
   record.dispatchedAt = cutoff;
   record.envelopeDigest = digest(original);
-  await inbox.save(state);
-  state.config.handle = "@replacement";
-  await inbox.save(state);
+  await inbox.saveState(state);
+  state.github.config.handle = "@replacement";
+  await inbox.saveState(state);
   await writeFile(artifactPath, "tampered");
-  const resumed = (await inbox.load())!;
+  const resumed = (await readGitHub(inbox));
   const attempt = resumed.messages[message.id];
   assert.equal(attempt.status, "dispatching");
   assert.equal(attempt.envelopeDigest, digest(original));
-  assert.notEqual(attempt.envelopeDigest, digest(envelope(attempt, resumed.config.handle, message.body, inbox.exposedPath(attempt))));
+  assert.notEqual(attempt.envelopeDigest, digest(envelope(attempt, resumed.github.config.handle, message.body, inbox.exposedPath(attempt))));
   await assert.rejects(inbox.readArtifact(attempt), /digest mismatch/);
   attempt.status = "uncertain";
-  await inbox.save(resumed);
-  assert.equal((await inbox.load())?.messages[message.id].status, "uncertain");
+  await inbox.saveState(resumed);
+  assert.equal((await inbox.loadState())?.messages[message.id].status, "uncertain");
 });
 
 test("a fresh session can bind once to its exact transcript", async (t) => {
   const { inbox, dir, sessionId, state } = await fixture(t);
   const fresh = new Inbox(dir, sessionId, undefined);
   delete state.sessionFile;
-  assert.equal(await fresh.load(), undefined);
-  await fresh.save(state);
-  const unbound = await inbox.load();
+  assert.equal(await fresh.loadState(), undefined);
+  await fresh.saveState(state);
+  const unbound = await inbox.loadState();
   assert.ok(unbound);
   assert.equal(unbound.sessionFile, undefined);
-  await inbox.save(unbound);
-  assert.equal((await inbox.load())?.sessionFile, join(dir, "session.jsonl"));
-  await assert.rejects(fresh.load(), /different Pi session/);
+  await inbox.saveState(unbound);
+  assert.equal((await inbox.loadState())?.sessionFile, join(dir, "session.jsonl"));
+  await assert.rejects(fresh.loadState(), /different Pi session/);
   const other = new Inbox(dir, sessionId, join(dir, "different.jsonl"));
-  await assert.rejects(other.load(), /different Pi session/);
-  await assert.rejects(other.save(state), /different Pi session/);
-  assert.equal(await new Inbox(dir, "fork-id", join(dir, "fork.jsonl")).load(), undefined);
+  await assert.rejects(other.loadState(), /different Pi session/);
+  await assert.rejects(other.saveState(state), /different Pi session/);
+  assert.equal(await new Inbox(dir, "fork-id", join(dir, "fork.jsonl")).loadState(), undefined);
   assert.throws(() => new Inbox(dir, "../escape", undefined), /Invalid Pi session ID/);
 });
 
 test("corrupt state and substituted artifact paths fail closed", async (t) => {
   const { dir, inbox, state, statePath, artifactPath } = await fixture(t);
-  await inbox.accept(state, message);
+  await inbox.acceptGitHub(state, message);
   const record = state.messages[message.id];
   await assert.rejects(inbox.readArtifact({ ...record, artifactPath: statePath }), /Invalid inbox artifact path/);
   if (process.platform !== "win32") {
@@ -231,42 +253,42 @@ test("corrupt state and substituted artifact paths fail closed", async (t) => {
   const invalid = structuredClone(state);
   invalid.messages[message.id].artifactPath = statePath;
   await writeFile(statePath, JSON.stringify(invalid));
-  await assert.rejects(inbox.load(), /Invalid inbox record/);
+  await assert.rejects(inbox.loadState(), /Invalid inbox record/);
   await writeFile(statePath, "{invalid");
-  await assert.rejects(inbox.load(), /Malformed inbox state/);
-  await assert.rejects(inbox.save(state), /Malformed inbox state/);
+  await assert.rejects(inbox.loadState(), /Malformed inbox state/);
+  await assert.rejects(inbox.saveState(state), /Malformed inbox state/);
   assert.equal(await readFile(statePath, "utf8"), "{invalid");
 });
 
 test("persisted dispatching requires both a valid timestamp and envelope digest", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  await inbox.accept(state, message);
+  await inbox.acceptGitHub(state, message);
   const record = state.messages[message.id];
   const valid = { ...record, status: "dispatching" as const, dispatchedAt: cutoff, envelopeDigest: digest("envelope") };
   for (const invalid of [{ dispatchedAt: undefined }, { dispatchedAt: "yesterday" }, { envelopeDigest: undefined }, { envelopeDigest: "bad" }]) {
     state.messages[message.id] = { ...valid, ...invalid };
-    await assert.rejects(inbox.save(state), /Invalid inbox record/);
+    await assert.rejects(inbox.saveState(state), /Invalid inbox record/);
     await writeFile(statePath, JSON.stringify(state));
-    await assert.rejects(inbox.load(), /Invalid inbox record/);
+    await assert.rejects(inbox.loadState(), /Invalid inbox record/);
     await rm(statePath);
   }
   state.messages[message.id] = valid;
-  await inbox.save(state);
-  assert.equal((await inbox.load())?.messages[message.id].status, "dispatching");
+  await inbox.saveState(state);
+  assert.equal((await inbox.loadState())?.messages[message.id].status, "dispatching");
 });
 
 test("reception history rejects malformed, mismatched and out-of-order snapshots", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  await inbox.save(state);
-  const { pollIntervalSeconds: _, ...scope } = state.config;
+  await inbox.saveState(state);
+  const { pollIntervalSeconds: _, ...scope } = state.github.config;
   const snapshot = { cutoff, scope };
   for (const priorScopes of [
     [null], [{ ...snapshot, cutoff: "yesterday" }], [{ ...snapshot, cutoff: "2027-01-01T00:00:00Z" }],
     [{ ...snapshot, scope: { ...scope, handle: "different" } }], [{ ...snapshot, scope: { ...scope, authors: [null] } }],
     [snapshot, { ...snapshot, cutoff: "2026-01-01T00:00:00Z" }],
   ]) {
-    await writeFile(statePath, JSON.stringify({ ...state, priorScopes }));
-    await assert.rejects(inbox.load(), /Invalid inbox state/);
+    await writeFile(statePath, JSON.stringify({ ...state, github: { ...state.github, priorScopes } }));
+    await assert.rejects(inbox.loadState(), /Invalid GitHub inbox binding/);
   }
 });
 
@@ -278,14 +300,14 @@ const label = (eventId: string, name = "@bot"): IncomingMessage => ({
 
 test("title and label address empty artifacts; same bytes do not merge distinct actions", async t => {
   const { inbox, state } = await fixture(t);
-  state.config.sources = ["issue", "discussion"];
-  assert.equal(await inbox.accept(state, { ...issue, source: "discussion", thread: { ...issue.thread, kind: "discussion" } }), false);
-  assert.equal(await inbox.accept(state, { ...label("E", "@Bot"), title: issue.title, body: "@bot" }), false);
-  assert.equal(await inbox.accept(state, { ...label("E"), sender: { ...issue.sender, id: "different" } }), false);
+  state.github.config.sources = ["issue", "discussion"];
+  assert.equal(await inbox.acceptGitHub(state, { ...issue, source: "discussion", thread: { ...issue.thread, kind: "discussion" } }), false);
+  assert.equal(await inbox.acceptGitHub(state, { ...label("E", "@Bot"), title: issue.title, body: "@bot" }), false);
+  assert.equal(await inbox.acceptGitHub(state, { ...label("E"), sender: { ...issue.sender, id: "different" } }), false);
   const rename: IncomingMessage = { ...issue, id: "rename:E", trigger: { kind: "renamed", eventId: "E" } };
   const actions = [issue, edit("E"), edit("F"), rename, label("E"), label("F")];
-  for (const action of actions) assert.equal(await inbox.accept(state, action), true);
-  const loaded = (await inbox.load())!;
+  for (const action of actions) assert.equal(await inbox.acceptGitHub(state, action), true);
+  const loaded = (await readGitHub(inbox));
   assert.equal(Object.keys(loaded.messages).length, actions.length);
   assert.equal(new Set(Object.values(loaded.messages).map(record => record.artifactPath)).size, actions.length);
   for (const action of actions) {
@@ -293,145 +315,30 @@ test("title and label address empty artifacts; same bytes do not merge distinct 
     const body = await inbox.readArtifact(record);
     assert.equal(body, "");
     assert.equal(record.contentDigest, digest(""));
-    assert.equal(matches({ ...record.source, body }, { ...loaded.config, handle: "@replacement" }), false);
-    assert.equal(await inbox.accept(loaded, action), false);
+    assert.equal(matches({ ...record.source, body }, { ...loaded.github.config, handle: "@replacement" }), false);
+    assert.equal(await inbox.acceptGitHub(loaded, action), false);
   }
 });
 
-test("feature cutoff combines with continuous historical scopes without clipping old body publications", async t => {
+test("all actions use the same continuously authorized scope cutoff", async t => {
   const { state } = await fixture(t);
-  state.config.sources = ["issue"];
-  const since = "2026-11-30T12:00:03.000Z";
+  state.github.config.sources = ["issue"];
   const sender = { id: "B", login: "new" };
-  state.addressingSince = since;
-  const config = { ...state.config, authors: [...state.config.authors, sender] };
-  const next = { ...state, config, ...receptionWindow(state, config, new Date(since)) };
-  assert.equal(next.addressingSince, since);
-  assert.equal(matchesReception({ ...issue, body: "@bot" }, next), true);
+  const config = { ...state.github.config, authors: [...state.github.config.authors, sender] };
+  const { reactionTargets, ...window } = receptionWindow(state, config, new Date("2026-11-30T12:00:03.000Z"));
+  const next = { ...state, reactionTargets, github: { ...state.github, config, ...window } };
   for (const action of [issue, edit("E"), label("E")]) {
-    assert.equal(matchesReception(action, next), false);
-    assert.equal(matchesReception({ ...action, triggeredAt: since }, next), true);
-    assert.equal(matchesReception({ ...action, triggeredAt: since, sender }, next), false);
-    assert.equal(matchesReception({ ...action, triggeredAt: next.activatedAt, sender }, next), true);
+    assert.equal(matchesReception(action, next), true);
+    assert.equal(matchesReception({ ...action, sender }, next), false);
+    assert.equal(matchesReception({ ...action, triggeredAt: next.github.activatedAt, sender }, next), true);
   }
-  assert.equal(receptionWindow(next, { ...next.config, handle: "@replacement" }).addressingSince, since);
-  assert.equal(receptionWindow(next, next.config).activatedAt, next.activatedAt);
-  assert.equal(receptionWindow(undefined, state.config, new Date("2026-11-30T12:00:00Z")).addressingSince, cutoff);
-});
-
-async function legacyFixture(t: TestContext) {
-  const f = await fixture(t);
-  const originals = [message, { ...message, id: "N2", contentId: "N2" }, { ...message, id: "N3", contentId: "N3" }];
-  for (const original of originals) assert.equal(await f.inbox.accept(f.state, original), true);
-  await rm(join(f.dir, "pi-bots", "files"), { recursive: true });
-  const { addressingSince: _, reactionSince: _reactionSince, reactionTargets: _targets, replies: _replies, config: _config, ...common } = f.state;
-  const { writesEnabled: _writes, pollIntervalSeconds, ...scope } = f.state.config;
-  const legacy = {
-    ...common, version: 1, config: { ...scope, pollIntervalSeconds }, priorScopes: [{ scope, cutoff }],
-    checkpoints: { previous: cutoff, future: "2099-01-01T00:00:00Z" },
-    messages: Object.fromEntries(originals.map((original, i) => {
-      const { body: _body, id, contentId: _contentId, sender, trigger: _trigger, triggeredAt, ...metadata } = original;
-      const { fileName: ___, ...record } = f.state.messages[id];
-      return [id, {
-        ...record, status: ["pending", "delivered", "dispatching"][i],
-        ...(i ? { dispatchedAt: cutoff, envelopeDigest: digest("historical envelope " + i) } : {}),
-        ...(i === 1 ? { deliveredAt: cutoff } : {}),
-        source: { ...metadata, id, author: sender, publishedAt: triggeredAt, lastEditedAt: null, editorId: null },
-      }];
-    })),
-  };
-  await writeFile(f.statePath, JSON.stringify(legacy));
-  return { ...f, legacy, originals };
-}
-
-test("v1 upgrades atomically on load, retaining actions, artifacts, scope and receipt identity", async t => {
-  const { inbox, legacy, originals, state, statePath } = await legacyFixture(t);
-  const stats = await Promise.all(Object.values(legacy.messages).map(record => stat(record.artifactPath)));
-  await assert.rejects(inbox.save(state), /Reload inbox/);
-  await assert.rejects(inbox.accept(state, { ...message, id: "N4", contentId: "N4" }), /Reload inbox/);
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), legacy);
-  const start = Date.now();
-  const loaded = (await inbox.load())!;
-  assert.equal(loaded.version, 4);
-  assert.ok(Date.parse(loaded.addressingSince) >= Date.parse(receptionCutoff(new Date(start))));
-  assert.ok(Date.parse(loaded.addressingSince) <= Date.parse(receptionCutoff()));
-  const persisted = await inbox.loadState();
-  assert.ok(persisted?.provider === "github");
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
-  assert.deepEqual(gitHubView(persisted), loaded);
-  assert.deepEqual(loaded.config, { ...legacy.config, writesEnabled: true });
-  assert.equal(loaded.reactionSince, loaded.addressingSince);
-  assert.deepEqual(loaded.replies, {});
-  assert.deepEqual(Object.keys(loaded.reactionTargets), originals.map(original => original.contentId));
-  assert.deepEqual(loaded.priorScopes, legacy.priorScopes);
-  assert.equal(loaded.sessionFile, legacy.sessionFile);
-  assert.deepEqual(loaded.checkpoints, { previous: cutoff, future: loaded.addressingSince });
-  for (const [i, { body, ...source }] of originals.entries()) {
-    const oldRecord = legacy.messages[source.id];
-    const record = loaded.messages[source.id];
-    assert.deepEqual(record, { ...oldRecord, source });
-    assert.equal(inbox.exposedPath(record), record.artifactPath);
-    assert.equal(await inbox.readArtifact(record), body);
-    const after = await stat(record.artifactPath);
-    assert.deepEqual([after.ino, after.mtimeMs], [stats[i].ino, stats[i].mtimeMs]);
-    assert.equal(await inbox.accept(loaded, { ...source, body }), false);
-  }
-  assert.deepEqual(await inbox.load(), loaded);
-  await assert.rejects(inbox.save({ ...loaded, addressingSince: cutoff }), /Reload inbox/);
-});
-
-test("legacy validation and current source validation fail closed without rewriting state", async t => {
-  const { inbox, statePath, dir, sessionId, legacy, state } = await legacyFixture(t);
-  await assert.rejects(new Inbox(dir, sessionId, join(dir, "wrong.jsonl")).load(), /different Pi session/);
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), legacy);
-  for (const corrupt of [
-    { ...legacy, messages: { ...legacy.messages, N2: { ...legacy.messages.N2, artifactPath: statePath } } },
-    { ...legacy, messages: { ...legacy.messages, N2: { ...legacy.messages.N2, source: { ...legacy.messages.N2.source, editorId: undefined } } } },
-    { ...state, messages: { ...state.messages, N2: { ...state.messages.N2, source: { ...state.messages.N2.source, trigger: { kind: "published", eventId: "E" } } } } },
-    { ...state, addressingSince: undefined },
-  ]) {
-    const raw = JSON.stringify(corrupt);
-    await writeFile(statePath, raw);
-    await assert.rejects(inbox.load(), /Invalid inbox (state|record)/);
-    assert.equal(await readFile(statePath, "utf8"), raw);
-  }
-});
-
-test("v1 source/thread mismatch blocks migration without changing state or artifact", async t => {
-  const { inbox, statePath, legacy } = await legacyFixture(t);
-  const record = legacy.messages.N2;
-  assert.equal(record.source.source, "issue_comment");
-  const raw = JSON.stringify({
-    ...legacy,
-    messages: { ...legacy.messages, N2: {
-      ...record, source: { ...record.source, thread: { ...record.source.thread, kind: "pull_request" } },
-    } },
-  });
-  await writeFile(statePath, raw);
-  const artifact = await readFile(record.artifactPath);
-  await assert.rejects(inbox.load(), /Invalid inbox record/);
-  assert.equal(await readFile(statePath, "utf8"), raw);
-  assert.deepEqual(await readFile(record.artifactPath), artifact);
-});
-
-test("v1 migration leaves first transcript binding to save", async t => {
-  const { inbox, statePath, sessionFile, legacy } = await legacyFixture(t);
-  const transcript = '{"type":"session"}\n';
-  await writeFile(sessionFile, transcript);
-  await writeFile(statePath, JSON.stringify({ ...legacy, sessionFile: undefined }));
-  const upgraded = (await inbox.load())!;
-  assert.equal(upgraded.sessionFile, undefined);
-  assert.equal(Object.hasOwn(JSON.parse(await readFile(statePath, "utf8")), "sessionFile"), false);
-  await inbox.save(upgraded);
-  const bound = (await inbox.load())!;
-  assert.equal(bound.sessionFile, sessionFile);
-  assert.equal(bound.addressingSince, upgraded.addressingSince);
-  assert.equal(await readFile(sessionFile, "utf8"), transcript);
+  assert.equal(receptionWindow(next, next.github.config).activatedAt, next.github.activatedAt);
+  assert.equal(receptionWindow(undefined, state.github.config, new Date("2026-11-30T12:00:00Z")).activatedAt, cutoff);
 });
 
 test("semantic naming selects safe stems without changing Markdown bytes", async t => {
   const { inbox, state } = await fixture(t);
-  state.config.sources = ["issue_comment", "issue"];
+  state.github.config.sources = ["issue_comment", "issue"];
   const cases: [IncomingMessage, string][] = [
     [{ ...message, body: "\ufeff@bot\r\nIntro\r\n~~~md\r\n# Hidden\r\n~~~\r\n  ## @bot Café Déjà ###\r\n" }, "cafe-deja"],
     [{ ...message, body: "# @bot\r# 実験\r# CON\r# ../escape\r# Usable" }, "usable"],
@@ -445,7 +352,7 @@ test("semantic naming selects safe stems without changing Markdown bytes", async
   ];
   for (const [i, [candidate, stem]] of cases.entries()) {
     const id = candidate.trigger.kind === "labeled" ? candidate.id : "naming-" + i;
-    assert.equal(await inbox.accept(state, { ...candidate, id, contentId: candidate.trigger.kind === "published" ? id : candidate.contentId }), true);
+    assert.equal(await inbox.acceptGitHub(state, { ...candidate, id, contentId: candidate.trigger.kind === "published" ? id : candidate.contentId }), true);
     const record = state.messages[id];
     assert.equal(basename(inbox.exposedPath(record)), stem + ".md");
     assert.deepEqual(await readFile(inbox.exposedPath(record)), Buffer.from(candidate.body));
@@ -457,10 +364,10 @@ test("independent sessions allocate distinct public hard links for identical byt
   const otherState = { ...structuredClone(state), sessionId: "session-2", sessionFile: join(dir, "other.jsonl") };
   const other = new Inbox(dir, otherState.sessionId, otherState.sessionFile);
   const files = join(dir, "pi-bots", "files");
-  assert.deepEqual(await Promise.all([inbox.accept(state, message), other.accept(otherState, message)]), [true, true]);
+  assert.deepEqual(await Promise.all([inbox.acceptGitHub(state, message), other.acceptGitHub(otherState, message)]), [true, true]);
   const inodes = [];
   for (const session of [inbox, other]) {
-    const loaded = (await session.load())!;
+    const loaded = (await readGitHub(session));
     const record = loaded.messages[message.id];
     const path = session.exposedPath(record);
     assert.equal(dirname(path), files);
@@ -469,11 +376,11 @@ test("independent sessions allocate distinct public hard links for identical byt
     assert.deepEqual([dev, ino], [canonical.dev, canonical.ino]);
     inodes.push(ino);
     assert.deepEqual(await readFile(path), Buffer.from(message.body));
-    assert.equal(await session.accept(loaded, message), false);
+    assert.equal(await session.acceptGitHub(loaded, message), false);
   }
   assert.notEqual(inodes[0], inodes[1]);
   const revision: IncomingMessage = { ...message, id: "edit:R", trigger: { kind: "edited", editId: "R" } };
-  assert.equal(await inbox.accept(state, revision), true);
+  assert.equal(await inbox.acceptGitHub(state, revision), true);
   assert.equal(inbox.exposedPath(state.messages[revision.id]), join(files, "request-3.md"));
   assert.deepEqual((await readdir(files)).sort(), ["request-2.md", "request-3.md", "request.md"]);
   if (process.platform !== "win32") assert.equal((await stat(files)).mode & 0o777, 0o700);
@@ -484,14 +391,14 @@ test("a missing committed alias stays reserved across independent sessions", asy
   const otherState = { ...structuredClone(state), sessionId: "session-2", sessionFile: join(dir, "other.jsonl") };
   const other = new Inbox(dir, otherState.sessionId, otherState.sessionFile);
   const files = join(dir, "pi-bots", "files");
-  assert.equal(await inbox.accept(state, message), true);
+  assert.equal(await inbox.acceptGitHub(state, message), true);
   const record = state.messages[message.id];
   const path = inbox.exposedPath(record);
   assert.equal(path, join(files, "request.md"));
   await rm(path);
 
   const second = { ...message, id: "second", contentId: "second", body: "# Request\n\n@bot another request\n" };
-  assert.equal(await other.accept(otherState, second), true);
+  assert.equal(await other.acceptGitHub(otherState, second), true);
   const otherPath = other.exposedPath(otherState.messages[second.id]);
   assert.equal(otherPath, join(files, "request-2.md"));
 
@@ -502,8 +409,8 @@ test("a missing committed alias stays reserved across independent sessions", asy
 
 test("committed aliases repair missing links but reject substitutions and unsafe basenames", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  assert.equal(await inbox.accept(state, message), true);
-  const record = (await inbox.load())!.messages[message.id];
+  assert.equal(await inbox.acceptGitHub(state, message), true);
+  const record = (await readGitHub(inbox)).messages[message.id];
   const path = inbox.exposedPath(record);
   await rm(path);
   assert.equal(await inbox.readArtifact(record), message.body);
@@ -519,14 +426,14 @@ test("committed aliases repair missing links but reject substitutions and unsafe
     await assert.rejects(inbox.readArtifact(record));
   }
   const second = { ...message, id: "second", contentId: "second" };
-  assert.equal(await inbox.accept(state, second), true);
+  assert.equal(await inbox.acceptGitHub(state, second), true);
   await writeFile(statePath, JSON.stringify({ ...state, messages: {
     ...state.messages, [second.id]: { ...state.messages[second.id], fileName: record.fileName },
   } }));
-  await assert.rejects(inbox.load());
+  await assert.rejects(inbox.loadState());
   for (const fileName of ["../request.md", "/request.md", "a\\request.md", "con.md", "request.md.md", "", 42, null]) {
     await writeFile(statePath, JSON.stringify({ ...state, messages: { [message.id]: { ...record, fileName } } }));
-    await assert.rejects(inbox.load(), /Invalid inbox record/);
+    await assert.rejects(inbox.loadState(), /Invalid inbox record/);
   }
 });
 
@@ -535,9 +442,9 @@ test("unsafe shared files directory prevents acceptance without persisting a rec
   const root = join(dir, "pi-bots");
   await mkdir(root);
   await writeFile(join(root, "files"), "not a directory");
-  await assert.rejects(inbox.accept(state, message));
+  await assert.rejects(inbox.acceptGitHub(state, message));
   assert.deepEqual(state.messages, {});
-  assert.equal(await inbox.load(), undefined);
+  assert.equal(await inbox.loadState(), undefined);
   assert.equal(await readFile(join(root, "files"), "utf8"), "not a directory");
 });
 
@@ -548,89 +455,61 @@ const reacted = (reactionId: string, target: IncomingMessage = message): Incomin
 
 test("reactions authorize their own actor and own target addressing; deduplicate only action IDs", async t => {
   const { inbox, state } = await fixture(t);
-  state.config.sources = ["issue_comment", "issue"];
+  state.github.config.sources = ["issue_comment", "issue"];
   const target = { ...message, sender: { id: "stranger", login: "unlisted" } };
-  assert.equal(await inbox.accept(state, target), false);
-  assert.equal(await inbox.accept(state, reacted("R1", { ...target, title: "Parent @bot", body: "unaddressed" })), false);
+  assert.equal(await inbox.acceptGitHub(state, target), false);
+  assert.equal(await inbox.acceptGitHub(state, reacted("R1", { ...target, title: "Parent @bot", body: "unaddressed" })), false);
   const action = reacted("R1", target);
-  assert.equal(await inbox.accept(state, { ...action, id: "R1" }), false);
-  assert.equal(await inbox.accept(state, { ...action, trigger: { kind: "reacted", reactionId: "label:E", reaction: "HEART" } }), false);
-  assert.equal(await inbox.accept(state, { ...action, trigger: { kind: "reacted", reactionId: "R1", reaction: "EYES" } } as unknown as IncomingMessage), false);
-  assert.equal(await inbox.accept(state, { ...action, sender: target.sender }), false);
-  assert.equal(await inbox.accept(state, action), true);
-  assert.equal(await inbox.accept(state, action), false);
-  assert.equal(await inbox.accept(state, reacted("R2", target)), true);
-  assert.equal(await inbox.accept(state, reacted("R3", issue)), true);
-  const record = (await inbox.load())!.messages[action.id];
+  assert.equal(await inbox.acceptGitHub(state, { ...action, id: "R1" }), false);
+  assert.equal(await inbox.acceptGitHub(state, { ...action, trigger: { kind: "reacted", reactionId: "label:E", reaction: "HEART" } }), false);
+  assert.equal(await inbox.acceptGitHub(state, { ...action, trigger: { kind: "reacted", reactionId: "R1", reaction: "EYES" } } as unknown as IncomingMessage), false);
+  assert.equal(await inbox.acceptGitHub(state, { ...action, sender: target.sender }), false);
+  assert.equal(await inbox.acceptGitHub(state, action), true);
+  assert.equal(await inbox.acceptGitHub(state, action), false);
+  assert.equal(await inbox.acceptGitHub(state, reacted("R2", target)), true);
+  assert.equal(await inbox.acceptGitHub(state, reacted("R3", issue)), true);
+  const record = (await readGitHub(inbox)).messages[action.id];
   const body = await inbox.readArtifact(record);
   assert.equal(body, target.body);
-  assert.match(envelope(record, state.config.handle, body), /Sender: sender \(authorized sender\)\nTrigger: reaction ❤️ \(HEART\)/);
-  assert.ok(envelope(record, state.config.handle, body).includes("Target URL: " + target.url));
-  assert.ok(envelope(record, state.config.handle, body).endsWith(body));
+  assert.match(envelope(record, state.github.config.handle, body), /Sender: sender \(authorized sender\)\nTrigger: reaction ❤️ \(HEART\)/);
+  assert.ok(envelope(record, state.github.config.handle, body).includes("Target URL: " + target.url));
+  assert.ok(envelope(record, state.github.config.handle, body).endsWith(body));
 });
 
-test("reaction window uses the reaction floor and continuously eligible identity scopes", async t => {
+test("reaction window follows continuously eligible identity scopes", async t => {
   const { state } = await fixture(t);
   const at = "2026-11-30T12:00:02.000Z";
   const action = reacted("R");
-  state.reactionSince = at;
-  state.addressingSince = "2026-11-30T12:00:20.000Z";
+  state.github.activatedAt = at;
   state.reactionTargets[action.contentId] = { contentId: action.contentId, repository: action.repository,
-    source: action.source, thread: action.thread, checkpointAt: state.addressingSince };
+    source: action.source, thread: action.thread, checkpointAt: "2026-11-30T12:00:20.000Z" };
   assert.equal(matchesReception(action, state), false);
   assert.equal(matchesReception({ ...action, triggeredAt: at }, state), true);
-  const window = (previous: BotState, config: BotState["config"], now = at) =>
-    ({ ...previous, config, ...receptionWindow(previous, config, new Date(now)) });
-  assert.deepEqual(window(state, { ...state.config, writesEnabled: false, receiptLabelSuffix: "seen" }).reactionTargets, state.reactionTargets);
-  assert.equal(window({ ...state, active: false }, state.config).activatedAt, state.activatedAt);
+  const window = (previous: GitHubTestState, config: GitHubBinding["config"], now = at) => {
+    const { reactionTargets, ...next } = receptionWindow(previous, config, new Date(now));
+    return { ...previous, reactionTargets, github: { ...previous.github, config, ...next } };
+  };
+  assert.deepEqual(window(state, { ...state.github.config, writesEnabled: false, receiptLabelSuffix: "seen" }).reactionTargets, state.reactionTargets);
+  assert.equal(window({ ...state, github: { ...state.github, active: false } }, state.github.config).github.activatedAt, state.github.activatedAt);
   for (const config of [
-    { ...state.config, authors: [] }, { ...state.config, sources: [] },
-    { ...state.config, repositories: [] }, { ...state.config, threads: [] },
+    { ...state.github.config, authors: [] }, { ...state.github.config, sources: [] },
+    { ...state.github.config, repositories: [] }, { ...state.github.config, threads: [] },
   ]) {
     const restricted = window(state, config);
-    const restored = window(restricted, state.config, "2026-11-30T12:00:05.000Z");
+    const restored = window(restricted, state.github.config, "2026-11-30T12:00:05.000Z");
     assert.equal(matchesReception({ ...action, triggeredAt: at }, restored), false);
-    assert.equal(matchesReception({ ...action, triggeredAt: restored.activatedAt }, restored), true);
-    assert.equal(restricted.reactionTargets[action.contentId].checkpointAt, restricted.activatedAt);
+    assert.equal(matchesReception({ ...action, triggeredAt: restored.github.activatedAt }, restored), true);
+    assert.equal(restricted.reactionTargets[action.contentId].checkpointAt, restricted.github.activatedAt);
   }
-  const replaced = window(state, { ...state.config, handle: "#next" });
-  assert.equal(replaced.priorScopes, undefined);
+  const replaced = window(state, { ...state.github.config, handle: "#next" });
+  assert.equal(replaced.github.priorScopes, undefined);
   assert.equal(replaced.reactionTargets[action.contentId].checkpointAt, undefined);
-  assert.equal(matchesReception({ ...action, body: "#next", triggeredAt: replaced.activatedAt }, replaced), true);
+  assert.equal(matchesReception({ ...action, body: "#next", triggeredAt: replaced.github.activatedAt }, replaced), true);
 });
 
-test("v2 upgrade retains reserved-label deliveries without allowing new reserved-label actions", async t => {
-  const { inbox, state, statePath } = await fixture(t);
-  state.config.sources = ["issue"];
-  const historical = label("old");
-  assert.equal(await inbox.accept(state, historical), true);
-  const record = state.messages[historical.id];
-  const reserved = "Pi-Bots:Received:seen";
-  assert.equal(receiptLabelName("seen"), "pi-bots:received:seen");
-  assert.equal(receiptLabelName(""), undefined);
-  assert.throws(() => receiptLabelName("x".repeat(51)), /Invalid/);
-  const { writesEnabled: _writes, ...config } = state.config;
-  const { reactionSince: _reactionSince, reactionTargets: _targets, replies: _replies, ...oldState } = state;
-  const source = { ...record.source, trigger: { kind: "labeled", eventId: "old", label: reserved } };
-  const oldRecord = { ...record, source, status: "dispatching", dispatchedAt: cutoff, envelopeDigest: digest("historical") };
-  await writeFile(statePath, JSON.stringify({ ...oldState, version: 2, config: { ...config, handle: reserved }, messages: { [record.messageId]: oldRecord } }));
-  await assert.rejects(inbox.save(state), /Reload inbox/);
-  const loaded = (await inbox.load())!;
-  const migrated = loaded.messages[record.messageId];
-  assert.deepEqual(migrated, { ...oldRecord, historicalReceiptLabel: true });
-  assert.equal(loaded.addressingSince, cutoff);
-  assert.ok(Date.parse(loaded.reactionSince) > Date.parse(cutoff));
-  assert.deepEqual(loaded.reactionTargets, {});
-  assert.equal(loaded.config.writesEnabled, true);
-  assert.equal(matchesDelivery(migrated, await inbox.readArtifact(migrated), loaded), true);
-  assert.equal(matchesDelivery(migrated, "", { ...loaded, config: { ...loaded.config, handle: "@other" } }), false);
-  assert.equal(await inbox.accept(loaded, { ...label("new", reserved), triggeredAt: loaded.reactionSince }), false);
-  await inbox.save(loaded);
-});
-
-function publishedReply(): Extract<ReplyIntent, { status: "published" }> {
+function publishedReply(): Extract<GitHubReply, { status: "published" }> {
   return {
-    id: "tool-1", accountId: "A", handle: "@bot", repository: message.repository, thread: message.thread,
+    provider: "github", id: "tool-1", accountId: "A", handle: "@bot", repository: message.repository, thread: message.thread,
     destinationId: "issue-root", bodyDigest: digest("Exact reply café\r\n"), startedAt: cutoff,
     status: "published", contentId: "reply-content", url: message.url, publishedAt: cutoff,
   };
@@ -644,82 +523,79 @@ test("owned reply routing requires a durable, unchanged, session-owned original 
   const action: IncomingMessage = { ...reacted("R", target), trigger: {
     kind: "reacted", reactionId: "R", reaction: "HEART", reply: { id: reply.id, handle: reply.handle },
   } };
-  assert.equal(await inbox.accept(state, action), false);
+  assert.equal(await inbox.acceptGitHub(state, action), false);
   state.replies[reply.id] = reply;
   state.reactionTargets[reply.contentId] = { repository: target.repository, thread: target.thread,
     contentId: reply.contentId, source: target.source };
-  assert.equal(await inbox.accept(state, action), false);
-  await inbox.save(state);
-  assert.deepEqual(matchingOwnedReply(snapshot, state), reply);
+  assert.equal(await inbox.acceptGitHub(state, action), false);
+  await inbox.saveState(state);
+  assert.deepEqual(matchingOwnedReply(snapshot, state), { ...reply, provider: "github" });
+  const unrelated: TelegramReply = { provider: "telegram", id: reply.id, target: { botId: "710", chatId: "42", messageId: 7 },
+    status: "publishing", bodyDigest: reply.bodyDigest, startedAt: reply.startedAt };
+  const mixed = { ...state, replies: { unrelated, [reply.id]: { ...reply, provider: "github" as const } } };
+  assert.deepEqual(matchingOwnedReply(snapshot, mixed), { ...reply, provider: "github" });
+  const foreign = { ...mixed, replies: { [reply.id]: unrelated } };
+  assert.equal(matchingOwnedReply(snapshot, foreign), undefined);
+  assert.equal(matchesReception(action, foreign), false);
   assert.equal(matchingOwnedReply({ ...snapshot, revisionAt: cutoff }, state), undefined);
   assert.equal(matchingOwnedReply({ ...snapshot, body: target.body.trim() }, state), undefined);
   assert.equal(matchingOwnedReply({ ...snapshot, sender: { id: "different", login: "sender" } }, state), undefined);
-  assert.equal(await inbox.accept(state, { ...action, thread: { ...target.thread, number: 125 } }), false);
-  assert.equal(await inbox.accept(state, { ...action, body: "Different" }), false);
-  await assert.rejects(new Inbox(dir, "other-session", sessionFile).accept(state, action), /different Pi session/);
+  assert.equal(await inbox.acceptGitHub(state, { ...action, thread: { ...target.thread, number: 125 } }), false);
+  assert.equal(await inbox.acceptGitHub(state, { ...action, body: "Different" }), false);
+  await assert.rejects(new Inbox(dir, "other-session", sessionFile).acceptGitHub(state, action), /different Pi session/);
   const pendingAction = { ...action, id: "reaction:Pending", trigger: { ...action.trigger, reactionId: "Pending" } };
-  assert.equal(await inbox.accept(state, pendingAction), true);
-  const switched = { ...state, accountLogin: "new-bot", account: { login: "new-bot", id: "new" } };
-  assert.deepEqual(matchingOwnedReply(snapshot, switched), reply);
-  assert.equal(matchingOwnedReply({ ...snapshot, sender: switched.account }, switched), undefined);
+  assert.equal(await inbox.acceptGitHub(state, pendingAction), true);
+  const switched = { ...state, github: { ...state.github, accountLogin: "new-bot", account: { login: "new-bot", id: "new" } } };
+  assert.deepEqual(matchingOwnedReply(snapshot, switched), { ...reply, provider: "github" });
+  assert.equal(matchingOwnedReply({ ...snapshot, sender: switched.github.account }, switched), undefined);
   assert.equal(matchingOwnedReply({ ...snapshot, publishedAt: "2026-11-30T12:00:00Z" }, switched), undefined);
-  assert.equal(await inbox.accept(switched, action), false); // Current authority has not been persisted yet.
-  await inbox.save(switched);
-  assert.equal(await inbox.accept(state, action), false);
-  assert.equal(await inbox.accept({ ...switched, replies: { [reply.id]: { ...reply, accountId: "forged" } } }, action), false);
-  assert.equal(await inbox.accept(switched, action), true);
-  const loaded = (await inbox.load())!;
+  assert.equal(await inbox.acceptGitHub(switched, action), false); // Current authority has not been persisted yet.
+  await inbox.saveState(switched);
+  assert.equal(await inbox.acceptGitHub(state, action), false);
+  assert.equal(await inbox.acceptGitHub({ ...switched, replies: { [reply.id]: { ...reply, accountId: "forged" } } }, action), false);
+  assert.equal(await inbox.acceptGitHub(switched, action), true);
+  const loaded = (await readGitHub(inbox));
   assert.equal(matchesDelivery(loaded.messages[pendingAction.id], target.body, loaded), true);
   const record = loaded.messages[action.id];
   assert.equal(await inbox.readArtifact(record), target.body);
   assert.equal(matchesDelivery(record, target.body, loaded), true);
-  assert.equal(loaded.accountLogin, "new-bot");
-  assert.deepEqual(loaded.config.authors, state.config.authors);
-  assert.equal(matchesDelivery(record, target.body, { ...loaded, config: { ...loaded.config, authors: [] } }), false);
-  const other = { ...loaded, config: { ...loaded.config, handle: "@other" } };
+  assert.equal(loaded.github.accountLogin, "new-bot");
+  assert.deepEqual(loaded.github.config.authors, state.github.config.authors);
+  assert.equal(matchesDelivery(record, target.body, { ...loaded, github: { ...loaded.github, config: { ...loaded.github.config, authors: [] } } }), false);
+  const other = { ...loaded, github: { ...loaded.github, config: { ...loaded.github.config, handle: "@other" } } };
   assert.equal(matchesDelivery(record, target.body, other), false);
   assert.equal(matchesReception(reacted("R2", { ...target, body: "@other" }), other), true);
 });
 
-test("v3 migration preserves original feedback owners and recovers interrupted publications", async t => {
+test("current feedback ownership and interrupted publication recovery remain durable", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  assert.equal(await inbox.accept(state, message), true);
+  assert.equal(await inbox.acceptGitHub(state, message), true);
   const record = state.messages[message.id];
   Object.assign(record, { status: "delivered", deliveredAt: cutoff, dispatchedAt: cutoff, envelopeDigest: digest("confirmed") });
-  const legacyFeedback = { accountId: "historical", handle: state.config.handle, eyes: "pending",
-    label: { name: receiptLabelName("seen")!, status: "applied" } };
+  const labelName = receiptLabelName("seen")!;
+  record.feedback = { handle: state.github.config.handle, eyes: { status: "attempted", accountId: "historical" },
+    label: { name: labelName, status: "applied", accountId: "historical" } };
   const reply = publishedReply();
   const { contentId, url: _url, publishedAt: _published, ...intent } = reply;
   state.replies[reply.id] = { ...intent, status: "publishing" };
-  const legacy = { ...state, version: 3, messages: { [message.id]: { ...record, feedback: legacyFeedback } } };
-  await writeFile(statePath, JSON.stringify(legacy));
-  await assert.rejects(inbox.save(state), /Reload inbox/);
-  const recovered = (await inbox.load())!;
-  const expected: BotState = { ...state, replies: { [reply.id]: { ...intent, status: "uncertain" } },
-    messages: { [message.id]: { ...record, feedback: {
-      handle: state.config.handle, eyes: { status: "attempted", accountId: "historical" },
-      label: { name: legacyFeedback.label.name, status: "applied", accountId: "historical" },
-    } } },
-  };
-  assert.deepEqual(recovered, expected);
+  await inbox.saveState(state);
+  const recovered = await readGitHub(inbox);
+  assert.deepEqual(recovered, { ...state, replies: { [reply.id]: { ...intent, status: "uncertain" } } });
   assert.equal(await inbox.readArtifact(recovered.messages[message.id]), message.body);
-  const persisted = await inbox.loadState();
-  assert.ok(persisted?.provider === "github");
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
-  assert.deepEqual(gitHubView(persisted), recovered);
-  await assert.rejects(inbox.save({ ...recovered, reactionTargets: { [contentId]: { contentId, repository: reply.repository,
+  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), recovered);
+  await assert.rejects(inbox.saveState({ ...recovered, reactionTargets: { [contentId]: { contentId, repository: reply.repository,
     thread: reply.thread, source: message.source } }, replies: { [reply.id]: reply } }), /Cannot replace reply intent/);
   reply.id = "separate-publication";
   const target = { contentId, repository: reply.repository, thread: reply.thread, source: message.source };
   const registered = { ...recovered, reactionTargets: { [contentId]: target }, replies: { ...recovered.replies, [reply.id]: reply } };
   const currentRecord = registered.messages[message.id];
-  currentRecord.feedback = { handle: state.config.handle, eyes: { status: "queued" },
-    label: { name: legacyFeedback.label.name, status: "applied", accountId: "historical" } };
-  await inbox.save(registered);
-  assert.deepEqual(await inbox.load(), registered);
+  currentRecord.feedback = { handle: state.github.config.handle, eyes: { status: "queued" },
+    label: { name: labelName, status: "applied", accountId: "historical" } };
+  await inbox.saveState(registered);
+  assert.deepEqual(await inbox.loadState(), registered);
   for (const bad of [
-    { ...registered, reactionSince: "never" },
-    { ...registered, accountLogin: "--user" },
+    { ...registered, github: { ...registered.github, activatedAt: "never" } },
+    { ...registered, github: { ...registered.github, accountLogin: "--user" } },
     { ...registered, replies: { different: reply } },
     { ...registered, replies: { [reply.id]: reply, other: { ...reply, id: "other" } } },
     { ...registered, replies: { [reply.id]: { ...reply, status: "uncertain" } } },
@@ -736,7 +612,7 @@ test("v3 migration preserves original feedback owners and recovers interrupted p
   ]) {
     const raw = JSON.stringify(bad);
     await writeFile(statePath, raw);
-    await assert.rejects(inbox.load(), /Invalid inbox/);
+    await assert.rejects(inbox.loadState(), /Invalid (?:GitHub )?inbox/);
     assert.equal(await readFile(statePath, "utf8"), raw);
   }
 });
@@ -853,10 +729,10 @@ test("atomic settings replacement retries only transient Windows sharing failure
   assert.deepEqual(await readdir(join(dir, "pi-bots")), ["settings.json"]);
 });
 
-function telegramBinding(state: BotState): BoundTelegramState {
-  const { sessionId, sessionFile, activatedAt } = state;
-  return { version: 5, provider: "telegram", sessionId, sessionFile, activatedAt, active: true, reactionTargets: {}, messages: {}, replies: {},
-    config: { provider: "telegram", botId: "10", chats: { "-10022": cutoff }, senders: { "22": cutoff }, writesEnabled: true } };
+function telegramBinding(state: GitHubTestState): BoundTelegramState {
+  const { sessionId, sessionFile, github: { activatedAt } } = state;
+  return { version: 6, sessionId, sessionFile, reactionTargets: {}, messages: {}, replies: {},
+    telegram: { activatedAt, active: true, config: { botId: "10", assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41", chats: { "-10022": cutoff }, senders: { "22": cutoff }, writesEnabled: true } } };
 }
 
 const telegramTarget = { botId: "10", chatId: "-10022", topicId: 7, messageId: 42 };
@@ -864,38 +740,6 @@ const telegramMessage: TelegramIncoming = {
   provider: "telegram", id: telegramEventId(telegramTarget), target: telegramTarget, senderId: "22", triggeredAt: cutoff,
   addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
 };
-
-test("explicit v4 migration preserves delivery evidence and GitHub intent attribution", async t => {
-  const { inbox, state, statePath } = await fixture(t);
-  await inbox.accept(state, message);
-  const record = state.messages[message.id];
-  const original = envelope(record, state.config.handle, message.body, inbox.exposedPath(record));
-  Object.assign(record, { status: "dispatching", dispatchedAt: cutoff, envelopeDigest: digest(original) });
-  const { contentId: _content, publishedAt: _published, url: _url, ...reply } = publishedReply();
-  state.replies[reply.id] = { ...reply, status: "publishing" };
-  const legacy = JSON.stringify(state, null, 2);
-  await writeFile(statePath, legacy);
-  const before = await stat(statePath);
-  const peeked = await inbox.peekState();
-  assert.ok(peeked?.provider === "github");
-  assert.equal(peeked.version, 5);
-  assert.equal(peeked.replies[reply.id].status, "publishing");
-  assert.equal(await readFile(statePath, "utf8"), legacy);
-  assert.equal((await stat(statePath)).ino, before.ino);
-  const migrated = await inbox.loadState();
-  assert.ok(migrated?.provider === "github");
-  assert.equal(migrated.version, 5);
-  assert.equal(migrated.config.provider, "github");
-  assert.deepEqual(migrated.messages[message.id], { ...record, source: { ...record.source, provider: "github" } });
-  assert.deepEqual(migrated.replies[reply.id], { ...reply, provider: "github", status: "uncertain" });
-  assert.equal(envelope(migrated.messages[message.id], state.config.handle, message.body, inbox.exposedPath(record)), original);
-  assert.equal(await inbox.readArtifact(migrated.messages[message.id]), message.body);
-  const bad = { ...migrated, messages: { [message.id]: record } }; // Missing v5 discriminator.
-  await writeFile(statePath, JSON.stringify(bad));
-  await assert.rejects(inbox.peekState(), /Invalid inbox record/);
-  await assert.rejects(inbox.loadState(), /Invalid inbox record/);
-  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), bad);
-});
 
 test("Telegram admission acknowledges only eligible or verified duplicate events", async t => {
   const { inbox, state } = await fixture(t);
@@ -911,13 +755,13 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   assert.ok(!isGitHubRecord(record));
   assert.equal(await inbox.readArtifact(record), telegramMessage.body);
   assert.ok(envelope(record, "", telegramMessage.body).endsWith(telegramMessage.body));
-  assert.equal(matchesTelegramDelivery(record, binding, ["review_bot"]), true);
-  assert.equal(matchesTelegramDelivery(record, { ...binding, config: { ...binding.config, senders: {} } }, ["review_bot"]), false);
-  assert.equal(matchesTelegramDelivery(record, binding, ["renamed_bot"]), false);
-  const legacyEnvelope = envelope(record, "", telegramMessage.body);
+  assert.equal(matchesTelegramDelivery(record, binding.telegram, ["review_bot"]), true);
+  assert.equal(matchesTelegramDelivery(record, { ...binding.telegram, config: { ...binding.telegram.config, senders: {} } }, ["review_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, binding.telegram, ["renamed_bot"]), false);
+  const originalEnvelope = envelope(record, "", telegramMessage.body);
   const context = { botUsername: "Review_bot", sender: { name: "Jeffrey" }, chat: { type: "supergroup" as const, name: "Pi Bots", isForum: true } };
   assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, context }, []), "duplicate");
-  assert.equal(envelope(binding.messages[telegramMessage.id], "", telegramMessage.body), legacyEnvelope);
+  assert.equal(envelope(binding.messages[telegramMessage.id], "", telegramMessage.body), originalEnvelope);
   assert.equal(await inbox.acceptTelegram(binding, telegramMessage, []), "duplicate");
   const target = { ...telegramTarget, messageId: 43 };
   const rich: TelegramIncoming = { ...telegramMessage, id: telegramEventId(target), target, context, format: "rich", body: '{"text":"🌲"}' };
@@ -928,18 +772,18 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   assert.match(richEnvelope, /Received rich message JSON/);
   assert.match(richEnvelope, /Pi Bots/);
   assert.match(richEnvelope, /Development/);
-  assert.equal(binding.config.metadata?.chats["-10022"].topics?.["7"].name, "Development");
+  assert.equal(binding.telegram.config.metadata?.chats["-10022"].topics?.["7"].name, "Development");
   assert.equal(await inbox.acceptTelegram(binding, { ...rich, context: { ...context, chat: { ...context.chat, name: "Renamed" } } }, []), "duplicate");
   assert.equal(envelope(binding.messages[rich.id], "", rich.body), richEnvelope);
   const rename = { chatId: target.chatId, triggeredAt: cutoff, context, topic: { id: 7, name: "Review", messageId: 44 } };
-  const renamed = observeTelegram(binding.config, rename);
+  const renamed = observeTelegram(binding.telegram.config, rename);
   const replayed = observeTelegram(renamed, { ...rename, topic: { id: 7, name: "Old", messageId: 7 } });
   assert.equal(replayed.metadata?.chats[target.chatId].topics?.["7"].name, "Review");
-  assert.equal(binding.config.metadata?.chats[target.chatId].topics?.["7"].name, "Development");
+  assert.equal(binding.telegram.config.metadata?.chats[target.chatId].topics?.["7"].name, "Development");
   const outside = observeTelegram(replayed, { ...rename, chatId: "-999" });
   assert.equal(outside.metadata?.chats["-999"], undefined);
   assert.deepEqual(pruneTelegramMetadata({ ...outside, chats: {} })?.chats, {});
-  const updated = { ...binding, config: replayed };
+  const updated = { ...binding, telegram: { ...binding.telegram, config: replayed } };
   await inbox.saveState(updated);
   Object.assign(binding, updated);
   const laterTarget = { ...target, messageId: 45 };
@@ -953,13 +797,13 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   await assert.rejects(inbox.acceptTelegram(binding, telegramMessage, []), /digest mismatch/);
 });
 
-test("provider switch preserves mixed history and session-global intent ownership", async t => {
+test("independent provider bindings preserve mixed history and session-global intent ownership", async t => {
   const { inbox, state, statePath } = await fixture(t);
   assert.equal(await inbox.peekState(), undefined);
-  await inbox.accept(state, message);
+  await inbox.acceptGitHub(state, message);
   const github = await inbox.loadState();
-  assert.ok(github?.provider === "github");
-  const telegram = { ...telegramBinding(state), messages: github.messages };
+  assert.ok(hasGitHub(github));
+  const telegram = { ...github, telegram: telegramBinding(state).telegram };
   await inbox.saveState(telegram);
   assert.equal(await inbox.acceptTelegram(telegram, telegramMessage, ["review_bot"]), "accepted");
   const reference = telegramReference(telegramTarget);
@@ -971,9 +815,9 @@ test("provider switch preserves mixed history and session-global intent ownershi
   assert.equal((await inbox.peekState())?.replies[intent.id].status, "publishing");
   assert.equal(await readFile(statePath, "utf8"), raw);
   const current = await inbox.loadState();
-  assert.ok(current?.provider === "telegram");
+  assert.ok(hasTelegram(current) && hasGitHub(current));
   assert.equal(current.replies[intent.id].status, "uncertain");
-  const back = { ...github, messages: current.messages, replies: current.replies };
+  const { telegram: _detached, ...back } = current;
   await inbox.saveState(back);
   await assert.rejects(inbox.saveState(github), /accepted inbox history/);
   const { contentId: _content, publishedAt: _published, url: _url, ...request } = publishedReply();
@@ -983,7 +827,7 @@ test("provider switch preserves mixed history and session-global intent ownershi
   assert.deepEqual(await inbox.loadState(), back);
   const nextIntent = { ...intent, id: "call/2" };
   const publishing = { ...current, replies: { ...current.replies, [nextIntent.id]: nextIntent } };
-  await assert.rejects(inbox.saveState(publishing), /Invalid new Telegram reply intent/); // GitHub was still bound.
+  await assert.rejects(inbox.saveState(publishing), /Invalid new Telegram reply intent/); // Telegram was detached.
   await inbox.saveState(current);
   await inbox.saveState(publishing);
   const result = { ...telegramTarget, messageId: 90 };
@@ -994,23 +838,18 @@ test("provider switch preserves mixed history and session-global intent ownershi
   await inbox.saveState(published);
   assert.deepEqual(resolveTelegramReplyTarget(published, telegramReference(result)), result);
 
-  const { activatedAt: _activatedAt, ...history } = published;
-  const unbound: UnboundTelegramState = { ...history, active: false,
-    config: { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } };
-  await inbox.saveState(unbound);
-  const { config: _config, ...shared } = unbound;
-  const neutral = { ...shared, provider: null };
+  const { telegram: _removed, ...neutral } = published;
+  await inbox.saveState(neutral);
   assert.deepEqual(await inbox.peekState(), neutral);
   assert.deepEqual(await inbox.loadState(), neutral);
-  await assert.rejects(inbox.load(), /provider-aware access/);
-  assert.equal(resolveTelegramReplyTarget(unbound, reference), undefined);
-  await assert.rejects(inbox.acceptTelegram(unbound, telegramMessage, ["review_bot"]), /Reload inbox/);
+  assert.equal(resolveTelegramReplyTarget(neutral, reference), undefined);
+  await assert.rejects(inbox.acceptTelegram(published, telegramMessage, ["review_bot"]), /Reload inbox/);
 });
 
 test("bound Telegram preserves preactivation scopes but requires activation for reception and delivery", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  const { activatedAt: _activatedAt, ...binding } = telegramBinding(state);
-  const preactivation: BoundTelegramState = { ...binding, active: false };
+  const binding = telegramBinding(state);
+  const preactivation: BoundTelegramState = { ...binding, telegram: { config: binding.telegram.config, active: false } };
   await inbox.saveState(preactivation);
   assert.deepEqual(await inbox.peekState(), preactivation);
   assert.deepEqual(await inbox.loadState(), preactivation);
@@ -1018,56 +857,83 @@ test("bound Telegram preserves preactivation scopes but requires activation for 
   assert.deepEqual((await inbox.peekState())?.messages, {});
 
   const activatedAt = "2026-11-30T12:00:02.000Z";
-  const active: BoundTelegramState = { ...binding, active: true, activatedAt };
+  const active: BoundTelegramState = { ...binding, telegram: { ...binding.telegram, active: true, activatedAt } };
   await inbox.saveState(active);
   assert.equal(await inbox.acceptTelegram(active, telegramMessage, ["review_bot"]), "irrelevant");
   assert.equal(await inbox.acceptTelegram(active, { ...telegramMessage, triggeredAt: activatedAt }, ["review_bot"]), "accepted");
   const record = active.messages[telegramMessage.id];
   assert.ok(!isGitHubRecord(record));
-  assert.equal(matchesTelegramDelivery(record, preactivation, ["review_bot"]), false);
-  assert.equal(matchesTelegramDelivery(record, active, ["review_bot"]), true);
+  assert.equal(matchesTelegramDelivery(record, preactivation.telegram, ["review_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, active.telegram, ["review_bot"]), true);
 
-  const paused = { ...active, active: false } as const;
+  const paused = { ...active, telegram: { ...active.telegram, active: false } } as const;
   await inbox.saveState(paused);
   assert.deepEqual(await inbox.loadState(), paused);
-  assert.equal(matchesTelegramDelivery(record, paused, ["review_bot"]), false);
-  for (const invalid of [{ ...preactivation, active: true }, { ...paused, activatedAt: "invalid" }]) {
+  assert.equal(matchesTelegramDelivery(record, paused.telegram, ["review_bot"]), false);
+  for (const invalid of [{ ...preactivation, telegram: { ...preactivation.telegram, active: true } }, { ...paused, telegram: { ...paused.telegram, activatedAt: "invalid" } }]) {
     await writeFile(statePath, JSON.stringify(invalid));
     await assert.rejects(inbox.peekState(), /Invalid Telegram inbox state/);
   }
 });
 
-test("unbound Telegram state rejects active bindings, retained authorization, and reception progress", async t => {
+test("session writer claims are exclusive, exact-marker recovery fences the old owner", async t => {
+  const { inbox, dir, sessionId, sessionFile } = await fixture(t);
+  const other = new Inbox(dir, sessionId, sessionFile);
+  const first = await inbox.claimWriter();
+  try {
+    let observed: import("../extensions/inbox.ts").SessionWriterInfo | undefined;
+    await assert.rejects(other.claimWriter(), error => {
+      if (!(error instanceof SessionWriterBusy)) return false;
+      observed = error.observed;
+      return true;
+    });
+    assert.ok(observed);
+    assert.equal(first.fence(), true);
+    await other.recoverWriter(observed);
+    assert.equal(first.fence(), false);
+    const second = await other.claimWriter();
+    try {
+      await first.close();
+      assert.equal(second.fence(), true);
+      await assert.rejects(inbox.recoverWriter(observed), /Session writer changed/);
+      assert.equal(second.fence(), true);
+    } finally { await second.close(); }
+    const third = await inbox.claimWriter();
+    await third.close();
+  } finally { await first.close(); }
+});
+
+test("unsupported inbox formats fail closed without modifying data", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  const { activatedAt: _activatedAt, ...history } = telegramBinding(state);
-  const config = { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } as const;
-  const unbound = { ...history, active: false, config } as const;
-  await inbox.saveState(unbound);
+  await inbox.acceptGitHub(state, message);
+  const original = await readFile(state.messages[message.id].artifactPath);
+  for (const version of [1, 2, 3, 4, 5, 7, undefined]) {
+    const raw = JSON.stringify({ ...state, version });
+    await writeFile(statePath, raw);
+    await assert.rejects(inbox.peekState(), /Unsupported inbox version/);
+    await assert.rejects(inbox.loadState(), /Unsupported inbox version/);
+    await assert.rejects(inbox.saveState(state), /Unsupported inbox version/);
+    await assert.rejects(inbox.acceptGitHub(state, { ...message, id: "new", contentId: "new" }), /Unsupported inbox version/);
+    assert.equal(await readFile(statePath, "utf8"), raw);
+    assert.deepEqual(await readFile(state.messages[message.id].artifactPath), original);
+  }
+});
+
+test("current inbox rejects unsupported fields and missing artifact aliases or assignment IDs", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  await inbox.acceptGitHub(state, message);
+  const record = state.messages[message.id];
+  const telegram = telegramBinding(state).telegram;
   for (const invalid of [
-    { ...unbound, active: true },
-    { ...unbound, activatedAt: cutoff },
-    { ...unbound, config: { ...config, senders: { "22": cutoff } } },
-    { ...unbound, config: { ...config, chats: { "-10022": cutoff } } },
-    { ...unbound, config: { ...config, botId: "not-an-id" } },
-    { ...unbound, config: { ...config, botId: null } },
-    { ...unbound, config: { ...config, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" } },
-    { ...unbound, checkpoints: {} },
+    { ...state, active: true },
+    { ...state, config: {} },
+    { ...state, messages: { [message.id]: { ...record, fileName: undefined } } },
+    { ...state, messages: { [message.id]: { ...record, source: { ...record.source, provider: undefined } } } },
+    { ...state, telegram: { ...telegram, config: { ...telegram.config, assignmentId: undefined } } },
   ]) {
     const raw = JSON.stringify(invalid);
     await writeFile(statePath, raw);
-    await assert.rejects(inbox.peekState(), /Invalid Telegram inbox state/);
+    await assert.rejects(inbox.peekState(), /Invalid .*inbox/);
     assert.equal(await readFile(statePath, "utf8"), raw);
-  }
-});
-
-test("provider-neutral unbound state rejects configuration and active authority", async t => {
-  const { inbox, state, statePath } = await fixture(t);
-  const unbound = { version: 5, provider: null, active: false, sessionId: state.sessionId, sessionFile: state.sessionFile,
-    messages: {}, replies: {}, reactionTargets: {} } as const;
-  await inbox.saveState(unbound);
-  assert.deepEqual(await inbox.loadState(), unbound);
-  for (const invalid of [{ ...unbound, active: true }, { ...unbound, config: {} }, { ...unbound, activatedAt: cutoff }]) {
-    await writeFile(statePath, JSON.stringify(invalid));
-    await assert.rejects(inbox.peekState(), /Invalid unbound inbox state/);
   }
 });

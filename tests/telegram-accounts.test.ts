@@ -8,8 +8,8 @@ import { pollTelegram, type TelegramUpdate } from '../extensions/telegram.ts';
 
 const token = '100:fixture_agent';
 const managerToken = '200:fixture_manager';
-const owner = { sessionId: 'session' };
-const otherOwner = { sessionId: 'other' };
+const owner = { sessionId: 'session', assignmentId: 'e67ebca0-ab3e-4d7b-b88e-223323b78f41' };
+const otherOwner = { sessionId: 'other', assignmentId: 'd9256657-8242-4445-b16b-103537b956d7' };
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'pi-bots-accounts-'));
@@ -291,13 +291,13 @@ test('reservation inspection and explicit recovery do not require a readable cre
 });
 
 
-test('explicit moves fence legacy and previous assignments, including A → B → A', async t => {
+test('explicit moves fence previous assignments, including A → B → A', async t => {
   const { accounts } = fixture(t);
   await accounts.importToken(token);
-  accounts.reserve('100', owner); // legacy assignment
-  const legacyLock = await accounts.lockBinding('100', owner);
+  accounts.reserve('100', owner);
+  const previousLock = await accounts.lockBinding('100', owner);
   await assert.rejects(accounts.claimBinding('100', otherOwner, owner), /holds this bot/);
-  await legacyLock.close();
+  await previousLock.close();
   const b = await accounts.claimBinding('100', otherOwner, owner);
   assert.ok(b.owner.assignmentId);
   assert.equal(b.fence(), true);
