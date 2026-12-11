@@ -4036,3 +4036,99 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   assert.equal(accounts.reservation("710"), undefined);
   assert.equal(accounts.reservation("711")?.sessionId, id);
 });
+
+test("GitHub and Telegram independently receive, publish, pause, resume and remove in one session", async t => {
+  let polls = 0;
+  let telegramSends = 0;
+  let githubSends = 0;
+  const entered = gate<void>();
+  const resume = gate<void>();
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      if (++polls === 1) return telegramOk([{ update_id: 1, message: {
+        chat: privateChat, message_id: 7, from: telegramHuman, date: 1_800_000_000, text: "Telegram request",
+      } }]);
+      if (body.offset !== undefined) return telegramOk([]);
+      return untilAborted(signal);
+    }
+    assert.equal(method, "sendRichMessage");
+    telegramSends++;
+    return telegramOk({ chat: privateChat, date: 1_800_000_000, message_id: 90, from: telegramBot,
+      rich_message: { blocks: [] }, reply_to_message: { chat: privateChat, message_id: 7, date: 1_800_000_000 } });
+  });
+  const h = await harness(t, async () => ({ ...noMessages, messages: [original("github-request")] }),
+    undefined, undefined, undefined, undefined, {
+      resolveReply: async () => replyDestination,
+      publishReply: async () => {
+        githubSends++;
+        entered.release();
+        await resume.promise;
+        return publishedFixture(githubSends);
+      },
+    }, fakeFetch);
+  const id = "simultaneous-providers";
+  const s = h.session(id);
+  await s.inbox.save(state(id, s.file, true));
+  await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  s.setIdle(false);
+  await s.start();
+  try {
+    await waitFor(async () => {
+      const current = await s.observeState();
+      return current?.messages["github-request"] && current.messages["telegram:710:42:7"] &&
+        current.github?.checkpoints[repository.id + ":issue_comments"];
+    });
+    const both = await s.inbox.peekState();
+    assert.ok(both?.github?.active && both.telegram?.active);
+    assert.equal(s.statuses.at(-1), "● GH @bot · 1 pending │ ● TG @Review_bot · 1 pending");
+    const context = await s.promptContext("custom");
+    assert.match(String(context.message?.content), /"platform":"GitHub"/);
+    assert.match(String(context.message?.content), /"platform":"Telegram"/);
+    s.projectedMessages.push(context.message!);
+    assert.deepEqual(await s.promptContext(), { sections: context.sections, message: undefined });
+
+    const ghReply = s.reply("github-in-flight");
+    await entered.promise;
+    s.selections.push("Telegram", 0, "Pause listening");
+    await s.command("bot-config");
+    const paused = await s.inbox.peekState();
+    assert.ok(paused?.github?.active && paused.telegram && !paused.telegram.active);
+    assert.equal(paused.replies["github-in-flight"].status, "publishing");
+    assert.deepEqual((await s.reply("telegram-paused", "Reply", undefined, "telegram:710:42:0:7")).structuredContent,
+      { status: "failed", reason: "not_authorized" });
+    await s.command("bot");
+    await waitFor(() => polls >= 2 && s.statuses.at(-1)?.includes("● TG @Review_bot · 1 pending"));
+    assert.equal((await s.inbox.peekState())?.replies["github-in-flight"].status, "publishing");
+    resume.release();
+    assert.equal((await ghReply).structuredContent.status, "published");
+
+    const tgReply = await s.reply("telegram-reply", "Reply", undefined, "telegram:710:42:0:7");
+    assert.deepEqual(tgReply.structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    assert.deepEqual((await s.reply("telegram-reply", "Reply")).structuredContent, { status: "uncertain" });
+    assert.equal(githubSends, 1);
+    assert.equal(telegramSends, 1);
+    s.selections.push("Telegram", 0, "Pause listening");
+    await s.command("bot-config");
+    s.setIdle(true);
+    await s.settled();
+    const delivered = await waitFor(() => h.sent[0]);
+    assert.match(delivered.text, /github-request|Incoming GitHub message/);
+    const entry = userEntry(delivered.text);
+    s.entries.push(entry);
+    await appendFile(s.file, JSON.stringify(entry) + "\n");
+    s.setIdle(false);
+    await s.settled();
+    await waitFor(async () => (await s.observeState())?.messages["github-request"].status === "delivered");
+    assert.equal((await s.inbox.peekState())?.messages["telegram:710:42:7"].status, "pending");
+    await s.command("bot-stop");
+    const stopped = await s.inbox.peekState();
+    assert.ok(stopped?.github && !stopped.github.active && stopped.telegram && !stopped.telegram.active);
+    s.selections.push("Telegram", 0, "Remove from Pi Bots");
+    await s.command("bot-config");
+    const removed = await s.inbox.peekState();
+    assert.ok(removed?.github && !removed.telegram);
+    assert.equal(removed.replies["github-in-flight"].status, "published");
+    assert.equal(removed.replies["telegram-reply"].status, "published");
+    assert.equal(removed.messages["telegram:710:42:7"].status, "pending");
+  } finally { resume.release(); }
+});

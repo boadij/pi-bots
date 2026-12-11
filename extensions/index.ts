@@ -775,7 +775,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       parts.push(render("TG", username ? "@" + username : "#" + botId, operational.telegram));
     }
     if (operational.sharedAttention) parts.push(render("Bots", undefined, { readiness: "not verified", label: "attention required" }));
-    b.ctx.ui.setStatus("bot", parts.length ? parts.join(fg("muted", " │ ")) : undefined);
+    b.ctx.ui.setStatus("bot", parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0]);
   }
 
   function failStorage(b: Binding) {
@@ -2880,7 +2880,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const previous = githubState(b);
             const active = quick || (previous?.github.active ?? true);
             const window = receptionWindow(previous?.github, b.state?.reactionTargets ?? {}, config);
-            // Keep reply provenance across provider switches, not the old scan window.
+            // Keep historical reply provenance after reconfiguration, not the old scan window.
             if ((!previous && b.state) || (previous && previous.github.account.id !== account.id)) {
               window.checkpoints = {};
               window.reactionTargets = Object.fromEntries(Object.entries(b.state?.reactionTargets ?? window.reactionTargets).map(([id, target]) =>

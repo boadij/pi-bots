@@ -1,6 +1,6 @@
 # 0012: Native Telegram communication
 
-**Status:** Accepted
+**Status:** Accepted; session-wide provider exclusivity and v5 state superseded by [0014](0014-independent-provider-bindings.md).
 
 ## Context
 

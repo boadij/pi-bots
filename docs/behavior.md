@@ -111,13 +111,14 @@ registered replies retain their session-specific ownership.
 **Remove from Pi Bots** in GitHub settings stops monitoring and clears the
 session binding without changing `gh` credentials or the profile default.
 Accepted history stays available in `/bot-inbox`. Reconfiguration starts new
-reception windows; no provider is active after removal until configured again.
+reception windows for that binding. Removing GitHub does not pause or detach Telegram.
 
-`/bot-stop` pauses monitoring and delivery without deleting the backlog.
-Running `/bot` again with unchanged configuration resumes and catches up on
-surviving, verifiable requests. An already-active listener with a live poll
-generation and unchanged handle is a no-op. Bare `/bot` uses the saved handle
-when configured and the verified bot account login on first setup. Use
+`/bot-stop` pauses all configured listeners without deleting the backlog.
+Bare `/bot` resumes configured, eligible listeners independently; if neither
+is configured, it initializes GitHub using the verified bot account login.
+`/bot <handle>` only configures or resumes GitHub. An already-active GitHub
+listener with a live poll generation and unchanged handle is a no-op.
+Use
 `/bot-status` for inspection; bare `/bot` is no longer a status command.
 Former `/bot config`, `/bot inbox` and `/bot stop` arguments are rejected
 with directions to `/bot-config`, `/bot-inbox` and `/bot-stop`. Continuously eligible scope keeps its original
@@ -380,8 +381,8 @@ from inbound coverage.
 Starting with 0.2.0, Pi Bots uses the `pi-bots/` storage directory. Existing
 listeners must be configured again. Previously stored artifacts are not deleted.
 
-Within that directory, valid version 1–4 inboxes upgrade atomically to version 5
-on startup. Read-only inspection can project the new format without writing or
+Within that directory, valid version 1–5 inboxes upgrade atomically to version 6
+on startup under exclusive session writer ownership. Read-only inspection can project the new format without writing or
 marking in-flight replies uncertain. Migration validates before replacement and
 fails closed on invalid state. It identifies existing history as GitHub without
 inventing account attribution, and preserves message keys, canonical and exposed
@@ -397,19 +398,34 @@ whole second after upgrade. Verified existing mention artifacts can seed
 reaction targets, but reactions before the cutoff are not replayed. Prior
 deliveries do not gain feedback intents. Writes default to enabled for future
 confirmed deliveries, with no receipt label configured by default. Older
-extensions that do not understand v5 cannot read it, even for a GitHub-only
+extensions that do not understand v6 cannot read it, even for a GitHub-only
 session. Downgrading the extension does not convert the inbox back.
 
-Each v5 inbox has one current provider configuration and can retain messages
-and reply intents from both providers. Changing provider or unbinding Telegram
-does not erase accepted history or grant authority over historical sources.
-An unbound session has no provider, configuration or activation cutoff. Older
-unbound Telegram snapshots normalize to this state when loaded. Neither
-provider gains authority until explicitly configured again; older versions
-cannot read the provider-neutral state.
-Reply intent IDs are session-wide, not provider-specific: switching providers
-does not free an ID for reuse. Startup recovery changes saved in-flight reply
-intents to uncertain, not to pending publication.
+Each v6 inbox has optional independent GitHub and Telegram bindings and shared
+message history, reaction targets and reply intents. Version 5 migration keeps
+the saved provider's authority, reception cutoffs and assignment unchanged.
+An unbound v5 state migrates with neither binding configured. Removing either
+binding retains accepted history and does not grant authority over old sources.
+Reply intent IDs are session-wide, not provider-specific: changing or removing
+a binding does not free an ID for reuse. Startup recovery changes saved in-flight
+reply intents to uncertain, not to pending publication. Provider reconnection
+does not run session recovery.
+
+A profile-local exclusive session writer lock protects the shared inbox across
+runtime instances, independently of the Telegram account operation lock.
+A competing Pi Bots instance cannot recover intents, admit, deliver or publish.
+Stop the owning runtime before reclaiming its lock in `/bot-config`; recovery
+requires explicit confirmation of the observed owner, not a timeout or PID
+check. A normal shutdown releases the lock. If an interrupted lock release
+leaves an empty or invalid lock directory, inspect it only after stopping all
+runtimes for that session. Stop older Pi Bots runtimes before upgrading; they
+do not participate in this session writer protocol. This does not prevent
+another application from modifying the Pi transcript.
+
+Both providers use the same Pi session and model context. They are not separate
+confidentiality compartments. A request on either provider may influence later
+responses; replies use the explicitly selected destination. There is no automatic
+cross-provider forwarding.
 
 Accepted GitHub Markdown is stored verbatim under
 `<agent-dir>/pi-bots/sessions/<session-id>/artifacts/` in the active Pi profile.
@@ -727,26 +743,25 @@ attention conditions and reports session-wide inbox and reply history,
 including uncertain publications by provider even after a binding is removed.
 Inspect the external conversation before issuing another reply after uncertainty.
 
-The native Pi footer shows the provider (`GH` or `TG`), handle, and one
-configured destination with a `+N` count of additional destinations. Telegram
-prefers a group over a private chat, uses last-observed names when known and
-falls back to IDs. GitHub shows its first configured repository. Long
-destination labels are shortened; detailed chat, repository and thread scope
-remain available in `/bot-status`. The indicator describes readiness and
-reported problems, not proof of remote coverage. Pi's current theme supplies
-the colors whenever the status is updated.
+The native Pi footer shows configured providers in GitHub (`GH`), then Telegram
+(`TG`) order, with their handle and independent readiness or problem indicators.
+For example, `● GH @reviewer │ ○ TG @reviewer_bot · paused`. Repository, chat
+and thread scope remain in `/bot-status` and settings. Shared storage problems
+and unresolved detached history appear separately. The indicator describes
+readiness and reported problems, not proof of remote coverage. Pi's current
+theme supplies the colors whenever the status is updated.
 
 | Status indicator | Meaning |
 | --- | --- |
-| `● GH @reviewer · owner/repo` | Active, without a currently reported problem |
-| `● TG @reviewer_bot · Pi Bots +1` | Active with two authorized chats |
-| `● GH @reviewer · 2 pending · owner/repo` | Active, with two pending or dispatching requests |
-| `● GH @reviewer · connecting… · owner/repo` | Activation or initial verification in progress |
-| `● TG @reviewer_bot · not verified · Pi Bots` | Configured active but runtime readiness is not verified |
-| `● GH @reviewer · degraded · owner/repo` | Unavailable, incomplete or overdue coverage, rejected/unverified actions or write diagnostics |
-| `● TG @reviewer_bot · feedback issue · Pi Bots` | Delivery reaction problem |
-| `● GH @reviewer · attention required · owner/repo` | A reported problem, held message or uncertain delivery/reply |
-| `○ TG @reviewer_bot · paused · Pi Bots` | Monitoring and delivery paused |
+| `● GH @reviewer` | Active, without a currently reported problem |
+| `● TG @reviewer_bot` | Active, without a currently reported problem |
+| `● GH @reviewer · 2 pending` | Active, with two pending or dispatching requests |
+| `● GH @reviewer · connecting…` | Activation or initial verification in progress |
+| `● TG @reviewer_bot · not verified` | Configured active but runtime readiness is not verified |
+| `● GH @reviewer · degraded` | Unavailable, incomplete or overdue coverage, rejected/unverified actions or write diagnostics |
+| `● TG @reviewer_bot · feedback issue` | Delivery reaction problem |
+| `● GH @reviewer · attention required` | A reported problem, held message or uncertain delivery/reply |
+| `○ TG @reviewer_bot · paused` | Monitoring and delivery paused |
 
 Unknown handles use an ID when available or are omitted during first
 activation. An unconfigured or disconnected binding without a reported problem
