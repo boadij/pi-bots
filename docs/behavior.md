@@ -686,16 +686,29 @@ For Telegram controls and diagnostics, see [Setup and controls](#setup-and-contr
 Use `/bot-status` to inspect the configured account, repositories, authorized senders,
 source and thread scope, polling coverage, pending feedback and reply outcomes.
 
+The native Pi footer shows the provider (`GH` or `TG`), handle, and one
+configured destination with a `+N` count of additional destinations. Telegram
+prefers a group over a private chat, uses last-observed names when known and
+falls back to IDs. GitHub shows its first configured repository. Long
+destination labels are shortened; detailed chat, repository and thread scope
+remain available in `/bot-status`. The indicator describes readiness and
+reported problems, not proof of remote coverage. Pi's current theme supplies
+the colors whenever the status is updated.
+
 | Status indicator | Meaning |
 | --- | --- |
-| `● bot: @reviewer` | Active, without a currently reported problem |
-| `● bot: @reviewer · 2 pending` | Active, with two pending or dispatching requests |
-| `● bot: @reviewer · connecting…` | Activation or initial verification in progress |
-| `● bot: @reviewer · degraded` | Unavailable, incomplete or overdue coverage, rejected/unverified actions or write diagnostics |
-| `● bot: @reviewer · attention required` | A reported problem, held message or uncertain delivery/reply |
-| `○ bot: @reviewer · paused` | Monitoring and delivery paused |
+| `● GH @reviewer · owner/repo` | Active, without a currently reported problem |
+| `● TG @reviewer_bot · Pi Bots +1` | Active with two authorized chats |
+| `● GH @reviewer · 2 pending · owner/repo` | Active, with two pending or dispatching requests |
+| `● GH @reviewer · connecting… · owner/repo` | Activation or initial verification in progress |
+| `● GH @reviewer · degraded · owner/repo` | Unavailable, incomplete or overdue coverage, rejected/unverified actions or write diagnostics |
+| `● TG @reviewer_bot · feedback issue · Pi Bots` | Delivery reaction problem |
+| `● GH @reviewer · attention required · owner/repo` | A reported problem, held message or uncertain delivery/reply |
+| `○ TG @reviewer_bot · paused · Pi Bots` | Monitoring and delivery paused |
 
-The handle is omitted when it is not yet known, for example during first activation.
+Unknown handles use an ID when available or are omitted during first
+activation. An unconfigured or disconnected binding without a reported problem
+does not occupy the footer.
 
 Reaction diagnostics in `/bot-status` identify the target and show the last
 observed failure reason and scheduled retry time (UTC), or the due time for
