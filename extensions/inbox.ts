@@ -1013,6 +1013,13 @@ export class Inbox {
     return directoriesReady(create, paths);
   }
 
+  private validateSession(state: { sessionId?: unknown; sessionFile?: unknown }): void {
+    if (state.sessionId !== this.sessionId ||
+      (state.sessionFile !== undefined && state.sessionFile !== this.sessionFile)) {
+      throw new Error("Inbox belongs to a different Pi session");
+    }
+  }
+
   private validate(state: unknown): asserts state is ProviderState | V5State | BotState | V3State | V2State | LegacyState {
     if (!object(state) || (state.version !== 1 && state.version !== 2 && state.version !== 3 && state.version !== 4 && state.version !== 5 && state.version !== 6) ||
       (state.version !== 6 && typeof state.active !== "boolean") || !object(state.messages)) {
@@ -1089,10 +1096,7 @@ export class Inbox {
         replies.set(id, { ...reply, provider: "github" });
       }
     }
-    if (state.sessionId !== this.sessionId ||
-      (state.sessionFile !== undefined && state.sessionFile !== this.sessionFile)) {
-      throw new Error("Inbox belongs to a different Pi session");
-    }
+    this.validateSession(state);
     const replyIndex = Object.fromEntries(replies);
     const deliveryIds = new Set<string>();
     const fileNames = new Set<string>();
@@ -1310,6 +1314,7 @@ export class Inbox {
   }
 
   async acceptGitHub(state: GitHubState, message: IncomingMessage): Promise<boolean> {
+    this.validateSession(state);
     const stored = await this.currentState();
     const { body, ...source } = message;
     const github = state.github;

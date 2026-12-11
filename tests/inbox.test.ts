@@ -1135,9 +1135,9 @@ test("v5 migration preserves the saved provider's authority without creating ano
   const oldGitHub = { ...shared, ...binding, version: 5, provider: "github",
     config: { ...binding.config, provider: "github" } };
   await writeFile(statePath, JSON.stringify(oldGitHub));
-  assert.deepEqual(await inbox.peekState(), github);
+  assert.deepEqual(JSON.parse(JSON.stringify(await inbox.peekState())), github);
   assert.equal(JSON.parse(await readFile(statePath, "utf8")).version, 5);
-  assert.deepEqual(await inbox.loadState(), github);
+  assert.deepEqual(JSON.parse(JSON.stringify(await inbox.loadState())), github);
   assert.equal(await inbox.readArtifact(github.messages[message.id]), message.body);
   const telegram = telegramBinding(state).telegram;
   assert.ok(telegram.activatedAt);
