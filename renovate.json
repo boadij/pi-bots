@@ -29,19 +29,14 @@
         "minor",
         "patch"
       ],
-      "groupName": "npm non-major updates",
-      "matchPackageNames": [
-        "!@earendil-works/pi-coding-agent",
-        "!@earendil-works/pi-tui"
-      ]
+      "groupName": "npm non-major updates"
     },
     {
       "matchManagers": [
         "npm"
       ],
       "matchPackageNames": [
-        "@earendil-works/pi-coding-agent",
-        "@earendil-works/pi-tui"
+        "@earendil-works/pi-*"
       ],
       "matchDepTypes": [
         "devDependencies"
