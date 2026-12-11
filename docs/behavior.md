@@ -628,8 +628,10 @@ and prevents ACK of that update or anything after it. An ACK is a short
 `getUpdates` call with the next offset; any updates it returns are processed,
 not discarded. After an ambiguous ACK or a stale offset the transport resumes
 without an offset. There is no durable update-ID high-water mark. Deduplication
-uses bot, chat and message identity, not the update ID; an apparent duplicate
-must agree with the stored source and verified artifact or it is held.
+uses bot, chat and message identity for ordinary messages; reactions have
+independent event IDs derived from the receiving bot, update ID and event time.
+An apparent duplicate must agree with the stored event and verified artifact
+or it is held. A replay does not replace the first accepted reply snapshot.
 
 Telegram [retains unconfirmed updates for no longer than 24 hours](https://core.telegram.org/bots/api#getting-updates).
 Downtime can therefore leave a gap that a later successful poll cannot rule
@@ -670,18 +672,49 @@ Accepted plain text is kept verbatim as UTF-8 with its native entity metadata.
 Supported rich content is stored as the structured rich-message JSON, not
 as reconstructed Markdown. Oversized accepted artifacts remain intact. Bot
 senders, anonymous and forwarded messages, and channel posts are excluded.
-Edits, human reaction triggers, inbound documents and arbitrary media,
+Edits, inbound documents and arbitrary media,
 unsupported rich blocks, service messages and Guest Mode are not ordinary
 request inputs. The transport does not turn a caption or a text projection
 of unsupported content into a partial request.
+
+When an accepted request is a native same-chat/same-topic reply, its envelope
+also includes the referenced message identity, observed author, available
+plain or rich content and any selected text/rich quote supplied by Telegram.
+The original incoming artifact remains unchanged. Referenced content is
+stored separately under its verified digest; the first accepted snapshot is
+immutable. Cross-chat/topic replies and downloading referenced media are
+not supported; unavailable parent content is identified explicitly. Quoted
+text and referenced authors do not establish addressing or write authority.
+
+The listener also subscribes to native `message_reaction` updates. Telegram
+[requires administrator status](https://core.telegram.org/bots/api#update) in
+the chat for those updates; ordinary messaging does not. Private-chat
+reaction availability has not been verified. Reactions from identifiable,
+currently authorized humans at or after the usual reception cutoffs are
+accepted only on previously accepted messages or locally registered
+successful bot replies in this session. Anonymous, bot, paid, unknown-target
+and removal-only updates are ignored. One event includes the previous and
+new supported reaction sets when at least one standard or custom emoji was
+added. No emoji has a predefined action; removing a reaction does not cancel
+work. Custom emoji IDs are preserved, not resolved into stickers.
+
+A reaction's artifact contains the verified original target content when
+available, not a new publication. The envelope identifies the reacting user,
+reaction sets, target and content provenance. Previously registered bot
+replies without retained bodies can still be referenced but their content
+is explicitly unavailable. For new replies, exact submitted Markdown is
+stored before publication; it is not claimed to be a snapshot of Telegram's
+rendering. Neither feature creates additional reply destinations or changes
+session/account ownership. No additional polling or history retrieval.
 
 ### Delivery, replies and feedback
 
 Telegram reuses the [durable inbox and receipt checks](#inbox-and-recovery).
 The native card uses `pi-bots-telegram`, with an ordinary user-message fallback
 for a first request without a verifiable transcript. Oversized artifacts
-(over 128 KiB) are held for inspection, not truncated. Delivery is not task
-completion.
+(over 128 KiB) and contextual envelopes over 128 KiB are held for inspection,
+not truncated. Fan-in still uses the total envelope byte budget. Delivery
+is not task completion.
 
 Use `bot_reply({thread, body})` with the exact reference from an accepted
 Telegram envelope or a registered publication result, not a chat ID,
@@ -706,7 +739,9 @@ can still be reported as not registered if saving its local outcome fails.
 Telegram writes default to on for a new binding without previous settings.
 The **Telegram writes** toggle controls both replies and receipt feedback,
 not reception. Pi Bots can attempt an 👀 reaction after locally confirming
-delivery. A failed or ambiguous reaction does not trigger a retry or replay;
+delivery of an ordinary incoming message. Incoming reaction events do not
+produce another receipt reaction on their target. A failed or ambiguous
+receipt reaction does not trigger a retry or replay;
 check `/bot-status` for diagnostics. An active webhook or reported receiver
 conflict prevents normal polling. Stop the competing receiver or resolve the
 webhook outside Pi Bots before resuming; Pi Bots does not drop pending updates.
