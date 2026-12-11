@@ -469,8 +469,20 @@ Incoming dispatch waits for successful polling verification, including during
 routine revalidation. If revalidation interrupts a dispatch that was saved
 but is known not to have been sent to Pi, it returns to pending.
 
-Busy sessions queue messages without interruption. Resuming the exact saved
-session restores its listener; forks start inactive. Independent sessions can
+Busy sessions queue messages without interruption. At the startup of a bot-triggered
+run, Pi Bots includes additional independently eligible pending requests as native
+custom messages in the same initial model context. It does not delay delivery to
+form a batch, attach requests to unrelated local prompts, or interrupt an active turn.
+The oldest eligible request triggers the run; additional requests follow in reception
+order, up to 32 messages and 256 KiB of combined envelopes (including the trigger).
+An individually eligible trigger may exceed the aggregate budget, in which case it
+runs alone. An eligible request that does not fit remains pending with later requests.
+Startup artifact verification is bounded to 31 additional attempts. Each request keeps
+its own durable attempt, exact envelope, reply destination and receipt. A native
+submission may remain queued if startup fails; missing receipts are uncertain, not
+proof that replay is safe.
+
+Resuming the exact saved session restores its listener; forks start inactive. Independent sessions can
 listen in the same directory, but opening the same transcript in multiple
 processes is unsupported. Pi Bots cannot restart a terminated Pi process or
 restore a listener whose session was never saved.

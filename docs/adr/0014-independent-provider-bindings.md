@@ -15,8 +15,9 @@ bindings. Each binding owns its configuration, activation, verification,
 reception progress and remote authority. Retain one session identity, immutable
 accepted history, reaction provenance, publication intents and delivery pump.
 The oldest eligible pending record can be delivered without waiting for a
-paused or unavailable provider. Keep the existing single-outstanding-dispatch
-and exact-receipt rules; fan-in is a separate change.
+paused or unavailable provider. Keep the exact-receipt rules. Recipient fan-in permits multiple outstanding
+dispatches in one bot-triggered startup; see [delivery and recovery](../behavior.md#inbox-and-recovery)
+and [issue #74](https://github.com/boadij/pi-bots/issues/74).
 
 Use an exclusive profile-local session writer lock for startup recovery
 and inbox mutations. Retain the independent Telegram account

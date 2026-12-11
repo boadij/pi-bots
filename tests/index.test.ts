@@ -189,9 +189,10 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       messageEnded: async (role: "user" | "custom") => { await handlers.get("message_end")!({ message: { role } }, ctx); },
       command: (name: string, arg = "") => commandHandlers.get(name)!(arg, ctx),
-      promptContext: async (messageType: "user" | "custom" = "user") => {
+      promptContext: async (messageType: "user" | "custom" = "user", trigger?: { text: string; message?: CustomSubmission }) => {
         const sections: Record<string, string> = { other: "preserved" };
-        const result = await handlers.get("before_agent_start")!({ messageType, systemPromptOptions: { sections } }, ctx) as
+        const result = await handlers.get("before_agent_start")!({ messageType, prompt: trigger?.text, message: trigger?.message,
+          systemPromptOptions: { sections } }, ctx) as
           { message?: CustomSubmission } | undefined;
         return { sections, message: result?.message };
       },
@@ -788,6 +789,55 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes.status === "applied");
   assert.equal((await session.state())?.messages.msg.status, "delivered");
   assert.equal(h.sent.length, 1);
+});
+
+test("startup fan-in preserves ordering, byte budget and independent uncertain receipts", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("fan-in");
+  await writeFile(s.file, JSON.stringify(userEntry("local prompt")) + "\n");
+  const saved = state("fan-in", s.file, true);
+  await s.inbox.saveState(saved);
+  const incoming = [
+    original("a", "@bot " + "a".repeat(100 * 1024)),
+    original("b", "@bot " + "b".repeat(90 * 1024)),
+    original("c", "@bot " + "c".repeat(80 * 1024)),
+    original("d", "@bot small"),
+  ];
+  for (const message of incoming) assert.equal(await s.inbox.acceptGitHub(saved, message), true);
+  await s.start();
+  const first = await waitFor(() => h.sent[0]);
+  s.setIdle(false);
+  await s.promptContext("user", { text: "unrelated local prompt" });
+  await s.promptContext("custom", { ...first, message: { ...first.message!, customType: "unrelated" } });
+  assert.equal(h.sent.length, 1);
+  await s.promptContext("custom", first);
+  assert.equal(h.sent.length, 2);
+  assert.deepEqual(h.sent[1].options, { deliverAs: "nextTurn" });
+  const attempted = (await s.state())!.messages;
+  assert.equal(attempted.a.status, "dispatching");
+  assert.equal(attempted.b.status, "dispatching");
+  assert.equal(attempted.b.envelopeDigest, digest(h.sent[1].text));
+  assert.equal(attempted.c.status, "pending");
+  assert.equal(attempted.d.status, "pending");
+  await s.promptContext("custom", first);
+  assert.equal(h.sent.length, 2);
+  const entry = customEntry(first.text);
+  s.entries.push(entry);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  await s.start();
+  const recovered = (await s.state())!.messages;
+  assert.equal(recovered.a.status, "delivered");
+  assert.equal(recovered.b.status, "uncertain");
+  assert.equal(recovered.c.status, "pending");
+  assert.equal(recovered.d.status, "pending");
+  s.setIdle(true);
+  await s.settled();
+  const next = await waitFor(() => h.sent[2]);
+  assert.ok(next.text.endsWith(incoming[2].body));
+  s.setIdle(false);
+  await s.promptContext("custom", next);
+  assert.ok(h.sent[3].text.endsWith(incoming[3].body));
+  assert.equal(h.sent.length, 4);
 });
 
 test("uses the fallback until a nonempty regular transcript exists", async t => {

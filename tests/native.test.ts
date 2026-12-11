@@ -22,7 +22,7 @@ async function until<T>(check: () => T | Promise<T>, description: string): Promi
   throw new Error("Timed out: " + description);
 }
 
-test("native Pi persists first and subsequent bot deliveries and deduplicates after reopening", { timeout: 60_000 }, async t => {
+test("native Pi fans in first and subsequent bot deliveries and deduplicates after reopening", { timeout: 60_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-"));
   const agentDir = join(dir, "agent");
   const sessions = join(dir, "sessions");
@@ -45,6 +45,8 @@ test("native Pi persists first and subsequent bot deliveries and deduplicates af
   const a = message(1, "Request A\r\nUnicode: café 雪\n  ");
   const b = message(2, "Request B\n");
   const c = message(3, "Request C");
+  const d = message(4, "Request D");
+  const e = message(5, "Request E");
   const pending = [a];
   const acknowledgements: number[] = [];
   const reactions: number[] = [];
@@ -85,8 +87,12 @@ test("native Pi persists first and subsequent bot deliveries and deduplicates af
   const modelInputs: string[][] = [];
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  let releaseStartup!: () => void;
+  const startupGate = new Promise<void>(resolve => { releaseStartup = resolve; });
+  let firstStartup = true;
   let runtime: AgentSessionRuntime | undefined;
   t.after(async () => {
+    releaseStartup();
     release();
     try { await runtime?.dispose(); }
     finally { await rm(dir, { recursive: true, force: true }); }
@@ -108,7 +114,15 @@ test("native Pi persists first and subsequent bot deliveries and deduplicates af
         settingsManager: SettingsManager.inMemory({ cacheWarming: "off" }),
         resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
           disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
-          extensionFactories: [pi => registerBot(pi, () => agentDir, undefined, undefined, telegramFetch)] },
+          extensionFactories: [pi => {
+            pi.on("before_agent_start", async () => {
+              if (firstStartup) {
+                firstStartup = false;
+                await startupGate;
+              }
+            });
+            registerBot(pi, () => agentDir, undefined, undefined, telegramFetch);
+          }] },
       });
       assert.deepEqual(services.diagnostics, []);
       return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager,
@@ -154,26 +168,35 @@ test("native Pi persists first and subsequent bot deliveries and deduplicates af
   });
   const diskReceipts = async () => receipts((await readFile(sessionFile, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)));
   const session = await open(manager);
+  await until(() => !firstStartup, "fresh startup boundary");
+  pending.push(b);
+  await until(async () => (await record(2))?.status === "pending", "fresh startup backlog");
+  await until(() => acknowledgements.includes(3), "fresh backlog admitted");
+  releaseStartup();
   await until(() => modelInputs.length === 1, "first model invocation");
   assert.equal(session.isIdle, false);
   const textA = await exactEnvelope(1, a.message.text);
-  assert.ok(modelInputs[0].includes(textA));
-  assert.deepEqual(await diskReceipts(), [{ kind: "user", text: textA }]);
-  assert.deepEqual(receipts(manager.getEntries()), [{ kind: "user", text: textA }]);
-  pending.push(b);
-  await until(async () => (await record(2))?.status === "pending", "second admission while busy");
-  await until(() => acknowledgements.includes(3), "second admission acknowledged");
-  assert.equal(faux.state.callCount, 1);
-  assert.deepEqual(await diskReceipts(), [{ kind: "user", text: textA }]);
-  release();
-  const first = await delivered(1);
-  const second = await delivered(2);
-  await session.waitForIdle();
   const textB = await exactEnvelope(2, b.message.text);
+  assert.ok(modelInputs[0].includes(textA));
+  assert.ok(modelInputs[0].includes(textB));
   const expected = [{ kind: "user", text: textA }, { kind: "custom", text: textB }];
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(manager.getEntries()), expected);
-  assert.ok(modelInputs[1].includes(textB));
+  pending.push(c, d);
+  await until(async () => (await record(3))?.status === "pending" && (await record(4))?.status === "pending", "backlog admitted while busy");
+  await until(() => acknowledgements.includes(5), "busy backlog acknowledged");
+  assert.equal(faux.state.callCount, 1);
+  assert.deepEqual(await diskReceipts(), expected);
+  release();
+  const confirmed = await Promise.all([1, 2, 3, 4].map(delivered));
+  await session.waitForIdle();
+  const textC = await exactEnvelope(3, c.message.text);
+  const textD = await exactEnvelope(4, d.message.text);
+  expected.push({ kind: "custom", text: textC }, { kind: "custom", text: textD });
+  assert.deepEqual(await diskReceipts(), expected);
+  assert.deepEqual(receipts(manager.getEntries()), expected);
+  assert.ok(modelInputs[1].includes(textC));
+  assert.ok(modelInputs[1].includes(textD));
   assert.equal(faux.state.callCount, 2);
   await runtime!.dispose();
   runtime = undefined;
@@ -181,22 +204,21 @@ test("native Pi persists first and subsequent bot deliveries and deduplicates af
   await writer.close();
   assert.ok(!accounts.staleLocks().some(lock => lock.name === "runtime-" + botId));
 
-  pending.push(a, b, c);
+  pending.push(a, b, c, d, e);
   const reopened = SessionManager.open(sessionFile, sessions);
   assert.equal(reopened.getSessionId(), sessionId);
   const resumed = await open(reopened);
-  await delivered(3);
+  await delivered(5);
   await resumed.waitForIdle();
-  await until(() => acknowledgements.includes(4), "replayed batch acknowledged");
-  const textC = await exactEnvelope(3, c.message.text);
-  expected.push({ kind: "custom", text: textC });
+  await until(() => acknowledgements.includes(6), "replayed batch acknowledged");
+  const textE = await exactEnvelope(5, e.message.text);
+  expected.push({ kind: "custom", text: textE });
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(reopened.getEntries()), expected);
-  assert.deepEqual(await record(1), first);
-  assert.deepEqual(await record(2), second);
-  assert.ok(modelInputs[2].includes(textC));
+  for (const [i, value] of confirmed.entries()) assert.deepEqual(await record(i + 1), value);
+  assert.ok(modelInputs[2].includes(textE));
   assert.equal(faux.state.callCount, 3);
-  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3]);
+  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
 });
