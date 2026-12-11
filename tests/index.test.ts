@@ -3669,6 +3669,77 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   return state;
 }
 
+test("Telegram reply authority survives metadata admission while awaiting intent reservation", async t => {
+  let polls = 0;
+  let sends = 0;
+  const entered = gate<void>();
+  const resume = gate<void>();
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      if (++polls === 1) return telegramOk([{ update_id: 1, message: { chat: privateChat, message_id: 8,
+        date: 1_800_000_000, from: { ...telegramHuman, first_name: "Renamed" }, text: "New request" } }]);
+      if (body.offset !== undefined) return telegramOk([]);
+      return untilAborted(signal);
+    }
+    assert.equal(method, "sendRichMessage");
+    assert.equal(body.chat_id, 42);
+    sends++;
+    if (sends === 2) return telegramOk({});
+    return telegramOk({ chat: privateChat, date: 1_800_000_000, message_id: 90, from: telegramBot,
+      rich_message: { blocks: [] }, reply_to_message: { chat: privateChat, message_id: 7, date: 1_800_000_000 } });
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-metadata-reply";
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const saved = await seedTelegram(s.inbox, id, s.file, accounts);
+  const target = { botId: "710", chatId: "42", messageId: 7 };
+  assert.equal(await s.inbox.acceptTelegram(saved, { provider: "telegram", id: telegramEventId(target), target,
+    senderId: "42", triggeredAt: saved.activatedAt, format: "text", addressing: { kind: "private" }, body: "Original request" },
+    ["review_bot"]), "accepted");
+  const accept = Inbox.prototype.acceptTelegram;
+  t.mock.method(Inbox.prototype, "acceptTelegram", async function (this: Inbox, ...args: Parameters<Inbox["acceptTelegram"]>) {
+    if (args[1].target.messageId === 8) {
+      entered.release();
+      await resume.promise;
+    }
+    return accept.apply(this, args);
+  });
+  s.setIdle(false);
+  await s.start();
+  try {
+    await waitFor(() => Promise.race([entered.promise.then(() => true), delay(10, false)]));
+    const reply = s.reply("metadata-overlap", undefined, undefined, "telegram:710:42:0:7");
+    resume.release();
+    assert.deepEqual((await reply).structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    const after = await s.inbox.peekState();
+    assert.ok(after?.provider === "telegram");
+    assert.equal(after.config.metadata?.senders["42"]?.name, "Renamed");
+    assert.equal(after.replies["metadata-overlap"].status, "published");
+    assert.equal(sends, 1);
+    assert.deepEqual((await s.reply("metadata-overlap", undefined, undefined, "telegram:710:42:0:7")).structuredContent,
+      { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    assert.equal(sends, 1);
+    const uncertain = await s.reply("ambiguous", undefined, undefined, "telegram:710:42:0:7");
+    assert.deepEqual(uncertain.structuredContent, { status: "uncertain" });
+    assert.equal(sends, 2);
+    assert.match(s.statuses.at(-1) ?? "", /attention required/);
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Runtime status: attention required\nTelegram: listening/);
+    assert.match(s.notifications.at(-1) ?? "", /Uncertain replies: GitHub 0, Telegram 1/);
+    const navigationStart = s.selectionTitles.length;
+    s.selections.push("Telegram", 0);
+    await s.command("bot-config");
+    assert.ok(s.selectionTitles.slice(navigationStart).some(title => title.includes("Listening · attention required")));
+    s.selections.push("Telegram", 0, "Remove from Pi Bots");
+    await s.command("bot-config");
+    assert.match(s.statuses.at(-1) ?? "", /Bots · attention required/);
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Uncertain replies: GitHub 0, Telegram 1/);
+    assert.equal((await s.inbox.peekState())?.replies.ambiguous.status, "uncertain");
+  } finally { resume.release(); }
+});
+
 for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram initial verification: " + outcome, async t => {
   let attempts = 0;
   let polls = 0;
@@ -3692,6 +3763,8 @@ for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram 
   await s.start();
   await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
   assert.equal(polls, 0);
+  await s.command("bot-status");
+  assert.doesNotMatch(s.notifications.at(-1) ?? "", /Telegram: listening/);
   assert.deepEqual((await s.reply("preverified", "Reply", undefined, "telegram:710:42:0:7")).structuredContent, { status: "failed", reason: "not_authorized" });
   if (outcome === "retry") {
     await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:7"]);
