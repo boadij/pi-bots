@@ -3486,7 +3486,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await waitFor(() => reactions === 2);
   await waitFor(async () => {
     const record = (await s.observeState())?.messages["telegram:710:-1001:10"];
-    return record && record.feedback?.status === "applied" && !s.statuses.at(-1)?.includes("feedback issue");
+    return record && !isGitHubRecord(record) && record.feedback?.status === "applied" && !s.statuses.at(-1)?.includes("feedback issue");
   });
   await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /Unconfirmed delivery reactions: 1/);
