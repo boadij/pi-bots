@@ -666,7 +666,10 @@ username or URL. The reference binds the bot, chat, topic (if any) and
 message. Publication requires a saved Pi session with an active verified
 binding, a currently authorized chat, enabled writes and Pi tool permission. The tool sends a native reply to the
 referenced message in the same chat and topic, with no fallback if the
-original cannot be replied to. It does not publish ordinary assistant output.
+original cannot be replied to. Descriptive sender, chat and topic metadata
+updates do not invalidate captured write authority; real authorization,
+credential, assignment and lifecycle changes still fence stale operations.
+It does not publish ordinary assistant output.
 
 The body must be nonblank, valid Unicode and at most 256 KiB in UTF-8. At up
 to 32,768 Unicode code points the extension selects native rich Markdown;
@@ -718,6 +721,11 @@ For Telegram controls and diagnostics, see [Setup and controls](#setup-and-contr
 
 Use `/bot-status` to inspect the configured account, repositories, authorized senders,
 source and thread scope, polling coverage, pending feedback and reply outcomes.
+The footer and settings derive readiness and reported conditions from the
+same runtime evidence. Detailed status distinguishes listener readiness from
+attention conditions and reports session-wide inbox and reply history,
+including uncertain publications by provider even after a binding is removed.
+Inspect the external conversation before issuing another reply after uncertainty.
 
 The native Pi footer shows the provider (`GH` or `TG`), handle, and one
 configured destination with a `+N` count of additional destinations. Telegram
@@ -734,6 +742,7 @@ the colors whenever the status is updated.
 | `● TG @reviewer_bot · Pi Bots +1` | Active with two authorized chats |
 | `● GH @reviewer · 2 pending · owner/repo` | Active, with two pending or dispatching requests |
 | `● GH @reviewer · connecting… · owner/repo` | Activation or initial verification in progress |
+| `● TG @reviewer_bot · not verified · Pi Bots` | Configured active but runtime readiness is not verified |
 | `● GH @reviewer · degraded · owner/repo` | Unavailable, incomplete or overdue coverage, rejected/unverified actions or write diagnostics |
 | `● TG @reviewer_bot · feedback issue · Pi Bots` | Delivery reaction problem |
 | `● GH @reviewer · attention required · owner/repo` | A reported problem, held message or uncertain delivery/reply |
@@ -755,7 +764,7 @@ listener can still report unresolved targets.
 | Credential changed | Revalidate with `/bot` using the saved handle, or intentionally select another account in settings. |
 | Degraded coverage or missing receipt | Check `/bot-status` for source, reaction and write diagnostics, account permissions and held feedback. |
 | Uncertain delivery | Inspect `/bot-inbox`; retrying may execute the request again. |
-| Uncertain reply | Inspect the actual GitHub conversation before issuing a new call. |
+| Uncertain reply | Inspect the actual external conversation before issuing a new call. |
 | Inbox storage error | Check the saved state and reload. Do not reset storage to bypass the error. |
 
 ## Development evidence
