@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { getAgentDir, getMarkdownTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences, truncateToWidth } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
 import {
@@ -428,10 +428,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     return work;
   }
 
+  function stopTelegram(b: Binding) {
+    b.telegramEpoch = (b.telegramEpoch ?? 0) + 1;
+    b.telegram?.controller.abort();
+  }
+
   async function settleTelegram(b: Binding) {
     const run = b.telegram;
-    b.telegramEpoch = (b.telegramEpoch ?? 0) + 1;
-    run?.controller.abort();
+    stopTelegram(b);
     await run?.task;
   }
 
@@ -474,7 +478,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         return;
       }
       const message = normalizeTelegramMessage(operation.identity, update.message);
-      if (message && await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic) === "accepted") schedulePump(b);
+      try {
+        if (message && await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic) === "accepted") schedulePump(b);
+      } catch (error) {
+        if (bound(b)) failStorage(b);
+        throw error;
+      }
     });
   }
 
@@ -575,7 +584,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   function startReceiver(b: Binding) {
     if (b.state?.github?.active) startPoll(b);
-    if (b.state?.telegram?.active) startTelegram(b);
+    if (b.state?.telegram?.active && !b.telegramProblem) startTelegram(b);
   }
 
   function invalidateAuth(b: Binding, poll: Binding["poll"], epoch: number): boolean {
@@ -673,8 +682,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   function stopAll(b: Binding) {
     stopPoll(b);
-    b.telegramEpoch = (b.telegramEpoch ?? 0) + 1;
-    b.telegram?.controller.abort();
+    stopTelegram(b);
     clearTimeout(b.pumpTimer);
     b.pumpTimer = undefined;
   }
@@ -1891,6 +1899,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!bound(b)) return;
         b.state = restored;
         if (b.state && b.file && !b.state.sessionFile && !await commit(b, { ...b.state })) return;
+        if (restored?.telegram) {
+          try {
+            if (!matchesTelegramOwner(registry().reservation(restored.telegram.config.botId), owner(b))) {
+              b.telegramProblem = "Telegram bot was moved or disconnected. Choose a bot in /bot-config.";
+            }
+          } catch (error) { telegramError(b, error); }
+        }
       } catch (error) {
         if (bound(b)) {
           if (error instanceof SessionWriterBusy) {
@@ -2027,7 +2042,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
       });
     } finally { await claim.close(); }
-    if (saved && !signal.aborted && b.state?.telegram.active) startTelegram(b);
+    if (saved && !signal.aborted && b.state?.telegram?.active) startTelegram(b);
     if (saved && reuse && !(hasTelegram(b.state) && telegramReady(b.state))) {
       b.ctx.ui.notify("Previous authorization changed or could not be verified. Connect a private chat again.", "warning");
     }
@@ -2107,12 +2122,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           });
         });
         if (saved && bound(b)) b.ctx.ui.notify(manager ? "Bot creation account connected." :
-          "Telegram chat connected." + (b.state?.telegram.active ? " Listening starts after verification." : " This bot remains paused."), "info");
+          "Telegram chat connected." + (b.state?.telegram?.active ? " Listening starts after verification." : " This bot remains paused."), "info");
         else if (expired && bound(b)) {
           b.ctx.ui.notify("Telegram pairing expired. Open the bot to try again.", "warning");
         }
       } finally { await operation.close(); }
-    } finally { if (!manager && !commandSignal.aborted && b.state?.telegram.active) startTelegram(b); }
+    } finally { if (!manager && !commandSignal.aborted && b.state?.telegram?.active) startTelegram(b); }
   }
 
   async function registerManaged(b: Binding, manager: TelegramAccount, commandSignal: AbortSignal) {
@@ -2275,6 +2290,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   async function pauseBinding(b: Binding, signal?: AbortSignal, provider?: "github" | "telegram") {
+    if (provider !== "github") stopTelegram(b);
     if (provider !== "telegram") {
       stopPoll(b);
       await serialized(async () => {
@@ -2466,7 +2482,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               config.metadata = pruneTelegramMetadata(config);
               return { ...latest, telegram: { ...latest.telegram, config } };
             }, signal);
-          } finally { if (!signal.aborted && b.state?.telegram.active) startTelegram(b); }
+          } finally { if (!signal.aborted && b.state?.telegram?.active) startTelegram(b); }
           if (chats && hasTelegram(b.state) && !Object.hasOwn(b.state.telegram.config.chats, item)) {
             b.telegramFeedbackProblems?.delete(item);
             b.telegramUnsupported?.delete(item);
@@ -2534,7 +2550,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             const writesEnabled = !state.telegram.config.writesEnabled;
             if (await confirm((writesEnabled ? "Enable" : "Disable") + " replies & feedback?", "Reception does not change.")) {
               try { await editTelegramBinding(b, latest => ({ ...latest, telegram: { ...latest.telegram, config: { ...latest.telegram.config, writesEnabled } } }), signal); }
-              finally { if (!signal.aborted && b.state?.telegram.active) startTelegram(b); }
+              finally { if (!signal.aborted && b.state?.telegram?.active) startTelegram(b); }
             }
           }
           const advanced = action === "advanced" ? await choose("Telegram › " + name + " › Advanced", [
@@ -2674,8 +2690,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               "\n" + telegramChatLabel(state.telegram.config, id) + ": " + problem).join("") +
             "\nUnconfirmed delivery reactions: " + Object.values(state.messages).filter(r => !isGitHubRecord(r) &&
               r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted").length +
-            [...new Set(b.holds.values()), b.problem].filter(Boolean).map(item => "\n" + item).join(""), "info");
-          return;
+            (b.telegramProblem ? "\n" + b.telegramProblem : ""));
         }
         if (!parts.length) parts.push(b.problem ?? (operational.github.readiness === "connecting…" ?
           "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure."));
@@ -2727,7 +2742,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const previous = b.command;
         // A pause already in progress must finish before reopening settings.
         if (previous.operation !== "stop") previous.abort();
-        if (op === "stop") stopAll(b);
+        if (op === "stop") { stopPoll(b); stopTelegram(b); }
         ctx.ui.notify(previous.operation === "stop" ? "Waiting for bot to pause…" : "Cancelling previous bot command…", "info");
         await previous.settled;
         if (!bound(b) || b.blocked) return;

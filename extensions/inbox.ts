@@ -907,8 +907,10 @@ export async function saveGlobalSettings(agentDir: string, settings: GlobalSetti
 // Mutations are serialized by the session coordinator.
 export type SessionWriterInfo = { nonce: string; pid: number };
 export class SessionWriterBusy extends Error {
-  constructor(readonly observed: SessionWriterInfo) {
+  readonly observed: SessionWriterInfo;
+  constructor(observed: SessionWriterInfo) {
     super("Another Pi Bots runtime owns this session. Stop it before recovering ownership.");
+    this.observed = observed;
   }
 }
 export type SessionWriter = { fence(): boolean; close(): Promise<void> };
