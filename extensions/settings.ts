@@ -27,12 +27,13 @@ export type SettingsDraft = {
 type Options = {
   signal: AbortSignal;
   lifecycle?: { label(): string; status(): string; saveStarts(): boolean; run(draft: SettingsDraft): Promise<string | undefined> };
+  remove?: () => Promise<boolean>;
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
 type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount";
-type Action = { kind: "close" | "discard" | "refresh" | "advanced" | "lifecycle" } | { kind: "edit"; field: Field };
+type Action = { kind: "close" | "discard" | "refresh" | "advanced" | "lifecycle" | "remove" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
 const summary = (items: readonly string[], fallback: string) => items.length ? items[0] + (items.length > 1 ? " +" + (items.length - 1) : "") : fallback;
@@ -164,11 +165,11 @@ export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, t
   }
 }
 
-export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, lifecycle }: Options): Promise<void> {
+export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, lifecycle, remove }: Options): Promise<void> {
   let baseline = botValues(draft);
   let defaultBaseline = draft.defaultAccount;
   let diagnostic: string | undefined;
-  let selected: Field | "writes" | "advanced" | "lifecycle" | "discard" | undefined;
+  let selected: Field | "writes" | "advanced" | "lifecycle" | "discard" | "remove" | undefined;
   const updateDirty = () => {
     draft.botDirty = !isDeepStrictEqual(baseline, botValues(draft));
     draft.globalDirty = draft.defaultAccount !== defaultBaseline;
@@ -315,7 +316,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           return new Container();
         },
       });
-      const actionRow = (id: "advanced" | "lifecycle" | "discard", label: string, currentValue = "", description?: string): SettingItem => ({
+      const actionRow = (id: "advanced" | "lifecycle" | "discard" | "remove", label: string, currentValue = "", description?: string): SettingItem => ({
         id, label, currentValue, description, submenu: () => { selected = id; finish({ kind: id }); return new Container(); },
       });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
@@ -331,6 +332,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label())] : []),
         actionRow("advanced", "Advanced", "›", "Listening sources, thread filters, polling interval, receipt label and profile default account."),
         ...(draft.botDirty || draft.globalDirty ? [actionRow("discard", "Discard changes", "", "Leave without applying the remaining changes.")] : []),
+        ...(remove ? [actionRow("remove", "Remove from Pi Bots", "", "Stop listening and remove this session configuration. History is preserved.")] : []),
       ];
       const header = new Text("", 0, 0);
       const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
@@ -385,6 +387,8 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           await edit(field.id);
           updateDirty();
         }
+      } else if (action.kind === "remove" && remove) {
+        if (await remove()) return;
       } else if (action.kind === "lifecycle" && lifecycle) {
         diagnostic = await lifecycle.run(draft);
         baseline = botValues(draft);

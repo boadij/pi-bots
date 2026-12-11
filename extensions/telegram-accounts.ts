@@ -336,6 +336,31 @@ export class TelegramAccounts {
     }, signal);
   }
 
+  removalSnapshot(botId: string) {
+    this.#ensure();
+    const credential = this.#credential(botId);
+    return { generation: credential?.generation, role: credential?.role, reservation: this.reservation(botId) };
+  }
+
+  /** Revoke the confirmed registration and assignment together; local detachment must precede credential deletion. */
+  async removeRegistration(botId: string, observed: ReturnType<TelegramAccounts['removalSnapshot']>,
+    detach: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
+    return this.#mutateRuntime(async () => {
+      const actual = this.removalSnapshot(botId);
+      if (actual.generation !== observed.generation || actual.role !== observed.role ||
+          !sameAssignment(actual.reservation, observed.reservation)) {
+        throw new TelegramOwnershipError('Telegram registration or assignment changed. Select the bot again.');
+      }
+      if (actual.role === 'manager') throw new TelegramOwnershipError('Remove creation accounts in the creation account settings.');
+      this.#idle(botId, 'agent');
+      if (!await detach()) return false;
+      // Do not yield or honor cancellation between the committed detachment and registry cleanup.
+      if (actual.reservation) this.#delete('owner-' + botId);
+      if (actual.generation) this.#delete('account-' + botId);
+      return true;
+    }, signal);
+  }
+
   remove(botId: string): void {
     this.#mutate(() => {
       const credential = this.#credential(botId);

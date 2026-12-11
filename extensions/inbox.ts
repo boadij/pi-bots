@@ -214,7 +214,17 @@ export type UnboundTelegramState = Omit<SessionHistory, "active" | "activatedAt"
   };
 };
 export type TelegramState = BoundTelegramState | UnboundTelegramState;
-export type ProviderState = GitHubState | TelegramState;
+export type UnboundState = Omit<SessionHistory, "active" | "activatedAt"> & { provider: null; active: false };
+export type ProviderState = GitHubState | TelegramState | UnboundState;
+
+export function unboundHistory(state: ProviderState): UnboundState {
+  const { version, sessionId, sessionFile, messages, replies, reactionTargets } = state;
+  return { version, provider: null, active: false, sessionId, sessionFile, messages, replies, reactionTargets };
+}
+
+function normalizeUnbound(state: ProviderState): ProviderState {
+  return state.provider === "telegram" && !state.config.botId ? unboundHistory(state) : state;
+}
 export const isGitHubRecord = (record: ProviderRecord): record is GitHubRecord => record.source.provider === "github";
 
 function upgradeGitHub({ messages, replies, ...state }: BotState): GitHubState {
@@ -924,7 +934,11 @@ export class Inbox {
       throw new Error("Invalid inbox state");
     }
     const tagged = state.version === 5;
-    if (tagged && state.provider === "telegram") {
+    if (tagged && state.provider === null) {
+      if (state.active || !onlyKeys(state, "version", "provider", "sessionId", "sessionFile", "active", "messages", "replies", "reactionTargets")) {
+        throw new Error("Invalid unbound inbox state");
+      }
+    } else if (tagged && state.provider === "telegram") {
       if (!validTelegramConfig(state.config, state.active, state.activatedAt) || !onlyKeys(state, "version", "provider", "sessionId", "sessionFile",
         "active", "activatedAt", "config", "replies", "messages", "reactionTargets")) throw new Error("Invalid Telegram inbox state");
     } else if ((tagged && (state.provider !== "github" || !object(state.config) || state.config.provider !== "github")) ||
@@ -1059,7 +1073,8 @@ export class Inbox {
   /** Validated snapshot for inspection before ownership. Legacy data is projected, not migrated on disk. */
   async peekState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
-    if (!stored || stored.version === 5) return stored;
+    if (!stored) return undefined;
+    if (stored.version === 5) return normalizeUnbound(stored);
     const projected = await this.projectLegacy(stored);
     this.validate(projected);
     return projected;
@@ -1069,9 +1084,9 @@ export class Inbox {
   async loadState(): Promise<ProviderState | undefined> {
     const stored = await this.readState();
     if (!stored) return undefined;
-    const state = stored.version === 5 ? stored : await this.projectLegacy(stored);
+    const state = stored.version === 5 ? normalizeUnbound(stored) : await this.projectLegacy(stored);
     const interrupted = Object.values(state.replies).some(reply => reply.status === "publishing");
-    if (stored.version === 5 && !interrupted) return state;
+    if (stored === state && !interrupted) return state;
     const replies = Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, ProviderReply] =>
       [id, reply.status === "publishing" ? { ...reply, status: "uncertain" } : reply]));
     const next = { ...state, replies };

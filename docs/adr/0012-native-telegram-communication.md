@@ -34,7 +34,10 @@ persistent checkpoint.
 
 Share the existing Pi lifecycle, inbox, receipt reconciliation and publication
 intent mechanisms. Version 5 distinguishes providers and retains mixed
-history under one current configuration. Keep each provider's credentials,
+history under at most one current configuration. An unbound state retains
+history but grants no provider authority. Account removal combines local
+session detachment and registry cleanup with ownership checks; interrupted
+cleanup is retryable, not an atomic cross-file transaction. Keep each provider's credentials,
 addressing, reception, and remote write rules separate. Telegram publication
 uses the same explicit reply tool, restricted to verified stored destinations
 in the current bot's authorized chats, with no cross-topic fallback.
