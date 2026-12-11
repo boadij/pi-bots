@@ -66,6 +66,13 @@ implementation's guarantees and limitations.
 - **Session autonomy.** Respect Pi's lifecycle, model and router selection,
   permission system and session isolation. Queue while a session is busy;
   do not interrupt a turn or silently activate an unconfigured session.
+- **Prefix-safe model context.** Keep system-prompt sections, tool declarations
+  and guidance stable during ordinary operation. Represent meaningful changing
+  communication context as durable, append-only native Pi messages. Keep
+  transient operational state outside model instructions and enforce live
+  authority at execution boundaries. Never reconstruct, reorder or rewrite
+  historical model context to report runtime changes. Verify provider-facing
+  continuity without assuming support for mid-conversation system updates.
 - **Security and provenance.** Verify credentials, actors, destinations and
   content at trust boundaries. Keep communication identity, address and sender
   authorization independent. Never silently broaden scope, fall back to another
