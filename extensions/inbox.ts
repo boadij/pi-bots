@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants, type BigIntStats } from "node:fs";
-import { link, lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { constants, lstatSync, type BigIntStats } from "node:fs";
+import { link, lstat, mkdir, open, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
@@ -888,6 +888,14 @@ export async function saveGlobalSettings(agentDir: string, settings: GlobalSetti
 }
 
 // Mutations are serialized by the session coordinator.
+export type SessionWriterInfo = { nonce: string; pid: number };
+export class SessionWriterBusy extends Error {
+  constructor(readonly observed: SessionWriterInfo) {
+    super("Another Pi Bots runtime owns this session. Stop it before recovering ownership.");
+  }
+}
+export type SessionWriter = { fence(): boolean; close(): Promise<void> };
+
 export class Inbox {
   private readonly directories: string[];
   private readonly statePath: string;
@@ -912,6 +920,79 @@ export class Inbox {
     this.artifacts = join(session, "artifacts");
     this.files = join(bot, "files");
     this.reservations = join(bot, "file-reservations");
+  }
+
+  private get writerPath(): string { return join(this.directories.at(-1)!, "writer.lock"); }
+
+  private async writerInfo(): Promise<SessionWriterInfo | undefined> {
+    if (!await this.directoriesReady(false)) return undefined;
+    try {
+      if (!(await lstat(this.writerPath)).isDirectory()) throw new Error("Invalid session writer lock");
+    } catch (error) {
+      if (errorCode(error, "ENOENT")) return undefined;
+      throw error;
+    }
+    const names = await readdir(this.writerPath);
+    // An empty directory after interrupted release is not authority. If the
+    // platform cannot atomically replace it, repair only with all runtimes stopped.
+    if (!names.length) return undefined;
+    const nonce = names[0];
+    if (names.length !== 1 || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(nonce)) {
+      throw new Error("Invalid session writer lock");
+    }
+    const { bytes } = await readRegular(join(this.writerPath, nonce));
+    const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    if (!object(value) || !onlyKeys(value, "nonce", "pid") || value.nonce !== nonce ||
+        typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0) throw new Error("Invalid session writer lock");
+    return { nonce, pid: value.pid };
+  }
+
+  private async releaseWriter(nonce: string): Promise<void> {
+    // Only the successful removal of this exact marker permits cleanup.
+    // A replacement owner has a different marker, so its nonempty directory
+    // cannot be removed even if acquisition races with the final rmdir.
+    try { await unlink(join(this.writerPath, nonce)); }
+    catch (error) { if (errorCode(error, "ENOENT")) return; throw error; }
+    try { await rmdir(this.writerPath); }
+    catch (error) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].some(code => errorCode(error, code))) throw error;
+    }
+  }
+
+  /** Acquire before session-wide migration, recovery or any communication mutation. */
+  async claimWriter(): Promise<SessionWriter> {
+    await this.directoriesReady(true);
+    const nonce = randomUUID();
+    const temporary = this.writerPath + "." + nonce;
+    await mkdir(temporary, { mode: 0o700 });
+    try {
+      await writeFile(join(temporary, nonce), JSON.stringify({ nonce, pid: process.pid }), { flag: "wx", mode: 0o600 });
+      try { await rename(temporary, this.writerPath); }
+      catch (error) {
+        const observed = await this.writerInfo();
+        if (observed) throw new SessionWriterBusy(observed);
+        throw error;
+      }
+    } finally { await rm(temporary, { recursive: true, force: true }); }
+    const marker = join(this.writerPath, nonce);
+    const stat = await lstat(marker, { bigint: true });
+    let closed = false;
+    const fence = () => {
+      try { return !closed && lstatSync(this.writerPath).isDirectory() && sameFile(stat, lstatSync(marker, { bigint: true })); }
+      catch { return false; }
+    };
+    return { fence, close: async () => {
+      const owned = fence();
+      closed = true;
+      if (owned) await this.releaseWriter(nonce);
+    } };
+  }
+
+  /** Only after explicit confirmation that the observed owner has stopped. */
+  async recoverWriter(observed: SessionWriterInfo): Promise<void> {
+    const actual = await this.writerInfo();
+    if (!actual || !samePersistedValue(actual, observed)) throw new Error("Session writer changed; inspect it again");
+    await this.releaseWriter(observed.nonce);
   }
 
   private artifactPath(messageId: string): string {

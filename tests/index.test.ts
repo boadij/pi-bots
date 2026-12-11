@@ -1058,6 +1058,32 @@ test("first transcript binding preserves the feature cutoff migrated at session 
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { ...migrated, sessionFile: s.file });
 });
 
+test("competing session writer cannot recover publication intents", async t => {
+  const h = await harness(t, async () => assert.fail("Competing session must not poll"));
+  const id = "competing-writer";
+  const s = h.session(id);
+  const saved = state(id, s.file, false);
+  saved.replies.intent = { id: "intent", accountId: account.id, handle: saved.config.handle,
+    repository: { id: repository.id, nameWithOwner: repository.nameWithOwner }, thread: original("reply").thread,
+    destinationId: "issue-1", bodyDigest: digest("reply"), startedAt: saved.activatedAt, status: "publishing" };
+  await s.inbox.save(saved);
+  const writer = await s.inbox.claimWriter();
+  try {
+    await s.start();
+    assert.match(s.statuses.at(-1) ?? "", /attention required/);
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Another Pi Bots runtime owns this session/);
+    assert.equal((await s.inbox.peekState())?.replies.intent.status, "publishing");
+    s.confirmations.push(false);
+    await s.command("bot-config");
+    assert.equal(writer.fence(), true);
+    assert.equal((await s.inbox.peekState())?.replies.intent.status, "publishing");
+  } finally { await writer.close(); }
+  await s.command("bot-config");
+  assert.equal((await s.inbox.peekState())?.replies.intent.status, "uncertain");
+  assert.equal(h.sent.length, 0);
+});
+
 test("startup durably recovers a current-state publishing intent without resubmitting it", async t => {
   const h = await harness(t, async () => noMessages);
   const id = "interrupted-publication";

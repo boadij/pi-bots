@@ -10,7 +10,7 @@ import {
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
   isGitHubRecord, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type InboxRecord, type IncomingMessage,
-  unboundHistory, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
+  unboundHistory, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
 import { TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing, isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type TelegramOperation, type TelegramOwner } from "./telegram-accounts.ts";
 import { TelegramError, normalizeTelegramMessage, telegramAddressedSource, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
@@ -324,6 +324,8 @@ type Binding = {
   inbox: Inbox;
   gh: Github;
   state?: ProviderState;
+  writer?: SessionWriter;
+  writerBusy?: SessionWriterBusy;
   telegram?: TelegramRuntime;
   telegramContact?: string;
   telegramFeedbackProblems?: Map<string, string>;
@@ -377,7 +379,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     return result;
   }
   const bound = (b: Binding) => current === b && !b.life.signal.aborted &&
-    b.id === b.ctx.sessionManager.getSessionId() && (!b.file || b.file === b.ctx.sessionManager.getSessionFile());
+    b.id === b.ctx.sessionManager.getSessionId() && (!b.file || b.file === b.ctx.sessionManager.getSessionFile()) &&
+    (!b.writer || b.writer.fence());
+
+  async function claimWriter(b: Binding) {
+    if (!b.writer) {
+      const writer = await b.inbox.claimWriter();
+      if (!bound(b)) { await writer.close(); return false; }
+      b.writer = writer;
+    }
+    return bound(b);
+  }
 
   const registry = () => new TelegramAccounts(agentDir(), telegramFetch);
   const owner = telegramOwner;
@@ -769,6 +781,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   async function commit(b: Binding, next: ProviderState): Promise<boolean> {
     if (!bound(b) || b.blocked) return false;
     try {
+      if (!await claimWriter(b)) return false;
       const file = b.ctx.sessionManager.getSessionFile();
       if (!b.file && file) {
         // save validates ownership without migrating legacy state during rebinding.
@@ -1847,6 +1860,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       old.command?.abort();
       await old.command?.settled;
       await settleTelegram(old);
+      await tail;
+      await old.writer?.close();
       if (current !== old) return;
     }
     const id = ctx.sessionManager.getSessionId();
@@ -1857,11 +1872,23 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       feedbackReservations: new Map(),
     };
     current = b;
-    await serialized(async () => {
+    await serialized(() => restore(b));
+  });
+
+  async function restore(b: Binding) {
       if (!bound(b)) return;
       try {
-        const snapshot = await b.inbox.peekState();
+        let snapshot = await b.inbox.peekState();
         if (!bound(b)) return;
+        if (snapshot) {
+          b.state = snapshot; // read-only until session ownership is established
+          if (!await claimWriter(b)) return;
+          snapshot = await b.inbox.peekState();
+          if (!bound(b)) return;
+        }
+        b.writerBusy = undefined;
+        b.blocked = false;
+        b.problem = undefined;
         if (snapshot?.provider === "telegram") {
           b.state = snapshot;
           if (snapshot.config.botId) {
@@ -1879,13 +1906,22 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const restored = await b.inbox.loadState();
         if (!bound(b)) return;
         b.state = restored;
-        if (b.state && file && !b.state.sessionFile && !await commit(b, { ...b.state })) return;
-      } catch { if (bound(b)) failStorage(b); return; }
+        if (b.state && b.file && !b.state.sessionFile && !await commit(b, { ...b.state })) return;
+      } catch (error) {
+        if (bound(b)) {
+          if (error instanceof SessionWriterBusy) {
+            b.writerBusy = error;
+            b.blocked = true;
+            b.problem = error.message + " Use /bot-config to inspect ownership.";
+            status(b);
+          } else failStorage(b);
+        }
+        return;
+      }
       await reconcile(b, true);
       status(b);
       if (bound(b) && b.state?.active && !b.blocked) startReceiver(b);
-    });
-  });
+  }
   pi.on("session_shutdown", async (_event, ctx) => {
     const b = current;
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
@@ -1897,6 +1933,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await b.command?.settled;
     await settleTelegram(b);
     await tail;
+    await b.writer?.close();
   });
   pi.on("message_end", (event, ctx) => {
     const b = current;
@@ -2682,6 +2719,28 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         return;
       }
       if (op !== "activate" && arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }
+      if (b.writerBusy && op === "config") {
+        const observed = b.writerBusy.observed;
+        try {
+          // A normal release needs no destructive recovery or confirmation.
+          if (!await claimWriter(b)) return;
+        } catch (error) {
+          if (!(error instanceof SessionWriterBusy) || !samePersistedValue(error.observed, observed)) {
+            ctx.ui.notify("Session ownership changed. Reload before retrying.", "warning");
+            return;
+          }
+          if (!await ctx.ui.confirm("Recover stopped Pi Bots session?", "Confirm the owning runtime has stopped (PID " +
+            observed.pid + "). PID or age alone is not proof.")) return;
+          if (!bound(b)) return;
+          try {
+            await b.inbox.recoverWriter(observed);
+            if (!await claimWriter(b)) return;
+          } catch { ctx.ui.notify("Session ownership changed. Reload before retrying.", "warning"); return; }
+        }
+        await serialized(() => restore(b));
+        if (!b.blocked) ctx.ui.notify("Session ownership acquired. Reopen /bot-config to manage the bots.", "info");
+        return;
+      }
       if (b.blocked) { ctx.ui.notify(b.problem ?? "Inbox storage is blocked.", "error"); return; }
       if (op === "activate" && ["config", "inbox", "stop"].includes(arg)) {
         ctx.ui.notify("Use /bot-" + arg + " instead.", "warning");
@@ -2888,6 +2947,26 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
       }
       try {
+        if ((op === "config" || op === "activate") && !b.writer) {
+          try {
+            if (!await claimWriter(b)) return;
+            if (await b.inbox.peekState()) {
+              await serialized(() => restore(b));
+              if (live()) ctx.ui.notify("Session state changed. Reopen the command to continue.", "warning");
+              return;
+            }
+          } catch (error) {
+            if (error instanceof SessionWriterBusy) {
+              b.writerBusy = error;
+              b.blocked = true;
+              b.problem = error.message + " Use /bot-config to inspect ownership.";
+              status(b);
+              ctx.ui.notify(b.problem, "warning");
+              return;
+            }
+            throw error;
+          }
+        }
         if (op === "stop") {
           try { await pauseBinding(b, signal); }
           catch (error) { if (live()) telegramError(b, error); }

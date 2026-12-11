@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { BotState, BoundTelegramState, GitHubReply, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
 
 // Historical fixtures still exercise the legacy persistence entry points.
@@ -1084,4 +1084,31 @@ test("provider-neutral unbound state rejects configuration and active authority"
     await writeFile(statePath, JSON.stringify(invalid));
     await assert.rejects(inbox.peekState(), /Invalid unbound inbox state/);
   }
+});
+
+test("session writer claims are exclusive, exact-marker recovery fences the old owner", async t => {
+  const { inbox, dir, sessionId, sessionFile } = await fixture(t);
+  const other = new Inbox(dir, sessionId, sessionFile);
+  const first = await inbox.claimWriter();
+  try {
+    let observed: import("../extensions/inbox.ts").SessionWriterInfo | undefined;
+    await assert.rejects(other.claimWriter(), error => {
+      if (!(error instanceof SessionWriterBusy)) return false;
+      observed = error.observed;
+      return true;
+    });
+    assert.ok(observed);
+    assert.equal(first.fence(), true);
+    await other.recoverWriter(observed);
+    assert.equal(first.fence(), false);
+    const second = await other.claimWriter();
+    try {
+      await first.close();
+      assert.equal(second.fence(), true);
+      await assert.rejects(inbox.recoverWriter(observed), /Session writer changed/);
+      assert.equal(second.fence(), true);
+    } finally { await second.close(); }
+    const third = await inbox.claimWriter();
+    await third.close();
+  } finally { await first.close(); }
 });
