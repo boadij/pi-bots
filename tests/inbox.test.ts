@@ -612,7 +612,7 @@ test("current feedback ownership and interrupted publication recovery remain dur
   ]) {
     const raw = JSON.stringify(bad);
     await writeFile(statePath, raw);
-    await assert.rejects(inbox.loadState(), /Invalid inbox/);
+    await assert.rejects(inbox.loadState(), /Invalid (?:GitHub )?inbox/);
     assert.equal(await readFile(statePath, "utf8"), raw);
   }
 });
