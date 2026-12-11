@@ -774,7 +774,7 @@ test("uses the fallback until a nonempty regular transcript exists", async t => 
       const fallback = await waitFor(() => h.sent[0]);
       if (kind === "undefined") {
         assert.match(String((await s.promptContext()).message?.content), /"publishingConfigured":true/);
-        assert.equal((await s.reply("unsaved")).structuredContent?.status, "failed");
+        assert.deepEqual((await s.reply("unsaved")).structuredContent, { status: "failed", reason: "not_authorized" });
       }
       assert.equal(fallback.message, undefined);
       assert.deepEqual(fallback.options, { deliverAs: "followUp", expandPromptTemplates: false });
