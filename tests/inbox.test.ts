@@ -1033,6 +1033,16 @@ test("Telegram reactions use distinct event identities, known targets and exact 
   assert.match(reactionText, /Incoming Telegram reaction/);
   assert.match(reactionText, /Added reactions: .*🦄/);
   assert.match(reactionText, /not a new request/);
+  const withFeedback = { ...first, feedback: { status: "queued" as const } };
+  await assert.rejects(inbox.saveState({ ...binding, messages: { ...binding.messages, [first.messageId]: withFeedback } }),
+    /Invalid Telegram inbox record/);
+  const delivered = { ...withFeedback, status: "delivered" as const, dispatchedAt: cutoff, deliveredAt: cutoff,
+    envelopeDigest: digest(reactionText) };
+  binding.messages[first.messageId] = delivered;
+  await inbox.saveState(binding);
+  assert.deepEqual((await inbox.peekState())?.messages[first.messageId], delivered);
+  assert.equal(await accept(input), "duplicate");
+  assert.deepEqual((await inbox.peekState())?.messages[first.messageId], delivered);
   assert.equal(resolveTelegramReplyTarget(binding, telegramReference(telegramTarget))?.messageId, telegramTarget.messageId);
   assert.equal(await accept({ ...input, updateId: 100, old: input.next, next: [{ type: "custom_emoji", custom_emoji_id: "9876543210123456789" }] }), "accepted");
   assert.equal(await accept({ ...input, updateId: 101 }), "accepted");

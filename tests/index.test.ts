@@ -4353,7 +4353,7 @@ test("Telegram native context and reactions share durable admission, including p
   const finish = gate<void>();
   const ack = gate<void>();
   let polls = 0;
-  let eyes = 0;
+  const eyes: number[] = [];
   const at = 1_800_000_000;
   const reactionId = telegramReactionEventId("710", 2, new Date(at * 1000).toISOString());
   const parent = { chat: privateChat, date: at, message_id: 6, from: telegramBot, text: "First proposal" };
@@ -4382,8 +4382,14 @@ test("Telegram native context and reactions share durable admission, including p
       return untilAborted(signal);
     }
     if (method === "setMessageReaction") {
-      eyes++;
-      assert.equal(body.message_id, 8, "reaction events do not generate message receipt reactions");
+      const messageId = body.message_id;
+      assert.ok(messageId === 8 || messageId === 90);
+      assert.deepEqual(body, { chat_id: 42, message_id: messageId, reaction: [{ type: "emoji", emoji: "👀" }] });
+      const record = (await s.observeState())?.messages[messageId === 8 ? "telegram:710:42:8" : reactionId];
+      assert.ok(record && !isGitHubRecord(record));
+      assert.equal(record.status, "delivered");
+      assert.equal(record.feedback?.status, "attempted", "feedback intent must be durable before the API write");
+      eyes.push(messageId);
       return telegramOk(true);
     }
     assert.equal(method, "sendRichMessage");
@@ -4438,16 +4444,30 @@ test("Telegram native context and reactions share durable admission, including p
     assert.ok(second.text.endsWith("Exact outgoing Markdown"));
     const receipts = [first, second].map(value => customEntry(value.text, "pi-bots-telegram"));
     s.setIdle(false);
+    assert.deepEqual(eyes, [], "admission and submission are not receipt proof");
     s.entries.push(...receipts);
-    await appendFile(s.file, receipts.map(value => JSON.stringify(value)).join("\n") + "\n");
+    await appendFile(s.file, JSON.stringify(receipts[0]) + "\n");
     await s.messageEnded("custom");
     await waitFor(async () => {
-      const current = await s.observeState();
-      return current?.messages[reactionId]?.status === "delivered" && eyes === 1;
+      const record = (await s.observeState())?.messages["telegram:710:42:8"];
+      return record && !isGitHubRecord(record) && record.feedback?.status === "applied";
     });
+    assert.deepEqual(eyes, [8], "an in-memory reaction entry alone is not receipt proof");
+    assert.equal((await s.observeState())?.messages[reactionId].status, "dispatching");
+    await appendFile(s.file, JSON.stringify(receipts[1]) + "\n");
+    await s.messageEnded("custom");
+    await waitFor(async () => {
+      const record = (await s.observeState())?.messages[reactionId];
+      return record && !isGitHubRecord(record) && record.feedback?.status === "applied";
+    });
+    assert.deepEqual(eyes, [8, 90]);
+    await s.messageEnded("custom");
+    await s.settled();
     const final = await s.inbox.peekState();
     const record = final?.messages[reactionId];
     assert.ok(record && !isGitHubRecord(record));
-    assert.equal(record.feedback, undefined);
+    assert.equal(record.status, "delivered");
+    assert.deepEqual(record.feedback, { status: "applied" });
+    assert.deepEqual(eyes, [8, 90], "a confirmed receipt does not generate repeated writes");
   } finally { publishing.release(); finish.release(); }
 });

@@ -739,8 +739,10 @@ can still be reported as not registered if saving its local outcome fails.
 Telegram writes default to on for a new binding without previous settings.
 The **Telegram writes** toggle controls both replies and receipt feedback,
 not reception. Pi Bots can attempt an 👀 reaction after locally confirming
-delivery of an ordinary incoming message. Incoming reaction events do not
-produce another receipt reaction on their target. A failed or ambiguous
+delivery of an ordinary incoming message or reaction event. For a reaction,
+the receipt is applied to its verified target message. An existing 👀 may
+reflect an earlier delivery, not the latest reaction specifically. There is
+no backfill for previously confirmed deliveries. A failed or ambiguous
 receipt reaction does not trigger a retry or replay;
 check `/bot-status` for diagnostics. An active webhook or reported receiver
 conflict prevents normal polling. Stop the competing receiver or resolve the

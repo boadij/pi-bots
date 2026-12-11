@@ -1104,7 +1104,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   async function queueTelegramFeedback(b: Binding, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-    if (isGitHubRecord(r) || r.source.reaction || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+    if (isGitHubRecord(r) || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
         !matchesTelegramBinding(r.source, state.telegram)) return r;
     // Receipt reconciliation can precede Telegram verification at session startup.
     // Queue only the durable receipt intent; actual feedback still requires live
