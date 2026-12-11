@@ -526,7 +526,7 @@ export class TelegramAccounts {
   }
 }
 
-export type TelegramPairingCandidate = { senderId: string; chatId: string };
+export type TelegramPairingCandidate = { senderId: string; chatId: string; context?: import('./inbox.ts').TelegramContext; triggeredAt?: string };
 
 /** A handler for the existing receiver, not a second poller. Normal must finish durable admission before returning. */
 export function createTelegramPairing(
@@ -565,7 +565,9 @@ export function createTelegramPairing(
         !entities.some(entity => entity.type === 'bot_command' && entity.offset === 0 && entity.length === commandLength) ||
         !positiveId(senderId) || (options.kind === 'private' ? chatType !== 'private' || chatId !== senderId :
           chatType === 'private' || !humans.has(senderId))) return;
-      await confirmAndSave({ senderId, chatId }, fence);
+      await confirmAndSave({ senderId, chatId, ...(update.message.context ? {
+        context: update.message.context, triggeredAt: update.message.triggeredAt,
+      } : {}) }, fence);
       consumed = true;
     },
   };

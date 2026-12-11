@@ -476,7 +476,8 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    opts in to full group reception; Pi requests and verifies the capability.
    Remove and re-add the bot if needed after BotFather privacy changes.
    Acceptance still requires both an authorized sender and chat, plus native
-   addressing. Group authorization covers all topics.
+   addressing. Group authorization covers all topics. Names and usernames shown in settings are
+last observed descriptions, not authorization keys.
 
 Cancelled or interrupted first setup keeps the registered bot and any
 completed assignment. Select **Finish setup** to continue. An intentionally
@@ -578,6 +579,24 @@ Telegram [retains unconfirmed updates for no longer than 24 hours](https://core.
 Downtime can therefore leave a gap that a later successful poll cannot rule
 out or reconstruct. A successful contact is not proof of complete coverage.
 The server retention limit does not expire already accepted local records.
+
+Telegram messages retain an immutable snapshot of the observed sender and chat
+descriptions, receiving username and any known topic name. Topic names are
+learned passively from native topic creation/edit events and verified same-topic
+reply context. Existing topics whose names were never observed use their IDs;
+the Bot API provides no general topic lookup by ID. Pairing and accepted
+requests maintain scoped descriptions for settings, without changing numeric
+authorization or historical envelopes. Duplicate checks continue to verify
+identity and content, not mutable display names. An explicit assignment move
+with confirmed scope can retain its descriptions.
+
+Ordinary service updates and unsupported content not addressed by an authorized
+sender do not degrade listener health. An authorized, natively addressed
+unsupported request produces a local diagnostic, not delivery or an eyes
+reaction. Unsupported media is not delivered. Failed delivery reactions are
+reported separately per authorized chat; a later confirmed reaction in that
+chat clears its current feedback issue. Previously attempted reactions remain
+unconfirmed in durable history and are not automatically retried.
 
 Ordinary private messages are addressed by the conversation itself. In a
 group or forum, addressing requires a native mention or targeted command for

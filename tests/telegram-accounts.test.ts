@@ -205,7 +205,9 @@ test('setup sends an ACK only after preceding ordinary backlog and private pairi
     fence: () => { assert.equal(operation.fence(), true); },
     shouldStop: () => paired,
     handle: update => pairing.handle(update, candidate => {
-      assert.deepEqual(candidate, { chatId: '21', senderId: '21' });
+      assert.equal(candidate.chatId, '21');
+      assert.equal(candidate.senderId, '21');
+      assert.ok(candidate.context?.sender?.name);
       events.push('pairing saved');
       paired = true;
     }, ordinary => {

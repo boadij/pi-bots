@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { telegramEventId, type TelegramIncoming, type TelegramTarget } from "./inbox.ts";
+import { telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic } from "./inbox.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -57,10 +57,19 @@ function username(v: unknown): string {
   const name = string(v);
   return usernamePattern.test(name) ? name : invalid();
 }
+// Descriptive fields are optional; bound them without rejecting otherwise valid content.
+function description(v: unknown): string | undefined {
+  return typeof v === "string" && !unpairedSurrogate.test(v) && v.length <= 512 ? v : undefined;
+}
+function peer(v: ObjectValue, title?: unknown): TelegramPeer {
+  const name = description(title ?? [description(v.first_name), description(v.last_name)].filter(Boolean).join(" ")) || undefined;
+  const username = typeof v.username === "string" && usernamePattern.test(v.username) ? v.username : undefined;
+  return { name, username };
+}
 function user(v: unknown) {
   const value = object(v);
   string(value.first_name);
-  return { id: String(integer(value.id)), bot: boolean(value.is_bot) };
+  return { id: String(integer(value.id)), bot: boolean(value.is_bot), peer: peer(value) };
 }
 function locator(v: unknown, dateMin = 1) {
   const m = object(v);
@@ -268,11 +277,15 @@ export type TelegramMessage = {
   entities: readonly Entity[];
   rich?: ObjectValue;
   replyBotId?: string;
+  context?: TelegramContext;
+  topic?: TelegramTopic;
 };
 export type TelegramUpdate =
   | { updateId: number; kind: "message"; message: TelegramMessage }
   | { updateId: number; kind: "managed_bot"; creatorId: string; botId: string }
-  | { updateId: number; kind: "ignored"; unsupportedContent?: boolean };
+  | { updateId: number; kind: "unsupported"; message: TelegramMessage }
+  | { updateId: number; kind: "topic"; observation: TelegramObservation }
+  | { updateId: number; kind: "ignored" };
 
 // Fail closed if Telegram adds new content fields alongside text. Only metadata
 // understood not to replace the content or substitute an actor is allowlisted.
@@ -375,42 +388,70 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   const m = object(value.message);
   const location = locator(m);
   const { chatType } = location;
-  const sender = m.from === undefined ? undefined : user(m.from);
-  if (location.messageId === 0 || !sender || sender.bot || chatType === "channel" ||
-    (chatType === "private" && location.chatId !== sender.id) ||
-    ["sender_chat", "forward_origin", "is_automatic_forward", "via_bot", "guest_query_id", "business_connection_id"].some(k => k in m)) return ignored;
-  if (Object.keys(m).some(k => !ordinaryFields.has(k)) || (m.text === undefined && m.rich_message === undefined)) {
-    return { ...ignored, unsupportedContent: true };
+  if (location.messageId === 0 || chatType === "channel" ||
+    ["forward_origin", "is_automatic_forward", "via_bot", "guest_query_id", "business_connection_id"].some(k => k in m)) return ignored;
+  const chat = object(m.chat);
+  const context: TelegramContext = { chat: { ...peer(chat, chat.title), type: chatType,
+    isForum: typeof chat.is_forum === "boolean" && chatType !== "group" ? chat.is_forum : undefined } };
+  function topicObservation(message: ObjectValue, id: number, topicId: number | undefined): TelegramTopic | undefined {
+    if (topicId === undefined || id <= 0) return;
+    const event = message.forum_topic_created ?? message.forum_topic_edited;
+    if (event === undefined) return;
+    const name = description(object(event).name);
+    return name ? { id: topicId, name, messageId: id } : undefined;
   }
+  // Native service events are observations, not requests. A topic can be
+  // renamed by an anonymous admin; only its already-authorized chat matters.
+  if (m.forum_topic_created !== undefined || m.forum_topic_edited !== undefined) {
+    const topic = topicObservation(m, location.messageId, location.topicId);
+    return topic && m.text === undefined && m.rich_message === undefined && m.caption === undefined
+      ? { updateId, kind: "topic", observation: { chatId: location.chatId, triggeredAt: location.triggeredAt, context, topic } }
+      : ignored;
+  }
+  const sender = m.from === undefined ? undefined : user(m.from);
+  if (!sender || sender.bot || m.sender_chat !== undefined || (chatType === "private" && location.chatId !== sender.id)) return ignored;
+  context.sender = sender.peer;
+  // Service messages without a request-shaped payload are ordinary activity.
+  const media = ["animation", "audio", "document", "paid_media", "photo", "live_photo", "sticker", "video", "video_note", "voice",
+    "contact", "dice", "game", "poll", "venue", "location", "story", "checklist"].some(k => k in m);
+  if (m.text === undefined && m.rich_message === undefined && m.caption === undefined && !media) return ignored;
+  let unsupported = Object.keys(m).some(k => !ordinaryFields.has(k)) || (m.text === undefined && m.rich_message === undefined);
   const text = m.text === undefined ? undefined : string(m.text);
   if (m.entities !== undefined && text === undefined) invalid();
   const entities = m.entities === undefined || text === undefined ? [] : array(m.entities).map(v => entity(v, text));
   const rich = m.rich_message === undefined ? undefined : object(m.rich_message);
+  let usableRich = rich;
   if (rich) {
     try { richRuns(rich); } catch (error) {
       if (!(error instanceof UnsupportedRich)) throw error;
-      return { ...ignored, unsupportedContent: true };
+      unsupported = true;
+      usableRich = undefined;
     }
   }
   let replyBotId: string | undefined;
+  let topic: TelegramTopic | undefined;
   if (m.reply_to_message !== undefined) {
     const reply = object(m.reply_to_message);
     const original = locator(reply, 0);
     const author = reply.from === undefined ? undefined : user(reply.from);
     if (original.messageId > 0 && original.messageId < location.messageId && original.chatId === location.chatId &&
-      original.chatType === chatType && original.topicId === location.topicId && author?.bot && !m.external_reply &&
-      !["sender_chat", "forward_origin", "business_connection_id", "guest_query_id"].some(k => k in reply)) replyBotId = author.id;
+      original.chatType === chatType && original.topicId === location.topicId && !m.external_reply &&
+      !["forward_origin", "business_connection_id", "guest_query_id"].some(k => k in reply)) {
+      if (author?.bot && !Object.hasOwn(reply, "sender_chat")) replyBotId = author.id;
+      topic = topicObservation(reply, original.messageId, original.topicId);
+    }
   }
-  // If both representations co-occur, use rich only; never pair from a parallel text projection.
-  return { updateId, kind, message: { ...location, chatType, senderId: sender.id,
-    text: rich ? undefined : text, entities: rich ? [] : entities, rich, replyBotId } };
+  const caption = m.caption === undefined ? undefined : string(m.caption);
+  const captionEntities = m.caption_entities === undefined || caption === undefined ? [] : array(m.caption_entities).map(v => entity(v, caption));
+  // Never address or pair from a parallel text projection of a rich message.
+  const message: TelegramMessage = { ...location, chatType, senderId: sender.id, context, topic, replyBotId,
+    text: rich ? undefined : text ?? caption, entities: rich ? [] : text === undefined ? captionEntities : entities, rich: usableRich };
+  return unsupported ? { updateId, kind: "unsupported", message } : { updateId, kind, message };
 }
 
-export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
+export function telegramAddressedSource(identity: TelegramIdentity, message: TelegramMessage) {
   if (message.senderId === identity.botId) return;
   const { chatId, topicId, messageId, senderId, triggeredAt, rich, text } = message;
-  const body = rich ? JSON.stringify(rich) : text;
-  if (!body?.trim()) return;
   let addressing: TelegramIncoming["addressing"] | undefined;
   if (message.chatType === "private") addressing = { kind: "private" };
   else if (message.replyBotId === identity.botId) addressing = { kind: "reply" };
@@ -434,8 +475,15 @@ export function normalizeTelegramMessage(identity: TelegramIdentity, message: Te
   }
   if (!addressing) return;
   const target = { botId: identity.botId, chatId, topicId, messageId };
-  return { provider: "telegram", id: telegramEventId(target), target, senderId, triggeredAt, body,
-    format: rich ? "rich" : "text", addressing, ...(rich ? {} : { entities: message.entities }) };
+  return { target, senderId, triggeredAt, addressing };
+}
+export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
+  const body = message.rich ? JSON.stringify(message.rich) : message.text;
+  const source = telegramAddressedSource(identity, message);
+  if (!body?.trim() || !source) return;
+  return { provider: "telegram", id: telegramEventId(source.target), ...source, body,
+    context: message.context ? { ...message.context, botUsername: identity.username } : undefined,
+    format: message.rich ? "rich" : "text", ...(message.rich ? {} : { entities: message.entities }) };
 }
 
 export type TelegramPollOptions = {
