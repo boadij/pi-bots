@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.8.0](https://github.com/boadij/pi-bots/compare/v0.7.0...v0.8.0) (2026-12-11)
+
+
+### Features
+
+* add native Telegram bot integration ([#55](https://github.com/boadij/pi-bots/issues/55)) ([69fbd30](https://github.com/boadij/pi-bots/commit/69fbd306e27570a7f29dcd2df31f48264a642cde))
+* **settings:** streamline bot setup and safe reassignment ([#61](https://github.com/boadij/pi-bots/issues/61)) ([3a06615](https://github.com/boadij/pi-bots/commit/3a06615cef836b374257cba37df232154ad21e11))
+* **telegram:** show conversation context and accurate listener health ([#63](https://github.com/boadij/pi-bots/issues/63)) ([9ea6159](https://github.com/boadij/pi-bots/commit/9ea6159229a6272a54127df53bf1c7ef5ed94b5d))
+* **ui:** show compact themed communication scope in footer ([#64](https://github.com/boadij/pi-bots/issues/64)) ([f8e0213](https://github.com/boadij/pi-bots/commit/f8e02136ee0c9c19a1c27a90df415cfc59d73afa))
+* unify provider settings and simplify bot setup ([#59](https://github.com/boadij/pi-bots/issues/59)) ([2817e7f](https://github.com/boadij/pi-bots/commit/2817e7f1f2db4322a5a77903cde3707c4b8c6e7e))
+
+
+### Fixes
+
+* **delivery:** acknowledge confirmed delivery promptly ([#60](https://github.com/boadij/pi-bots/issues/60)) ([32c92ce](https://github.com/boadij/pi-bots/commit/32c92ce7849daf4254bd15d24abcdb6eca7806f8))
+* make Pi Bots portable across Linux, macOS and Windows ([#57](https://github.com/boadij/pi-bots/issues/57)) ([32abc52](https://github.com/boadij/pi-bots/commit/32abc525155ef4481e001f12ba1cd02cdcdff9c4))
+* **test:** verify durable dispatch transitions deterministically ([#52](https://github.com/boadij/pi-bots/issues/52)) ([587d02a](https://github.com/boadij/pi-bots/commit/587d02ac75955e2b7841aad233ebf6a2ab18cbcb))
+
+
+### Documentation
+
+* establish release notes style guide ([#51](https://github.com/boadij/pi-bots/issues/51)) ([8d7ab4d](https://github.com/boadij/pi-bots/commit/8d7ab4df524b890a4156299c604fd13d71c23265))
+
+
+### CI
+
+* align release changelog policy with Pi Herdsman ([#65](https://github.com/boadij/pi-bots/issues/65)) ([b25e7a1](https://github.com/boadij/pi-bots/commit/b25e7a14bdacee15cb5be8a0f27240aeeee22aee))
+
+
+### Other Changes
+
+* **deps:** update dependency @types/node to v24.19.5 ([#56](https://github.com/boadij/pi-bots/issues/56)) ([81d70df](https://github.com/boadij/pi-bots/commit/81d70dfb95dcd7a9d2b9ac1600ee5d256a8135d0))
+* **deps:** update pi sdk to v1.9.0 ([#54](https://github.com/boadij/pi-bots/issues/54)) ([a814694](https://github.com/boadij/pi-bots/commit/a814694712b5159e84bc50654f3b937029a679eb))
+* **deps:** update pi sdk to v1.9.1 ([#62](https://github.com/boadij/pi-bots/issues/62)) ([8b13239](https://github.com/boadij/pi-bots/commit/8b13239280b7b27cf74aad2385c93eed368e9bc6))
+
 ## [0.7.0](https://github.com/boadij/pi-bots/compare/v0.6.1...v0.7.0) (2026-12-09)
 
 
