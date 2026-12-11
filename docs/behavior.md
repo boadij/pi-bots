@@ -480,7 +480,8 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    or import its BotFather token. All registered communication bots are
    visible, including bots assigned to other sessions.
 2. Select **Use this bot** for an available bot. Import and creation continue
-   directly into setup. Follow the private pairing link and confirm the
+   directly into setup. The native waiting dialog shows the pairing link and
+   countdown; open the link in Telegram and press Start, then confirm the
    observed human and chat IDs in Pi. The first confirmed private pairing
    persists authorization and activation together; the listener starts
    automatically after verification. Pairing is single-use, expires in five
@@ -493,8 +494,13 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    addressing. Group authorization covers all topics. Names and usernames shown in settings are
 last observed descriptions, not authorization keys.
 
-Cancelled or interrupted first setup keeps the registered bot and any
-completed assignment. Select **Finish setup** to continue. An intentionally
+Escape or Cancel stops the waiting attempt and returns to settings. An
+expired attempt can be retried. Reopening `/bot-config` cancels and settles
+the previous command before opening a fresh menu; `/bot-stop` cancels setup
+before pausing reception. Cancelled or interrupted first setup keeps the
+registered bot and any completed assignment. Select **Finish setup** to
+continue. A durably confirmed setup acknowledges only its handled prefix
+and releases setup ownership without draining unrelated updates. An intentionally
 paused bot remains paused when browsing its settings. Pairing more chats on a
 previously activated, paused bot with authorized backlog requires an explicit
 resume; if no scope is authorized, pairing can proceed while it remains paused.
@@ -538,7 +544,8 @@ Telegram using a separate bot creation account. The one-time setup explains
 its credential and creator pairing. Reuse an existing creation account for
 later bots; manage its token and creator under **Create new bot → Creation
 accounts**. The creation account never receives or relays agent traffic.
-Pi Bots checks creator and bot IDs and registers the result before ACK.
+Pi Bots checks creator and bot IDs and registers the result before ACK. Registration uses
+the same cancellable waiting dialog as pairing.
 Confirm the exact registered bot before using it, since an older pending
 registration may be recovered. Existing-account events require explicit
 credential revalidation; they do not silently rotate a token or transfer

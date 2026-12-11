@@ -35,7 +35,7 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
     requests.push(request);
     return ok(requests.length === 1 ? values : []);
   }), { signal, fence() {}, handle(value) { received.push(value); },
-    shouldStop: () => true, allowedUpdates: ["message", "managed_bot"], onError(error) { throw error; } });
+    shouldStop: () => received.length === values.length, allowedUpdates: ["message", "managed_bot"], onError(error) { throw error; } });
   assert.equal(signal.aborted, false);
   assert.equal(received.length, values.length);
   assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot"], limit: 20, timeout: 30 });
@@ -137,7 +137,7 @@ void test("acknowledge only the durably processed prefix; process the returned s
       const { offset } = body as { offset?: number };
       offsets.push(offset);
       return ok(offset === undefined ? [first, storageFailure ? second : malformed] : offset === 23 ? [second] : []);
-    }), { signal: AbortSignal.timeout(3000), fence() {}, shouldStop: () => true, onError(error) { errors.push(error.kind); },
+    }), { signal: AbortSignal.timeout(3000), fence() {}, shouldStop: () => handled.includes(23), onError(error) { errors.push(error.kind); },
       handle(value) {
         if (value.updateId === 23 && fail) { fail = false; throw new Error("local storage path"); }
         handled.push(value.updateId);
@@ -147,6 +147,21 @@ void test("acknowledge only the durably processed prefix; process the returned s
     assert.deepEqual(handled, [22, 23]);
     assert.deepEqual(errors, [storageFailure ? "held" : "invalid_response"]);
   }
+});
+
+void test("finite polling acknowledges only through the completed event, without draining its suffix", async () => {
+  const offsets: unknown[] = [];
+  const handled: number[] = [];
+  const first = update(22, { ...base, text: "pairing" });
+  const suffix = update(23, { ...base, text: "later" });
+  await pollTelegram(fixture((_, body) => {
+    const offset = (body as { offset?: number }).offset;
+    offsets.push(offset);
+    return ok(offset === undefined ? [first, suffix] : [suffix]);
+  }), { signal: AbortSignal.timeout(3000), fence() {}, shouldStop: () => handled.includes(22),
+    handle(value) { handled.push(value.updateId); } });
+  assert.deepEqual(handled, [22]);
+  assert.deepEqual(offsets, [undefined, 23]);
 });
 
 void test("lost ACK rediscovers with no offset; a fence prevents the next ACK", async () => {

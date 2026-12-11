@@ -495,7 +495,7 @@ export type TelegramPollOptions = {
   onContact?(): void;
   onError?(error: TelegramError): void;
   allowedUpdates?: readonly TelegramUpdateKind[];
-  /** Graceful stop after an ACK response yields no further updates. */
+  /** Stop after the handled update, acknowledging only the processed prefix. */
   shouldStop?(): boolean;
 };
 
@@ -520,6 +520,8 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
     const stale = prefix && (Date.now() - prefix.wall >= MAX_ACK_AGE || Date.now() < prefix.wall ||
       performance.now() - prefix.monotonic >= MAX_ACK_AGE);
     const offset = prefix && !stale ? prefix.id + 1 : undefined;
+    const completed = shouldStop?.() === true;
+    if (completed && offset === undefined) return;
     prefix = undefined;
     let batch: Awaited<ReturnType<TelegramClient["getUpdates"]>>;
     const wall = Date.now();
@@ -530,6 +532,7 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
       if (signal.aborted) return;
       const failure = error instanceof TelegramError ? error : new TelegramError("unavailable");
       onError?.(failure);
+      if (completed) return;
       if (["credential", "conflict", "invalid_request", "rejected"].includes(failure.kind)) throw failure;
       hold = false;
       await backoff(failure);
@@ -537,7 +540,7 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
     }
     if (signal.aborted) return;
     onContact?.();
-    if (!batch.length && shouldStop?.()) return;
+    if (completed) return;
     // ACK a processed prefix promptly even on a hold. Back off before retrying
     // its blocked suffix, including when that suffix came back in the ACK response.
     if (hold) await backoff();
@@ -557,6 +560,7 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
         break;
       }
       prefix = { id: raw.updateId, wall, monotonic };
+      if (shouldStop?.()) break;
     }
     if (!hold) failures = 0;
     if (hold && !prefix) { await backoff(); hold = false; }
