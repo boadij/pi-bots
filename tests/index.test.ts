@@ -320,7 +320,7 @@ test("configuration cards summarize both providers without changing their saved 
   assert.match(summary, /owner\/repo · All threads/);
   assert.match(summary, /Reception: enabled · Publishing: disabled/);
   assert.match(summary, /Telegram · Bot 710/);
-  assert.match(summary, /1 authorized chats · 1 authorized senders/);
+  assert.match(summary, /Authorized chats: 1 · Authorized senders: 1/);
   assert.match(summary, /Reception: paused · Publishing: enabled/);
   assert.doesNotMatch(summary, /"bindings"|authorizedSenders/);
   assert.ok(card.render(17).every(line => visibleWidth(line) <= 17));
