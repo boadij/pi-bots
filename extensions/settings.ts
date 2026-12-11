@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Spacer, Text, decodePrintableKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type ThreadFilter } from "./inbox.ts";
 
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
@@ -93,6 +93,7 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
   const container = new Container();
   container.addChild(new Text(theme.fg("accent", title), 0, 0));
   if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
+  container.addChild(new Spacer(1));
   container.addChild(child);
   if (hint) container.addChild(new Text(theme.fg("dim", hint), 0, 0));
   return Object.assign(container, {
@@ -376,6 +377,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       container.addChild(new Text(theme.fg("dim", draft.botDirty || draft.globalDirty ?
         draft.botDirty && lifecycle?.saveStarts() ? "Esc Save & start" : "Esc Save & back" : "Esc Back"), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
+      container.addChild(new Spacer(1));
       container.addChild(list);
       return Object.assign(container, {
         capturesViewportInput: list.capturesViewportInput,

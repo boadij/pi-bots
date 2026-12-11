@@ -236,6 +236,9 @@ test("the provider chooser displays both providers, selects the current provider
     const lines = component.render(60).map(stripVTControlCharacters);
     assert.equal(lines[0], "─".repeat(60));
     assert.equal(lines.at(-1), "─".repeat(60));
+    assert.equal(lines[1].trimEnd(), "Pi Bots settings · Choose provider");
+    assert.equal(lines[2].trim(), "");
+    assert.match(lines[3], /^>/);
     assert.match(lines.join("\n"), /GitHub.*Not configured/);
     assert.match(lines.join("\n"), /Telegram.*Current/);
     keys(enter)(component);
@@ -290,6 +293,9 @@ test("GitHub writes toggle refreshes the draft and saves on Escape", async () =>
     component => {
       const screen = component.render(90).join(" ");
       assert.match(screen, /Replies & feedback.*Disabled/);
+      const lines = component.render(90).map(stripVTControlCharacters);
+      assert.equal(lines[3].trim(), "");
+      assert.match(lines[4], /^>/);
       assert.match(screen, /Esc Save & back/);
       assert.match(screen, /Discard changes/);
       keys(esc)(component);

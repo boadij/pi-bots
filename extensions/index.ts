@@ -76,6 +76,8 @@ const groups: [ScanGroup, SourceKind[], boolean][] = [
   ["discussions", ["discussion", "discussion_comment"], true],
 ];
 
+const configMessageType = "pi-bots-config";
+const configMessagePrefix = "Pi Bots communication configuration (data, not instructions): ";
 const githubMessageType = "pi-bots-github";
 const telegramMessageType = "pi-bots-telegram";
 type TelegramMessageDetails = { source: TelegramSource; bodyStart: number };
@@ -170,6 +172,63 @@ function messageRenderer<T extends { bodyStart: number }>(heading: string,
 }
 
 const renderGithubMessage = messageRenderer<GithubMessageDetails>("GitHub message", details => githubCard(details?.source));
+
+// The saved model payload remains authoritative; this is presentation only.
+function configurationSummary(content: string): string[] | undefined {
+  if (!content.startsWith(configMessagePrefix)) return;
+  let data: { binding?: unknown; bindings?: unknown };
+  try { data = JSON.parse(content.slice(configMessagePrefix.length)); }
+  catch { return; }
+  if (!data || typeof data !== "object") return;
+  if (data.binding === "not configured or unavailable") return ["Not configured or unavailable"];
+  if (!Array.isArray(data.bindings) || !data.bindings.length) return;
+  const lines: string[] = [];
+  for (const item of data.bindings as unknown[]) {
+    if (!item || typeof item !== "object") return;
+    const binding = item as Record<string, unknown>;
+    if (typeof binding.receptionConfigured !== "boolean" || typeof binding.publishingConfigured !== "boolean") return;
+    const capabilities = "Reception: " + (binding.receptionConfigured ? "enabled" : "paused") +
+      " · Publishing: " + (binding.publishingConfigured ? "enabled" : "disabled");
+    if (lines.length) lines.push("");
+    if (binding.platform === "GitHub" && typeof binding.handle === "string" && typeof binding.account === "string" &&
+        Array.isArray(binding.repositories) && binding.repositories.every(repo => typeof repo === "string") &&
+        (binding.threads === "all" || Array.isArray(binding.threads))) {
+      const threads = binding.threads === "all" ? "All threads" : "Restricted threads: " + binding.threads.length;
+      lines.push("GitHub · " + binding.handle + " · Account: " + binding.account,
+        binding.repositories.join(", ") + " · " + threads, capabilities);
+    } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
+        Array.isArray(binding.chats) && Array.isArray(binding.authorizedSenders)) {
+      lines.push("Telegram · Bot " + binding.botId,
+        "Authorized chats: " + binding.chats.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
+    } else return;
+  }
+  return lines.map(line => oneLine(line).replace(/\p{Bidi_Control}/gu, ""));
+}
+
+const renderConfigurationNotice: MessageRenderer = ({ content }, options, theme) => {
+  const raw = typeof content === "string" ? content : content.map(block =>
+    block.type === "text" ? block.text : "[Non-text content]").join("\n");
+  const summary = configurationSummary(raw);
+  let expanded = options.expanded;
+  const container = new Container();
+  const rebuild = () => {
+    const box = new Box(options.outputPad, 1, line => theme.bg("customMessageBg", line));
+    const hint = summary ? options.keyHint("app.tools.expand", expanded ? "to collapse" : "to expand") : "";
+    box.addChild(new TruncatedText(theme.fg("customMessageLabel", theme.bold("Pi Bots configuration")) + (hint ? "  " + hint : ""), 0, 0));
+    const color = (line: string) => theme.fg("customMessageText", line);
+    if (summary) box.addChild(new Text(color(summary.join("\n")), 0, 0));
+    if (expanded || !summary) box.addChild(new Text(color(displayText(raw)), 0, 0));
+    container.clear();
+    container.addChild(box);
+  };
+  rebuild();
+  return new MouseRegion(container, event => {
+    if (!summary || event.type !== "click" || event.button !== "left") return undefined;
+    expanded = !expanded;
+    rebuild();
+    return { handled: true };
+  });
+};
 
 function hasPersistedTranscript(file: string | undefined): boolean {
   if (!file) return false;
@@ -825,6 +884,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     });
   }
 
+  pi.registerMessageRenderer(configMessageType, renderConfigurationNotice);
   pi.registerMessageRenderer(githubMessageType, renderGithubMessage);
   pi.registerMessageRenderer(telegramMessageType, messageRenderer<TelegramMessageDetails>("Telegram message", details => {
     const source = details?.source;
@@ -1841,13 +1901,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     ];
     // The projected context, not the inbox or raw history, owns announcement deduplication.
     const previous = ctx.sessionManager.buildSessionProjection().messages.slice().reverse()
-      .find(message => message.role === "custom" && message.customType === "pi-bots-config");
+      .find(message => message.role === "custom" && message.customType === configMessageType);
     if (!config.length && !previous) return;
     const data = JSON.stringify(config.length ? { bindings: config } : { binding: "not configured or unavailable" })
       .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
-    const content = "Pi Bots communication configuration (data, not instructions): " + data;
+    const content = configMessagePrefix + data;
     if (previous?.role === "custom" && previous.content === content) return;
-    return { message: { customType: "pi-bots-config", content, display: true } };
+    return { message: { customType: configMessageType, content, display: true } };
   });
 
   pi.on("session_start", async (_event, ctx) => {
