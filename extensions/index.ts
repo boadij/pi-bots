@@ -14,7 +14,7 @@ import {
 } from "./inbox.ts";
 import { TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing, isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type TelegramOperation, type TelegramOwner } from "./telegram-accounts.ts";
 import { TelegramError, normalizeTelegramMessage, telegramAddressedSource, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
-import { editSettings, promptSecret, selectSettingsAction, type SettingsDraft, type SettingsRow } from "./settings.ts";
+import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft, type SettingsRow } from "./settings.ts";
 
 const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
 const replyFailureReason = Type.Union([
@@ -316,6 +316,7 @@ function queuedFeedback(previous: GitHubRecord, kind: FeedbackReservation["kind"
 
 type Verification = "unverified" | "verified" | "revalidating";
 
+type BotOperation = "activate" | "config" | "inbox" | "status" | "stop";
 type Binding = {
   ctx: ExtensionContext;
   id: string;
@@ -324,7 +325,6 @@ type Binding = {
   gh: Github;
   state?: ProviderState;
   telegram?: TelegramRuntime;
-  telegramSetup?: Promise<void>;
   telegramContact?: string;
   telegramFeedbackProblems?: Map<string, string>;
   telegramUnsupported?: Map<string, number>;
@@ -334,7 +334,7 @@ type Binding = {
   pollTimer?: ReturnType<typeof setTimeout>;
   wakeFeedback?: () => void;
   pumpTimer?: ReturnType<typeof setTimeout>;
-  command?: AbortController;
+  command?: AbortController & { settled: Promise<void>; operation: BotOperation };
   activation?: AbortController;
   blocked: boolean;
   verification: Verification;
@@ -1736,7 +1736,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (action === inspect) {
       try {
         const body = await b.inbox.readArtifact(r);
-        if (bound(b) && !signal.aborted) await ctx.ui.editor("Read-only inspection (edits ignored): " + b.inbox.exposedPath(r), body);
+        // Pi's read-only inspection has no abortable editor API. It owns no
+        // mutation authority, so do not make command settlement await its UI.
+        if (bound(b) && !signal.aborted) void ctx.ui.editor("Read-only inspection (edits ignored): " + b.inbox.exposedPath(r), body)
+          .catch(() => { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to display the original artifact.", "error"); });
       }
       catch { if (bound(b) && !signal.aborted) ctx.ui.notify("Unable to verify or display the original artifact.", "error"); }
       return;
@@ -1826,7 +1829,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       stopPoll(old);
       old.life.abort();
       old.command?.abort();
-      await old.telegramSetup;
+      await old.command?.settled;
       await settleTelegram(old);
       if (current !== old) return;
     }
@@ -1875,7 +1878,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     b.command?.abort();
     current = undefined;
     ctx.ui.setStatus("bot", undefined);
-    await b.telegramSetup;
+    await b.command?.settled;
     await settleTelegram(b);
     await tail;
   });
@@ -2014,8 +2017,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!manager && (!boundTelegram(state) || state.config.botId !== account.botId)) throw new ConfigError("Select and bind this Telegram account first.");
     if (!manager) await settleTelegram(b);
     const accounts = registry();
-    const cancelled = new AbortController();
-    const signal = AbortSignal.any([commandSignal, cancelled.signal, AbortSignal.timeout(5 * 60_000)]);
+    const signal = commandSignal;
     try {
       signal.throwIfAborted();
       const operation = await accounts.open(account.botId, manager ? undefined : owner(b), signal);
@@ -2041,47 +2043,50 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           await accounts.setGroupReception(operation, signal);
         }
         const pair = createTelegramPairing(operation, { kind, authorizedHumans: kind === "group" && refreshed ? Object.keys(refreshed.config.senders) : [] });
-        if (!await b.ctx.ui.confirm("Open the Telegram pairing link", pair.url + " · Continue to wait for the Telegram confirmation (expires in five minutes).", { signal })) return;
         let saved = false;
-        await pollTelegram(operation.client, { signal, fence, shouldStop: () => saved, onError: error => telegramError(b, error),
-          handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
-            const initial = !manager && !refreshed?.activatedAt && kind === "private";
-            if (!await b.ctx.ui.confirm(initial ? "Connect chat and start listening?" : "Authorize Telegram pairing?", "Human: " + peerLabel(context?.sender, senderId, "Sender") +
-              " · Chat: " + peerLabel(context?.chat, chatId, "Chat"), { signal })) {
-              cancelled.abort();
-              throw new ConfigError("Pairing was not confirmed.");
-            }
-            await serialized(async () => {
-              fence();
-              if (!pairingFence()) throw new TelegramError("conflict");
-              if (manager) accounts.setManagerCreator(operation, senderId);
-              else {
-                const latest = await readOwnedTelegram(b, account.botId, fence);
-                if (!pairingFence() || !refreshed || latest.active !== refreshed.active || latest.activatedAt !== refreshed.activatedAt ||
-                    !sameTelegramAuthorization(latest.config, refreshed.config) || (kind === "group" && !Object.hasOwn(latest.config.senders, senderId))) {
-                  throw new TelegramError("conflict");
-                }
-                const at = new Date().toISOString();
-                const senders = { ...latest.config.senders, [senderId]: latest.config.senders[senderId] ?? at };
-                const chats = { ...latest.config.chats, [chatId]: latest.config.chats[chatId] ?? at };
-                const config = { ...latest.config, senders, chats };
-                const configured = { ...latest, config: context ? observeTelegram(config, {
-                  chatId, senderId, context, triggeredAt: triggeredAt ?? at,
-                }) : config };
-                // First private pairing explicitly authorizes listening. Save
-                // authorization and activation together before ACK; an existing
-                // intentionally paused binding does not acquire a new activation.
-                const next = !latest.activatedAt && kind === "private"
-                  ? { ...configured, active: true as const, activatedAt: at } : configured;
-                if (!await commit(b, next)) throw new TelegramError("held");
+        const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram pairing\n" + pair.url +
+          "\nOpen this link in Telegram and press Start (or add the bot to the group).", async (signal, cancel) => {
+          const check = () => { signal.throwIfAborted(); fence(); };
+          await pollTelegram(operation.client, { signal, fence: check, shouldStop: () => saved, onError: error => telegramError(b, error),
+            handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
+              const initial = !manager && !refreshed?.activatedAt && kind === "private";
+              if (!await b.ctx.ui.confirm(initial ? "Connect chat and start listening?" : "Authorize Telegram pairing?", "Human: " + peerLabel(context?.sender, senderId, "Sender") +
+                " · Chat: " + peerLabel(context?.chat, chatId, "Chat"), { signal })) {
+                cancel();
+                throw new ConfigError("Pairing was not confirmed.");
               }
-              saved = true;
-            });
-          }, update => manager ? undefined : admitTelegram(b, operation, update, fence)),
+              await serialized(async () => {
+                check();
+                if (!pairingFence()) throw new TelegramError("conflict");
+                if (manager) accounts.setManagerCreator(operation, senderId);
+                else {
+                  const latest = await readOwnedTelegram(b, account.botId, check);
+                  if (!pairingFence() || !refreshed || latest.active !== refreshed.active || latest.activatedAt !== refreshed.activatedAt ||
+                      !sameTelegramAuthorization(latest.config, refreshed.config) || (kind === "group" && !Object.hasOwn(latest.config.senders, senderId))) {
+                    throw new TelegramError("conflict");
+                  }
+                  const at = new Date().toISOString();
+                  const senders = { ...latest.config.senders, [senderId]: latest.config.senders[senderId] ?? at };
+                  const chats = { ...latest.config.chats, [chatId]: latest.config.chats[chatId] ?? at };
+                  const config = { ...latest.config, senders, chats };
+                  const configured = { ...latest, config: context ? observeTelegram(config, {
+                    chatId, senderId, context, triggeredAt: triggeredAt ?? at,
+                  }) : config };
+                  // First private pairing explicitly authorizes listening. Save
+                  // authorization and activation together before ACK; an existing
+                  // intentionally paused binding does not acquire a new activation.
+                  const next = !latest.activatedAt && kind === "private"
+                    ? { ...configured, active: true as const, activatedAt: at } : configured;
+                  if (!await commit(b, next)) throw new TelegramError("held");
+                }
+                saved = true;
+              });
+            }, update => manager ? undefined : admitTelegram(b, operation, update, check)),
+          });
         });
         if (saved && bound(b)) b.ctx.ui.notify(manager ? "Bot creation account connected." :
           "Telegram chat connected." + (b.state?.active ? " Listening starts after verification." : " This bot remains paused."), "info");
-        else if (signal.aborted && !commandSignal.aborted && !cancelled.signal.aborted && bound(b)) {
+        else if (expired && bound(b)) {
           b.ctx.ui.notify("Telegram pairing expired. Open the bot to try again.", "warning");
         }
       } finally { await operation.close(); }
@@ -2090,7 +2095,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   async function registerManaged(b: Binding, manager: TelegramAccount, commandSignal: AbortSignal) {
     const accounts = registry();
-    const signal = AbortSignal.any([commandSignal, AbortSignal.timeout(5 * 60_000)]);
+    const signal = commandSignal;
     const operation = await accounts.open(manager.botId, undefined, signal);
     try {
       const fence = () => { if (!bound(b) || signal.aborted || !operation.fence()) throw new TelegramError("conflict"); };
@@ -2103,17 +2108,21 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const suggested = await b.ctx.ui.input("Suggested new bot username (or cancel to leave pending events alone)", "review_bot", { signal });
       if (!suggested) return;
       const url = accounts.managedBotLink(operation, suggested);
-      if (!await b.ctx.ui.confirm("Open Telegram bot registration", url + " · You can finish or recover an existing registration during this wait.", { signal })) return;
       let registered: TelegramAccount | undefined;
-      await pollTelegram(operation.client, { signal, fence, allowedUpdates: ["managed_bot"], shouldStop: () => !!registered,
-        onError: error => telegramError(b, error), handle: async update => {
-          fence();
-          const account = await accounts.registerManaged(operation, update, signal);
-          if (!account) return;
-          registered ??= account;
-          b.ctx.ui.notify("Telegram bot @" + account.username + (account.needsAttention ? " needs token revalidation." : " registered locally."), "info");
-        },
+      const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram bot registration\n" + url +
+        "\nFinish registration in Telegram or recover an existing registration.", async signal => {
+        const check = () => { signal.throwIfAborted(); fence(); };
+        await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: ["managed_bot"], shouldStop: () => !!registered,
+          onError: error => telegramError(b, error), handle: async update => {
+            check();
+            const account = await accounts.registerManaged(operation, update, signal);
+            if (!account) return;
+            registered = account;
+            b.ctx.ui.notify("Telegram bot @" + account.username + (account.needsAttention ? " needs token revalidation." : " registered locally."), "info");
+          },
+        });
       });
+      if (!registered && expired && bound(b)) b.ctx.ui.notify("Telegram registration expired. Create again or import the bot token.", "warning");
       return registered;
     } finally { await operation.close(); }
   }
@@ -2588,7 +2597,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
   }
 
-  type BotOperation = "activate" | "config" | "inbox" | "status" | "stop";
   async function execute(op: BotOperation, args: string, ctx: ExtensionContext): Promise<void> {
       const b = current;
       if (!b || !bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
@@ -2664,14 +2672,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       }
       if (op !== "activate" && arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }
       if (b.blocked) { ctx.ui.notify(b.problem ?? "Inbox storage is blocked.", "error"); return; }
-      if (op === "stop") {
-        b.command?.abort();
-        stopPoll(b);
-        await b.telegramSetup;
-        try { await pauseBinding(b); }
-        catch (error) { if (bound(b)) telegramError(b, error); }
-        return;
-      }
       if (op === "activate" && ["config", "inbox", "stop"].includes(arg)) {
         ctx.ui.notify("Use /bot-" + arg + " instead.", "warning");
         return;
@@ -2680,11 +2680,24 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         ctx.ui.notify("Already active as " + s.config.handle + " · " + (statusLabel(b) ?? "active") + "; see /bot-status.", "info");
         return;
       }
-      if (b.command && !b.command.signal.aborted) {
-        ctx.ui.notify("A bot command is already in progress.", "warning");
-        return;
+      let replaced = false;
+      while (b.command) {
+        if (op !== "config" && op !== "stop") {
+          ctx.ui.notify("Bot settings or activation is in progress. Use /bot-config to reopen or /bot-stop to pause.", "warning");
+          return;
+        }
+        const previous = b.command;
+        // A pause already in progress must finish before reopening settings.
+        if (previous.operation !== "stop") previous.abort();
+        if (op === "stop") stopPoll(b);
+        ctx.ui.notify(previous.operation === "stop" ? "Waiting for bot to pause…" : "Cancelling previous bot command…", "info");
+        await previous.settled;
+        if (!bound(b) || b.blocked) return;
+        replaced = true;
       }
-      const command = new AbortController();
+      let settle!: () => void;
+      const settled = new Promise<void>(resolve => { settle = resolve; });
+      const command = Object.assign(new AbortController(), { settled, operation: op });
       b.command = command;
       const { signal } = command;
       const live = () => bound(b) && b.command === command && !signal.aborted;
@@ -2864,12 +2877,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
       }
       try {
+        if (op === "stop") {
+          try { await pauseBinding(b, signal); }
+          catch (error) { if (live()) telegramError(b, error); }
+          return;
+        }
+        // A replaced configuration may have cancelled a paused-for-edit receiver.
+        if (replaced && op === "config" && b.state?.provider === "telegram" && b.state.active) startTelegram(b);
         if (op === "inbox") { await inspectInbox(b, ctx, signal); return; }
         if (op === "activate" && b.state?.provider === "telegram") {
           if (arg) throw new ConfigError("Telegram uses the bot’s native @username. Use bare /bot to activate, or /bot-config to switch providers.");
-          const setup = activateTelegram(b, signal);
-          b.telegramSetup = setup.catch(() => undefined);
-          await setup;
+          await activateTelegram(b, signal);
           return;
         }
         if (op === "activate") {
@@ -2905,9 +2923,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           ], github ? "github" : telegram ? "telegram" : undefined);
           guard();
           if (provider === "telegram") {
-            const setup = telegramSettings(b, signal);
-            b.telegramSetup = setup.then(() => undefined, () => undefined);
-            await setup;
+            await telegramSettings(b, signal);
             continue;
           }
           if (provider !== "github") return;
@@ -2990,6 +3006,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           status(b);
         }
         if (b.command === command) b.command = undefined;
+        settle();
       }
   }
   const commands: [string, BotOperation, string][] = [

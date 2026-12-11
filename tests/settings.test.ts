@@ -3,7 +3,7 @@ import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, isFocusable, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { editSettings, promptSecret, selectSettingsAction, type SettingsDraft } from "../extensions/settings.ts";
+import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
 const theme = { fg: (_token: string, value: string) => value, bold: (value: string) => value } as Theme;
@@ -44,6 +44,28 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
   };
   return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
 }
+
+test("native Telegram waiting dialog cancels work and closes when work finishes", async () => {
+  for (const cancel of [true, false]) {
+    let closed = false;
+    const ctx = { ui: { select(_title: string, options: string[], opts: { signal: AbortSignal; timeout: number }) {
+      assert.deepEqual(options, ["Cancel"]);
+      assert.equal(opts.timeout, 1000);
+      if (cancel) return Promise.resolve("Cancel");
+      return new Promise<undefined>(resolve => opts.signal.addEventListener("abort", () => {
+        closed = true;
+        resolve(undefined);
+      }, { once: true }));
+    } } } as unknown as ExtensionContext;
+    await waitForTelegram(ctx, new AbortController().signal, "Waiting", async signal => {
+      if (cancel) {
+        await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+        assert.ok(signal.aborted);
+      } else assert.equal(signal.aborted, false);
+    }, 1000);
+    assert.equal(closed, !cancel);
+  }
+});
 
 test("secret prompt masks typed and pasted input and returns only the accepted value", async () => {
   const paste = (text: string) => esc + "[200~" + text + esc + "[201~";

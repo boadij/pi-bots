@@ -101,6 +101,32 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
   });
 }
 
+// Native waiting dialog stays visible while Telegram is polled. Dismissing it
+// programmatically is not user cancellation; always settle both sides.
+export async function waitForTelegram(ctx: ExtensionContext, parent: AbortSignal, title: string,
+  work: (signal: AbortSignal, cancel: () => void) => Promise<void>, timeout = 5 * 60_000): Promise<boolean> {
+  parent.throwIfAborted();
+  const expired = AbortSignal.timeout(timeout);
+  const cancelled = new AbortController();
+  const finished = new AbortController();
+  const signal = AbortSignal.any([parent, expired, cancelled.signal]);
+  const dialogSignal = AbortSignal.any([signal, finished.signal]);
+  let dialogError: unknown;
+  const dialog = ctx.ui.select(title, ["Cancel"], { signal: dialogSignal, timeout }).then(
+    () => { if (!dialogSignal.aborted) cancelled.abort(); },
+    error => { dialogError = error; cancelled.abort(); },
+  );
+  try {
+    try { await work(signal, () => cancelled.abort()); }
+    catch (error) { if (!signal.aborted || error !== signal.reason) throw error; }
+    if (dialogError !== undefined) throw dialogError;
+    return expired.aborted && !parent.aborted;
+  } finally {
+    finished.abort();
+    await dialog;
+  }
+}
+
 export type SettingsRow = { id: string; label: string; value?: string; description?: string };
 // Use the same native list for immediate operations and draft submenus.
 export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortSignal, title: string, rows: readonly SettingsRow[], selected?: string): Promise<string | undefined> {

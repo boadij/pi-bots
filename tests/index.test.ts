@@ -128,6 +128,8 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     const confirmations: (boolean | Promise<boolean>)[] = [];
     const confirmationTitles: string[] = [];
     const confirmationMessages: string[] = [];
+    const telegramWaits: string[] = [];
+    const cancelTelegramWaits: boolean[] = [];
     const edited: { title: string; body: string }[] = [];
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
@@ -145,7 +147,15 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         theme: { fg: (token: string, value: string) => { footerColors.push([token, value]); return value; } },
         notify: (message: string) => { notifications.push(message); },
         input: async () => undefined,
-        select: async (title: string, options: string[]) => {
+        select: async (title: string, options: string[], opts?: { signal?: AbortSignal }) => {
+          if (options.length === 1 && options[0] === "Cancel" && title.startsWith("Waiting for Telegram")) {
+            telegramWaits.push(title);
+            if (cancelTelegramWaits.shift()) return "Cancel";
+            const signal = opts?.signal;
+            assert.ok(signal);
+            if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+            return undefined;
+          }
           selectionTitles.push(title);
           const choice = selections.shift();
           return typeof choice === "number" ? options[choice] : choice;
@@ -168,7 +178,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       }
     };
     return {
-      file, inbox, entries, projectedMessages, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, footerColors, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
+      file, inbox, entries, projectedMessages, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, telegramWaits, cancelTelegramWaits, edited, notifications, statuses, footerColors, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
         const observed = await observeState();
         return observed === undefined ? undefined : gitHubView(observed as GitHubState);
       },
@@ -693,11 +703,12 @@ for (const interruption of ["stop", "replacement"] as const) {
       await waitFor(() => checking);
       assert.equal(s.statuses.at(-1), "● GH @bot · connecting… · owner/repo");
       const current = interruption === "replacement" ? h.session("replacement") : s;
-      if (interruption === "replacement") await current.start();
-      else await current.command("bot-stop");
+      const interrupted = interruption === "replacement" ? current.start() : current.command("bot-stop");
+      await nextTurn();
+      validation.release(account);
+      await interrupted;
       const statuses = [...current.statuses];
       const previousStatusCount = s.statuses.length;
-      validation.release(account);
       await command;
       assert.deepEqual(await s.state(), saved);
       assert.equal(scans, 0);
@@ -3222,7 +3233,10 @@ for (const stage of ["before rename", "after rename"] as const) {
     });
     try {
       await waitFor(() => waiting);
-      await replacement.start();
+      const replacing = replacement.start();
+      await nextTurn();
+      resume.release();
+      await replacing;
     } finally {
       resume.release();
       try { await command; }
@@ -3397,6 +3411,38 @@ async function untilAborted(signal: AbortSignal): Promise<never> {
   throw signal.reason;
 }
 
+test("reopening settings cancels pending Telegram pairing and releases its operation lock", async t => {
+  let polling = false;
+  const fakeFetch = telegramFixture(async (method, _body, signal) => {
+    assert.equal(method, "getUpdates");
+    polling = true;
+    try { return await untilAborted(signal); }
+    finally { polling = false; }
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  const s = h.session("pairing-reopen");
+  await s.start();
+  s.selections.push("Telegram", 0, "Use this bot");
+  const pending = s.command("bot-config");
+  await waitFor(() => polling);
+  assert.equal(s.telegramWaits.length, 1);
+  s.selections.push("Telegram");
+  await s.command("bot-config");
+  await pending;
+  assert.equal(polling, false);
+  assert.ok(!accounts.staleLocks().some(lock => lock.name === "runtime-710"));
+  const saved = await s.inbox.peekState();
+  assert.ok(saved?.provider === "telegram" && !saved.active && !saved.activatedAt);
+  assert.equal(accounts.reservation("710")?.sessionId, "pairing-reopen");
+  s.selections.push("Telegram", 0, "Finish setup");
+  s.cancelTelegramWaits.push(true);
+  await s.command("bot-config");
+  assert.equal(s.telegramWaits.length, 2);
+  assert.deepEqual(await s.inbox.peekState(), saved);
+});
+
 test("Telegram settings pair and activate, admit while busy, publish one exact topic reply, settle and remove", async t => {
   type TestSession = ReturnType<Awaited<ReturnType<typeof harness>>["session"]>;
   let s: TestSession;
@@ -3438,7 +3484,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
             entities: [{ type: "mention", offset: 0, length: 11 }],
           } })),
         ]);
-        const link = s.confirmationMessages.at(-1)?.match(/https:\/\/t\.me\/[^ ]+/)?.[0];
+        const link = s.telegramWaits.at(-1)?.match(/https:\/\/t\.me\/\S+/)?.[0];
         assert.ok(link);
         const challenge = new URL(link).searchParams.get(phase === "private" ? "start" : "startgroup");
         assert.ok(challenge);
@@ -3666,7 +3712,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
     assert.equal(method, "getUpdates");
     if (body.offset) return telegramOk([]);
     if (sent) return untilAborted(signal);
-    const link = s.confirmationMessages.at(-1)?.match(/https:\/\/t\.me\/[^ ]+/)?.[0];
+    const link = s.telegramWaits.at(-1)?.match(/https:\/\/t\.me\/\S+/)?.[0];
     assert.ok(link);
     const challenge = new URL(link).searchParams.get("startgroup");
     assert.ok(challenge);
@@ -3733,7 +3779,8 @@ test("GitHub → Telegram → GitHub retains published reply provenance with a f
   assert.deepEqual(browsed.config, initial.config);
   assert.deepEqual(browsed.replies, initial.replies);
   s.selections.push("Telegram", 0, "Use this bot");
-  s.confirmations.push(true, false); // switch, then cancel initial pairing link
+  s.confirmations.push(true); // switch, then cancel initial pairing
+  s.cancelTelegramWaits.push(true);
   await s.command("bot-config");
   const telegram = await s.inbox.peekState();
   assert.ok(telegram?.provider === "telegram");
@@ -3877,7 +3924,8 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   await accounts.importToken(otherToken);
   await s.start();
   s.selections.push("Telegram", "@Second_bot", "Use this bot");
-  s.confirmations.push(true, false); // replace, then cancel initial pairing
+  s.confirmations.push(true); // replace, then cancel initial pairing
+  s.cancelTelegramWaits.push(true);
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(current?.provider === "telegram" && current.config.botId === "711");
