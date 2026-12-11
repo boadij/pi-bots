@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -88,9 +87,17 @@ function displayText(text: string): string {
 }
 
 const oneLine = (text: string) => displayText(text).replace(/\s+/gu, " ").trim();
-function peerLabel(peer: TelegramPeer | undefined, id: string, fallback: string) {
-  const name = peer && [peer.name, peer.username ? "@" + peer.username : undefined].filter(Boolean).join(" ");
-  return name ? oneLine(name) + " (" + id + ")" : fallback + " " + id;
+function peerLabel(peer: TelegramPeer | undefined, id: string, fallback: string, withId = true) {
+  const name = oneLine([typeof peer?.name === "string" ? peer.name : undefined,
+    typeof peer?.username === "string" ? "@" + peer.username : undefined].filter(Boolean).join(" ")).replace(/\p{Bidi_Control}/gu, "");
+  return name ? name + (withId ? " (" + id + ")" : "") : fallback + " " + id;
+}
+function telegramScopeLabel(config: TelegramState["config"], chats: boolean) {
+  return Object.keys(chats ? config.chats : config.senders)
+    .map(id => chats ? telegramChatLabel(config, id) : telegramSenderLabel(config, id)).join(", ");
+}
+function sameTelegramAuthorization(a: TelegramState["config"], b: TelegramState["config"]) {
+  return samePersistedValue({ ...a, metadata: undefined }, { ...b, metadata: undefined });
 }
 function telegramChatLabel(config: TelegramState["config"], id: string) {
   const chat = config.metadata?.chats[id];
@@ -737,9 +744,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const source = details?.source;
     if (source?.provider !== "telegram" || typeof source.senderId !== "string" || typeof source.target?.chatId !== "string") return;
     const context = source.context;
-    return { label: oneLine(peerLabel(context?.sender, source.senderId, "Sender") + " · " +
-      peerLabel(context?.chat, source.target.chatId, "Chat") +
-      (source.target.topicId === undefined ? "" : " › " + (context?.topicName ?? "Topic #" + source.target.topicId))), title: "" };
+    const topic = typeof context?.topicName === "string" ? oneLine(context.topicName).replace(/\p{Bidi_Control}/gu, "") : "";
+    return { label: oneLine(peerLabel(context?.chat, source.target.chatId, "Chat", false) +
+      (source.target.topicId === undefined ? "" : " › " + (topic || "Topic #" + source.target.topicId)) +
+      " · " + peerLabel(context?.sender, source.senderId, "Sender", false)), title: "" };
   }));
   pi.registerTool({
     name: "bot_reply",
@@ -1917,7 +1925,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (observed && reuse) {
         try {
           const latest = await assignedTelegram(botId, observed);
-          if (latest && samePersistedValue(latest.config, reuse.config) && latest.activatedAt === reuse.activatedAt && telegramReady(latest)) retained = latest;
+          if (latest && sameTelegramAuthorization(latest.config, reuse.config) && latest.activatedAt === reuse.activatedAt && telegramReady(latest)) retained = latest;
         } catch { /* No authorization inheritance without verified evidence. */ }
       }
       await serialized(async () => {
@@ -2008,7 +2016,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               else {
                 const latest = await readOwnedTelegram(b, account.botId, fence);
                 if (!pairingFence() || !refreshed || latest.active !== refreshed.active || latest.activatedAt !== refreshed.activatedAt ||
-                    !isDeepStrictEqual(latest.config, refreshed.config) || (kind === "group" && !Object.hasOwn(latest.config.senders, senderId))) {
+                    !sameTelegramAuthorization(latest.config, refreshed.config) || (kind === "group" && !Object.hasOwn(latest.config.senders, senderId))) {
                   throw new TelegramError("conflict");
                 }
                 const at = new Date().toISOString();
@@ -2207,8 +2215,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (!method) return;
           if (method === "reuse") reuse = saved;
         }
-        const scope = reuse ? "\nAuthorized chats: " + Object.keys(reuse.config.chats).map(id => telegramChatLabel(reuse.config, id)).join(", ") +
-          "\nAuthorized senders: " + Object.keys(reuse.config.senders).map(id => telegramSenderLabel(reuse.config, id)).join(", ") +
+        const scope = reuse ? "\nAuthorized chats: " + telegramScopeLabel(reuse.config, true) +
+          "\nAuthorized senders: " + telegramScopeLabel(reuse.config, false) +
           "\nReplies & feedback: " + (reuse.config.writesEnabled ? "Enabled" : "Disabled") : "\nConnect and confirm a private chat again.";
         if (!await confirm(sameSession(observed) ? "Finish interrupted setup for @" + account.username + "?" :
           "Move @" + account.username + " to this session?", "Previous assignment: " +
@@ -2502,8 +2510,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             } catch { connection = "ownership/credential unavailable"; }
           }
           ctx.ui.notify("Telegram: " + connection + " · " + name +
-            "\nAuthorized chats: " + (Object.keys(state.config.chats).map(id => telegramChatLabel(state.config, id)).join(", ") || "none") +
-            "\nAuthorized senders: " + (Object.keys(state.config.senders).map(id => telegramSenderLabel(state.config, id)).join(", ") || "none") +
+            "\nAuthorized chats: " + (telegramScopeLabel(state.config, true) || "none") +
+            "\nAuthorized senders: " + (telegramScopeLabel(state.config, false) || "none") +
             "\nInbox: " + Object.values(state.messages).filter(record => record.status === "pending" || record.status === "dispatching").length +
             " pending or dispatching; " + Object.values(state.messages).filter(record => record.status === "uncertain").length + " uncertain" +
             "\nWrites: " + (state.config.writesEnabled ? "enabled" : "disabled") + "; last contact: " + (b.telegramContact ?? "not observed") +
