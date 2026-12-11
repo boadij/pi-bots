@@ -4,14 +4,27 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery, matchesReception, matchingOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow, saveGlobalSettings } from "../extensions/inbox.ts";
-import type { BotState, BoundTelegramState, GitHubReply, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, UnboundTelegramState } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, gitHubView, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import type { BotState, BoundTelegramState, GitHubReply, IncomingMessage, ReplyIntent, TelegramIncoming, TelegramReply, ProviderState, GitHubBinding } from "../extensions/inbox.ts";
 
 // Historical fixtures still exercise the legacy persistence entry points.
 // Policy checks use the provider-tagged reply representation directly.
 function policy<T extends BotState>(state: T) {
   return { ...state, replies: Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, GitHubReply] =>
     [id, { ...reply, provider: "github" }])) };
+}
+
+function matchesDelivery(record: Parameters<typeof currentDelivery>[0], body: string, state: GitHubBinding & Pick<ProviderState, "replies">) {
+  return currentDelivery(record, body, state.config, state.replies);
+}
+function matchesReception(message: IncomingMessage, state: GitHubBinding & Pick<ProviderState, "replies">) {
+  return currentReception(message, state, state.replies);
+}
+function matchingOwnedReply(snapshot: Parameters<typeof currentOwnedReply>[0], state: GitHubBinding & Pick<ProviderState, "replies">) {
+  return currentOwnedReply(snapshot, state.config, state.replies);
+}
+function receptionWindow(previous: BotState | undefined, config: GitHubBinding["config"], now?: Date) {
+  return currentWindow(previous, previous?.reactionTargets ?? {}, config, now);
 }
 
 const cutoff = "2026-11-30T12:00:01.000Z";
@@ -363,7 +376,7 @@ test("v1 upgrades atomically on load, retaining actions, artifacts, scope and re
   assert.ok(Date.parse(loaded.addressingSince) >= Date.parse(receptionCutoff(new Date(start))));
   assert.ok(Date.parse(loaded.addressingSince) <= Date.parse(receptionCutoff()));
   const persisted = await inbox.loadState();
-  assert.ok(persisted?.provider === "github");
+  assert.ok(hasGitHub(persisted));
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
   assert.deepEqual(gitHubView(persisted), loaded);
   assert.deepEqual(loaded.config, { ...legacy.config, writesEnabled: true });
@@ -718,7 +731,7 @@ test("v3 migration preserves original feedback owners and recovers interrupted p
   assert.deepEqual(recovered, expected);
   assert.equal(await inbox.readArtifact(recovered.messages[message.id]), message.body);
   const persisted = await inbox.loadState();
-  assert.ok(persisted?.provider === "github");
+  assert.ok(hasGitHub(persisted));
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), persisted);
   assert.deepEqual(gitHubView(persisted), recovered);
   await assert.rejects(inbox.save({ ...recovered, reactionTargets: { [contentId]: { contentId, repository: reply.repository,
@@ -869,8 +882,8 @@ test("atomic settings replacement retries only transient Windows sharing failure
 
 function telegramBinding(state: BotState): BoundTelegramState {
   const { sessionId, sessionFile, activatedAt } = state;
-  return { version: 5, provider: "telegram", sessionId, sessionFile, activatedAt, active: true, reactionTargets: {}, messages: {}, replies: {},
-    config: { provider: "telegram", botId: "10", chats: { "-10022": cutoff }, senders: { "22": cutoff }, writesEnabled: true } };
+  return { version: 6, sessionId, sessionFile, reactionTargets: {}, messages: {}, replies: {},
+    telegram: { activatedAt, active: true, config: { botId: "10", chats: { "-10022": cutoff }, senders: { "22": cutoff }, writesEnabled: true } } };
 }
 
 const telegramTarget = { botId: "10", chatId: "-10022", topicId: 7, messageId: 42 };
@@ -891,15 +904,15 @@ test("explicit v4 migration preserves delivery evidence and GitHub intent attrib
   await writeFile(statePath, legacy);
   const before = await stat(statePath);
   const peeked = await inbox.peekState();
-  assert.ok(peeked?.provider === "github");
-  assert.equal(peeked.version, 5);
+  assert.ok(hasGitHub(peeked));
+  assert.equal(peeked.version, 6);
   assert.equal(peeked.replies[reply.id].status, "publishing");
   assert.equal(await readFile(statePath, "utf8"), legacy);
   assert.equal((await stat(statePath)).ino, before.ino);
   const migrated = await inbox.loadState();
-  assert.ok(migrated?.provider === "github");
-  assert.equal(migrated.version, 5);
-  assert.equal(migrated.config.provider, "github");
+  assert.ok(hasGitHub(migrated));
+  assert.equal(migrated.version, 6);
+  assert.equal(migrated.github.config.handle, state.config.handle);
   assert.deepEqual(migrated.messages[message.id], { ...record, source: { ...record.source, provider: "github" } });
   assert.deepEqual(migrated.replies[reply.id], { ...reply, provider: "github", status: "uncertain" });
   assert.equal(envelope(migrated.messages[message.id], state.config.handle, message.body, inbox.exposedPath(record)), original);
@@ -925,9 +938,9 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   assert.ok(!isGitHubRecord(record));
   assert.equal(await inbox.readArtifact(record), telegramMessage.body);
   assert.ok(envelope(record, "", telegramMessage.body).endsWith(telegramMessage.body));
-  assert.equal(matchesTelegramDelivery(record, binding, ["review_bot"]), true);
-  assert.equal(matchesTelegramDelivery(record, { ...binding, config: { ...binding.config, senders: {} } }, ["review_bot"]), false);
-  assert.equal(matchesTelegramDelivery(record, binding, ["renamed_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, binding.telegram, ["review_bot"]), true);
+  assert.equal(matchesTelegramDelivery(record, { ...binding.telegram, config: { ...binding.telegram.config, senders: {} } }, ["review_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, binding.telegram, ["renamed_bot"]), false);
   const legacyEnvelope = envelope(record, "", telegramMessage.body);
   const context = { botUsername: "Review_bot", sender: { name: "Jeffrey" }, chat: { type: "supergroup" as const, name: "Pi Bots", isForum: true } };
   assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, context }, []), "duplicate");
@@ -942,18 +955,18 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   assert.match(richEnvelope, /Received rich message JSON/);
   assert.match(richEnvelope, /Pi Bots/);
   assert.match(richEnvelope, /Development/);
-  assert.equal(binding.config.metadata?.chats["-10022"].topics?.["7"].name, "Development");
+  assert.equal(binding.telegram.config.metadata?.chats["-10022"].topics?.["7"].name, "Development");
   assert.equal(await inbox.acceptTelegram(binding, { ...rich, context: { ...context, chat: { ...context.chat, name: "Renamed" } } }, []), "duplicate");
   assert.equal(envelope(binding.messages[rich.id], "", rich.body), richEnvelope);
   const rename = { chatId: target.chatId, triggeredAt: cutoff, context, topic: { id: 7, name: "Review", messageId: 44 } };
-  const renamed = observeTelegram(binding.config, rename);
+  const renamed = observeTelegram(binding.telegram.config, rename);
   const replayed = observeTelegram(renamed, { ...rename, topic: { id: 7, name: "Old", messageId: 7 } });
   assert.equal(replayed.metadata?.chats[target.chatId].topics?.["7"].name, "Review");
-  assert.equal(binding.config.metadata?.chats[target.chatId].topics?.["7"].name, "Development");
+  assert.equal(binding.telegram.config.metadata?.chats[target.chatId].topics?.["7"].name, "Development");
   const outside = observeTelegram(replayed, { ...rename, chatId: "-999" });
   assert.equal(outside.metadata?.chats["-999"], undefined);
   assert.deepEqual(pruneTelegramMetadata({ ...outside, chats: {} })?.chats, {});
-  const updated = { ...binding, config: replayed };
+  const updated = { ...binding, telegram: { ...binding.telegram, config: replayed } };
   await inbox.saveState(updated);
   Object.assign(binding, updated);
   const laterTarget = { ...target, messageId: 45 };
@@ -967,13 +980,13 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   await assert.rejects(inbox.acceptTelegram(binding, telegramMessage, []), /digest mismatch/);
 });
 
-test("provider switch preserves mixed history and session-global intent ownership", async t => {
+test("independent provider bindings preserve mixed history and session-global intent ownership", async t => {
   const { inbox, state, statePath } = await fixture(t);
   assert.equal(await inbox.peekState(), undefined);
   await inbox.accept(state, message);
   const github = await inbox.loadState();
-  assert.ok(github?.provider === "github");
-  const telegram = { ...telegramBinding(state), messages: github.messages };
+  assert.ok(hasGitHub(github));
+  const telegram = { ...github, telegram: telegramBinding(state).telegram };
   await inbox.saveState(telegram);
   assert.equal(await inbox.acceptTelegram(telegram, telegramMessage, ["review_bot"]), "accepted");
   const reference = telegramReference(telegramTarget);
@@ -985,9 +998,9 @@ test("provider switch preserves mixed history and session-global intent ownershi
   assert.equal((await inbox.peekState())?.replies[intent.id].status, "publishing");
   assert.equal(await readFile(statePath, "utf8"), raw);
   const current = await inbox.loadState();
-  assert.ok(current?.provider === "telegram");
+  assert.ok(hasTelegram(current) && hasGitHub(current));
   assert.equal(current.replies[intent.id].status, "uncertain");
-  const back = { ...github, messages: current.messages, replies: current.replies };
+  const { telegram: _detached, ...back } = current;
   await inbox.saveState(back);
   await assert.rejects(inbox.saveState(github), /accepted inbox history/);
   const { contentId: _content, publishedAt: _published, url: _url, ...request } = publishedReply();
@@ -997,7 +1010,7 @@ test("provider switch preserves mixed history and session-global intent ownershi
   assert.deepEqual(await inbox.loadState(), back);
   const nextIntent = { ...intent, id: "call/2" };
   const publishing = { ...current, replies: { ...current.replies, [nextIntent.id]: nextIntent } };
-  await assert.rejects(inbox.saveState(publishing), /Invalid new Telegram reply intent/); // GitHub was still bound.
+  await assert.rejects(inbox.saveState(publishing), /Invalid new Telegram reply intent/); // Telegram was detached.
   await inbox.saveState(current);
   await inbox.saveState(publishing);
   const result = { ...telegramTarget, messageId: 90 };
@@ -1008,23 +1021,19 @@ test("provider switch preserves mixed history and session-global intent ownershi
   await inbox.saveState(published);
   assert.deepEqual(resolveTelegramReplyTarget(published, telegramReference(result)), result);
 
-  const { activatedAt: _activatedAt, ...history } = published;
-  const unbound: UnboundTelegramState = { ...history, active: false,
-    config: { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } };
-  await inbox.saveState(unbound);
-  const { config: _config, ...shared } = unbound;
-  const neutral = { ...shared, provider: null };
+  const { telegram: _removed, ...neutral } = published;
+  await inbox.saveState(neutral);
   assert.deepEqual(await inbox.peekState(), neutral);
   assert.deepEqual(await inbox.loadState(), neutral);
   await assert.rejects(inbox.load(), /provider-aware access/);
-  assert.equal(resolveTelegramReplyTarget(unbound, reference), undefined);
-  await assert.rejects(inbox.acceptTelegram(unbound, telegramMessage, ["review_bot"]), /Reload inbox/);
+  assert.equal(resolveTelegramReplyTarget(neutral, reference), undefined);
+  await assert.rejects(inbox.acceptTelegram(published, telegramMessage, ["review_bot"]), /Reload inbox/);
 });
 
 test("bound Telegram preserves preactivation scopes but requires activation for reception and delivery", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  const { activatedAt: _activatedAt, ...binding } = telegramBinding(state);
-  const preactivation: BoundTelegramState = { ...binding, active: false };
+  const binding = telegramBinding(state);
+  const preactivation: BoundTelegramState = { ...binding, telegram: { config: binding.telegram.config, active: false } };
   await inbox.saveState(preactivation);
   assert.deepEqual(await inbox.peekState(), preactivation);
   assert.deepEqual(await inbox.loadState(), preactivation);
@@ -1032,20 +1041,20 @@ test("bound Telegram preserves preactivation scopes but requires activation for 
   assert.deepEqual((await inbox.peekState())?.messages, {});
 
   const activatedAt = "2026-11-30T12:00:02.000Z";
-  const active: BoundTelegramState = { ...binding, active: true, activatedAt };
+  const active: BoundTelegramState = { ...binding, telegram: { ...binding.telegram, active: true, activatedAt } };
   await inbox.saveState(active);
   assert.equal(await inbox.acceptTelegram(active, telegramMessage, ["review_bot"]), "irrelevant");
   assert.equal(await inbox.acceptTelegram(active, { ...telegramMessage, triggeredAt: activatedAt }, ["review_bot"]), "accepted");
   const record = active.messages[telegramMessage.id];
   assert.ok(!isGitHubRecord(record));
-  assert.equal(matchesTelegramDelivery(record, preactivation, ["review_bot"]), false);
-  assert.equal(matchesTelegramDelivery(record, active, ["review_bot"]), true);
+  assert.equal(matchesTelegramDelivery(record, preactivation.telegram, ["review_bot"]), false);
+  assert.equal(matchesTelegramDelivery(record, active.telegram, ["review_bot"]), true);
 
-  const paused = { ...active, active: false } as const;
+  const paused = { ...active, telegram: { ...active.telegram, active: false } } as const;
   await inbox.saveState(paused);
   assert.deepEqual(await inbox.loadState(), paused);
-  assert.equal(matchesTelegramDelivery(record, paused, ["review_bot"]), false);
-  for (const invalid of [{ ...preactivation, active: true }, { ...paused, activatedAt: "invalid" }]) {
+  assert.equal(matchesTelegramDelivery(record, paused.telegram, ["review_bot"]), false);
+  for (const invalid of [{ ...preactivation, telegram: { ...preactivation.telegram, active: true } }, { ...paused, telegram: { ...paused.telegram, activatedAt: "invalid" } }]) {
     await writeFile(statePath, JSON.stringify(invalid));
     await assert.rejects(inbox.peekState(), /Invalid Telegram inbox state/);
   }
@@ -1053,10 +1062,12 @@ test("bound Telegram preserves preactivation scopes but requires activation for 
 
 test("unbound Telegram state rejects active bindings, retained authorization, and reception progress", async t => {
   const { inbox, state, statePath } = await fixture(t);
-  const { activatedAt: _activatedAt, ...history } = telegramBinding(state);
+  const { telegram: _telegram, ...history } = telegramBinding(state);
   const config = { provider: "telegram", writesEnabled: true, senders: {}, chats: {} } as const;
-  const unbound = { ...history, active: false, config } as const;
-  await inbox.saveState(unbound);
+  const unbound = { ...history, version: 5, provider: "telegram", active: false, config } as const;
+  await mkdir(dirname(statePath), { recursive: true });
+  await writeFile(statePath, JSON.stringify(unbound));
+  assert.deepEqual(await inbox.loadState(), history);
   for (const invalid of [
     { ...unbound, active: true },
     { ...unbound, activatedAt: cutoff },
@@ -1078,8 +1089,10 @@ test("provider-neutral unbound state rejects configuration and active authority"
   const { inbox, state, statePath } = await fixture(t);
   const unbound = { version: 5, provider: null, active: false, sessionId: state.sessionId, sessionFile: state.sessionFile,
     messages: {}, replies: {}, reactionTargets: {} } as const;
-  await inbox.saveState(unbound);
-  assert.deepEqual(await inbox.loadState(), unbound);
+  await mkdir(dirname(statePath), { recursive: true });
+  await writeFile(statePath, JSON.stringify(unbound));
+  const { provider: _provider, active: _active, ...history } = unbound;
+  assert.deepEqual(await inbox.loadState(), { ...history, version: 6 });
   for (const invalid of [{ ...unbound, active: true }, { ...unbound, config: {} }, { ...unbound, activatedAt: cutoff }]) {
     await writeFile(statePath, JSON.stringify(invalid));
     await assert.rejects(inbox.peekState(), /Invalid unbound inbox state/);

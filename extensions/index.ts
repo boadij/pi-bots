@@ -1895,7 +1895,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         b.writerBusy = undefined;
         b.blocked = false;
         b.problem = undefined;
-        const restored = await b.inbox.loadState();
+        const restored = snapshot ? await b.inbox.loadState() : undefined;
         if (!bound(b)) return;
         b.state = restored;
         if (b.state && b.file && !b.state.sessionFile && !await commit(b, { ...b.state })) return;
