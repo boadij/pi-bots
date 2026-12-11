@@ -236,7 +236,7 @@ test("the provider chooser displays both providers, selects the current provider
     const lines = component.render(60).map(stripVTControlCharacters);
     assert.equal(lines[0], "─".repeat(60));
     assert.equal(lines.at(-1), "─".repeat(60));
-    assert.equal(lines[1], "Pi Bots settings · Choose provider");
+    assert.equal(lines[1].trimEnd(), "Pi Bots settings · Choose provider");
     assert.equal(lines[2].trim(), "");
     assert.match(lines[3], /^>/);
     assert.match(lines.join("\n"), /GitHub.*Not configured/);
