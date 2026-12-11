@@ -379,13 +379,24 @@ Pi Bots accepts only version 6 inbox state. There is no migration or backward
 compatibility. Older and unknown inbox formats fail closed without modifying
 or deleting the saved state or artifacts.
 
-For a clean cutover, stop all Pi Bots runtimes, archive the profile's existing
-`<agent-dir>/pi-bots/` directory outside that path, and configure the bots again.
-This includes reimporting Telegram credentials and pairing chats. The native
-Pi transcripts are unaffected. Previously accepted inbox records, delivery
-receipts and publication intents are not imported, and their deduplication
-history is not available in the new state. Do not retry an old uncertain
-publication without inspecting the external conversation first.
+To start fresh within the existing Pi session, stop older Pi Bots runtimes,
+open `/bot-config`, and confirm **Start fresh in this Pi session?**. Under
+exclusive session writer ownership, Pi Bots archives the incompatible state
+and canonical artifacts in an `archive-<id>/` directory inside that session's
+Pi Bots storage. The existing public artifact links, Pi transcript, profile
+settings, credentials and other sessions remain untouched. Then configure
+the bots again. No previous delivery receipts, reply intents, or deduplication
+history are imported. Inspect the external conversation before retrying an
+old uncertain publication. If an archive operation is interrupted, inspect
+the archive directories before retrying; the active state is removed last.
+
+A matching, readable Telegram reservation is released using the existing
+assignment recovery checks. A locked or unreadable assignment is not forcibly
+removed; use Telegram settings to repair stopped operations or incomplete
+assignments. A fresh Telegram binding requires pairing again. If the registry
+itself is incompatible, stop all profile runtimes and archive the Telegram
+registry separately before reimporting its accounts. GitHub does not depend
+on successful Telegram cleanup.
 
 Each v6 inbox has optional independent GitHub and Telegram bindings and shared
 message history, reaction targets and reply intents. Removing either binding

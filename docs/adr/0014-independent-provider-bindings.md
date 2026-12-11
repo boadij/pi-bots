@@ -37,9 +37,10 @@ Both bindings share model context; they do not isolate confidential content.
 Provider-specific failures do not normally stop the other receiver, but
 shared storage failure fences both. Version 6 is an intentional hard cutover:
 older inbox formats are rejected without rewriting or deleting them, and no
-compatibility readers or migration adapters are retained. The user must archive
-old Pi Bots storage and configure bindings again; only current-format history
-is available to the extension. Assignment IDs and semantic artifact filenames
+compatibility readers or migration adapters are retained. Explicitly starting
+fresh through `/bot-config` archives only the incompatible session inbox under
+exclusive ownership and permits reconfiguration in the same Pi session; only
+current-format history is available to the extension. Assignment IDs and semantic artifact filenames
 are required, and all GitHub actions use the same continuously authorized
 scope cutoff. Recovery of an abandoned lock requires confirmation that the
 observed owner stopped.

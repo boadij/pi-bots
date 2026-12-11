@@ -60,7 +60,7 @@ history; supersede contradictory active ADRs in the same change.
 - `extensions/github.ts`: GitHub CLI transport, credentials, identity checks,
   REST/GraphQL discovery, pagination, rate limits and provenance verification.
 - `extensions/inbox.ts`: shared types, addressing and reception rules, persistent
-  inbox, profile preferences, deduplication, artifacts, migration and envelopes.
+  inbox, profile preferences, deduplication, artifacts, recovery and envelopes.
 - `extensions/telegram.ts`: Telegram Bot API transport, long polling, native
   addressing, reply publication and feedback.
 - `extensions/telegram-accounts.ts`: Telegram credential registry, pairing,

@@ -31,7 +31,7 @@ See [platform requirements](docs/behavior.md#platform-requirements) for Linux, m
 ## Quick start
 
 > [!IMPORTANT]
-> Inbox v6 is a breaking cutover. Stop all Pi Bots runtimes, archive previous Pi Bots storage and configure the bots again. No older state is migrated. See [inbox and recovery](docs/behavior.md#inbox-and-recovery).
+> Inbox v6 is a breaking cutover. Stop older Pi Bots runtimes, then use `/bot-config` to start fresh in your existing Pi session. No older state is migrated. See [inbox and recovery](docs/behavior.md#inbox-and-recovery).
 
 ### GitHub
 

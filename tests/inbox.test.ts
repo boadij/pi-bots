@@ -937,3 +937,33 @@ test("current inbox rejects unsupported fields and missing artifact aliases or a
     assert.equal(await readFile(statePath, "utf8"), raw);
   }
 });
+
+test("archive incompatible state under the session writer without reusing artifact names", async t => {
+  const { inbox, state, statePath, sessionDir, artifactPath } = await fixture(t);
+  await inbox.acceptGitHub(state, message);
+  const old = state.messages[message.id];
+  const raw = JSON.stringify({ ...state, version: 5 });
+  await writeFile(statePath, raw);
+  const writer = await inbox.claimWriter();
+  try {
+    const archive = await inbox.archiveUnsupported(writer);
+    assert.ok(archive);
+    assert.equal(await readFile(join(archive, "state.json"), "utf8"), raw);
+    assert.deepEqual(await readFile(join(archive, "artifacts", basename(artifactPath))), Buffer.from(message.body));
+    assert.deepEqual(await readFile(inbox.exposedPath(old)), Buffer.from(message.body));
+    assert.equal(await inbox.peekState(), undefined);
+    assert.equal(writer.fence(), true);
+    assert.ok((await readdir(sessionDir)).includes("writer.lock"));
+    const fresh = { ...state, messages: {}, replies: {}, reactionTargets: {} };
+    assert.equal(await inbox.acceptGitHub(fresh, { ...message, body: "# Request\n@bot new content" }), true);
+    const current = await inbox.peekState();
+    assert.ok(hasGitHub(current));
+    assert.notEqual(current.messages[message.id].deliveryId, old.deliveryId);
+    assert.notEqual(current.messages[message.id].fileName, old.fileName);
+    assert.equal(await inbox.readArtifact(current.messages[message.id]), "# Request\n@bot new content");
+    assert.equal(await inbox.archiveUnsupported(writer), undefined);
+    assert.deepEqual(await inbox.peekState(), current);
+    assert.deepEqual(await readFile(inbox.exposedPath(old)), Buffer.from(message.body));
+  } finally { await writer.close(); }
+  await assert.rejects(inbox.archiveUnsupported(writer), /ownership changed/);
+});
