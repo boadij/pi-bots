@@ -4100,7 +4100,7 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     await waitFor(() => polls >= 2 && s.statuses.at(-1)?.includes("● TG @Review_bot · 1 pending"));
     assert.equal((await s.inbox.peekState())?.replies["github-in-flight"].status, "publishing");
     resume.release();
-    assert.equal((await ghReply).structuredContent.status, "published");
+    assert.equal(((await ghReply).structuredContent as { status: string }).status, "published");
 
     const tgReply = await s.reply("telegram-reply", "Reply", undefined, "telegram:710:42:0:7");
     assert.deepEqual(tgReply.structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
