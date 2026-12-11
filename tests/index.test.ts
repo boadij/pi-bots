@@ -121,6 +121,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     let sessionFile = initiallyBound ? file : undefined;
     const inbox = new Inbox(dir, id, file);
     const entries: unknown[] = [];
+    const projectedMessages: CustomSubmission[] = [];
     const selections: (string | number | undefined)[] = [];
     const selectionTitles: string[] = [];
     const edits: SettingsScript[] = [];
@@ -136,7 +137,8 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     const ctx = {
       cwd: dir, mode, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
       tools: [], executeTool: async () => assert.fail("bot_reply must not invoke another tool"),
-      sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [] },
+      sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [],
+        buildSessionProjection: () => ({ messages: projectedMessages.map(message => ({ ...message, role: "custom" })) }) },
       ui: {
         addAutocompleteProvider: (factory: AutocompleteProviderFactory) => { autocompleteProviders.push(factory); },
         setStatus: (_key: string, value: string | undefined) => { statuses.push(value); },
@@ -166,7 +168,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       }
     };
     return {
-      file, inbox, entries, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, footerColors, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
+      file, inbox, entries, projectedMessages, selections, selectionTitles, confirmations, confirmationTitles, confirmationMessages, edited, notifications, statuses, footerColors, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
         const observed = await observeState();
         return observed === undefined ? undefined : gitHubView(observed as GitHubState);
       },
@@ -175,10 +177,11 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       messageEnded: async (role: "user" | "custom") => { await handlers.get("message_end")!({ message: { role } }, ctx); },
       command: (name: string, arg = "") => commandHandlers.get(name)!(arg, ctx),
-      promptSections: async (messageType: "user" | "custom" = "user") => {
+      promptContext: async (messageType: "user" | "custom" = "user") => {
         const sections: Record<string, string> = { other: "preserved" };
-        await handlers.get("before_agent_start")!({ messageType, systemPromptOptions: { sections } }, ctx);
-        return sections;
+        const result = await handlers.get("before_agent_start")!({ messageType, systemPromptOptions: { sections } }, ctx) as
+          { message?: CustomSubmission } | undefined;
+        return { sections, message: result?.message };
       },
       configure: (patch: Partial<SettingsDraft>) => {
         selections.unshift("GitHub");
@@ -220,49 +223,67 @@ function v2State({ reactionSince: _reactionSince, reactionTargets: _targets, rep
 const customEntry = (content: string, customType = "pi-bots-github") => ({ type: "custom_message", customType, content, display: true });
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 
-test("model guidance reflects the applied session binding without changing tool registration", async t => {
+test("model guidance stays static and appends only meaningful configuration to projected history", async t => {
   const named = { id: "named-id", login: "named" };
   const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account);
   const s = h.session("model-guidance");
-  const ready = /"publishing":"ready, subject to tool permissions and live checks"/;
   await s.start();
   assert.ok(h.reply.promptSnippet);
   assert.ok(h.reply.promptGuidelines?.some(rule => rule.includes("uncertain")));
-  assert.match((await s.promptSections()).pi_bots, /"status":"not configured","publishing":"unavailable"/);
+  const initial = await s.promptContext();
+  assert.equal(initial.message, undefined);
+  assert.equal(initial.sections.other, "preserved");
+  assert.match(initial.sections.pi_bots, /Local assistant responses are not published externally/);
+  const notice = async (messageType: "user" | "custom" = "user") => {
+    const { sections, message } = await s.promptContext(messageType);
+    assert.deepEqual(sections, initial.sections);
+    assert.ok(message);
+    assert.equal(message.customType, "pi-bots-config");
+    assert.equal(message.display, true);
+    assert.equal(typeof message.content, "string");
+    s.projectedMessages.push(message);
+    return String(message.content);
+  };
 
   await s.command("bot", "@bot");
-  await waitFor(async () => ready.test((await s.promptSections()).pi_bots));
-  const sections = await s.promptSections();
-  assert.equal(sections.other, "preserved");
-  assert.deepEqual(await s.promptSections("custom"), sections);
-  assert.match(sections.pi_bots, /"handle":"@bot","lastVerifiedAccount":"sender","repositories":\["owner\/repo"\],"threads":"all"/);
-  assert.match(sections.pi_bots, /Local assistant responses are not published externally/);
+  await waitFor(async () => (await s.state())?.active);
+  const first = await notice("custom");
+  assert.match(first, /"handle":"@bot","account":"sender","repositories":\["owner\/repo"\],"threads":"all"/);
+  assert.deepEqual(await s.promptContext(), initial);
+  assert.deepEqual(await s.promptContext("custom"), initial);
 
   await s.command("bot-stop");
-  assert.match((await s.promptSections()).pi_bots, /"status":"paused".*"publishing":"unavailable"/);
+  assert.match(await notice(), /"receptionConfigured":false,"publishingConfigured":true/);
   const handle = "@new</pi_bots>";
   await s.configure({ handle, accountEdited: true, account: { kind: "named", login: named.login }, writesEnabled: false,
     threadEdit: { kind: "replace", groups: [{ repository: repository.nameWithOwner, kind: "issue", numbers: "123" }] } });
-  const changed = (await s.promptSections()).pi_bots;
+  const changed = await notice();
   assert.ok(changed.includes(String.raw`"handle":"@new\u003c/pi_bots\u003e"`));
   assert.ok(!changed.includes("</pi_bots>"));
-  assert.match(changed, /"lastVerifiedAccount":"named"/);
+  assert.match(changed, /"account":"named"/);
   assert.match(changed, /"threads":\[\{"repository":"owner\/repo","kind":"issue","number":123\}\]/);
-  assert.match(changed, /"publishing":"disabled"/);
+  assert.match(changed, /"publishingConfigured":false/);
   await s.configure({ receiptLabelSuffix: "x".repeat(51), handle: "@invalid" });
-  assert.equal((await s.promptSections()).pi_bots, changed);
+  assert.deepEqual(await s.promptContext(), initial);
   await s.command("bot");
-  assert.match((await s.promptSections()).pi_bots, /"publishing":"disabled"/);
+  await waitFor(async () => (await s.state())?.active);
+  assert.match(await notice(), /"receptionConfigured":true,"publishingConfigured":false/);
   await s.configure({ writesEnabled: true });
-  await waitFor(async () => ready.test((await s.promptSections()).pi_bots));
+  const latest = await notice();
+  assert.match(latest, /"publishingConfigured":true/);
+
+  await s.start();
+  assert.deepEqual(await s.promptContext(), initial, "unchanged resume must not append a notice");
+  s.projectedMessages.pop();
+  assert.equal(await notice(), latest, "rewinding before a change restores the current configuration");
+  s.projectedMessages.length = 0;
+  assert.equal(await notice(), latest, "a compacted-away notice is restored");
+  assert.deepEqual(await s.promptContext(), initial);
 
   const fresh = h.session("model-guidance-fresh");
   await fresh.start();
-  for (const session of [fresh, s]) {
-    const prompt = (await session.promptSections()).pi_bots;
-    assert.match(prompt, /"status":"not configured","publishing":"unavailable"/);
-    assert.doesNotMatch(prompt, /"handle"|"lastVerifiedAccount"/);
-  }
+  assert.deepEqual(await fresh.promptContext(), initial);
+  assert.deepEqual(await s.promptContext(), initial);
   assert.equal(h.reply.exposure, "direct");
 });
 
@@ -411,7 +432,10 @@ test("restored active sessions remain connecting until their first identity and 
   try {
     await waitFor(() => identityStarted);
     assert.equal(s.statuses.at(-1), "● GH @bot · connecting… · owner/repo");
-    assert.match((await s.promptSections()).pi_bots, /"status":"unverified".*"publishing":"unavailable"/);
+    const connectingContext = await s.promptContext();
+    assert.match(String(connectingContext.message?.content), /"receptionConfigured":true,"publishingConfigured":true/);
+    assert.ok(connectingContext.message);
+    s.projectedMessages.push(connectingContext.message);
     const pins = h.pinCalls();
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Runtime status: connecting…/);
@@ -422,6 +446,7 @@ test("restored active sessions remain connecting until their first identity and 
     identityGate.release(account);
     await waitFor(() => s.statuses.at(-1) === "● GH @bot · owner/repo");
     assert.equal(s.statuses.at(-1), "● GH @bot · owner/repo");
+    assert.deepEqual(await s.promptContext(), { sections: connectingContext.sections, message: undefined });
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Runtime status: (?:active|degraded|attention required)/);
     assert.ok((s.notifications.at(-1) ?? "").includes("Listening as @bot"), s.notifications.at(-1));
@@ -440,7 +465,7 @@ test("unconfigured storage diagnostics remain visible through read-only status",
   await writeFile(join(h.dir, "pi-bots", "sessions", "corrupt-inbox", "state.json"), "{malformed");
   await s.start();
   assert.match(s.statuses.at(-1) ?? "", /attention required/);
-  assert.match((await s.promptSections()).pi_bots, /"status":"blocked","publishing":"unavailable"/);
+  assert.equal((await s.promptContext()).message, undefined);
   await s.command("bot-status");
   assert.ok((s.notifications.at(-1) ?? "").includes("Inbox storage failed. Check the saved state and reload; nothing was reset."));
   assert.doesNotMatch(s.notifications.at(-1) ?? "", /checking GitHub credentials/);
@@ -747,7 +772,10 @@ test("uses the fallback until a nonempty regular transcript exists", async t => 
       await s.start();
       await s.command("bot", "@bot");
       const fallback = await waitFor(() => h.sent[0]);
-      if (kind === "undefined") assert.match((await s.promptSections()).pi_bots, /"publishing":"unavailable"/);
+      if (kind === "undefined") {
+        assert.match(String((await s.promptContext()).message?.content), /"publishingConfigured":true/);
+        assert.deepEqual((await s.reply("unsaved")).structuredContent, { status: "failed", reason: "not_authorized" });
+      }
       assert.equal(fallback.message, undefined);
       assert.deepEqual(fallback.options, { deliverAs: "followUp", expandPromptTemplates: false });
       assert.equal((await s.state())!.messages.first.envelopeDigest, digest(fallback.text));
@@ -2219,13 +2247,16 @@ test("bot_reply publishes during routine same-credential poll revalidation", asy
   await s.inbox.save(state(id, s.file, true));
   await s.start();
   await clock.scheduled();
+  const before = await s.promptContext();
+  assert.ok(before.message);
+  s.projectedMessages.push(before.message);
   const reply = s.reply("parent/0");
   try {
     await Promise.race([resolving.promise, reply.then(() => assert.fail("Reply did not reach destination resolution"))]);
     holdAccount = true;
     await clock.tick();
     await waitFor(() => accountPending);
-    assert.match((await s.promptSections()).pi_bots, /"status":"revalidating".*"publishing":"ready, subject to tool permissions and live checks"/);
+    assert.deepEqual(await s.promptContext(), { sections: before.sections, message: undefined });
     resumeResolution.release();
     const { url, contentId } = publishedFixture(1);
     assert.deepEqual((await reply).structuredContent, { status: "published", url, contentId, registered: true });
@@ -3469,8 +3500,13 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await s.command("bot");
   await waitFor(async () => (await s.observeState())?.messages["telegram:710:-1001:9"]);
   assert.equal(h.sent.length, 0);
-  assert.match((await s.promptSections()).pi_bots, /"platform":"Telegram"/);
-  assert.doesNotMatch((await s.promptSections()).pi_bots, /synthetic_telegram_token/);
+  const configuration = await s.promptContext("custom");
+  assert.ok(configuration.message);
+  assert.match(String(configuration.message.content), /"platform":"Telegram","botId":"710"/);
+  assert.doesNotMatch(String(configuration.message.content), /synthetic_telegram_token/);
+  assert.doesNotMatch(configuration.sections.pi_bots, /"platform"|"botId"|synthetic_telegram_token/);
+  s.projectedMessages.push(configuration.message);
+  assert.deepEqual(await s.promptContext(), { sections: configuration.sections, message: undefined });
   s.setIdle(true);
   await s.settled();
   const delivered = await waitFor(() => h.sent[0]);

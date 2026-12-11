@@ -254,21 +254,35 @@ reaction specifically and never signals task completion.
 
 ## Model guidance
 
-Pi Bots supplies concise communication guidance through Pi's native tool metadata
-and a named system prompt section. At the start of each agent run, including
-runs started by incoming messages, the section describes the applied session
-binding: platform, status, account, provider-specific scope and local publishing
-readiness. GitHub lists the handle, last verified account, repositories and
-threads; Telegram lists the bot ID, verified username when available, and
-authorized chat and sender IDs. It does not expose credentials or change
-tool selection. Local readiness is not a guarantee of tool permissions or a
-successful write; execution still verifies authority and the destination.
+Pi Bots supplies provider-independent communication instructions through Pi's
+native tool metadata and a stable named system prompt section. At the start of
+a local or incoming-message run, it compares the applied communication binding
+with the latest Pi Bots configuration notice in Pi's active, compaction-aware
+session projection. A changed binding adds a persistent native custom message;
+an unchanged binding adds nothing. No notice is needed for an unconfigured
+session unless a previous notice needs to be superseded.
 
-Changes to the binding appear on the next run. An ongoing run may have an older
-snapshot; stopping or reconfiguring the bot still fences writes immediately.
+The notice describes the configured provider, identity, scope, reception and
+publishing settings, not live readiness. GitHub lists the handle, account,
+repositories and thread restrictions; Telegram lists the stable bot ID and
+authorized chat and sender IDs. Credentials, transient verification state,
+polling health and pending counts are not included. Live diagnostics remain
+available through /bot-status and the footer.
+
+Notices follow normal Pi history, resume and compaction behavior and are
+separate from incoming-message receipts. A notice lost from the active
+projection is restored on the next run when necessary; no remote message is
+redelivered for that reason. No independent turn is triggered by configuration.
 The reply tool remains registered while inactive, paused or read-only, subject
-to Pi's normal tool permissions. Incoming message content and delivery receipts
-are unchanged. Pi Bots does not require the agent to reply or prescribe workflows.
+to Pi's permissions. Execution still verifies current authority and destination;
+historical configuration never grants authority. An ongoing run may have older
+configuration context; stopping or reconfiguring still fences writes immediately.
+
+Ordinary Pi Bots operations do not rewrite earlier model context or change
+tool declarations. Cache hits remain provider-dependent; Pi compaction,
+history navigation, provider changes and other extensions may change the
+prefix independently. Upgrading from dynamic system-prompt snapshots may
+cause a one-time cache miss.
 
 ## Publishing replies
 
