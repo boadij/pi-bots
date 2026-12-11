@@ -12,7 +12,7 @@ import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Githu
 import { Check } from "typebox/value";
 import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, digest, envelope, hasGitHub, hasTelegram, isGitHubRecord, readGlobalSettings, telegramEventId, type GitHubRecord, type GitHubReply, type GitHubState, type IncomingMessage, type ReactionTarget, type ProviderState, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
+import { Inbox, digest, envelope, hasGitHub, hasTelegram, isGitHubRecord, readGlobalSettings, telegramEventId, telegramReactionEventId, type GitHubRecord, type GitHubReply, type GitHubState, type IncomingMessage, type ReactionTarget, type ProviderState, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -4345,4 +4345,105 @@ test("start fresh archives only the incompatible inbox and keeps the existing Pi
   assert.deepEqual(s.entries, [entry]);
   assert.deepEqual(await other.inbox.peekState(), otherState);
   assert.equal(h.sent.length, 0);
+});
+
+test("Telegram native context and reactions share durable admission, including publication registration races", async t => {
+  const polling = gate<void>();
+  const publishing = gate<void>();
+  const finish = gate<void>();
+  const ack = gate<void>();
+  let polls = 0;
+  let eyes = 0;
+  const at = 1_800_000_000;
+  const reactionId = telegramReactionEventId("710", 2, new Date(at * 1000).toISOString());
+  const parent = { chat: privateChat, date: at, message_id: 6, from: telegramBot, text: "First proposal" };
+  let s: ReturnType<Awaited<ReturnType<typeof harness>>["session"]>;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      assert.deepEqual(body.allowed_updates, ["message", "message_reaction"]);
+      if (++polls === 1) {
+        polling.release();
+        await publishing.promise;
+        return telegramOk([
+          { update_id: 1, message: { chat: privateChat, date: at, message_id: 8, from: telegramHuman,
+            text: "Proceed", reply_to_message: parent, quote: { text: "First", position: 0, is_manual: true } } },
+          { update_id: 2, message_reaction: { chat: privateChat, date: at, message_id: 90, user: telegramHuman,
+            old_reaction: [], new_reaction: [{ type: "emoji", emoji: "🦄" }] } },
+        ]);
+      }
+      if (body.offset !== undefined) {
+        assert.equal(body.offset, 3);
+        const saved = await s.observeState();
+        assert.ok(saved?.messages["telegram:710:42:8"]);
+        assert.ok(saved.messages[reactionId], "reaction must be durably admitted before ACK");
+        ack.release();
+        return telegramOk([]);
+      }
+      return untilAborted(signal);
+    }
+    if (method === "setMessageReaction") {
+      eyes++;
+      assert.equal(body.message_id, 8, "reaction events do not generate message receipt reactions");
+      return telegramOk(true);
+    }
+    assert.equal(method, "sendRichMessage");
+    publishing.release();
+    await finish.promise;
+    return telegramOk({ chat: privateChat, date: at, message_id: 90, from: telegramBot,
+      rich_message: { blocks: [] }, reply_to_message: { chat: privateChat, date: at, message_id: 7 } });
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-contextual-input";
+  s = h.session(id);
+  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const target = { botId: "710", chatId: "42", messageId: 7 };
+  const initialId = telegramEventId(target);
+  await s.inbox.acceptTelegram(saved, { provider: "telegram", id: initialId, target, senderId: "42",
+    triggeredAt: saved.telegram.activatedAt!, format: "text", addressing: { kind: "private" }, body: "Original request" }, ["review_bot"]);
+  await s.inbox.saveState({ ...saved, messages: { ...saved.messages, [initialId]: { ...saved.messages[initialId], status: "discarded" } } });
+  const initialEntry = userEntry("Local session history");
+  s.entries.push(initialEntry);
+  await writeFile(s.file, JSON.stringify(initialEntry) + "\n");
+  s.setIdle(false);
+  try {
+    await s.start();
+    await polling.promise;
+    const pending = s.reply("contextual-reply", "Exact outgoing Markdown", undefined, "telegram:710:42:0:7");
+    await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:8"]);
+    assert.equal((await s.observeState())?.replies["contextual-reply"].status, "publishing");
+    await nextTurn();
+    finish.release();
+    assert.deepEqual((await pending).structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    await waitFor(() => Promise.race([ack.promise.then(() => true), delay(10, false)]));
+    const current = await s.inbox.peekState();
+    assert.ok(current);
+    assert.equal(await s.inbox.readArtifact(current.messages["telegram:710:42:8"]), "Proceed");
+    assert.equal(await s.inbox.readTelegramReference(current.messages["telegram:710:42:8"]), parent.text);
+    assert.equal(await s.inbox.readArtifact(current.messages[reactionId]), "Exact outgoing Markdown");
+    s.setIdle(true);
+    await s.settled();
+    const first = await waitFor(() => h.sent[0]);
+    assert.match(first.text, /In reply to: telegram:710:42:0:6/);
+    assert.match(first.text, /First proposal/);
+    assert.ok(first.text.endsWith("Proceed"));
+    await s.promptContext("custom", first);
+    const second = await waitFor(() => h.sent[1]);
+    assert.match(second.text, /Incoming Telegram reaction/);
+    assert.match(second.text, /Added reactions: .*🦄/);
+    assert.match(second.text, /Reply reference: telegram:710:42:0:90/);
+    assert.ok(second.text.endsWith("Exact outgoing Markdown"));
+    const receipts = [first, second].map(value => customEntry(value.text, "pi-bots-telegram"));
+    s.setIdle(false);
+    s.entries.push(...receipts);
+    await appendFile(s.file, receipts.map(value => JSON.stringify(value)).join("\n") + "\n");
+    await s.messageEnded("custom");
+    await waitFor(async () => {
+      const current = await s.observeState();
+      return current?.messages[reactionId]?.status === "delivered" && eyes === 1;
+    });
+    const final = await s.inbox.peekState();
+    const record = final?.messages[reactionId];
+    assert.ok(record && !isGitHubRecord(record));
+    assert.equal(record.feedback, undefined);
+  } finally { publishing.release(); finish.release(); }
 });

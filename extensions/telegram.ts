@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic } from "./inbox.ts";
+import { addedTelegramReactions, digest, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote } from "./inbox.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -118,7 +118,7 @@ export function selectTelegramPublication(body: string): TelegramPublication {
   if (!body.trim() || unpairedSurrogate.test(body) || Buffer.byteLength(body) > 262_144) throw new TelegramError("invalid_request", true);
   return [...body].length <= 32_768 ? "rich" : "document";
 }
-export type TelegramUpdateKind = "message" | "managed_bot";
+export type TelegramUpdateKind = "message" | "managed_bot" | "message_reaction";
 
 export class TelegramClient {
   readonly #token: string;
@@ -191,7 +191,7 @@ export class TelegramClient {
   }
 
   async getUpdates(allowedUpdates: readonly TelegramUpdateKind[], offset?: number, signal?: AbortSignal) {
-    if (!allowedUpdates.length || allowedUpdates.some(kind => kind !== "message" && kind !== "managed_bot") ||
+    if (!allowedUpdates.length || allowedUpdates.some(kind => kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction") ||
       (offset !== undefined && (!Number.isSafeInteger(offset) || offset <= 0))) throw new TelegramError("invalid_request", true);
     const batch = array(await this.#call("getUpdates", {
       allowed_updates: allowedUpdates, limit: 20, offset, timeout: offset === undefined ? 30 : 0,
@@ -277,12 +277,15 @@ export type TelegramMessage = {
   entities: readonly Entity[];
   rich?: ObjectValue;
   replyBotId?: string;
+  reference?: TelegramReferenceContext;
+  referenceBody?: string;
   context?: TelegramContext;
   topic?: TelegramTopic;
 };
 export type TelegramUpdate =
   | { updateId: number; kind: "message"; message: TelegramMessage }
   | { updateId: number; kind: "managed_bot"; creatorId: string; botId: string }
+  | ({ kind: "reaction" } & TelegramReactionInput)
   | { updateId: number; kind: "unsupported"; message: TelegramMessage }
   | { updateId: number; kind: "topic"; observation: TelegramObservation }
   | { updateId: number; kind: "ignored" };
@@ -368,15 +371,73 @@ function richRuns(rich: ObjectValue): { text: string; entities: Entity[] }[] {
   return runs;
 }
 
+function reactionTypes(value: unknown): TelegramEmoji[] {
+  return array(value).flatMap((raw): TelegramEmoji[] => {
+    const reaction = object(raw);
+    if (reaction.type === "emoji") {
+      const emoji = string(reaction.emoji);
+      if (!emoji || emoji.length > 128 || /\p{Cc}/u.test(emoji)) invalid();
+      return [{ type: "emoji", emoji }];
+    }
+    if (reaction.type === "custom_emoji") {
+      const custom_emoji_id = string(reaction.custom_emoji_id);
+      if (!/^[0-9]{1,64}$/.test(custom_emoji_id)) invalid();
+      return [{ type: "custom_emoji", custom_emoji_id }];
+    }
+    // Paid and unrecognized reaction types do not trigger requests.
+    return [];
+  });
+}
+
+function selectedQuote(value: unknown): TelegramQuote | undefined {
+  if (value === undefined) return;
+  const quote = object(value);
+  const text = string(quote.text);
+  const position = integer(quote.position, 0);
+  const entities = quote.entities === undefined ? undefined : array(quote.entities).map(v => entity(v, text));
+  const richTexts = quote.rich_texts === undefined ? undefined : array(quote.rich_texts);
+  // Rich quote text uses the same native rich-text representation as a paragraph.
+  if (richTexts) {
+    try { richRuns({ blocks: [{ type: "paragraph", text: richTexts }] }); }
+    catch (error) { if (!(error instanceof UnsupportedRich)) throw error; }
+  }
+  return { text, position, entities, richTexts, isManual: quote.is_manual === undefined ? undefined : boolean(quote.is_manual) };
+}
+
+function referencedContent(reply: ObjectValue): { format: "text" | "rich"; body: string } | undefined {
+  if (reply.rich_message !== undefined) {
+    const rich = object(reply.rich_message);
+    try { richRuns(rich); }
+    catch (error) { if (error instanceof UnsupportedRich) return; throw error; }
+    return { format: "rich", body: JSON.stringify(rich) };
+  }
+  if (reply.text !== undefined) return { format: "text", body: string(reply.text) };
+}
+
 function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValue },
   allowed: readonly TelegramUpdateKind[]): TelegramUpdate {
   const fields = Object.keys(value).filter(k => k !== "update_id");
   if (fields.length !== 1) invalid();
   const kind = fields[0];
   const ignored = { updateId, kind: "ignored" } as const;
-  if ((kind !== "message" && kind !== "managed_bot") || !allowed.includes(kind)) {
+  if ((kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction") || !allowed.includes(kind)) {
     object(value[kind]);
     return ignored;
+  }
+  if (kind === "message_reaction") {
+    const event = object(value.message_reaction);
+    const location = locator(event);
+    if (!location.messageId || location.chatType === "channel" || event.actor_chat !== undefined || event.user === undefined) return ignored;
+    const sender = user(event.user);
+    if (sender.bot || (location.chatType === "private" && location.chatId !== sender.id)) return ignored;
+    const old = reactionTypes(event.old_reaction);
+    const next = reactionTypes(event.new_reaction);
+    if (!addedTelegramReactions(old, next).length) return ignored;
+    const chat = object(event.chat);
+    const context: TelegramContext = { sender: sender.peer, chat: { ...peer(chat, chat.title), type: location.chatType,
+      isForum: typeof chat.is_forum === "boolean" && location.chatType !== "group" ? chat.is_forum : undefined } };
+    return { kind: "reaction", updateId, chatId: location.chatId, messageId: location.messageId,
+      senderId: sender.id, triggeredAt: location.triggeredAt, old, next, context };
   }
   if (kind === "managed_bot") {
     const event = object(value.managed_bot);
@@ -429,6 +490,8 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
     }
   }
   let replyBotId: string | undefined;
+  let reference: TelegramReferenceContext | undefined;
+  let referenceBody: string | undefined;
   let topic: TelegramTopic | undefined;
   if (m.reply_to_message !== undefined) {
     const reply = object(m.reply_to_message);
@@ -439,12 +502,18 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
       !["forward_origin", "business_connection_id", "guest_query_id"].some(k => k in reply)) {
       if (author?.bot && !Object.hasOwn(reply, "sender_chat")) replyBotId = author.id;
       topic = topicObservation(reply, original.messageId, original.topicId);
+      const content = referencedContent(reply);
+      referenceBody = content?.body;
+      reference = { messageId: original.messageId, origin: "telegram",
+        author: author && !Object.hasOwn(reply, "sender_chat") ? { ...author.peer, id: author.id, bot: author.bot } : undefined,
+        content: content ? { format: content.format, digest: digest(content.body) } : undefined,
+        quote: selectedQuote(m.quote) };
     }
   }
   const caption = m.caption === undefined ? undefined : string(m.caption);
   const captionEntities = m.caption_entities === undefined || caption === undefined ? [] : array(m.caption_entities).map(v => entity(v, caption));
   // Never address or pair from a parallel text projection of a rich message.
-  const message: TelegramMessage = { ...location, chatType, senderId: sender.id, context, topic, replyBotId,
+  const message: TelegramMessage = { ...location, chatType, senderId: sender.id, context, topic, replyBotId, reference, referenceBody,
     text: rich ? undefined : text ?? caption, entities: rich ? [] : text === undefined ? captionEntities : entities, rich: usableRich };
   return unsupported ? { updateId, kind: "unsupported", message } : { updateId, kind, message };
 }
@@ -483,6 +552,7 @@ export function normalizeTelegramMessage(identity: TelegramIdentity, message: Te
   if (!body?.trim() || !source) return;
   return { provider: "telegram", id: telegramEventId(source.target), ...source, body,
     context: message.context ? { ...message.context, botUsername: identity.username } : undefined,
+    reference: message.reference, referenceBody: message.referenceBody,
     format: message.rich ? "rich" : "text", ...(message.rich ? {} : { entities: message.entities }) };
 }
 

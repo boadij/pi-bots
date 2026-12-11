@@ -8,7 +8,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, kn
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  isGitHubRecord, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
+  addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
   hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
@@ -512,6 +512,16 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   async function admitTelegram(b: Binding, operation: TelegramOperation, update: TelegramUpdate, fence: () => void) {
     if (update.kind === "ignored" || update.kind === "managed_bot" || isTelegramPairingControl(update)) return;
+    if (update.kind === "reaction" && b.state?.telegram && b.telegram) {
+      const locator = { botId: operation.identity.botId, chatId: update.chatId, messageId: update.messageId };
+      // A reaction may arrive before the send result is registered. Wait outside
+      // the serialized commit boundary; never infer ownership from a pending send.
+      if (matchesTelegramReception({ target: locator, senderId: update.senderId, triggeredAt: update.triggeredAt,
+        addressing: { kind: "reaction" } }, b.state.telegram, operation.identity.usernames) &&
+        !knownTelegramMessage(b.state, locator) && Object.values(b.state.replies).some(reply =>
+          reply.provider === "telegram" && reply.status === "publishing" && reply.target.botId === locator.botId &&
+          reply.target.chatId === locator.chatId)) await Promise.allSettled([...b.telegram.writes]);
+    }
     await serialized(async () => {
       fence();
       const state = b.state;
@@ -541,8 +551,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         return;
       }
-      const message = normalizeTelegramMessage(operation.identity, update.message);
       try {
+        if (update.kind === "reaction") {
+          if (await b.inbox.acceptTelegramReaction(state, operation.identity.botId, {
+            ...update, context: { ...update.context, botUsername: operation.identity.username },
+          }, operation.identity.usernames) === "accepted") schedulePump(b);
+          return;
+        }
+        const message = normalizeTelegramMessage(operation.identity, update.message);
         if (message && await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic) === "accepted") schedulePump(b);
       } catch (error) {
         if (bound(b)) failStorage(b);
@@ -620,7 +636,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         status(b);
         schedulePump(b);
         await pollTelegram(operation.client, {
-          signal, fence, handle: update => admitTelegram(b, operation, update, fence),
+          signal, fence, allowedUpdates: ["message", "message_reaction"], handle: update => admitTelegram(b, operation, update, fence),
           onContact: () => {
             b.telegramContact = new Date().toISOString();
             if (b.telegramProblem) { b.telegramProblem = undefined; status(b); }
@@ -895,7 +911,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const topic = typeof context?.topicName === "string" ? oneLine(context.topicName).replace(/\p{Bidi_Control}/gu, "") : "";
     return { label: oneLine(peerLabel(context?.chat, source.target.chatId, "Chat", false) +
       (source.target.topicId === undefined ? "" : " › " + (topic || "Topic #" + source.target.topicId)) +
-      " · " + peerLabel(context?.sender, source.senderId, "Sender", false)), title: "" };
+      " · " + peerLabel(context?.sender, source.senderId, "Sender", false) +
+      (source.reaction && Array.isArray(source.reaction.old) && Array.isArray(source.reaction.next) ?
+        " · reaction " + addedTelegramReactions(source.reaction.old, source.reaction.next).map(value =>
+          value?.type === "emoji" && typeof value.emoji === "string" ? value.emoji : "custom emoji").join(" ") :
+        source.reference ? " · reply" : "")), title: "" };
   }));
   pi.registerTool({
     name: "bot_reply",
@@ -949,7 +969,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (cancellation?.aborted) return reject("cancelled");
       if (typeof toolCallId !== "string" || !toolCallId.trim() || !params || typeof params.thread !== "string" || !params.thread.trim() ||
           typeof params.body !== "string" || Object.keys(params).some(key => key !== "thread" && key !== "body")) return reject("invalid_request");
-      const reserve = async (b: Binding, intent: ProviderReply, assertLive: () => void, failure: (error: unknown) => ReplyFailureReason) => serialized(async () => {
+      const reserve = async (b: Binding, intent: ProviderReply, assertLive: () => void, failure: (error: unknown) => ReplyFailureReason,
+        telegramBody?: string) => serialized(async () => {
         try { assertLive(); }
         catch (error) { return withoutFingerprint(failure(error)); }
         const state = b.state!;
@@ -962,6 +983,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (prior.status === "published") return prior.provider === "github" ? published(prior, true) : telegramPublished(prior.result, true);
           if (prior.status === "failed") return failed("previously_failed");
           return uncertain();
+        }
+        if (telegramBody !== undefined) {
+          try { await b.inbox.storeTelegramContent(telegramBody); }
+          catch { if (bound(b)) failStorage(b); return failed("storage_failed"); }
+          try { assertLive(); }
+          catch (error) { return withoutFingerprint(failure(error)); }
         }
         if (!await commit(b, { ...state, replies: { ...state.replies, [intent.id]: intent } })) return failed("storage_failed");
       });
@@ -997,11 +1024,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         try { mode = selectTelegramPublication(body); }
         catch { return reject("invalid_request"); }
         const prepFailure = (error: unknown) => error instanceof WritePreparationError ? error.reason : "verification_failed";
-        const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body),
+        const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
           startedAt: new Date().toISOString(), status: "publishing" };
         return trackTelegram(run, (async () => {
           const check = () => assertLive(thread, target);
-          const existing = await reserve(b, intent, check, prepFailure);
+          const existing = await reserve(b, intent, check, prepFailure, body);
           if (existing) return existing;
           return submit(b, intent, sameSession, () => {}, () => {
             check();
@@ -1077,14 +1104,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   async function queueTelegramFeedback(b: Binding, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-    if (isGitHubRecord(r) || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+    if (isGitHubRecord(r) || r.source.reaction || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
         !matchesTelegramBinding(r.source, state.telegram)) return r;
     // Receipt reconciliation can precede Telegram verification at session startup.
     // Queue only the durable receipt intent; actual feedback still requires live
     // account ownership and full current addressing/username validation.
     try {
       const body = await b.inbox.readArtifact(r);
-      if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r)))) {
+      if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r), await b.inbox.readTelegramReference(r)))) {
         return { ...r, feedback: { status: "queued" } };
       }
     } catch { /* Receipt proof does not depend on continued artifact availability. */ }
@@ -1235,8 +1262,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (startup && (remainingChecks-- <= 0 || bytes >= fanInBytes)) break;
       let body: string;
       let path: string;
+      let referenceBody: string | undefined;
       try {
         body = await b.inbox.readArtifact(r);
+        referenceBody = await b.inbox.readTelegramReference(r);
         path = b.inbox.exposedPath(r);
       } catch {
         if (!bound(b)) return;
@@ -1257,9 +1286,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         b.holds.set(r.messageId, "over 128 KiB inline limit");
         continue;
       }
-      b.holds.delete(r.messageId);
-      const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path);
+      const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody);
       const size = Buffer.byteLength(text);
+      if (!isGitHubRecord(r) && r.source.reference && size > inlineLimit) {
+        b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
+        continue;
+      }
+      b.holds.delete(r.messageId);
       if (startup && bytes + size > fanInBytes) break;
       bytes += size;
       const attempt: ProviderRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
@@ -1847,7 +1880,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const hold = b.holds.get(r.messageId);
       const label = (i + 1) + ". " + r.status;
       const suffix = hold ? " · " + hold : "";
-      if (!isGitHubRecord(r)) return label + " · " + telegramReference(r.source.target) + suffix;
+      if (!isGitHubRecord(r)) return label + (r.source.reaction ? " · reaction" : "") + " · " + telegramReference(r.source.target) + suffix;
       const { trigger, sender, url } = r.source;
       const reaction = trigger.kind === "reacted" ? " · " + reactionEmoji(trigger.reaction) + " by " + sender.login : "";
       return label + reaction + " · " + url + suffix;
@@ -2197,7 +2230,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram pairing\n" + pair.url +
           "\nOpen this link in Telegram and press Start (or add the bot to the group).", async (signal, cancel) => {
           const check = () => { signal.throwIfAborted(); fence(); };
-          await pollTelegram(operation.client, { signal, fence: check, shouldStop: () => saved, onError: error => telegramError(b, error),
+          await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: manager ? ["message"] : ["message", "message_reaction"],
+            shouldStop: () => saved, onError: error => telegramError(b, error),
             handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
               const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
               if (!await b.ctx.ui.confirm(initial ? "Connect chat and start listening?" : "Authorize Telegram pairing?", "Human: " + peerLabel(context?.sender, senderId, "Sender") +

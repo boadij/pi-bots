@@ -4,8 +4,8 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
-import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -966,4 +966,106 @@ test("archive incompatible state under the session writer without reusing artifa
     assert.deepEqual(await readFile(inbox.exposedPath(old)), Buffer.from(message.body));
   } finally { await writer.close(); }
   await assert.rejects(inbox.archiveUnsupported(writer), /ownership changed/);
+});
+
+test("Telegram native reply context is immutable, separate from the exact artifact and not a write destination", async t => {
+  const { inbox, state, sessionDir } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  const parent = "First proposal 🚀\r\n";
+  const request: TelegramIncoming = { ...telegramMessage, referenceBody: parent, reference: {
+    origin: "telegram", messageId: 41, author: { id: "10", bot: true },
+    content: { format: "text", digest: digest(parent) },
+    quote: { text: "First", position: 0, isManual: true },
+  } };
+  assert.equal(await inbox.acceptTelegram(binding, request, ["review_bot"]), "accepted");
+  const record = binding.messages[request.id];
+  assert.ok(!isGitHubRecord(record));
+  assert.equal(await inbox.readArtifact(record), telegramMessage.body);
+  const snapshot = await inbox.readTelegramReference(record);
+  assert.equal(snapshot, parent);
+  const text = envelope(record, "", request.body, inbox.exposedPath(record), snapshot);
+  assert.match(text, /In reply to: telegram:10:-10022:7:41/);
+  assert.match(text, /Selected quote .*"First"/);
+  assert.match(text, /First proposal 🚀/);
+  assert.ok(text.endsWith(telegramMessage.body));
+  assert.equal(resolveTelegramReplyTarget(binding, telegramReference({ ...telegramTarget, messageId: 41 })), undefined);
+  const modified = "Edited later";
+  assert.equal(await inbox.acceptTelegram(binding, { ...request, referenceBody: modified, reference: {
+    ...request.reference!, content: { format: "text", digest: digest(modified) },
+  } }, ["review_bot"]), "duplicate");
+  const restored = await inbox.peekState();
+  assert.ok(restored);
+  assert.deepEqual(restored.messages[request.id], JSON.parse(JSON.stringify(record)));
+  assert.equal(await inbox.readTelegramReference(restored.messages[request.id]), parent);
+  assert.equal(envelope(restored.messages[request.id], "", request.body, inbox.exposedPath(record), parent), text);
+  await assert.rejects(inbox.acceptTelegram(binding, { ...request, reference: {
+    ...request.reference!, messageId: 40,
+  } }, ["review_bot"]), /duplicate conflict/);
+  const path = join(sessionDir, "artifacts", digest("telegram-content:" + digest(parent)) + ".md");
+  await writeFile(path, "corruption");
+  await assert.rejects(inbox.readTelegramReference(record), /digest mismatch/);
+  await assert.rejects(inbox.acceptTelegram(binding, request, ["review_bot"]), /digest mismatch/);
+});
+
+test("Telegram reactions use distinct event identities, known targets and exact retained content", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["review_bot"]), "accepted");
+  const input: TelegramReactionInput = { updateId: 99, chatId: telegramTarget.chatId, messageId: telegramTarget.messageId,
+    senderId: "22", triggeredAt: cutoff, old: [], next: [{ type: "emoji", emoji: "🦄" }],
+    context: { chat: { type: "supergroup", isForum: true }, sender: { name: "Human" } } };
+  const id = (v: TelegramReactionInput) => telegramReactionEventId("10", v.updateId, v.triggeredAt);
+  const accept = (v: TelegramReactionInput) => inbox.acceptTelegramReaction(binding, "10", v, ["review_bot"]);
+  assert.equal(await accept({ ...input, senderId: "23" }), "irrelevant");
+  assert.equal(await accept({ ...input, chatId: "-10023" }), "irrelevant");
+  assert.equal(await accept({ ...input, messageId: 43 }), "irrelevant");
+  assert.equal(await accept({ ...input, triggeredAt: "2000-01-01T00:00:00.000Z" }), "irrelevant");
+  assert.equal(await accept({ ...input, old: input.next, next: [] }), "irrelevant");
+  assert.equal(await accept(input), "accepted");
+  assert.equal(await accept(input), "duplicate");
+  const first = binding.messages[id(input)];
+  assert.ok(!isGitHubRecord(first));
+  assert.equal(first.source.target.topicId, telegramTarget.topicId);
+  assert.equal(await inbox.readArtifact(first), telegramMessage.body);
+  const reactionText = envelope(first, "", telegramMessage.body);
+  assert.match(reactionText, /Incoming Telegram reaction/);
+  assert.match(reactionText, /Added reactions: .*🦄/);
+  assert.match(reactionText, /not a new request/);
+  assert.equal(resolveTelegramReplyTarget(binding, telegramReference(telegramTarget))?.messageId, telegramTarget.messageId);
+  assert.equal(await accept({ ...input, updateId: 100, old: input.next, next: [{ type: "custom_emoji", custom_emoji_id: "9876543210123456789" }] }), "accepted");
+  assert.equal(await accept({ ...input, updateId: 101 }), "accepted");
+  assert.equal(await accept({ ...input, triggeredAt: "2030-01-01T00:00:00.000Z" }), "accepted");
+  assert.equal(Object.keys(binding.messages).length, 5);
+  const replyBody = "Exact outgoing Markdown café\r\n";
+  await inbox.storeTelegramContent(replyBody);
+  const intent: TelegramReply = { provider: "telegram", id: "new-reply", target: telegramTarget,
+    status: "publishing", bodyDigest: digest(replyBody), bodyStored: true, startedAt: cutoff };
+  binding.replies[intent.id] = intent;
+  await inbox.saveState(binding);
+  assert.equal(await accept({ ...input, updateId: 102, messageId: 90 }), "irrelevant");
+  binding.replies[intent.id] = { ...intent, status: "published", result: { ...telegramTarget, messageId: 90 }, publishedAt: cutoff };
+  await inbox.saveState(binding);
+  const onReply = { ...input, updateId: 102, messageId: 90 };
+  assert.equal(await accept(onReply), "accepted");
+  const received = binding.messages[id(onReply)];
+  assert.ok(!isGitHubRecord(received));
+  assert.equal(received.source.reaction?.contentAvailable, true);
+  assert.equal(await inbox.readArtifact(received), replyBody);
+  assert.match(envelope(received, "", replyBody), /original submitted Markdown/);
+  const historical: TelegramReply = { provider: "telegram", id: "historical", target: telegramTarget,
+    status: "publishing", bodyDigest: digest("Historical reply"), startedAt: cutoff };
+  binding.replies[historical.id] = historical;
+  await inbox.saveState(binding);
+  binding.replies[historical.id] = { ...historical, status: "published", result: { ...telegramTarget, messageId: 91 }, publishedAt: cutoff };
+  await inbox.saveState(binding);
+  const onHistorical = { ...input, updateId: 103, messageId: 91 };
+  assert.equal(await accept(onHistorical), "accepted");
+  const old = binding.messages[id(onHistorical)];
+  assert.ok(!isGitHubRecord(old));
+  assert.equal(old.source.reaction?.contentAvailable, false);
+  assert.equal(await inbox.readArtifact(old), "");
+  assert.match(envelope(old, "", ""), /Reaction target content unavailable/);
+  assert.equal((await inbox.peekState())?.messages[received.messageId].contentDigest, digest(replyBody));
 });

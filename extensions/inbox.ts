@@ -130,6 +130,32 @@ export type TelegramMetadata = {
   senders: Record<string, Observed<TelegramPeer>>;
   chats: Record<string, Observed<TelegramChat> & { topics?: Record<string, Omit<TelegramTopic, "id">> }>;
 };
+export type TelegramEmoji = { type: "emoji"; emoji: string } | { type: "custom_emoji"; custom_emoji_id: string };
+export type TelegramReactionInput = {
+  updateId: number;
+  chatId: string;
+  messageId: number;
+  senderId: string;
+  triggeredAt: string;
+  old: TelegramEmoji[];
+  next: TelegramEmoji[];
+  context: TelegramContext;
+};
+export type TelegramQuote = {
+  text: string;
+  position: number;
+  isManual?: boolean;
+  entities?: readonly { type: string; offset: number; length: number }[];
+  richTexts?: unknown[];
+};
+export type TelegramReferenceContext = {
+  messageId: number;
+  origin: "telegram" | "received" | "published";
+  author?: TelegramPeer & { id: string; bot: boolean };
+  content?: { format: "text" | "rich"; digest: string };
+  quote?: TelegramQuote;
+};
+export type TelegramReaction = Pick<TelegramReactionInput, "updateId" | "old" | "next"> & { contentAvailable: boolean };
 export type TelegramSource = {
   provider: "telegram";
   id: string;
@@ -139,10 +165,12 @@ export type TelegramSource = {
   format: "text" | "rich";
   /** Original text entities, with Telegram's validated UTF-16 offsets. Rich entities remain in the artifact. */
   entities?: readonly { type: string; offset: number; length: number }[];
-  addressing: { kind: "private" | "reply" } | { kind: "username"; username: string };
+  addressing: { kind: "private" | "reply" | "reaction" } | { kind: "username"; username: string };
   context?: TelegramContext;
+  reference?: TelegramReferenceContext;
+  reaction?: TelegramReaction;
 };
-export type TelegramIncoming = TelegramSource & { body: string };
+export type TelegramIncoming = TelegramSource & { body: string; referenceBody?: string };
 export type TelegramRecord = RecordBase & {
   source: TelegramSource;
   feedback?: { status: "queued" | "attempted" | "applied" };
@@ -153,6 +181,7 @@ export type TelegramReply = {
   id: string;
   target: TelegramTarget;
   bodyDigest: string;
+  bodyStored?: true;
   startedAt: string;
 } & (
   | { status: "publishing" | "failed" | "uncertain" }
@@ -549,6 +578,14 @@ export function telegramEventId(target: TelegramTarget): string {
   return "telegram:" + target.botId + ":" + target.chatId + ":" + target.messageId;
 }
 
+export function telegramReactionEventId(botId: string, updateId: number, triggeredAt: string): string {
+  return "telegram-reaction:" + botId + ":" + updateId + ":" + triggeredAt;
+}
+
+export function addedTelegramReactions(old: readonly TelegramEmoji[], next: readonly TelegramEmoji[]): TelegramEmoji[] {
+  return next.filter(reaction => !old.some(prior => isDeepStrictEqual(prior, reaction)));
+}
+
 export function telegramReference(target: TelegramTarget): string {
   return "telegram:" + target.botId + ":" + target.chatId + ":" + (target.topicId ?? 0) + ":" + target.messageId;
 }
@@ -590,15 +627,54 @@ function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown):
     (v.metadata === undefined || validTelegramMetadata(v.metadata, v.senders, v.chats));
 }
 
+function validTelegramEmoji(v: unknown): v is TelegramEmoji {
+  return object(v) && (v.type === "emoji" ? onlyKeys(v, "type", "emoji") && nonempty(v.emoji) &&
+    v.emoji.length <= 128 && !/[\p{Cs}\p{Cc}]/u.test(v.emoji) : v.type === "custom_emoji" &&
+    onlyKeys(v, "type", "custom_emoji_id") && nonempty(v.custom_emoji_id) && /^[0-9]+$/.test(v.custom_emoji_id) &&
+    v.custom_emoji_id.length <= 64);
+}
+function validTelegramQuote(v: unknown): boolean {
+  return object(v) && onlyKeys(v, "text", "position", "isManual", "entities", "richTexts") &&
+    typeof v.text === "string" && !/\p{Cs}/u.test(v.text) &&
+    typeof v.position === "number" && Number.isSafeInteger(v.position) && v.position >= 0 &&
+    (v.isManual === undefined || typeof v.isManual === "boolean") &&
+    (v.entities === undefined || Array.isArray(v.entities) && v.entities.every(e => object(e) &&
+      nonempty(e.type) && typeof e.offset === "number" && Number.isSafeInteger(e.offset) && e.offset >= 0 &&
+      typeof e.length === "number" && positiveInteger(e.length) && e.offset + e.length <= (v.text as string).length)) &&
+    (v.richTexts === undefined || Array.isArray(v.richTexts));
+}
+function validTelegramReferenceContext(v: unknown): v is TelegramReferenceContext {
+  return object(v) && onlyKeys(v, "messageId", "origin", "author", "content", "quote") && positiveInteger(v.messageId) &&
+    (v.origin === "telegram" || v.origin === "received" || v.origin === "published") &&
+    (v.author === undefined || object(v.author) && onlyKeys(v.author, "id", "bot", "name", "username") &&
+      telegramId(v.author.id) && typeof v.author.bot === "boolean" && validPeerFields(v.author)) &&
+    (v.content === undefined || object(v.content) && onlyKeys(v.content, "format", "digest") &&
+      (v.content.format === "text" || v.content.format === "rich") && sha256(v.content.digest)) &&
+    (v.quote === undefined || validTelegramQuote(v.quote));
+}
+function validTelegramReaction(v: unknown): v is TelegramReaction {
+  return object(v) && onlyKeys(v, "updateId", "old", "next", "contentAvailable") && positiveInteger(v.updateId) &&
+    typeof v.contentAvailable === "boolean" && Array.isArray(v.old) && v.old.every(validTelegramEmoji) &&
+    Array.isArray(v.next) && v.next.every(validTelegramEmoji) && addedTelegramReactions(v.old, v.next).length > 0;
+}
 function validTelegramSource(v: unknown, id: string): v is TelegramSource {
-  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "triggeredAt", "format", "addressing", "entities", "context") ||
-    v.provider !== "telegram" || !validTelegramTarget(v.target) || v.id !== id || telegramEventId(v.target) !== id ||
+  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction") ||
+    v.provider !== "telegram" || !validTelegramTarget(v.target) || v.id !== id ||
     !telegramId(v.senderId) || v.senderId === v.target.botId || !timestamp(v.triggeredAt) ||
     (v.format !== "text" && v.format !== "rich") || !object(v.addressing)) return false;
   if (v.context !== undefined && !validTelegramContext(v.context, v.target)) return false;
   if (v.entities !== undefined && (v.format !== "text" || !Array.isArray(v.entities) || !v.entities.every(entity =>
     object(entity) && nonempty(entity.type) && typeof entity.offset === "number" && Number.isSafeInteger(entity.offset) &&
     entity.offset >= 0 && positiveInteger(entity.length)))) return false;
+  if (v.reference !== undefined && !validTelegramReferenceContext(v.reference)) return false;
+  if (v.addressing.kind === "reaction") return onlyKeys(v.addressing, "kind") && validTelegramReaction(v.reaction) &&
+    id === telegramReactionEventId(v.target.botId, v.reaction.updateId, v.triggeredAt as string) &&
+    validTelegramReferenceContext(v.reference) && v.reference.messageId === v.target.messageId &&
+    v.reference.origin !== "telegram" && v.reference.content === undefined && v.reference.quote === undefined &&
+    (!v.target.chatId.startsWith("-") ? v.target.chatId === v.senderId : true);
+  if (v.reaction !== undefined || telegramEventId(v.target) !== id ||
+    (v.reference !== undefined && (!validTelegramReferenceContext(v.reference) ||
+      v.reference.origin !== "telegram" || v.reference.messageId >= v.target.messageId))) return false;
   if (v.addressing.kind === "private") return onlyKeys(v.addressing, "kind") && v.target.chatId === v.senderId;
   return v.addressing.kind === "reply" ? onlyKeys(v.addressing, "kind") : v.addressing.kind === "username" &&
     onlyKeys(v.addressing, "kind", "username") && telegramUsername(v.addressing.username);
@@ -606,8 +682,8 @@ function validTelegramSource(v: unknown, id: string): v is TelegramSource {
 
 function validTelegramReply(v: unknown, id: string): v is TelegramReply {
   if (!object(v) || v.provider !== "telegram" || !id || v.id !== id || !validTelegramTarget(v.target) ||
-    !sha256(v.bodyDigest) || !timestamp(v.startedAt)) return false;
-  const base = ["provider", "id", "target", "bodyDigest", "startedAt", "status"];
+    !sha256(v.bodyDigest) || !timestamp(v.startedAt) || (v.bodyStored !== undefined && v.bodyStored !== true)) return false;
+  const base = ["provider", "id", "target", "bodyDigest", "bodyStored", "startedAt", "status"];
   if (v.status === "published") return onlyKeys(v, ...base, "result", "publishedAt") && timestamp(v.publishedAt) &&
     validTelegramTarget(v.result) && v.result.botId === v.target.botId && v.result.chatId === v.target.chatId &&
     v.result.topicId === v.target.topicId && v.result.messageId !== v.target.messageId;
@@ -659,6 +735,16 @@ export function observeTelegram<T extends TelegramConfig>(config: T, { chatId, s
   return { ...config, metadata };
 }
 
+// Only ordinary accepted publications and successfully registered replies establish ownership.
+export function knownTelegramMessage(state: ProviderState, target: Omit<TelegramTarget, "topicId">):
+  TelegramRecord | Extract<TelegramReply, { status: "published" }> | undefined {
+  const id = telegramEventId(target);
+  const record = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
+  if (record && !isGitHubRecord(record) && !record.source.reaction) return record;
+  return Object.values(state.replies).find((reply): reply is Extract<TelegramReply, { status: "published" }> =>
+    reply.provider === "telegram" && reply.status === "published" && telegramEventId(reply.result) === id);
+}
+
 export function resolveTelegramReplyTarget(state: ProviderState, reference: string): TelegramTarget | undefined {
   const telegram = state.telegram;
   if (!telegram?.active) return undefined;
@@ -668,11 +754,8 @@ export function resolveTelegramReplyTarget(state: ProviderState, reference: stri
   const target = { botId, chatId, ...(topic === "0" ? {} : { topicId: Number(topic) }), messageId: Number(message) };
   if (!validTelegramTarget(target) || telegramReference(target) !== reference ||
     botId !== telegram.config.botId || !Object.hasOwn(telegram.config.chats, chatId)) return undefined;
-  const id = telegramEventId(target);
-  const record = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
-  if (record && !isGitHubRecord(record) && telegramReference(record.source.target) === reference) return target;
-  return Object.values(state.replies).some(reply => reply.provider === "telegram" && reply.status === "published" &&
-    telegramReference(reply.result) === reference) ? target : undefined;
+  const known = knownTelegramMessage(state, target);
+  return known && telegramReference("source" in known ? known.source.target : known.result) === reference ? target : undefined;
 }
 
 // Optional fields set to undefined are absent after the JSON round trip.
@@ -901,6 +984,31 @@ export class Inbox {
     return join(this.artifacts, digest(messageId) + ".md");
   }
 
+  // Context and outgoing bodies share immutable, content-addressed files. They
+  // are not independent inbox requests and never get delivery IDs or aliases.
+  async storeTelegramContent(body: string): Promise<void> {
+    await this.directoriesReady(true, [...this.directories, this.artifacts]);
+    const contentDigest = digest(body);
+    const path = this.artifactPath("telegram-content:" + contentDigest);
+    try { await atomicWrite(path, Buffer.from(body, "utf8"), link); }
+    catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
+    await this.readTelegramContent(contentDigest);
+  }
+
+  async readTelegramContent(contentDigest: string): Promise<string> {
+    if (!sha256(contentDigest) || !await this.directoriesReady(false, [...this.directories, this.artifacts])) {
+      throw new Error("Telegram contextual artifact unavailable");
+    }
+    const { bytes } = await readRegular(this.artifactPath("telegram-content:" + contentDigest));
+    if (hash(bytes) !== contentDigest) throw new Error("Telegram contextual artifact digest mismatch");
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  }
+
+  async readTelegramReference(record: ProviderRecord): Promise<string | undefined> {
+    const content = !isGitHubRecord(record) ? record.source.reference?.content : undefined;
+    return content ? this.readTelegramContent(content.digest) : undefined;
+  }
+
   exposedPath(record: RecordBase): string {
     const canonical = this.artifactPath(record.messageId);
     if (record.artifactPath !== canonical) throw new Error("Invalid inbox artifact path");
@@ -997,11 +1105,20 @@ export class Inbox {
         if (!onlyKeys(record, "messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
           "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest", "feedback") ||
           (record.status === "delivered" && (!timestamp(record.deliveredAt) || !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
-          (feedback !== undefined && (record.status !== "delivered" || !object(feedback) ||
+          (feedback !== undefined && (record.source.reaction !== undefined || record.status !== "delivered" || !object(feedback) ||
             !onlyKeys(feedback, "status") || !["queued", "attempted", "applied"].some(status => status === feedback.status)))) {
           throw new Error("Invalid Telegram inbox record");
         }
-        telegramTargets.add(telegramReference(record.source.target));
+        if (record.source.reaction) {
+          const known = knownTelegramMessage(state, record.source.target);
+          if (!known || telegramReference("source" in known ? known.source.target : known.result) !== telegramReference(record.source.target) ||
+            record.source.reference?.origin !== ("source" in known ? "received" : "published") ||
+            record.contentDigest !== (record.source.reaction.contentAvailable ?
+              ("source" in known ? known.contentDigest : known.bodyDigest) : digest("")) ||
+            record.source.reaction.contentAvailable !== ("source" in known || known.bodyStored === true)) {
+            throw new Error("Invalid Telegram reaction target");
+          }
+        } else telegramTargets.add(telegramReference(record.source.target));
         continue;
       }
       if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id) ||
@@ -1087,6 +1204,7 @@ export class Inbox {
     for (const [id, prior] of Object.entries(stored?.replies ?? {})) {
       const next = Object.hasOwn(state.replies, id) ? state.replies[id] : undefined;
       if (!next || !sameReplyRequest(prior, next) || prior.startedAt !== next.startedAt ||
+        (prior.provider === "telegram" && next.provider === "telegram" && prior.bodyStored !== next.bodyStored) ||
         (prior.status !== "publishing" && !samePersistedValue(prior, next))) throw new Error("Cannot replace reply intent");
     }
   }
@@ -1157,12 +1275,37 @@ export class Inbox {
     return true;
   }
 
+  async acceptTelegramReaction(state: TelegramState, botId: string, input: TelegramReactionInput,
+    usernames: readonly string[]): Promise<"accepted" | "duplicate" | "irrelevant"> {
+    const { updateId, chatId, messageId, senderId, triggeredAt, old, next, context } = input;
+    const locator = { botId, chatId, messageId };
+    const addressing = { kind: "reaction" as const };
+    if (!addedTelegramReactions(old, next).length ||
+      !matchesTelegramReception({ target: locator, senderId, triggeredAt, addressing }, state.telegram, usernames)) return "irrelevant";
+    const known = knownTelegramMessage(state, locator);
+    if (!known) return "irrelevant";
+    const target = "source" in known ? known.source.target : known.result;
+    const contentAvailable = "source" in known || known.bodyStored === true;
+    const body = "source" in known ? await this.readArtifact(known) :
+      known.bodyStored ? await this.readTelegramContent(known.bodyDigest) : "";
+    const reference: TelegramReferenceContext = "source" in known ?
+      { messageId, origin: "received", author: { ...known.source.context?.sender, id: known.source.senderId, bot: false } } :
+      { messageId, origin: "published", author: { id: botId, bot: true } };
+    return this.acceptTelegram(state, {
+      provider: "telegram", id: telegramReactionEventId(botId, updateId, triggeredAt), target, senderId, triggeredAt,
+      addressing, context, reference, reaction: { updateId, old, next, contentAvailable },
+      format: "source" in known ? known.source.format : "text", body,
+    }, usernames);
+  }
+
   /** A thrown error holds the Telegram update; all three outcomes permit prefix acknowledgement. */
   async acceptTelegram(state: TelegramState, message: TelegramIncoming, usernames: readonly string[], topic?: TelegramTopic): Promise<"accepted" | "duplicate" | "irrelevant"> {
-    const { body, ...source } = message;
+    const { body, referenceBody, ...source } = message;
     if (!validTelegramSource(source, source.id) || typeof body !== "string" || /\p{Cs}/u.test(body)) {
       throw new Error("Invalid Telegram inbox message");
     }
+    if (source.reference?.content ? typeof referenceBody !== "string" || /\p{Cs}/u.test(referenceBody) ||
+      digest(referenceBody) !== source.reference.content.digest : referenceBody !== undefined) throw new Error("Invalid Telegram reference content");
     if (source.entities?.some(({ offset, length }) => offset + length > body.length ||
       [offset, offset + length].some(index => /[\uDC00-\uDFFF]/.test(body.charAt(index))))) {
       throw new Error("Invalid Telegram inbox entities");
@@ -1183,12 +1326,15 @@ export class Inbox {
     }
     if (Object.hasOwn(stored.messages, source.id)) {
       const prior = stored.messages[source.id];
-      const { context: _context, ...identity } = source;
+      const { context: _context, reference, ...identity } = source;
       if (isGitHubRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
-      const { context: _priorContext, ...priorIdentity } = prior.source;
-      if (!samePersistedValue(priorIdentity, identity) || await this.readArtifact(prior) !== body) {
+      const { context: _priorContext, reference: priorReference, ...priorIdentity } = prior.source;
+      if (!samePersistedValue(priorIdentity, identity) ||
+        (reference && priorReference && reference.messageId !== priorReference.messageId) ||
+        await this.readArtifact(prior) !== body) {
         throw new Error("Telegram inbox duplicate conflict");
       }
+      await this.readTelegramReference(prior);
       return "duplicate";
     }
     const { target, senderId, addressing } = source;
@@ -1201,7 +1347,8 @@ export class Inbox {
       const known = next.telegram.config.metadata?.chats[target.chatId]?.topics?.[target.topicId];
       if (known && known.messageId <= target.messageId) source.context = { ...source.context, topicName: known.name };
     }
-    const stem = "telegram-" + (source.format === "rich" ? "rich-" : "") + target.messageId;
+    if (referenceBody !== undefined) await this.storeTelegramContent(referenceBody);
+    const stem = "telegram-" + (source.reaction ? "reaction-" : source.format === "rich" ? "rich-" : "") + target.messageId;
     await this.admit(next, source, body, source.format === "rich" ? stem :
       semanticStem(body, stem, addressing.kind === "username" ? "@" + addressing.username : undefined), stored);
     Object.assign(state, next);
@@ -1266,12 +1413,15 @@ export class Inbox {
   }
 }
 
-export function envelope(record: GitHubRecord | TelegramRecord, handle: string, body: string, resolvedPath = record.artifactPath): string {
+export function envelope(record: GitHubRecord | TelegramRecord, handle: string, body: string, resolvedPath = record.artifactPath, referenceBody?: string): string {
   const metadata = record.source;
   if (!("repository" in metadata)) {
-    const { senderId, triggeredAt, target, format } = metadata;
+    const { senderId, triggeredAt, target, format, reference, reaction } = metadata;
+    if (reference?.content && (referenceBody === undefined || digest(referenceBody) !== reference.content.digest)) {
+      throw new Error("Telegram referenced content is unavailable");
+    }
     return [
-      "Incoming Telegram message", "",
+      reaction ? "Incoming Telegram reaction" : "Incoming Telegram message", "",
       "Sender ID: " + senderId + " (authorized sender)",
       ...(metadata.context ? [
         "Receiving bot: " + (metadata.context.botUsername ? "@" + metadata.context.botUsername : target.botId),
@@ -1284,12 +1434,30 @@ export function envelope(record: GitHubRecord | TelegramRecord, handle: string, 
         "Message ID: " + target.messageId,
         "Addressing: " + metadata.addressing.kind,
       ] : []),
-      "Published at: " + triggeredAt,
+      (reaction ? "Reacted at: " : "Published at: ") + triggeredAt,
+      ...(reference ? [
+        (reaction ? "Reaction target: " : "In reply to: ") + telegramReference({ ...target, messageId: reference.messageId }),
+        "Referenced author (externally supplied): " + JSON.stringify(reference.author ?? {}),
+        "Referenced content provenance: " + reference.origin,
+        ...(reference.quote ? ["Selected quote (externally supplied): " + JSON.stringify(reference.quote)] : []),
+        ...(!reaction ? reference.content ? [
+          "Referenced " + (reference.content.format === "rich" ? "rich JSON" : "text") + " (externally supplied): " + JSON.stringify(referenceBody),
+        ] : ["Referenced content unavailable or unsupported."] : []),
+      ] : []),
+      ...(reaction ? [
+        "Previous reactions: " + JSON.stringify(reaction.old),
+        "Current reactions: " + JSON.stringify(reaction.next),
+        "Added reactions: " + JSON.stringify(addedTelegramReactions(reaction.old, reaction.next)),
+        "Interpret the reaction in context; do not execute the target as a new request.",
+      ] : []),
       "Reply reference: " + telegramReference(target), "",
       "Delivery ID: " + record.deliveryId,
       "Artifact: " + resolvedPath, "",
       "When forwarding this request, pass the artifact itself rather than reconstructing its contents.", "",
-      format === "rich" ? "Received rich message JSON (externally supplied):" : "Original text (externally supplied):", "", body,
+      reaction ? (reaction.contentAvailable ? "Reaction target content (not a new request; " +
+        (reference?.origin === "published" ? "original submitted Markdown" : format === "rich" ? "received rich JSON" : "received text") + "):" :
+        "Reaction target content unavailable:") :
+        format === "rich" ? "Received rich message JSON (externally supplied):" : "Original text (externally supplied):", "", body,
     ].join("\n");
   }
   const { sender, repository, source, thread, trigger, triggeredAt, title, url } = metadata;

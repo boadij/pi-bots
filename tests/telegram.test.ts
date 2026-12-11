@@ -35,10 +35,10 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
     requests.push(request);
     return ok(requests.length === 1 ? values : []);
   }), { signal, fence() {}, handle(value) { received.push(value); },
-    shouldStop: () => received.length === values.length, allowedUpdates: ["message", "managed_bot"], onError(error) { throw error; } });
+    shouldStop: () => received.length === values.length, allowedUpdates: ["message", "managed_bot", "message_reaction"], onError(error) { throw error; } });
   assert.equal(signal.aborted, false);
   assert.equal(received.length, values.length);
-  assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot"], limit: 20, timeout: 30 });
+  assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot", "message_reaction"], limit: 20, timeout: 30 });
   return received;
 }
 
@@ -297,4 +297,58 @@ void test("native context and topic observations do not turn service activity in
   assert.equal(service.kind, "ignored");
   assert.equal(renamed.kind, "topic");
   assert.equal(renamed.observation.topic?.name, "Review");
+});
+
+void test("native reply snapshots and quotes do not address or replace the incoming request", async () => {
+  const parent = { ...base, message_id: 30, from: bot, text: "First proposal 🚀\r\n" };
+  const rich = { blocks: [{ type: "paragraph", text: ["First ", { type: "bold", text: "proposal" }] }] };
+  const quote = { text: "proposal", position: 6, is_manual: true, entities: [entity("bold", 0, 8)] };
+  const updates = await receive([
+    { ...base, text: "Do this", reply_to_message: parent, quote },
+    { ...base, text: "Do this", reply_to_message: { ...parent, text: undefined, rich_message: rich },
+      quote: { text: "", position: 6, is_manual: true, rich_texts: [{ type: "bold", text: "proposal" }] } },
+    { ...base, text: "Do this", reply_to_message: { ...parent, text: undefined, document: {} } },
+    { ...base, text: "@alias Do this", entities: [entity("mention", 0, 6)], reply_to_message: { ...parent, message_thread_id: 14 } },
+    { ...base, text: "Do this", reply_to_message: { ...parent, from: human, text: "@alias" } },
+    { ...base, chat: { id: 42, type: "private" }, message_thread_id: undefined, is_topic_message: undefined,
+      text: "Yes", reply_to_message: { ...parent, chat: { id: 42, type: "private" }, message_thread_id: undefined, is_topic_message: undefined } },
+  ].map((message, index) => update(index + 1, message)));
+  const sources = updates.map(v => v.kind === "message" ? normalizeTelegramMessage(identity, v.message) : undefined);
+  assert.equal(sources[0]?.body, "Do this");
+  assert.equal(sources[0]?.referenceBody, parent.text);
+  assert.equal(sources[0]?.reference?.messageId, 30);
+  assert.equal(sources[0]?.reference?.author?.id, "123");
+  assert.equal(sources[0]?.reference?.quote?.text, quote.text);
+  assert.equal(sources[0]?.reference?.quote?.isManual, true);
+  assert.equal(sources[1]?.referenceBody, JSON.stringify(rich));
+  assert.deepEqual(sources[1]?.reference?.quote?.richTexts, [{ type: "bold", text: "proposal" }]);
+  assert.equal(sources[2]?.reference?.messageId, 30);
+  assert.equal(sources[2]?.referenceBody, undefined);
+  assert.equal(sources[3]?.reference, undefined);
+  assert.equal(sources[4], undefined);
+  assert.equal(sources[5]?.referenceBody, parent.text);
+  assert.equal(sources[5]?.addressing.kind, "private");
+});
+
+void test("native reaction updates retain standard and custom emoji changes without a whitelist", async () => {
+  const yes = { type: "emoji", emoji: "🦄" };
+  const custom = { type: "custom_emoji", custom_emoji_id: "9876543210123456789" };
+  const reaction = { chat, message_id: 50, date: base.date, user: human, old_reaction: [],
+    new_reaction: [yes, custom, { type: "paid" }] };
+  const values = [
+    reaction, { ...reaction, old_reaction: [yes], new_reaction: [custom] },
+    { ...reaction, old_reaction: [yes], new_reaction: [] },
+    { ...reaction, user: bot }, { ...reaction, actor_chat: chat }, { ...reaction, user: undefined },
+    { ...reaction, new_reaction: [{ type: "paid" }] },
+  ];
+  const received = await receive(values.map((value, i) => ({ update_id: i + 1, message_reaction: value })));
+  assert.equal(received[0].kind, "reaction");
+  assert.deepEqual(received[0].next, [yes, custom]);
+  assert.deepEqual(received[0].old, []);
+  assert.equal(received[0].senderId, "42");
+  assert.equal(received[0].messageId, 50);
+  assert.equal(received[1].kind, "reaction");
+  assert.deepEqual(received[1].old, [yes]);
+  assert.deepEqual(received[1].next, [custom]);
+  assert.ok(received.slice(2).every(v => v.kind === "ignored"));
 });
