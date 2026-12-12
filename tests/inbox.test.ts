@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
+import { normalizeTelegramMessage } from "../extensions/telegram.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -847,6 +848,40 @@ test("Telegram ordinary messages require current consent, historical admission w
   assert.deepEqual(reopened.messages[ordinary.id].source, record.source);
 });
 
+test("Telegram alias changes do not replace accepted addressing or grant delivery on replay", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const { chatId } = telegramTarget;
+  binding.telegram.config.conversationReception = { [chatId]: { topics: { 7: cutoff } } };
+  binding.telegram.config.conversationConsent = { [chatId]: { "22": { allowed: true, decidedAt: cutoff, messageId: 41 } } };
+  await inbox.saveState(binding);
+  const normalize = (messageId: number, username: string) => normalizeTelegramMessage({ botId: "10", username,
+    usernames: [username], canJoinGroups: true, canReadAllGroupMessages: true, canManageBots: false }, {
+    chatId, chatType: "supergroup", topicId: 7, conversationTopic: "7", messageId, senderId: "22", triggeredAt: cutoff,
+    text: "@review_bot check", entities: [{ type: "mention", offset: 0, length: 11 }],
+    reference: { origin: "telegram", messageId: 40, author: { id: "33", bot: false } },
+  })!;
+  for (const [id, before, after] of [[42, "review_bot", "other_bot"], [43, "other_bot", "review_bot"]] as const) {
+    const first = normalize(id, before);
+    assert.equal(await inbox.acceptTelegram(binding, first, [before]), "accepted");
+    const replay = normalize(id, after);
+    assert.notEqual(first.addressing.kind, replay.addressing.kind);
+    const saved = await inbox.peekState();
+    assert.ok(hasTelegram(saved));
+    const record = saved.messages[first.id];
+    assert.ok(!isGitHubRecord(record));
+    assert.equal(await inbox.acceptTelegram(saved, replay, [after]), "duplicate");
+    assert.equal(matchesTelegramDelivery(record, { ...saved.telegram, config: { ...saved.telegram.config,
+      conversationConsent: undefined } }, [after]), false);
+    for (const change of [{ body: replay.body + "!" }, { entities: [] }, { senderId: "33" },
+      { triggeredAt: "2026-11-30T12:00:02.000Z" }, { target: { ...replay.target, topicId: 8 }, conversationTopic: undefined },
+      { reference: { ...replay.reference!, messageId: 39 } }]) {
+      await assert.rejects(inbox.acceptTelegram(saved, { ...replay, ...change }, [after]), /duplicate conflict/);
+    }
+    assert.deepEqual(await inbox.peekState(), saved);
+  }
+});
+
 test("Telegram admission acknowledges only eligible or verified duplicate events", async t => {
   const { inbox, state } = await fixture(t);
   const binding = telegramBinding(state);
@@ -942,8 +977,10 @@ test("independent provider bindings preserve mixed history and session-global in
   await inbox.saveState(publishing);
   const result = { ...telegramTarget, messageId: 90 };
   const outcome: TelegramReply = { ...nextIntent, status: "published", result, publishedAt: cutoff };
-  await assert.rejects(inbox.saveState({ ...publishing, replies: { ...publishing.replies,
-    [outcome.id]: { ...outcome, result: { ...result, topicId: 8 } } } }), /Invalid inbox reply/);
+  for (const topicId of [8, telegramTarget.messageId, undefined]) {
+    await assert.rejects(inbox.saveState({ ...publishing, replies: { ...publishing.replies,
+      [outcome.id]: { ...outcome, result: { ...result, topicId } } } }), /Invalid inbox reply/);
+  }
   const published = { ...publishing, replies: { ...publishing.replies, [outcome.id]: outcome } };
   await inbox.saveState(published);
   assert.deepEqual(resolveTelegramReplyTarget(published, telegramReference(result)), result);

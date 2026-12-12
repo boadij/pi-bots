@@ -3714,10 +3714,51 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   return state;
 }
 
-test("Telegram replies to unaddressed General messages retain the thread without routing to it", async t => {
+test("Telegram acknowledges an accepted command replay without granting consent to a newly adopted username", async t => {
+  const id = "telegram-alias-replay";
+  const target = { botId: "710", chatId: "-1001", messageId: 50 };
+  const text = "/allow_conversation@Review_bot";
+  const entities = [{ type: "bot_command", offset: 0, length: text.length }];
+  const date = 1_800_000_000;
+  let received = false;
+  let acknowledged = false;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (!received) {
+      received = true;
+      return telegramOk([{ update_id: 1, message: { chat: forum, message_id: 50, date, from: telegramHuman, text, entities } }]);
+    }
+    if (body.offset === 2) acknowledged = true;
+    return untilAborted(signal);
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session(id);
+  const state = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = state.telegram.activatedAt!;
+  const config = state.telegram.config;
+  config.chats[target.chatId] = at;
+  config.conversationReception = { [target.chatId]: { allSince: at, topics: {} } };
+  config.conversationConsent = { [target.chatId]: { "42": { allowed: true, decidedAt: at, messageId: 1 } } };
+  await s.inbox.saveState(state);
+  assert.equal(await s.inbox.acceptTelegram(state, { provider: "telegram", id: telegramEventId(target), target, senderId: "42",
+    triggeredAt: new Date(date * 1000).toISOString(), format: "text", addressing: { kind: "unaddressed" }, conversationTopic: "1",
+    entities, body: text }, ["old_bot"]), "accepted");
+  delete state.telegram.config.conversationConsent;
+  await s.inbox.saveState(state);
+  s.setIdle(false);
+  await s.start();
+  await waitFor(() => acknowledged);
+  const saved = await s.inbox.peekState();
+  assert.ok(hasTelegram(saved));
+  assert.equal(saved.telegram.config.conversationConsent, undefined);
+});
+
+test("Telegram replies to General roots and registered results preserve generic threads without routing to them", async t => {
   const id = "telegram-general";
-  const target = { botId: "710", chatId: "-1001", messageId: 50, topicId: 13 };
-  const original = { chat: forum, message_id: 50, message_thread_id: 13, date: 1_800_000_000, from: telegramHuman, text: "Discussion" };
+  const target = { botId: "710", chatId: "-1001", messageId: 50 };
+  const original = { chat: forum, message_id: 50, date: 1_800_000_000, from: telegramHuman, text: "Discussion" };
+  const sent = { chat: forum, message_id: 51, message_thread_id: 50, date: original.date, from: telegramBot, rich_message: { blocks: [] } };
+  let first = true;
   let received = false;
   const fakeFetch = telegramFixture(async (method, body, signal) => {
     if (method === "getUpdates") {
@@ -3728,12 +3769,13 @@ test("Telegram replies to unaddressed General messages retain the thread without
     assert.equal(method, "sendRichMessage");
     assert.equal(body.chat_id, -1001);
     assert.equal(Object.hasOwn(body, "message_thread_id"), false);
-    assert.deepEqual(body.reply_parameters, { message_id: 50, allow_sending_without_reply: false });
-    const intent = (await s.inbox.peekState())?.replies.general;
+    assert.deepEqual(body.reply_parameters, { message_id: first ? 50 : 51, allow_sending_without_reply: false });
+    const intent = (await s.inbox.peekState())?.replies[first ? "general" : "followup"];
     assert.ok(intent?.provider === "telegram" && intent.status === "publishing");
-    assert.deepEqual(intent.target, target);
-    return telegramOk({ chat: forum, message_id: 51, message_thread_id: 13, date: original.date, from: telegramBot,
-      rich_message: { blocks: [] }, reply_to_message: original });
+    assert.deepEqual(intent.target, first ? target : { ...target, topicId: 50, messageId: 51 });
+    if (!first) return telegramOk({ ...sent, message_id: 52, reply_to_message: sent });
+    first = false;
+    return telegramOk({ ...sent, reply_to_message: original });
   });
   const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
   const s = h.session(id);
@@ -3746,8 +3788,10 @@ test("Telegram replies to unaddressed General messages retain the thread without
   s.setIdle(false);
   await s.start();
   await waitFor(async () => (await s.observeState())?.messages[telegramEventId(target)]);
-  const reply = await s.reply("general", "Reply", undefined, "telegram:710:-1001:13:50");
-  assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:13:51", registered: true });
+  const reply = await s.reply("general", "Reply", undefined, "telegram:710:-1001:0:50");
+  assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:50:51", registered: true });
+  const followup = await s.reply("followup", "More", undefined, "telegram:710:-1001:50:51");
+  assert.deepEqual(followup.structuredContent, { status: "published", thread: "telegram:710:-1001:50:52", registered: true });
 });
 
 test("Telegram reply authority survives metadata admission while awaiting intent reservation", async t => {

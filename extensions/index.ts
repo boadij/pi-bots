@@ -9,7 +9,7 @@ import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
   conversationSince, revokeConversationConsent, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
-  addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramReference,
+  addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramGeneral, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
   hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
 } from "./inbox.ts";
@@ -575,11 +575,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (allowed !== undefined) {
           const { chatId, topicId, messageId, senderId, triggeredAt } = update.message;
           const target = { botId: operation.identity.botId, chatId, topicId, messageId };
-          if (await b.inbox.acceptTelegramConsent(state, { target, senderId, triggeredAt, allowed }) === "accepted") {
-            consentSaved?.(state.telegram.config);
-            schedulePump(b);
+          // A newly adopted alias must not turn an accepted conversation replay into consent.
+          if (!Object.hasOwn(state.messages, telegramEventId(target))) {
+            if (await b.inbox.acceptTelegramConsent(state, { target, senderId, triggeredAt, allowed }) === "accepted") {
+              consentSaved?.(state.telegram.config);
+              schedulePump(b);
+            }
+            return;
           }
-          return;
         }
         const message = normalizeTelegramMessage(operation.identity, update.message);
         if (message && await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic) === "accepted") schedulePump(b);
@@ -1055,10 +1058,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (existing) return existing;
           return submit(b, intent, sameSession, () => {}, () => {
             check();
-            const record = b.state?.messages[telegramEventId(target)];
-            const topic = record && !isGitHubRecord(record) && record.source.addressing.kind === "unaddressed"
-              ? record.source.conversationTopic : undefined;
-            return operation.client.publish(target, body, mode, signal, topic);
+            const general = telegramGeneral(target, locator => knownTelegramMessage(b.state!, locator));
+            return operation.client.publish(target, body, mode, signal, general);
           }, (error, submitting) => {
             if (error instanceof WritePreparationError || !submitting) return prepFailure(error);
             if (error instanceof TelegramError) {

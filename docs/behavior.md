@@ -696,7 +696,12 @@ without an offset. There is no durable update-ID high-water mark. Deduplication
 uses bot, chat and message identity for ordinary messages; reactions have
 independent event IDs derived from the receiving bot, update ID and event time.
 An apparent duplicate must agree with the stored event and verified artifact
-or it is held. A replay does not replace the first accepted reply snapshot.
+or it is held. A change in the bot's verified aliases can change how the same
+mention or command is recognized, but not the accepted addressing, topic or
+reply snapshot. An accepted message cannot become a consent control on replay.
+Replays must still match the native locator, sender, event
+time, body and entities. Pending delivery checks current authority against
+the stored addressing, not a new interpretation of the message.
 
 Telegram [retains unconfirmed updates for no longer than 24 hours](https://core.telegram.org/bots/api#getting-updates).
 Downtime can therefore leave a gap that a later successful poll cannot rule
@@ -794,9 +799,12 @@ username or URL. The reference binds the bot, chat, topic (if any) and
 message. Publication requires a saved Pi session with an active verified
 binding, a currently authorized chat, enabled writes and Pi tool permission. The tool sends a native reply to the
 referenced message in the same chat and topic, with no fallback if the
-original cannot be replied to. For an unaddressed message verified as General,
-the reference retains any generic reply thread ID, but the send request omits
-`message_thread_id` and anchors the reply to the exact message.
+original cannot be replied to. For verified General messages and their
+registered replies, the send request omits `message_thread_id` and anchors
+the reply to the exact message. A reply to a threadless General root may
+acquire that root's message ID as a generic thread ID. Its registered
+reference retains the returned thread, while the original reference stays
+unchanged. Named topics require the same native topic ID throughout.
 Descriptive sender, chat and topic metadata
 updates do not invalidate captured write authority; real authorization,
 credential, assignment and lifecycle changes still fence stale operations.

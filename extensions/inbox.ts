@@ -708,13 +708,35 @@ function validTelegramSource(v: unknown, id: string): v is TelegramSource {
     onlyKeys(v.addressing, "kind", "username") && telegramUsername(v.addressing.username);
 }
 
+// A reply to a threadless General root may start a generic thread at that exact message.
+export function matchesTelegramReplyThread(target: TelegramTarget, threadId: number | undefined, general: boolean): boolean {
+  return threadId === target.topicId || (general && target.topicId === undefined && threadId === target.messageId);
+}
+
+// Registered publications inherit the original message's verified forum evidence, not current chat metadata.
+export function telegramGeneral(target: TelegramTarget,
+  lookup: (target: TelegramTarget) => { source?: TelegramSource; target?: TelegramTarget } | undefined): boolean {
+  const seen = new Set<number>();
+  while (!seen.has(target.messageId)) {
+    seen.add(target.messageId);
+    const known = lookup(target);
+    if (known?.source) {
+      const { conversationTopic, context } = known.source;
+      return conversationTopic === "1" || (target.topicId === undefined && context?.chat.type === "supergroup" && context.chat.isForum === true);
+    }
+    if (!known?.target) return false;
+    target = known.target;
+  }
+  return false;
+}
+
 function validTelegramReply(v: unknown, id: string): v is TelegramReply {
   if (!object(v) || v.provider !== "telegram" || !id || v.id !== id || !validTelegramTarget(v.target) ||
     !sha256(v.bodyDigest) || !timestamp(v.startedAt) || (v.bodyStored !== undefined && v.bodyStored !== true)) return false;
   const base = ["provider", "id", "target", "bodyDigest", "bodyStored", "startedAt", "status"];
   if (v.status === "published") return onlyKeys(v, ...base, "result", "publishedAt") && timestamp(v.publishedAt) &&
     validTelegramTarget(v.result) && v.result.botId === v.target.botId && v.result.chatId === v.target.chatId &&
-    v.result.topicId === v.target.topicId && v.result.messageId !== v.target.messageId;
+    v.result.messageId !== v.target.messageId;
   return onlyKeys(v, ...base) && (v.status === "publishing" || v.status === "failed" || v.status === "uncertain");
 }
 
@@ -1134,7 +1156,7 @@ export class Inbox {
     const replies = new Map<string, GitHubReply>();
     const telegramReplies: TelegramReply[] = [];
     const telegramTargets = new Map<string, { origin: "received" | "published"; digest: string;
-      unaddressed?: boolean; available: boolean; authorId: string; format: "text" | "rich" }>();
+      source?: TelegramSource; target?: TelegramTarget; available: boolean; authorId: string; format: "text" | "rich" }>();
     const telegramReactions: { source: TelegramSource; contentDigest: string }[] = [];
     if (!object(state.reactionTargets) || !object(state.replies)) {
       throw new Error("Invalid inbox state");
@@ -1151,7 +1173,7 @@ export class Inbox {
           const key = telegramEventId(reply.result);
           if (ownedContent.has(key)) throw new Error("Invalid Telegram reply ownership");
           ownedContent.add(key);
-          telegramTargets.set(telegramReference(reply.result), { origin: "published", digest: reply.bodyDigest,
+          telegramTargets.set(telegramReference(reply.result), { origin: "published", target: reply.target, digest: reply.bodyDigest,
             available: reply.bodyStored === true, authorId: reply.result.botId, format: "text" });
         }
         continue;
@@ -1203,7 +1225,7 @@ export class Inbox {
         else {
           if (ownedContent.has(telegramEventId(record.source.target))) throw new Error("Invalid Telegram message ownership");
           telegramTargets.set(telegramReference(record.source.target), { origin: "received", digest: record.contentDigest,
-            unaddressed: record.source.addressing.kind === "unaddressed", available: true, authorId: record.source.senderId, format: record.source.format });
+            source: record.source, available: true, authorId: record.source.senderId, format: record.source.format });
         }
         continue;
       }
@@ -1219,14 +1241,19 @@ export class Inbox {
     }
     for (const { source, contentDigest } of telegramReactions) {
       const known = telegramTargets.get(telegramReference(source.target));
-      if (!known || known.unaddressed || source.reference?.origin !== known.origin || source.reference.author?.id !== known.authorId ||
+      if (!known || known.source?.addressing.kind === "unaddressed" || source.reference?.origin !== known.origin || source.reference.author?.id !== known.authorId ||
         source.reference.author.bot !== (known.origin === "published") || source.format !== known.format ||
         source.reaction?.contentAvailable !== known.available || contentDigest !== (known.available ? known.digest : digest(""))) {
         throw new Error("Invalid Telegram reaction target");
       }
     }
-    if (telegramReplies.some(reply => !telegramTargets.has(telegramReference(reply.target)))) {
-      throw new Error("Invalid Telegram reply destination");
+    const lookup = (target: TelegramTarget) => telegramTargets.get(telegramReference(target));
+    for (const reply of telegramReplies) {
+      if (!lookup(reply.target)) throw new Error("Invalid Telegram reply destination");
+      if (reply.status === "published" && reply.result.topicId !== reply.target.topicId &&
+        !matchesTelegramReplyThread(reply.target, reply.result.topicId, telegramGeneral(reply.target, lookup))) {
+        throw new Error("Invalid inbox reply thread");
+      }
     }
   }
 
@@ -1443,6 +1470,14 @@ export class Inbox {
       const { context: _context, reference, ...identity } = source;
       if (isGitHubRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
       const { context: _priorContext, reference: priorReference, ...priorIdentity } = prior.source;
+      // Current verified aliases may reinterpret the same native mention or command.
+      const before = priorIdentity.addressing.kind;
+      const after = identity.addressing.kind;
+      if ((before === "username" && (after === "username" || after === "unaddressed")) ||
+        (before === "unaddressed" && after === "username")) {
+        identity.addressing = priorIdentity.addressing;
+        identity.conversationTopic = priorIdentity.conversationTopic;
+      }
       if (!samePersistedValue(priorIdentity, identity) ||
         (reference && priorReference && reference.messageId !== priorReference.messageId) ||
         await this.readArtifact(prior) !== body) {

@@ -253,7 +253,8 @@ void test("auth, conflict, rate-limit and cancellation never leak the token or r
 void test("strict rich reply verifies topic and original message or leaves publication uncertain", async () => {
   const markdown = "  **hello**\n";
   const sent = { ...base, message_id: 51, from: bot, reply_to_message: base, rich_message: { blocks: [] } };
-  for (const reply of [sent, { ...sent, message_thread_id: 14 }, { ...sent, reply_to_message: undefined }, { ...sent, from: human }]) {
+  for (const reply of [sent, { ...sent, message_thread_id: 14 }, { ...sent, message_thread_id: base.message_id },
+    { ...sent, is_topic_message: undefined }, { ...sent, reply_to_message: undefined }, { ...sent, from: human }]) {
     let sends = 0;
     const client = fixture((method, body) => {
       sends++;
@@ -265,6 +266,19 @@ void test("strict rich reply verifies topic and original message or leaves publi
     if (reply === sent) assert.deepEqual(await client.publish(target, markdown, "rich"), { ...target, messageId: 51 });
     else await assert.rejects(client.publish(target, markdown, "rich"), error => error instanceof TelegramError && !error.definitive);
     assert.equal(sends, 1);
+  }
+});
+
+void test("only a verified General root can acquire its own generic reply thread", async () => {
+  const root = { ...base, chat: { ...chat, is_forum: true }, message_thread_id: undefined, is_topic_message: undefined };
+  const anchor = { ...target, topicId: undefined };
+  const sent = { ...root, message_id: 51, message_thread_id: 50, from: bot, reply_to_message: root, rich_message: { blocks: [] } };
+  for (const response of [sent, { ...sent, is_topic_message: true }, { ...sent, message_thread_id: 49 },
+    { ...sent, reply_to_message: { ...root, message_id: 49 } }]) {
+    const client = fixture(() => ok(response));
+    await assert.rejects(client.publish(anchor, "reply", "rich"), TelegramError);
+    if (response !== sent) await assert.rejects(client.publish(anchor, "reply", "rich", undefined, true), TelegramError);
+    else assert.deepEqual(await client.publish(anchor, "reply", "rich", undefined, true), { ...target, topicId: 50, messageId: 51 });
   }
 });
 
@@ -286,7 +300,7 @@ for (const general of [false, true]) void test("byte-exact Markdown document rep
     return ok({ ...original, message_id: 51, from: bot, reply_to_message: original,
       document: { file_id: "file", file_unique_id: "unique", file_size: Buffer.byteLength(markdown) } });
   });
-  assert.deepEqual(await client.publish(target, markdown, "document", undefined, general ? "1" : undefined), { ...target, messageId: 51 });
+  assert.deepEqual(await client.publish(target, markdown, "document", undefined, general), { ...target, messageId: 51 });
 });
 
 void test("document reply may omit size but still requires document and destination evidence", async () => {

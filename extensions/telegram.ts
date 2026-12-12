@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { addedTelegramReactions, digest, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote } from "./inbox.ts";
+import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote } from "./inbox.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -231,11 +231,11 @@ export class TelegramClient {
       reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
   }
 
-  async publish(target: TelegramTarget, body: string, mode: TelegramPublication, signal?: AbortSignal, conversationTopic?: string): Promise<TelegramTarget> {
+  async publish(target: TelegramTarget, body: string, mode: TelegramPublication, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
     this.#checkTarget(target);
     if (selectTelegramPublication(body) !== mode) throw new TelegramError("invalid_request", true);
     // General's generic reply thread is identity evidence, not a forum topic to route to.
-    const threadId = conversationTopic === "1" ? undefined : target.topicId;
+    const threadId = general ? undefined : target.topicId;
     const reply = { message_id: target.messageId, allow_sending_without_reply: false };
     let sent: unknown;
     if (mode === "rich") {
@@ -251,10 +251,14 @@ export class TelegramClient {
     }
     const message = object(sent);
     const location = locator(message);
-    const original = locator(message.reply_to_message, 0);
+    const anchor = object(message.reply_to_message);
+    const original = locator(anchor, 0);
     const sender = message.from === undefined ? undefined : user(message.from);
     if (location.messageId === 0 || location.messageId === target.messageId || location.chatType === "channel" || location.chatId !== target.chatId ||
-      location.topicId !== target.topicId || original.chatId !== target.chatId || original.chatType !== location.chatType ||
+      !matchesTelegramReplyThread(target, location.topicId, general) ||
+      (general && (message.is_topic_message === true || anchor.is_topic_message === true)) ||
+      (message.is_topic_message === true) !== (anchor.is_topic_message === true) ||
+      original.chatId !== target.chatId || original.chatType !== location.chatType ||
       original.topicId !== target.topicId || original.messageId !== target.messageId || message.sender_chat !== undefined ||
       (sender && (!sender.bot || sender.id !== target.botId))) invalid();
     if (mode === "rich") array(object(message.rich_message).blocks);
@@ -263,7 +267,7 @@ export class TelegramClient {
       if (!string(document.file_id).trim() || !string(document.file_unique_id).trim() ||
         (document.file_size !== undefined && integer(document.file_size) !== Buffer.byteLength(body))) invalid();
     }
-    return { ...target, messageId: location.messageId };
+    return { ...target, ...(location.topicId === undefined ? {} : { topicId: location.topicId }), messageId: location.messageId };
   }
 }
 
