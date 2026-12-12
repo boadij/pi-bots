@@ -10,10 +10,10 @@ supports passive custom messages, removing the need for that interaction bound.
 
 ## Decision
 
-All peer publications are passive. Explicitly enabled conversation scope
-can admit native bot authors regardless of credential locality. Existing
-registered-peer eligibility remains until informed expansion with a fresh
-cutoff. Enforce conversational topic coverage regardless of addressing;
+All peer publications are passive. Covered group conversations admit native
+bot authors by default regardless of credential locality; operators can mute
+peers per group. No separate peer enablement or registered-peer mode exists.
+Enforce conversational topic coverage regardless of addressing;
 preserve human authorization, consent, provenance, assignment and write
 authority. Remove human-replenished peer admission quotas.
 

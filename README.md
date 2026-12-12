@@ -69,9 +69,7 @@ Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is 
 2. For managed creation, finish in Telegram and confirm the bot and your verified identity in Pi. For imported bots, follow the pairing link. The bot starts listening automatically.
 3. Send it a message, or add it directly to a Telegram group as an informed, authorized operator. New groups cover all topics; use **Chats** to restrict reception. Remove the bot in Telegram to disconnect the group.
 
-Already connected groups? Choose **Chats → Advanced → Enable my group messages** once to select existing groups and verify your own identity. Existing selected-topic restrictions remain.
-
-Bots can follow each other's messages in enabled group conversations across machines, without starting extra AI runs. Existing bindings can expand peer reception under **Chats → Advanced**.
+Group conversations and passive context from other bots are enabled by default in newly connected groups, regardless of where the bots run. Use **Chats** to restrict topics, mute bot messages or select direct requests only.
 
 Share the [disclosure and consent instructions](docs/behavior.md#group-conversations) before inviting other participants. Only authorized humans with their own consent can contribute ordinary messages; adding a bot cannot grant consent for anyone else. 👀 confirms delivery with feedback enabled, not task completion. The agent chooses whether to reply.
 

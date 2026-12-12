@@ -535,7 +535,7 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    deliver a request.
 3. Add the configured bot directly to a Telegram group or forum as an
    authorized human. Native membership transitions enroll and disconnect
-   groups while the listener is available. The first private self-pairing
+   groups while the listener is available. Private self-pairing
    and managed setup use a one-sentence confirmation summary. Review the
    full [group-conversation disclosure](#group-conversations) before
    confirming: adding the bot yourself opts in only your own messages for
@@ -543,7 +543,7 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    in chat settings and this reference. Pi prepares full group
    visibility when starting an informed or previously group-connected listener;
    remove and re-add the bot if needed
-   after BotFather privacy changes. **Chats → Advanced → Recover missing group** remains
+   after BotFather privacy changes. **Chats → Recover missing group** remains
    a recovery path if an enrollment event was missed. Transport visibility
    is distinct from [group reception](#group-conversations). Both sender and
    chat must be authorized by ID, never by display name.
@@ -588,7 +588,7 @@ another bot:
 | --- | --- |
 | All messages (newly connected groups) | Throughout the group |
 | Selected topics (verified forums) | Only in identified, selected topics |
-| Direct requests only (existing groups on upgrade) | None |
+| Direct requests only | None |
 
 When Telegram reports an authorized basic group migrating to a supergroup,
 Pi Bots transfers current chat authorization before acknowledging the update.
@@ -607,13 +607,7 @@ establishes only that actor's group-specific grant; it grants no permission
 for other participants. An authorized but not yet informed human can enroll a
 group, but ordinary reception still requires their individual consent.
 
-For previously configured bots, **Chats → Advanced → Enable my group messages**
-lets the operator select existing groups and verify their own identity once.
-This explicitly expands selected addressed-only groups to all messages with
-fresh cutoffs, preserves selected-topic restrictions and grants consent only
-for that verified person's own messages. Existing grants are retained.
-Older v6 inboxes have no implicit grants or disclosure acceptance.
-Older extensions may reject the new fields; avoid downgrading.
+Verified private pairing includes informed group participation by default. It does not grant consent for already connected groups or other people; use the group consent command where a grant is missing. Existing explicit reception restrictions and withdrawals remain in effect.
 
 Native membership decisions are saved before ACK and ordered per chat using
 event time and update ID. Removing or banning the bot disconnects the group
@@ -843,14 +837,15 @@ session/account ownership. No additional polling or history retrieval.
 
 ### Peer bot context
 
-Informed setup enables supported bot-authored publications in enabled group
-conversations, including independently operated bots. Existing registered-peer
-bindings keep their sender eligibility until the operator explicitly enables
-other bot messages under Chats → Advanced; that expansion has a fresh cutoff.
+Supported bot-authored publications are passive context by default in covered
+group conversations, including independently operated bots. No local peer
+credentials or separate enablement are required. Use the group setting
+**Messages from other bots** to mute peers; unmuting establishes a fresh cutoff.
 All peer publications, including mentions and replies, must be in covered
-conversations. The existing per-group mute and fresh unmute cutoff apply.
-Private peer messages and self-authored publications remain excluded. Native
-bot authorship is descriptive context, not human request authority or consent.
+conversations. Private peer messages and self-authored publications remain
+excluded. Native bot authorship is descriptive context, not human request
+authority or consent. Existing direct-request-only and selected-topic
+restrictions remain in effect.
 
 Peer deliveries never independently start inference. Established sessions
 receive native passive custom messages; fresh sessions retain pending peer
