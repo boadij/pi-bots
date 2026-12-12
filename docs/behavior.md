@@ -784,8 +784,8 @@ sender do not degrade listener health. An authorized, natively addressed
 unsupported request produces a local diagnostic, not delivery or an eyes
 reaction. Unsupported media is not delivered. Failed delivery reactions are
 reported separately per authorized chat; a later confirmed reaction in that
-chat clears its current feedback issue. Previously attempted reactions remain
-unconfirmed in durable history and are not automatically retried.
+chat clears its current feedback issue. Unresolved reactions remain visible
+in durable history separately from current feedback health.
 
 Ordinary private messages are addressed by the conversation itself. In a
 group or forum, explicit addressing requires a native mention or targeted command for
@@ -919,9 +919,13 @@ not reception. Pi Bots can attempt an 👀 reaction after locally confirming
 delivery of an addressed message or eligible reaction event. For a reaction,
 the receipt is applied to its verified target message. An existing 👀 may
 reflect an earlier delivery, not the latest reaction specifically. There is
-no backfill for previously confirmed deliveries. A failed or ambiguous
-receipt reaction does not trigger a retry or replay;
-check `/bot-status` for diagnostics. An active webhook or reported receiver
+no backfill for previously confirmed deliveries. A failed or interrupted
+receipt reaction can retry the same desired reaction on the same target under
+current write authority (at most three attempts in ten minutes, honoring
+Telegram's retry-after deadline). Attempts and deadlines survive restart.
+Permanent rejections and legacy attempts without a recovery deadline remain
+unresolved. Applied reactions are not replayed. Ordinary reply publication
+does not participate in this recovery; check `/bot-status` for diagnostics. An active webhook or reported receiver
 conflict prevents normal polling. Stop the competing receiver or resolve the
 webhook outside Pi Bots before resuming; Pi Bots does not drop pending updates.
 

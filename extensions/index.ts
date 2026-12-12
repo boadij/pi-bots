@@ -9,6 +9,7 @@ import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
   applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent, setupTelegramConversation, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
+  telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord,
   addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramGeneral, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
   hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
@@ -1279,40 +1280,71 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     return r;
   }
 
-  function telegramFeedback(b: Binding) {
+  function telegramFeedback(b: Binding): number | undefined {
     const run = b.telegram;
-    if (!telegramLive(b, run) || run!.feedback || !b.state?.telegram?.config.writesEnabled) return;
+    const state = b.state;
+    if (!telegramLive(b, run) || run!.feedback || !hasTelegram(state) || !state.telegram.config.writesEnabled) return;
     const operation = run!.operation!;
-    const candidate = Object.values(b.state.messages).find(r => !isGitHubRecord(r) && r.status === "delivered" &&
-      r.feedback?.status === "queued" && b.state?.telegram && matchesTelegramDelivery(r, b.state.telegram, operation.identity.usernames, telegramPeer));
-    if (!candidate || isGitHubRecord(candidate)) return;
+    const now = Date.now();
+    const records = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
+      r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined);
+    const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
+      ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);
+    const eligibleRecords = records.filter(r => matchesTelegramDelivery(r, state.telegram, operation.identity.usernames, telegramPeer));
+    const due = (r: TelegramRecord) => r.feedback?.status === "queued" ? now : telegramFeedbackRetryAt(r.feedback, now) ?? Infinity;
+    const earliest = eligibleRecords.reduce((at, r) => Math.min(at, due(r)), Infinity);
+    if (!Number.isFinite(earliest)) return;
+    const next = Math.max(earliest, cooldown);
+    if (next > now) return Math.min(60_000, next - now);
+    const candidate = eligibleRecords.find(r => due(r) <= now);
+    if (!candidate) return;
+    const previous = candidate.feedback?.status === "attempted" ? candidate.feedback : undefined;
+    const firstAttemptAt = previous?.firstAttemptAt ?? new Date(now).toISOString();
+    const attempts = (previous?.attempts ?? 0) + 1;
+    // ponytail: reserve a recovery deadline before the write; it covers interruption even without a response.
+    const attempt = { ...candidate, feedback: { status: "attempted" as const, attempts, firstAttemptAt,
+      retryAt: new Date(now + 30_000).toISOString() } };
+    // Recording a known outcome is a local session write, not another remote operation.
+    const sameAttempt = () => bound(b) && !b.blocked && b.state?.messages[candidate.messageId] === attempt;
     run!.feedback = true;
     void trackTelegram(run!, (async () => {
       try {
-        const attempt = { ...candidate, feedback: { status: "attempted" as const } };
         const eligible = () => {
           const telegram = b.state?.telegram;
           return telegramLive(b, run) && !!telegram?.config.writesEnabled &&
             matchesTelegramDelivery(candidate, telegram, operation.identity.usernames, telegramPeer);
         };
         const saved = await serialized(async () => eligible() && b.state?.messages[candidate.messageId] === candidate && patchRecord(b, attempt));
-        if (!saved || !eligible()) return;
+        if (!saved || !eligible() || Date.now() >= Date.parse(firstAttemptAt) + telegramFeedbackWindow) return;
         await operation.client.react(candidate.source.target, run!.controller.signal);
         await serialized(async () => {
-          if (telegramLive(b, run) && b.state?.messages[candidate.messageId] === attempt &&
-              await patchRecord(b, { ...attempt, feedback: { status: "applied" } })) {
+          if (sameAttempt() && await patchRecord(b, { ...attempt, feedback: { status: "applied" } }) &&
+              telegramLive(b, run)) {
             b.telegramFeedbackProblems?.delete(candidate.source.target.chatId);
             status(b);
           }
         });
       } catch (error) {
-        if (telegramLive(b, run)) {
-          (b.telegramFeedbackProblems ??= new Map()).set(candidate.source.target.chatId,
-            "Delivery reaction unavailable or uncertain; it will not be retried.");
-          status(b);
-          if (error instanceof TelegramError && (error.kind === "credential" || error.kind === "conflict")) {
-            telegramError(b, error);
-            run!.controller.abort();
+        const kind = error instanceof TelegramError ? error.kind : undefined;
+        // A cancelled, ambiguous request keeps its previously reserved recovery deadline.
+        if (kind !== "cancelled" || telegramLive(b, run)) {
+          const rateLimited = kind === "rate_limited";
+          const rejected = kind === "rejected" || kind === "invalid_request";
+          const retryDelay = rateLimited && error instanceof TelegramError ? (error.retryAfter ?? 60) * 1000 : 1000 * 2 ** (attempts - 1);
+          const feedback = { ...attempt.feedback, retryAt: rejected ? undefined :
+            new Date(Math.min(253402300799999, Date.now() + retryDelay)).toISOString(),
+            ...(rateLimited ? { rateLimited: true as const } : {}) };
+          await serialized(async () => {
+            if (sameAttempt()) await patchRecord(b, { ...attempt, feedback });
+          });
+          if (telegramLive(b, run)) {
+            (b.telegramFeedbackProblems ??= new Map()).set(candidate.source.target.chatId,
+              telegramFeedbackRetryAt(feedback) !== undefined ? "Delivery reaction pending recovery." : "Delivery reaction unresolved; automatic recovery stopped.");
+            status(b);
+            if (error instanceof TelegramError && (kind === "credential" || kind === "conflict")) {
+              telegramError(b, error);
+              run!.controller.abort();
+            }
           }
         }
       } finally {
@@ -1379,13 +1411,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (!bound(b) || b.blocked) return;
         await reconcile(b);
         await deliver(b);
-        telegramFeedback(b);
+        const feedbackDelay = telegramFeedback(b);
         // Retry only while a submitted receipt can still be within its grace window.
         // Lifecycle events and settlement cover late persistence without an idle poller.
         const remaining = Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" &&
           (Date.now() < Date.parse(r.dispatchedAt ?? "") + receiptGrace ||
             (b.ctx.isIdle() && !b.ctx.hasPendingMessages())));
-        if (remaining) schedulePump(b, receiptRetry);
+        if (remaining || feedbackDelay !== undefined) schedulePump(b, Math.min(remaining ? receiptRetry : Infinity, feedbackDelay ?? Infinity));
         status(b);
       });
     }, delay);
@@ -3239,6 +3271,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               if (account) name = "@" + account.username;
             } catch { connection = "ownership/credential unavailable"; }
           }
+          const unconfirmed = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
+            r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted");
+          const retryable = unconfirmed.filter(r => telegramFeedbackRetryAt(r.feedback) !== undefined).length;
           parts.push("Runtime status: " + runtimeLabel(operational.telegram) + "\nTelegram: " + connection + " · " + name +
             "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
             "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
@@ -3256,8 +3291,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
               "\nUnsupported addressed request: " + telegramChatLabel(state.telegram.config, id) + " · message " + messageId).join("") +
             [...(b.telegramFeedbackProblems ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, problem]) =>
               "\n" + telegramChatLabel(state.telegram.config, id) + ": " + problem).join("") +
-            "\nUnconfirmed delivery reactions: " + Object.values(state.messages).filter(r => !isGitHubRecord(r) &&
-              r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted").length +
+            "\nUnconfirmed delivery reactions: " + unconfirmed.length +
+            " (" + retryable + " retryable, " + (unconfirmed.length - retryable) + " unresolved)" +
             (b.telegramProblem ? "\n" + b.telegramProblem : ""));
         }
         if (!parts.length) parts.push(b.problem ?? (operational.github.readiness === "connecting…" ?
