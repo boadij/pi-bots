@@ -526,7 +526,11 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
 3. Add the configured bot directly to a Telegram group or forum as an
    authorized human. Native membership transitions enroll and disconnect
    groups while the listener is available. The first private self-pairing
-   includes informed group-participation disclosure. Pi prepares full group
+   and managed setup use a one-sentence confirmation summary. Review the
+   full [group-conversation disclosure](#group-conversations) before
+   confirming: adding the bot yourself opts in only your own messages for
+   that group. Detailed disclosure and withdrawal instructions remain
+   in chat settings and this reference. Pi prepares full group
    visibility when starting an informed or previously group-connected listener;
    remove and re-add the bot if needed
    after BotFather privacy changes. **Chats → Connect group / forum** remains
