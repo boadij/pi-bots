@@ -2311,10 +2311,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       chats: { ...config.chats, [chatId]: config.chats[chatId] ?? at } };
   }
 
-  function telegramDisclosure(informedSetup: boolean): string {
-    return "Messages may trigger AI runs and costs, reach your model provider, be stored in session and inbox history and receive replies and delivery feedback (public in groups)." +
-      (informedSetup ? " Groups can include messages without a mention and context from other bots registered in this profile.\nWhen I add this bot to a group, I opt in only my own messages. Manage consent in Chats." : "");
-  }
+  const telegramDisclosure = "Connecting enables AI processing, stored conversations and group context with your consent.";
 
   async function pairTelegram(b: Binding, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal,
     upgradeGroups?: readonly string[]) {
@@ -2342,12 +2339,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         const informedSetup = !manager && kind === "private" && (!refreshed?.telegram.activatedAt || upgradeGroups !== undefined);
         const groupLabels = upgradeGroups?.map(id => telegramChatLabel(refreshed!.telegram.config, id)).join(", ");
-        const disclosure = telegramDisclosure(informedSetup);
         if (kind === "group") {
           if (!refreshed || !Object.keys(refreshed.telegram.config.senders).length) throw new ConfigError("Pair a private chat before enrolling a group.");
           if (!await b.ctx.ui.confirm("Recover Telegram group connection?",
             "Normally add the bot directly in Telegram. Use this link if an enrollment event was missed. " +
-            "New groups default to All messages; existing reception restrictions are preserved. " + disclosure +
+            "New groups default to All messages; existing reception restrictions are preserved. " +
+            "Messages may trigger AI runs and costs, reach your model provider, be stored in session and inbox history and receive public replies and delivery feedback." +
             " If needed, remove and re-add the bot after BotFather privacy changes.", { signal })) return;
           fence();
           if (!operation.identity.canReadAllGroupMessages) await accounts.setGroupReception(operation, signal);
@@ -2364,9 +2361,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             shouldStop: () => saved, onError: error => telegramError(b, error),
             handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
               const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
-              if (!await b.ctx.ui.confirm(initial ? "Connect chat and start listening?" : informedSetup ? "Confirm your group participation?" : manager ? "Connect creation account?" : "Connect Telegram chat?", "Telegram user: " + peerLabel(context?.sender, senderId, "Sender") +
+              if (!await b.ctx.ui.confirm(initial ? "Connect @" + account.username + "?" : informedSetup ? "Confirm your group participation?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
                 (kind === "group" ? "\nChat: " + peerLabel(context?.chat, chatId, "Chat") : "") +
-                (informedSetup ? "\nI confirm this is my account.\n" + disclosure +
+                (informedSetup ? "\n\n" + telegramDisclosure +
                   (groupLabels ? "\nAlso opt in my messages in: " + groupLabels +
                     ". Addressed-only groups switch to All messages; topic restrictions stay." : "") : ""), { signal })) {
                 cancel();
@@ -2655,9 +2652,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const previous = b.state;
       const replaces = hasTelegram(previous);
       if (setup) {
-        if (!await confirm("Connect @" + account.username + " and start listening?",
-          "Bot ID: " + account.botId + " · Telegram user: " + setup.creatorId + "\nI confirm this is my account and authorize private communication.\n" +
-          telegramDisclosure(true) +
+        if (!await confirm("Connect @" + account.username + "?",
+          "Your Telegram user: " + setup.creatorId + "\n\n" + telegramDisclosure +
           (replaces ? "\nThe current bot will be disconnected; its history stays here." : ""))) return;
       } else if (observed) {
         let saved: BoundTelegramState | undefined;

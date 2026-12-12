@@ -3497,10 +3497,8 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.equal(s.telegramWaits.length, 1);
   assert.ok(s.telegramWaits[0].includes("https://t.me/newbot/Manager_bot\n"));
   assert.equal(s.confirmationTitles.length, 1);
-  assert.match(s.confirmationMessages[0], /Telegram user: 42/);
-  assert.match(s.confirmationMessages[0], /I opt in only my own messages/);
-  assert.match(s.confirmationMessages[0], /Manage consent in Chats/);
-  assert.doesNotMatch(s.confirmationMessages[0], /revoke_conversation|privacy policy/);
+  assert.equal(s.confirmationTitles[0], "Connect @Review_bot?");
+  assert.equal(s.confirmationMessages[0], "Your Telegram user: 42\n\nConnecting enables AI processing, stored conversations and group context with your consent.");
   assert.ok(accounts.list().some(account => account.botId === "710"));
   if (!accepted) {
     assert.equal(accounts.reservation("710"), undefined);
