@@ -25,7 +25,11 @@ Keep credentials in a separate profile registry. Pair human and chat IDs
 explicitly in Pi, and use Telegram's mentions, targeted commands and replies
 rather than virtual handles. A management bot can register accounts during
 explicit setup, but does not bind them or act as a receiver for agent traffic.
-Direct token import is independent of management.
+A verified managed registration can establish initial operator and private
+dialog authorization with one explicit session confirmation, rather than a
+second private pairing. Recheck registration evidence under the assignment
+fence; recovered registrations do not establish session intent. No other
+scope is inherited. Direct token import is independent of management.
 
 Use outbound Bot API long polling, without webhooks or an additional service.
 Acknowledge only the durably handled prefix of the account queue. Deduplicate

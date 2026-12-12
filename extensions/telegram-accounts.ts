@@ -12,6 +12,8 @@ export type TelegramOwner = { sessionId: string; sessionFile?: string; assignmen
 export type TelegramAccount = {
   botId: string; username: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
 };
+export type ManagedTelegramSetup = { managerId: string; creatorId: string; managerGeneration: string; generation: string; botId: string };
+export type RegisteredTelegramAccount = TelegramAccount & { managedSetup?: ManagedTelegramSetup };
 type Credential = TelegramAccount & { token: string; generation: string; managedBy?: string; managedUpdateId?: number };
 export type TelegramLockInfo = { name: string; nonce: string; pid: number };
 export type TelegramOperation = {
@@ -299,11 +301,21 @@ export class TelegramAccounts {
   }
 
   /** New assignment (or explicit move), held until the caller persists its new binding. */
-  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, observed: TelegramOwner | undefined, signal?: AbortSignal) {
+  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, observed: TelegramOwner | undefined, signal?: AbortSignal, setup?: ManagedTelegramSetup) {
     const next = ownerOf({ ...destination, assignmentId: randomUUID() });
     return this.#mutateRuntime(() => {
       const account = this.#credential(botId);
       if (account?.role !== 'agent' || account.needsAttention) throw new TelegramOwnershipError('Select a verified agent bot. Replace its token if verification is required.');
+      const verifiedSetup = () => {
+        if (!setup) return true;
+        const manager = this.#credential(setup.managerId);
+        const current = this.#credential(botId);
+        return !observed && setup.botId === botId && current?.generation === setup.generation &&
+          !current.needsAttention && current.managedBy === setup.managerId &&
+          manager?.role === 'manager' && !manager.needsAttention && manager.generation === setup.managerGeneration &&
+          manager.managerCreatorId === setup.creatorId;
+      };
+      if (!verifiedSetup()) throw new TelegramOwnershipError('Managed registration changed. Select the bot and pair it again.');
       const actual = this.reservation(botId);
       if (!sameAssignment(actual, observed)) throw new TelegramOwnershipError('Bot assignment changed. Select it again.');
       if (this.reservations().some(r => r.botId !== botId && r.reservation.sessionId === next.sessionId)) {
@@ -314,7 +326,8 @@ export class TelegramAccounts {
       // The registry lock prevents a competing move between replacing the
       // assignment and acquiring its operation lock. An interrupted write
       // leaves an inert assignment, never authority for an older binding.
-      return { owner: next, ...this.#bindingLock(botId, next) };
+      const lock = this.#bindingLock(botId, next);
+      return { owner: next, close: lock.close, fence: () => lock.fence() && verifiedSetup() };
     }, signal);
   }
 
@@ -515,15 +528,15 @@ export class TelegramAccounts {
     return manager;
   }
 
-  managedBotLink(operation: TelegramOperation, suggestedUsername: string, name?: string): string {
+  managedBotLink(operation: TelegramOperation, suggestedUsername?: string, name?: string): string {
     this.#manager(operation);
-    if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
-    const url = new URL('https://t.me/newbot/' + operation.identity.username + '/' + suggestedUsername);
+    if (suggestedUsername !== undefined && !username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
+    const url = new URL('https://t.me/newbot/' + operation.identity.username + (suggestedUsername ? '/' + suggestedUsername : ''));
     if (name) url.searchParams.set('name', name);
     return url.href;
   }
 
-  async registerManaged(operation: TelegramOperation, update: TelegramUpdate, signal?: AbortSignal): Promise<TelegramAccount | undefined> {
+  async registerManaged(operation: TelegramOperation, update: TelegramUpdate, signal?: AbortSignal): Promise<RegisteredTelegramAccount | undefined> {
     if (update.kind !== 'managed_bot') return undefined;
     const manager = this.#manager(operation);
     if (update.botId === manager.botId) return undefined;
@@ -554,14 +567,21 @@ export class TelegramAccounts {
       if (current && (current.role !== 'agent' || (current.managedBy && current.managedBy !== manager.botId))) {
         throw new Error('Managed Telegram account conflicts with an existing registry owner.');
       }
-      if (current?.managedUpdateId === update.updateId && (current.token === token || current.needsAttention)) return publicAccount(current);
+      const registered = (credential: Credential): RegisteredTelegramAccount => ({
+        ...publicAccount(credential),
+        managedSetup: credential.needsAttention ? undefined : {
+          managerId: manager.botId, creatorId: update.creatorId, managerGeneration: manager.generation,
+          generation: credential.generation, botId: credential.botId,
+        },
+      });
+      if (current?.managedUpdateId === update.updateId && (current.token === token || current.needsAttention)) return registered(current);
       const credential: Credential = {
         ...(current ?? { botId: identity.botId, username: identity.username, role: 'agent', token }),
         generation: randomUUID(), managedBy: manager.botId, managedUpdateId: update.updateId,
         needsAttention: !!current,
       };
       this.#write('account-' + update.botId, credential, !!current);
-      return publicAccount(credential);
+      return registered(credential);
     });
   }
 }

@@ -236,6 +236,7 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   f.accounts.setManagerCreator(manager, '21');
   assert.throws(() => f.accounts.setManagerCreator(manager, '22'), /another creator/);
   await f.accounts.setManagementEnabled(manager);
+  assert.equal(f.accounts.managedBotLink(manager), 'https://t.me/newbot/PrimaryBot');
   assert.equal(f.accounts.managedBotLink(manager, 'DedicatedBot', 'Test & Save'), 'https://t.me/newbot/PrimaryBot/DedicatedBot?name=Test+%26+Save');
   const update: TelegramUpdate = { kind: 'managed_bot', updateId: 5, creatorId: '21', botId: '100' };
   assert.equal(await f.accounts.registerManaged(manager, { ...update, creatorId: '22' }), undefined);
@@ -246,7 +247,14 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   f.rotate();
   const first = await f.accounts.registerManaged(manager, update);
   assert.equal(first?.needsAttention, false);
+  assert.ok(first.managedSetup);
+  assert.equal(first.managedSetup.creatorId, '21');
   assert.deepEqual(await f.accounts.registerManaged(manager, update), first);
+  await assert.rejects(f.accounts.claimBinding('100', owner, undefined, undefined, { ...first.managedSetup, creatorId: '22' }), /registration changed/);
+  const claim = await f.accounts.claimBinding('100', owner, undefined, undefined, first.managedSetup);
+  assert.equal(claim.fence(), true);
+  await claim.close();
+  f.accounts.unreserve('100', claim.owner);
   assert.equal(f.accounts.reservation('100'), undefined);
   f.accounts.reserve('100', owner);
   const agent = await f.accounts.open('100', owner);
@@ -255,6 +263,9 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   await agent.close();
   await assert.rejects(f.accounts.open('100', owner), /needs explicit/);
   await f.accounts.importToken(token, { replaceBotId: '100' });
+  f.accounts.unreserve('100', owner);
+  await assert.rejects(f.accounts.claimBinding('100', owner, undefined, undefined, first.managedSetup), /registration changed/);
+  f.accounts.reserve('100', owner);
   const revalidated = await f.accounts.open('100', owner);
   const count = f.calls.length;
   assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 7, creatorId: '22' }))?.needsAttention, true);

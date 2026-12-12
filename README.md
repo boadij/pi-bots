@@ -65,9 +65,9 @@ Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is 
 
 ### Telegram
 
-1. Open `/bot-config` → **Telegram**. Select a bot, create one or import its [BotFather](https://t.me/BotFather) token.
-2. Follow the pairing link and confirm the connection in Pi. The bot starts listening automatically.
-3. Send it a message, or add it directly to a Telegram group as an informed, paired operator. New groups cover all topics; use **Chats** to restrict reception. Remove the bot in Telegram to disconnect the group.
+1. Open `/bot-config` → **Telegram**. Create a bot with a reusable creation account, select an existing bot or import its [BotFather](https://t.me/BotFather) token.
+2. For managed creation, finish in Telegram and confirm the bot and your verified identity in Pi. For imported bots, follow the pairing link. The bot starts listening automatically.
+3. Send it a message, or add it directly to a Telegram group as an informed, authorized operator. New groups cover all topics; use **Chats** to restrict reception. Remove the bot in Telegram to disconnect the group.
 
 Already connected groups? Choose **Chats → Enable my group participation** once to select existing groups and verify your own identity. Existing selected-topic restrictions remain.
 
