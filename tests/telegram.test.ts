@@ -410,7 +410,7 @@ void test("native context and topic observations do not turn service activity in
     { ...named, new_chat_members: [human] }, { ...named, forum_topic_edited: { name: "Review" } },
   ].map((message, index) => update(index + 1, message)));
   assert.equal(created.kind, "topic");
-  assert.deepEqual(created.observation.topic, { id: 13, name: "Development", messageId: 13 });
+  assert.deepEqual(created.observation.topic, { id: 13, name: "Development", messageId: 13, state: "open" });
   assert.equal(ordinary.kind, "message");
   assert.equal(ordinary.message.topic?.name, "Development");
   const source = normalizeTelegramMessage(identity, ordinary.message)!;

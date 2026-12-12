@@ -440,6 +440,7 @@ type TelegramRuntime = {
   feedback?: boolean;
   metadataRefresh?: Promise<void>;
   metadataDue?: Map<string, number>;
+  metadataCooldown?: number;
   writes: Set<Promise<unknown>>;
 };
 
@@ -537,14 +538,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         !Object.hasOwn(state.telegram.config.chats, chatId) || !chatId.startsWith("-")) return;
     const now = Date.now();
     const due = run.metadataDue ??= new Map();
-    if ((due.get(chatId) ?? 0) > now) return;
+    if (Math.max(due.get(chatId) ?? 0, run.metadataCooldown ?? 0) > now) return;
     due.set(chatId, now + 300_000);
     const cutoff = state.telegram.config.chats[chatId];
     const operation = run.operation!;
     const work = (async () => {
       try {
         const { chat, details, retryAfter } = await operation.client.getGroupDetails(chatId, run.controller.signal);
-        if (retryAfter !== undefined) due.set(chatId, Date.now() + retryAfter * 1000);
+        if (retryAfter !== undefined) run.metadataCooldown = Date.now() + retryAfter * 1000;
         await serialized(async () => {
           const latest = b.state;
           if (!telegramLive(b, run) || !hasTelegram(latest) || latest.telegram.config.chats[chatId] !== cutoff) return;
