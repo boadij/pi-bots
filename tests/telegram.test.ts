@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TelegramClient, TelegramError, normalizeTelegramMessage, telegramAddressedSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram.ts";
+import { TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram.ts";
 
 const token = "123:synthetic_test_token";
@@ -81,13 +81,47 @@ void test("only native regular entities address aliases, with UTF-16 and qualifi
   received.forEach((value, index) => {
     assert.equal(value.kind, "message");
     const source = normalizeTelegramMessage(identity, value.message);
-    assert.equal(!!source, cases[index][2]);
-    if (source) {
-      assert.deepEqual(source.target, target);
-      assert.equal(source.body, cases[index][0]);
-      assert.equal(source.id, "telegram:123:-1001:50");
-    }
+    assert.ok(source);
+    assert.equal(source.addressing.kind, cases[index][2] ? "username" : "unaddressed");
+    assert.deepEqual(source.target, target);
+    assert.equal(source.body, cases[index][0]);
+    assert.equal(source.id, "telegram:123:-1001:50");
   });
+});
+
+void test("conversation controls require an exact native command for this bot from a human in a group", async () => {
+  const command = (text: string) => ({ ...base, text, entities: [entity("bot_command", 0, text.length)] });
+  const grant = command("/allow_conversation@Review_bot");
+  const updates = await receive([
+    grant, command("/revoke_conversation@ALIAS"), command("/allow_conversation@other"),
+    command("/allow_conversation"), { ...grant, text: grant.text + " now" }, { ...grant, entities: [] },
+    { ...grant, entities: [entity("bot_command", 0, 5)] },
+    { ...grant, entities: [...grant.entities, entity("blockquote", 0, grant.text.length)] },
+    { ...grant, rich_message: { blocks: [{ type: "paragraph", text: grant.text }] } },
+    { ...grant, chat: { id: 42, type: "private" }, message_thread_id: undefined, is_topic_message: undefined },
+    { ...grant, from: bot }, { ...grant, sender_chat: chat }, { ...grant, forward_origin: {} },
+  ].map((message, index) => update(index + 1, message)));
+  const controls = updates.map(v => v.kind === "message" ? telegramConversationConsent(identity, v.message) : undefined);
+  assert.deepEqual(controls, [true, false, ...Array(updates.length - 2).fill(undefined)]);
+});
+
+void test("forum policy and discovery distinguish topics from General reply threads without changing native targets", async () => {
+  const forum = { ...base, chat: { ...chat, is_forum: true }, text: "ordinary" };
+  const general = { ...forum, is_topic_message: undefined };
+  const updates = await receive([
+    forum, { ...general, message_thread_id: undefined }, { ...general, reply_to_message: {
+      ...general, message_id: 13, text: undefined, forum_topic_edited: { name: "General" },
+    } },
+    { ...forum, chat }, { ...forum, text: "@alias", entities: [entity("mention", 0, 6)] },
+    { ...forum, text: "@other", entities: [entity("mention", 0, 6)] },
+  ].map((message, index) => update(index + 1, message)));
+  const messages = updates.map(v => { assert.equal(v.kind, "message"); return v.message; });
+  const sources = messages.map(message => normalizeTelegramMessage(identity, message)!);
+  assert.deepEqual(sources.map(s => s.conversationTopic), ["13", "1", "1", undefined, undefined, "13"]);
+  assert.deepEqual(sources.map(s => s.target.topicId), [13, undefined, 13, 13, 13, 13]);
+  assert.deepEqual(messages.map(m => m.topic?.id), [13, undefined, undefined, undefined, 13, 13]);
+  assert.equal(Object.hasOwn(sources[4], "conversationTopic"), false);
+  await assert.rejects(receive([update(1, { ...forum, message_thread_id: undefined })]), TelegramError);
 });
 
 void test("private provenance, same-topic replies, and gated messages", async () => {
@@ -101,7 +135,7 @@ void test("private provenance, same-topic replies, and gated messages", async ()
     { ...group, forward_origin: {} }, { ...group, document: {} }, { ...group, text: undefined, caption: "@alias" },
   ].map((message, index) => update(index + 1, message)));
   const sources = received.map(value => value.kind === "message" ? normalizeTelegramMessage(identity, value.message) : undefined);
-  assert.deepEqual(sources.map(source => source?.addressing.kind), ["private", "reply", ...Array(7).fill(undefined)]);
+  assert.deepEqual(sources.map(source => source?.addressing.kind), ["private", "reply", "unaddressed", ...Array(6).fill(undefined)]);
   assert.equal(sources[0]?.body, privateMessage.text);
   assert.deepEqual(sources[0]?.entities, privateMessage.entities);
   assert.equal(received[8].kind, "unsupported");
@@ -120,7 +154,8 @@ void test("rich native entities use visible boundaries and preserve complete JSO
   assert.equal(sources[0]?.format, "rich");
   assert.equal(sources[0]?.entities, undefined);
   assert.deepEqual(sources.map(source => source?.addressing), [
-    { kind: "username", username: "alias" }, undefined, undefined, undefined, { kind: "username", username: "alias" },
+    { kind: "username", username: "alias" }, { kind: "unaddressed" }, { kind: "unaddressed" }, undefined,
+    { kind: "username", username: "alias" },
   ]);
 });
 
@@ -233,7 +268,8 @@ void test("strict rich reply verifies topic and original message or leaves publi
   }
 });
 
-void test("oversized Markdown uses one document request with byte-exact body", async () => {
+for (const general of [false, true]) void test("byte-exact Markdown document reply in " + (general ? "General" : "a named topic"), async () => {
+  const original = general ? { ...base, chat: { ...chat, is_forum: true }, is_topic_message: undefined } : base;
   const markdown = "🪿".repeat(32_769);
   assert.equal(selectTelegramPublication(markdown), "document");
   assert.throws(() => selectTelegramPublication("\uD800"), TelegramError);
@@ -241,16 +277,16 @@ void test("oversized Markdown uses one document request with byte-exact body", a
     assert.equal(method, "sendDocument");
     assert.ok(body instanceof FormData);
     assert.equal(body.get("chat_id"), "-1001");
-    assert.equal(body.get("message_thread_id"), "13");
+    assert.equal(body.get("message_thread_id"), general ? null : "13");
     assert.equal(body.get("reply_parameters"), '{"message_id":50,"allow_sending_without_reply":false}');
     const file = body.get("document");
     assert.ok(file instanceof File);
     assert.equal(file.name, "reply.md");
     assert.equal(await file.text(), markdown);
-    return ok({ ...base, message_id: 51, from: bot, reply_to_message: base,
+    return ok({ ...original, message_id: 51, from: bot, reply_to_message: original,
       document: { file_id: "file", file_unique_id: "unique", file_size: Buffer.byteLength(markdown) } });
   });
-  assert.deepEqual(await client.publish(target, markdown, "document"), { ...target, messageId: 51 });
+  assert.deepEqual(await client.publish(target, markdown, "document", undefined, general ? "1" : undefined), { ...target, messageId: 51 });
 });
 
 void test("document reply may omit size but still requires document and destination evidence", async () => {
@@ -289,11 +325,11 @@ void test("native context and topic observations do not turn service activity in
   assert.equal(source.context?.sender?.name, "Jeffrey Boadi");
   assert.equal(source.context?.botUsername, "Review_bot");
   assert.equal(addressed.kind, "unsupported");
-  assert.equal(telegramAddressedSource(identity, addressed.message)?.addressing.kind, "username");
+  assert.equal(telegramMessageSource(identity, addressed.message)?.addressing.kind, "username");
   assert.equal(media.kind, "unsupported");
-  assert.equal(telegramAddressedSource(identity, media.message), undefined);
+  assert.equal(telegramMessageSource(identity, media.message)?.addressing.kind, "unaddressed");
   assert.equal(other.kind, "unsupported");
-  assert.equal(telegramAddressedSource(identity, other.message), undefined);
+  assert.equal(telegramMessageSource(identity, other.message)?.addressing.kind, "unaddressed");
   assert.equal(service.kind, "ignored");
   assert.equal(renamed.kind, "topic");
   assert.equal(renamed.observation.topic?.name, "Review");
@@ -325,7 +361,7 @@ void test("native reply snapshots and quotes do not address or replace the incom
   assert.equal(sources[2]?.reference?.messageId, 30);
   assert.equal(sources[2]?.referenceBody, undefined);
   assert.equal(sources[3]?.reference, undefined);
-  assert.equal(sources[4], undefined);
+  assert.equal(sources[4]?.addressing.kind, "unaddressed");
   assert.equal(sources[5]?.referenceBody, parent.text);
   assert.equal(sources[5]?.addressing.kind, "private");
 });

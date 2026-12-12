@@ -269,7 +269,7 @@ session unless a previous notice needs to be superseded.
 The notice describes the configured provider, identity, scope, reception and
 publishing settings, not live readiness. GitHub lists the handle, account,
 repositories and thread restrictions; Telegram lists the stable bot ID and
-authorized chat and sender IDs. Credentials, transient verification state,
+authorized chat and sender IDs, group reception modes and selected topic IDs. Credentials, transient verification state,
 polling health and pending counts are not included. Live diagnostics remain
 available through /bot-status and the footer. The configuration notice renders
 as a concise provider summary; expanding it reveals the unchanged model-facing
@@ -521,9 +521,9 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    forum**. An already paired human must complete pairing. This explicitly
    opts in to full group reception; Pi requests and verifies the capability.
    Remove and re-add the bot if needed after BotFather privacy changes.
-   Acceptance still requires both an authorized sender and chat, plus native
-   addressing. Group authorization covers all topics. Names and usernames shown in settings are
-last observed descriptions, not authorization keys.
+   Transport visibility is distinct from [group reception](#group-conversations).
+   Both sender and chat must be authorized by ID. Names and usernames shown
+   in settings are last observed descriptions, not authorization keys.
 
 Escape or Cancel stops the waiting attempt and returns to settings. An
 expired attempt can be retried. Reopening `/bot-config` cancels and settles
@@ -552,6 +552,71 @@ Removal never deletes the actual Telegram bot. Token replacement is available
 for idle credentials and verifies the same bot ID and role. An interrupted
 removal may leave a residual registration or assignment; retry removal after
 checking local ownership. History is preserved.
+
+### Group conversations
+
+Select a group under **Chats** to manage reception and individual consent.
+Check `/bot-status` for scope and consenting senders. Authorized humans can
+always address the bot across topics without conversational consent. The
+setting controls what else the bot accepts, including messages directed at
+another bot:
+
+| Reception | Unaddressed messages from authorized, consenting humans |
+| --- | --- |
+| All messages (newly connected groups) | Throughout the group |
+| Selected topics (verified forums) | Only in identified, selected topics |
+| Addressed only (existing groups on upgrade) | None |
+
+Pairing grants no personal consent. Re-pairing an authorized group preserves
+its settings. Older v6 inboxes have no implicit grants. Older extensions may
+reject v6 inboxes containing the new fields or records; avoid downgrading.
+
+The Bot API provides no general topic list. To surface a missing topic, have
+an authorized sender mention the bot there. Names may be unavailable; use
+numeric IDs. In a verified forum, a topic message needs a native thread ID;
+other messages count as General (1), even with a generic reply thread.
+Unknown topic identity cannot qualify under **Selected topics**. Reception
+uses the original message evidence, not later names or chat observations.
+It never substitutes the policy ID for native reply routing.
+
+**Before requesting consent**, share the disclosure from settings, an
+accessible privacy policy and operator contact details for withdrawal and
+requests about existing data. Explain that even without a mention, a message
+can start a run, incur inference costs, reach the configured model provider,
+remain in the durable inbox and Pi session, and prompt a public reply in the
+chat. A command does not replace informed disclosure. Before release, verify
+that the intended use, disclosure, data handling, retention and deletion meet
+[Telegram’s developer terms](https://telegram.org/tos/bot-developers#4-3-data-scraping)
+and applicable law. Do not enable broader processing without that assessment.
+Consent is not permission to scrape public groups or collect AI datasets.
+
+Each authorized human sends one exact plain-text command in the connected
+group, using the receiving bot's verified username or alias:
+
+- `/allow_conversation@reviewer_bot` to opt in for that bot and group.
+- `/revoke_conversation@reviewer_bot` to withdraw.
+
+Only native commands count, not quotes, forwards or rich text. These controls
+are saved before ACK and do not reach the agent or get delivery feedback.
+The latest decision, including withdrawal, prevents stale controls from
+restoring consent. Telegram message IDs order same-second events in the chat;
+a local withdrawal requires a strictly later timestamp to grant again.
+The operator can withdraw locally even while paused, but cannot grant consent.
+Remote withdrawal takes effect only once observed and saved; offline controls
+can be delayed or lost to Telegram's retention limit.
+
+New unaddressed messages must follow the grant and meet both the usual
+cutoffs and the group's or topic's cutoff. Newly covered or re-added scope
+starts fresh; continuously covered topics keep their earlier cutoff even
+when switching between selected and all. Expansion does not fetch history.
+Pending deliveries require current scope and consent, not new admission
+cutoffs. Withdrawal or narrowing holds excluded records; restoring eligibility
+can release them. Neither recalls attempted submissions nor deletes history.
+
+Changing reception, pausing or replacing the same bot's token does not revoke
+consent. Removing a sender clears their decisions across groups; removing a
+group clears its policy and decisions. Moving with confirmed scope can reuse
+reception choices, but requires fresh consent for the new session.
 
 ### Reuse a bot in a different session
 
@@ -657,7 +722,7 @@ chat clears its current feedback issue. Previously attempted reactions remain
 unconfirmed in durable history and are not automatically retried.
 
 Ordinary private messages are addressed by the conversation itself. In a
-group or forum, addressing requires a native mention or targeted command for
+group or forum, explicit addressing requires a native mention or targeted command for
 one of the bot's verified usernames (case-insensitive), or a native reply to
 that bot ID in the same chat and topic. Plain-text entity offsets are checked
 in UTF-16. A colon followed by a Unicode letter, number, underscore or hyphen
@@ -677,7 +742,9 @@ unsupported rich blocks, service messages and Guest Mode are not ordinary
 request inputs. The transport does not turn a caption or a text projection
 of unsupported content into a partial request.
 
-When an accepted request is a native same-chat/same-topic reply, its envelope
+For unaddressed replies, Pi Bots retains the verified reply relationship but
+omits the embedded author, parent body and quote. The sender's own message
+is unchanged. For addressed same-chat/same-topic replies, the envelope
 also includes the referenced message identity, observed author, available
 plain or rich content and any selected text/rich quote supplied by Telegram.
 The original incoming artifact remains unchanged. Referenced content is
@@ -691,7 +758,7 @@ The listener also subscribes to native `message_reaction` updates. Telegram
 the chat for those updates; ordinary messaging does not. Private-chat
 reaction availability has not been verified. Reactions from identifiable,
 currently authorized humans at or after the usual reception cutoffs are
-accepted only on previously accepted messages or locally registered
+accepted only on previously accepted **addressed** messages or locally registered
 successful bot replies in this session. Anonymous, bot, paid, unknown-target
 and removal-only updates are ignored. One event includes the previous and
 new supported reaction sets when at least one standard or custom emoji was
@@ -716,13 +783,21 @@ for a first request without a verifiable transcript. Oversized artifacts
 not truncated. Fan-in still uses the total envelope byte budget. Delivery
 is not task completion.
 
+Unaddressed messages use the same delivery path and internal receipts, but
+never trigger automatic 👀 feedback. The agent decides whether to participate.
+These messages remain valid reply destinations; conversational scope limits
+reception, not publication.
+
 Use `bot_reply({thread, body})` with the exact reference from an accepted
 Telegram envelope or a registered publication result, not a chat ID,
 username or URL. The reference binds the bot, chat, topic (if any) and
 message. Publication requires a saved Pi session with an active verified
 binding, a currently authorized chat, enabled writes and Pi tool permission. The tool sends a native reply to the
 referenced message in the same chat and topic, with no fallback if the
-original cannot be replied to. Descriptive sender, chat and topic metadata
+original cannot be replied to. For an unaddressed message verified as General,
+the reference retains any generic reply thread ID, but the send request omits
+`message_thread_id` and anchors the reply to the exact message.
+Descriptive sender, chat and topic metadata
 updates do not invalidate captured write authority; real authorization,
 credential, assignment and lifecycle changes still fence stale operations.
 It does not publish ordinary assistant output.
@@ -739,7 +814,7 @@ can still be reported as not registered if saving its local outcome fails.
 Telegram writes default to on for a new binding without previous settings.
 The **Telegram writes** toggle controls both replies and receipt feedback,
 not reception. Pi Bots can attempt an 👀 reaction after locally confirming
-delivery of an ordinary incoming message or reaction event. For a reaction,
+delivery of an addressed message or eligible reaction event. For a reaction,
 the receipt is applied to its verified target message. An existing 👀 may
 reflect an earlier delivery, not the latest reaction specifically. There is
 no backfill for previously confirmed deliveries. A failed or ambiguous
@@ -838,7 +913,9 @@ Telegram offline fixtures cover pairing and persistence before ACK, exclusive
 ownership, admission while Pi is busy, transcript receipt checks, exact topic
 reply parameters and unbind waiting for an in-flight write. Fake API responses
 are not observed Telegram behavior. See [PR #55](https://github.com/boadij/pi-bots/pull/55) for exact-revision live Telegram and native Pi evidence and its limits.
-Later changes do not inherit claims of rerun verification. The fixture tests
+Later changes do not inherit claims of rerun verification. Conversational
+reception still needs live verification of group updates, General and named
+topic payloads, and reply routing, especially within General. The fixture tests
 are not an integrated native Pi smoke test; report native smoke separately.
 
 ## Distribution policy

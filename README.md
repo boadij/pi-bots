@@ -69,7 +69,11 @@ Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is 
 2. Follow the pairing link and confirm the connection in Pi. The bot starts listening automatically.
 3. Send it a message. For groups, connect the group under **Chats**, then mention the bot by its native username.
 
-See [Telegram setup, limits and verification](docs/behavior.md#telegram) for group privacy, optional Managed Bots registration and recovery.
+Want the bot to follow a discussion without repeated mentions? Under **Chats**, choose **All messages** (new groups), **Selected topics** (forums) or **Addressed only** (existing groups). Explicit requests still work across topics.
+
+Before inviting participation, share the [disclosure and consent instructions](docs/behavior.md#group-conversations). Each authorized person opts in per group with `/allow_conversation@reviewer_bot` and withdraws with `/revoke_conversation@reviewer_bot`. Substitute your bot's username. Ordinary messages can start model runs and remain in session and inbox history. Delivery is recorded locally without an automatic 👀 or reply.
+
+See [Telegram setup, limits and verification](docs/behavior.md#telegram) for privacy, supported content, downtime gaps and recovery.
 
 GitHub and Telegram can both be configured in the same Pi session. Pause or remove either independently. They share the agent's context and inbox, not separate confidentiality compartments; replies are never forwarded automatically.
 
