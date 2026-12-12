@@ -22,7 +22,7 @@ async function until<T>(check: () => T | Promise<T>, description: string): Promi
   throw new Error("Timed out: " + description);
 }
 
-test("native Pi fans in first and subsequent bot deliveries and deduplicates after reopening", { timeout: 60_000 }, async t => {
+test("native Pi fans in passive peers without extra inference and deduplicates after reopening", { timeout: 60_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-"));
   const agentDir = join(dir, "agent");
   const sessions = join(dir, "sessions");
@@ -43,13 +43,15 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     update_id: id, message: { message_id: id, date: Math.floor(Date.now() / 1000), text,
       chat, from: { id: 42, is_bot: false, first_name: "Fixture" } },
   });
-  const a = message(1, "Request A\r\nUnicode: café 雪\n  ");
-  const b = message(2, "The build is ready.\n", { id: Number(groupId), type: "group" });
+  const a = message(2, "Request A\r\nUnicode: café 雪\n  ");
+  const b = message(1, "The build is ready.\n", { id: Number(groupId), type: "group" });
   b.message.from = { id: 711, is_bot: true, first_name: "Peer" };
-  const c = message(3, "Request C");
-  const d = message(4, "Request D");
+  const c = message(3, "Peer C", { id: Number(groupId), type: "group" });
+  c.message.from = b.message.from;
+  const d = message(4, "Peer D", { id: Number(groupId), type: "group" });
+  d.message.from = b.message.from;
   const e = message(5, "Request E");
-  const pending = [a];
+  const pending = [b];
   const acknowledgements: number[] = [];
   const reactions: number[] = [];
   const errors: string[] = [];
@@ -74,7 +76,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     }
     if (method === "setMessageReaction") {
       reactions.push(body.message_id);
-      assert.equal(String(body.chat_id), body.message_id === b.message.message_id ? groupId : chatId);
+      assert.equal(String(body.chat_id), [b, c, d].some(event => event.message.message_id === body.message_id) ? groupId : chatId);
       return ok(true);
     }
     if (method === "getUpdates") {
@@ -114,7 +116,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     if (hold) await gate;
     return fauxAssistantMessage("Fixture response");
   };
-  faux.setResponses([response(true), response(), response()]);
+  faux.setResponses([response(true), response()]);
   async function open(sessionManager: SessionManager) {
     const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
       allowModelNetwork: false, refreshOnCreate: false });
@@ -144,19 +146,18 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     return created.session;
   }
   await accounts.importToken(token);
-  await accounts.importToken("711:synthetic_peer_fixture");
   accounts.reserve(botId, { sessionId, sessionFile, assignmentId });
   const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
       senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff, [groupId]: cutoff },
-      peerReception: { since: cutoff },
+      peerReception: { since: cutoff, externalSince: cutoff },
       conversationReception: { [groupId]: { allSince: cutoff, topics: {} } },
       conversationConsent: { [groupId]: { [chatId]: { allowed: true, decidedAt: new Date((b.message.date - 1) * 1000).toISOString(), messageId: 1 } } } } } };
   await inbox.saveState(state);
   // Observe atomically replaced state snapshots without taking ownership or
   // running validation concurrently with the writer (particularly on Windows).
   const snapshot = async () => JSON.parse(await readFile(join(agentDir, "pi-bots", "sessions", sessionId, "state.json"), "utf8")) as ProviderState;
-  const recordId = (id: number) => telegramEventId({ botId, chatId: id === b.message.message_id ? groupId : chatId, messageId: id });
+  const recordId = (id: number) => telegramEventId({ botId, chatId: [b, c, d].some(event => event.message.message_id === id) ? groupId : chatId, messageId: id });
   const record = async (id: number) => (await snapshot()).messages[recordId(id)];
   const delivered = (id: number) => until(async () => {
     const value = await record(id);
@@ -184,15 +185,18 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   });
   const diskReceipts = async () => receipts((await readFile(sessionFile, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)));
   const session = await open(manager);
+  await until(async () => (await record(1))?.status === "pending", "fresh passive backlog");
+  await until(() => acknowledgements.includes(2), "fresh backlog admitted");
+  assert.equal(faux.state.callCount, 0);
+  assert.equal(existsSync(sessionFile), false);
+  pending.push(a);
   await until(() => !firstStartup, "fresh startup boundary");
-  pending.push(b);
-  await until(async () => (await record(2))?.status === "pending", "fresh startup backlog");
-  await until(() => acknowledgements.includes(3), "fresh backlog admitted");
+  await until(() => acknowledgements.includes(3), "human update acknowledged");
   releaseStartup();
   await until(() => modelInputs.length === 1, "first model invocation");
   assert.equal(session.isIdle, false);
-  const textA = await exactEnvelope(1, a.message.text);
-  const textB = await exactEnvelope(2, b.message.text);
+  const textA = await exactEnvelope(2, a.message.text);
+  const textB = await exactEnvelope(1, b.message.text);
   assert.match(textB, /^Addressing: unaddressed$/m);
   assert.match(textB, /^Sender type: bot \(conversation context\)$/m);
   assert.ok(modelInputs[0].includes(textA));
@@ -200,12 +204,15 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   const expected = [{ kind: "user", text: textA }, { kind: "custom", text: textB }];
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(manager.getEntries()), expected);
-  pending.push(c, d);
-  await until(async () => (await record(3))?.status === "pending" && (await record(4))?.status === "pending", "backlog admitted while busy");
-  await until(() => acknowledgements.includes(5), "busy backlog acknowledged");
+  pending.push(c);
+  await until(async () => (await record(3))?.status === "pending", "backlog admitted while busy");
+  await until(() => acknowledgements.includes(4), "busy backlog acknowledged");
   assert.equal(faux.state.callCount, 1);
   assert.deepEqual(await diskReceipts(), expected);
   release();
+  await delivered(3);
+  await session.waitForIdle();
+  pending.push(d);
   const confirmed = await Promise.all([1, 2, 3, 4].map(delivered));
   await session.waitForIdle();
   const textC = await exactEnvelope(3, c.message.text);
@@ -213,16 +220,14 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   expected.push({ kind: "custom", text: textC }, { kind: "custom", text: textD });
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(manager.getEntries()), expected);
-  assert.ok(modelInputs[1].includes(textC));
-  assert.ok(modelInputs[1].includes(textD));
-  assert.equal(faux.state.callCount, 2);
+  assert.equal(faux.state.callCount, 1);
   await runtime!.dispose();
   runtime = undefined;
   const writer = await inbox.claimWriter();
   await writer.close();
   assert.ok(!accounts.staleLocks().some(lock => lock.name === "runtime-" + botId));
 
-  pending.push(a, b, c, d, e);
+  pending.push(b, a, c, d, e);
   const reopened = SessionManager.open(sessionFile, sessions);
   assert.equal(reopened.getSessionId(), sessionId);
   const resumed = await open(reopened);
@@ -234,8 +239,10 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(reopened.getEntries()), expected);
   for (const [i, value] of confirmed.entries()) assert.deepEqual(await record(i + 1), value);
-  assert.ok(modelInputs[2].includes(textE));
-  assert.equal(faux.state.callCount, 3);
+  assert.ok(modelInputs[1].includes(textC));
+  assert.ok(modelInputs[1].includes(textD));
+  assert.ok(modelInputs[1].includes(textE));
+  assert.equal(faux.state.callCount, 2);
   assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
