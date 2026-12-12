@@ -3962,8 +3962,10 @@ test("Telegram replies to General roots and registered results preserve generic 
   const sent = { chat: forum, message_id: 51, message_thread_id: 50, date: original.date, from: telegramBot, rich_message: { blocks: [] } };
   let first = true;
   let received = false;
+  let acknowledged = false;
   const fakeFetch = telegramFixture(async (method, body, signal) => {
     if (method === "getUpdates") {
+      if (body.offset === 2) acknowledged = true;
       if (received) return untilAborted(signal);
       received = true;
       return telegramOk([{ update_id: 1, message: original }]);
@@ -3989,7 +3991,9 @@ test("Telegram replies to General roots and registered results preserve generic 
   await s.inbox.saveState(state);
   s.setIdle(false);
   await s.start();
-  await waitFor(async () => (await s.observeState())?.messages[telegramEventId(target)]);
+  // The next polling offset confirms admission has also completed in memory.
+  await waitFor(() => acknowledged);
+  assert.ok((await s.observeState())?.messages[telegramEventId(target)]);
   const reply = await s.reply("general", "Reply", undefined, "telegram:710:-1001:0:50");
   assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:50:51", registered: true });
   const followup = await s.reply("followup", "More", undefined, "telegram:710:-1001:50:51");
