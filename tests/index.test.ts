@@ -757,9 +757,9 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.deepEqual(Object.keys((await session.state())!.messages), ["msg"]);
   assert.equal(h.sent.length, 0);
   const path = join(h.dir, "pi-bots", "files", "startup-recovery.md");
-  session.selections.push(0, "Inspect Markdown");
+  session.selections.push(0, "View message");
   await session.command("bot-inbox");
-  assert.equal(session.selectionTitles.at(-1), "Artifact: " + path);
+  assert.equal(session.selectionTitles.at(-1), "Bot message");
   assert.deepEqual(session.edited, [{ title: "Read-only inspection (edits ignored): " + path, body: message.body }]);
   session.setIdle(true);
   await session.settled();
@@ -1224,10 +1224,10 @@ test("over-limit Markdown is inspectable in full and discard retains the durable
   assert.equal(await session.inbox.acceptGitHub(saved, original("large", body)), true);
   await session.start();
   await waitFor(() => scanned);
-  session.selections.push(0, "Inspect Markdown");
+  session.selections.push(0, "View message");
   await session.command("bot-inbox");
   assert.deepEqual(session.edited.map(edit => edit.body), [body]);
-  session.selections.push(0, "Discard");
+  session.selections.push(0, "Discard message");
   await session.command("bot-inbox");
   const discarded = (await session.state())!.messages.large;
   assert.equal(discarded.status, "discarded");
@@ -1264,12 +1264,12 @@ test("an uncertain retry requires explicit confirmation and gets a new delivery 
   saved.messages.uncertain = { ...record, status: "uncertain" };
   await session.inbox.saveState(saved);
   await session.start();
-  session.selections.push(0, "Retry");
+  session.selections.push(0, "Retry delivery");
   session.confirmations.push(false);
   await session.command("bot-inbox");
   assert.equal((await session.state())?.messages.uncertain.status, "uncertain");
   assert.equal(h.sent.length, 0);
-  session.selections.push(0, "Retry");
+  session.selections.push(0, "Retry delivery");
   session.confirmations.push(true);
   await session.command("bot-inbox");
   const submission = await waitFor(() => h.sent[0]);
@@ -3500,6 +3500,7 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.equal(s.confirmationTitles[0], "Connect @Review_bot?");
   assert.equal(s.confirmationMessages[0], "Your Telegram user: 42\n\nConnecting enables AI processing, stored conversations and group context with your consent.");
   assert.ok(accounts.list().some(account => account.botId === "710"));
+  assert.equal(s.selectionTitles.some(title => title.startsWith("Telegram › @Review_bot")), accepted);
   if (!accepted) {
     assert.equal(accounts.reservation("710"), undefined);
     assert.ok(!hasTelegram(await s.inbox.peekState()));
@@ -3516,6 +3517,9 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.ok(config.groupEnrollment?.["42"]);
   assert.ok(config.peerReception);
   assert.equal(config.conversationConsent?.["-1001"]?.["42"]?.allowed, true);
+  s.selections.push("Telegram", 0, "Add to group link");
+  await s.command("bot-config");
+  assert.ok(s.notifications.includes("https://t.me/Review_bot?startgroup"));
   await s.command("bot-stop");
 });
 
@@ -3532,7 +3536,7 @@ test("reopening settings cancels pending Telegram pairing and releases its opera
   await accounts.importToken(telegramToken);
   const s = h.session("pairing-reopen");
   await s.start();
-  s.selections.push("Telegram", 0, "Use this bot");
+  s.selections.push("Telegram", 0, "Connect to this session");
   const pending = s.command("bot-config");
   await waitFor(() => polling);
   assert.equal(s.telegramWaits.length, 1);
@@ -3636,7 +3640,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await accounts.importToken(telegramToken);
   s = h.session("telegram-native", false);
   await s.start();
-  s.selections.push("Telegram", 0, "Use this bot");
+  s.selections.push("Telegram", 0, "Connect to this session");
   await s.command("bot-config");
   const paired = await s.inbox.peekState();
   assert.ok(hasTelegram(paired) && paired.telegram.active);
@@ -3729,7 +3733,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(sends, 1);
   const pendingWrite = s.reply("settling", undefined, undefined, reference);
   await waitFor(() => Promise.race([mutationEntered.promise.then(() => true), delay(10, false)]));
-  s.selections.push("Telegram", 0, "Remove from Pi Bots");
+  s.selections.push("Telegram", 0, "Advanced", "Remove bot from Pi Bots");
   const unbinding = s.command("bot-config");
   try {
     await waitFor(() => Promise.race([mutationAborted.promise.then(() => true), delay(10, false)]));
@@ -3993,7 +3997,7 @@ test("Telegram reply authority survives metadata admission while awaiting intent
     s.selections.push("Telegram", 0);
     await s.command("bot-config");
     assert.ok(s.selectionTitles.slice(navigationStart).some(title => title.includes("Listening · attention required")));
-    s.selections.push("Telegram", 0, "Remove from Pi Bots");
+    s.selections.push("Telegram", 0, "Advanced", "Remove bot from Pi Bots");
     await s.command("bot-config");
     assert.match(s.statuses.at(-1) ?? "", /Bots · attention required/);
     await s.command("bot-status");
@@ -4092,7 +4096,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   s.setIdle(false);
   await s.start();
   await waitFor(() => listening);
-  s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
+  s.selections.push("Telegram", 0, "Chats", "Advanced", "Recover missing group");
   await s.command("bot-config");
   assert.ok(ack);
   assert.ok(!s.notifications.some(message => message.startsWith("Unsupported Telegram request")));
@@ -4108,15 +4112,15 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
     s.selections.push("Telegram", 0, "Chats", "Pi Bots (-1001)", ...choices);
     await s.command("bot-config");
   };
-  await settings("Reception", "Selected topics", "Development (13)"); // cancel draft
+  await settings("Group messages", "Selected topics", "Development (13)"); // cancel draft
   assert.deepEqual((await s.inbox.peekState())?.telegram?.config.conversationReception, initial.telegram.config.conversationReception);
   s.confirmations.push(false);
-  await settings("Reception", "All messages");
+  await settings("Group messages", "All messages");
   assert.deepEqual((await s.inbox.peekState())?.telegram?.config.conversationReception, initial.telegram.config.conversationReception);
-  await settings("Reception", "Selected topics", "Topic 99", "Apply selection");
-  await settings("Conversational consent", "Copy disclosure");
+  await settings("Group messages", "Selected topics", "Topic 99", "Apply selection");
+  await settings("Participant consent", "Consent instructions");
   assert.match(s.edited.at(-1)!.body, /allow_conversation@Review_bot.*revoke_conversation@Review_bot/);
-  await settings("Conversational consent", 1);
+  await settings("Participant consent", 1);
   const paused = await s.inbox.peekState();
   assert.ok(hasTelegram(paused) && !paused.telegram.active);
   assert.deepEqual(paused.telegram.config.conversationReception, { [group]: { topics: { "13": at } } });
@@ -4131,7 +4135,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:3"].status, "pending");
   const reply = await s.reply("observed", undefined, undefined, "telegram:710:-1001:13:3");
   assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:13:90", registered: true });
-  await settings("Remove chat");
+  await settings("Disconnect chat");
   const removed = await s.inbox.peekState();
   assert.ok(hasTelegram(removed));
   assert.equal(removed.telegram.config.conversationReception, undefined);
@@ -4155,17 +4159,22 @@ test("Telegram existing group peer context requires one confirmation and can be 
     await s.command("bot-config");
   };
   s.confirmations.push(false);
-  await settings("Enable peer bot context");
+  await settings("Advanced", "Enable other bot messages");
   assert.equal((await s.inbox.peekState())?.telegram?.config.peerReception, undefined);
-  await settings("Enable peer bot context");
+  await settings("Advanced", "Enable other bot messages");
   const enabled = await s.inbox.peekState();
   assert.ok(hasTelegram(enabled) && !enabled.telegram.active && enabled.telegram.config.peerReception);
   assert.deepEqual(enabled.telegram.config.conversationReception, saved.telegram.config.conversationReception);
   assert.equal(enabled.telegram.config.conversationConsent, undefined);
-  await settings("Group -1001", "Other bots");
+  await settings("Group -1001", "Messages from other bots");
   const muted = await s.inbox.peekState();
   assert.equal(muted?.telegram?.config.peerReception?.chats?.[group], false);
-  await settings("Group -1001", "Other bots");
+  const navigationStart = s.selectionTitles.length;
+  await settings("Group -1001", "Messages from other bots", "Messages from other bots");
+  const stillMuted = await s.inbox.peekState();
+  assert.equal(stillMuted?.telegram?.config.peerReception?.chats?.[group], false);
+  assert.ok(s.selectionTitles.slice(navigationStart).filter(title => title === "Group -1001").length >= 3);
+  await settings("Group -1001", "Messages from other bots");
   const unmuted = await s.inbox.peekState();
   assert.equal(typeof unmuted?.telegram?.config.peerReception?.chats?.[group], "string");
   assert.deepEqual(unmuted?.telegram?.config.conversationReception, saved.telegram.config.conversationReception);
@@ -4186,7 +4195,7 @@ test("removing a Telegram sender clears decisions in every group without changin
   config.conversationConsent = { "-10": { "42": grant }, "-11": { "42": grant, "43": { ...grant, messageId: 6 } } };
   await s.inbox.saveState({ ...saved, telegram: { ...saved.telegram, active: false } });
   await s.start();
-  s.selections.push("Telegram", 0, "Authorized senders", "Sender 42");
+  s.selections.push("Telegram", 0, "Allowed senders", "Remove access: Sender 42");
   await s.command("bot-config");
   const removed = await s.inbox.peekState();
   assert.ok(hasTelegram(removed) && !removed.telegram.active);
@@ -4223,7 +4232,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
     await s.inbox.saveState({ ...state, telegram: { ...state.telegram, config: { ...state.telegram.config, senders: { "43": state.telegram.activatedAt! }, chats: { "43": state.telegram.activatedAt! } } } });
   } finally { await lock.close(); }
   await s.start(); // reload the changed scope under the session writer
-  s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
+  s.selections.push("Telegram", 0, "Chats", "Advanced", "Recover missing group");
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(hasTelegram(current));
@@ -4267,7 +4276,7 @@ test("adding Telegram retains GitHub reply provenance and explicit GitHub remova
   assert.ok(hasGitHub(browsed) && browsed.github.active);
   assert.deepEqual(browsed.github.config, initial.github.config);
   assert.deepEqual(browsed.replies, initial.replies);
-  s.selections.push("Telegram", 0, "Use this bot");
+  s.selections.push("Telegram", 0, "Connect to this session");
   s.cancelTelegramWaits.push(true);
   await s.command("bot-config");
   const telegram = await s.inbox.peekState();
@@ -4422,7 +4431,7 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   await s.inbox.saveState({ ...first, telegram: { ...first.telegram, active: false, config: { ...first.telegram.config, writesEnabled: false } } });
   await accounts.importToken(otherToken);
   await s.start();
-  s.selections.push("Telegram", "@Second_bot", "Use this bot");
+  s.selections.push("Telegram", "@Second_bot", "Connect to this session");
   s.confirmations.push(true); // replace, then cancel initial pairing
   s.cancelTelegramWaits.push(true);
   await s.command("bot-config");
@@ -4519,7 +4528,7 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     await s.command("bot-stop");
     const stopped = await s.inbox.peekState();
     assert.ok(stopped?.github && !stopped.github.active && stopped.telegram && !stopped.telegram.active);
-    s.selections.push("Telegram", 0, "Remove from Pi Bots");
+    s.selections.push("Telegram", 0, "Advanced", "Remove bot from Pi Bots");
     await s.command("bot-config");
     const removed = await s.inbox.peekState();
     assert.ok(removed?.github && !removed.telegram);
@@ -4806,7 +4815,7 @@ test("Telegram native context and reactions share durable admission, including p
     assert.equal(await s.inbox.readArtifact(current.messages["telegram:710:42:8"]), "Proceed");
     assert.equal(await s.inbox.readTelegramReference(current.messages["telegram:710:42:8"]), parent.text);
     assert.equal(await s.inbox.readArtifact(current.messages[reactionId]), "Exact outgoing Markdown");
-    s.selections.push(0, "Inspect communication context");
+    s.selections.push(0, "View message context");
     await s.command("bot-inbox");
     assert.match(s.edited.at(-1)?.body ?? "", /First proposal/);
     s.setIdle(true);
