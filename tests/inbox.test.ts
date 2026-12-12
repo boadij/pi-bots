@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram.ts";
-import { applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation, telegramPeerAllowance, telegramPeerSince } from "../extensions/inbox.ts";
+import { telegramFeedbackRetryAt, applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation, telegramPeerAllowance, telegramPeerSince } from "../extensions/inbox.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -1391,4 +1391,17 @@ test("Telegram reactions use distinct event identities, known targets and exact 
   assert.equal(await inbox.readArtifact(old), "");
   assert.match(envelope(old, "", ""), /Reaction target content unavailable/);
   assert.equal((await inbox.peekState())?.messages[received.messageId].contentDigest, digest(replyBody));
+});
+
+test("Telegram feedback recovery has a durable attempt and age bound", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const attempt = { status: "attempted" as const, attempts: 1, firstAttemptAt: new Date(now).toISOString(),
+    retryAt: new Date(now + 1000).toISOString() };
+  assert.equal(telegramFeedbackRetryAt(attempt, now), now + 1000);
+  assert.equal(telegramFeedbackRetryAt(attempt, now + 2000), now + 1000);
+  assert.equal(telegramFeedbackRetryAt({ status: "attempted" }, now), undefined);
+  assert.equal(telegramFeedbackRetryAt({ ...attempt, attempts: 3 }, now), undefined);
+  assert.equal(telegramFeedbackRetryAt({ ...attempt, retryAt: undefined }, now), undefined);
+  assert.equal(telegramFeedbackRetryAt(attempt, now + 600_000), undefined);
+  assert.equal(telegramFeedbackRetryAt({ ...attempt, retryAt: new Date(now + 600_000).toISOString() }, now), undefined);
 });

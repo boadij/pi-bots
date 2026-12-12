@@ -3797,6 +3797,51 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   return state;
 }
 
+test("Telegram feedback honors a persisted rate-limit deadline after restart", async t => {
+  const id = "telegram-feedback-recovery";
+  let received = false;
+  const calls: number[] = [];
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      if (received) return untilAborted(signal);
+      received = true;
+      return telegramOk([{ update_id: 1, message: { chat: privateChat, message_id: 50, date: Math.floor(Date.now() / 1000),
+        from: telegramHuman, text: "Confirm delivery" } }]);
+    }
+    assert.equal(method, "setMessageReaction");
+    assert.equal(body.chat_id, 42);
+    assert.equal(body.message_id, 50);
+    calls.push(Date.now());
+    if (calls.length === 1) return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 1 } }, { status: 429 });
+    return telegramOk(true);
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session(id);
+  await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  await s.start();
+  const delivered = await waitFor(() => h.sent[0]);
+  const entry = delivered.message ? customEntry(delivered.text, "pi-bots-telegram") : userEntry(delivered.text);
+  s.entries.push(entry);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  s.setIdle(false);
+  await s.settled();
+  const feedback = async () => {
+    const record = (await s.observeState())?.messages["telegram:710:42:50"];
+    return record && !isGitHubRecord(record) ? record.feedback : undefined;
+  };
+  const failed = await waitFor(async () => {
+    const current = await feedback();
+    return current?.status === "attempted" && current.rateLimited ? current : undefined;
+  });
+  assert.equal(failed.attempts, 1);
+  assert.ok(failed.retryAt);
+  await s.start();
+  await waitFor(async () => (await feedback())?.status === "applied");
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1] >= Date.parse(failed.retryAt));
+  assert.equal(h.sent.length, 1, "reaction recovery must not replay delivery");
+});
+
 test("Telegram native enrollment admits ordinary discussion and disconnects before acknowledging removal", async t => {
   const id = "telegram-native-membership";
   const group = "-1001";

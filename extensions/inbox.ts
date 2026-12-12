@@ -175,9 +175,25 @@ export type TelegramSource = {
   reaction?: TelegramReaction;
 };
 export type TelegramIncoming = TelegramSource & { body: string; referenceBody?: string };
+export const telegramFeedbackAttempts = 3;
+export const telegramFeedbackWindow = 10 * 60_000;
+export type TelegramFeedback = { status: "queued" | "applied" } | {
+  status: "attempted";
+  attempts?: number;
+  firstAttemptAt?: string;
+  retryAt?: string;
+  rateLimited?: true;
+};
+export function telegramFeedbackRetryAt(feedback: TelegramFeedback | undefined, now = Date.now()): number | undefined {
+  if (feedback?.status !== "attempted" || !feedback.attempts || feedback.attempts >= telegramFeedbackAttempts ||
+      !feedback.firstAttemptAt || !feedback.retryAt) return;
+  const expires = Date.parse(feedback.firstAttemptAt) + telegramFeedbackWindow;
+  const retry = Date.parse(feedback.retryAt);
+  if (now < expires && retry < expires) return retry;
+}
 export type TelegramRecord = RecordBase & {
   source: TelegramSource;
-  feedback?: { status: "queued" | "attempted" | "applied" };
+  feedback?: TelegramFeedback;
 };
 export type ProviderRecord = GitHubRecord | TelegramRecord;
 export type TelegramReply = {
@@ -460,6 +476,19 @@ const positiveInteger = (v: unknown): boolean => typeof v === "number" && Number
 const timestamp = (v: unknown): boolean => nonempty(v) &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(v) &&
   Number.isFinite(Date.parse(v));
+function validTelegramFeedback(value: unknown): boolean {
+  if (!object(value)) return false;
+  if (value.status === "queued" || value.status === "applied") return onlyKeys(value, "status");
+  if (value.status !== "attempted") return false;
+  if (onlyKeys(value, "status")) return true; // Legacy attempts have no safe recovery deadline.
+  return onlyKeys(value, "status", "attempts", "firstAttemptAt", "retryAt", "rateLimited") &&
+    typeof value.attempts === "number" && Number.isInteger(value.attempts) &&
+    value.attempts >= 1 && value.attempts <= telegramFeedbackAttempts &&
+    timestamp(value.firstAttemptAt) &&
+    (value.retryAt === undefined || (timestamp(value.retryAt) &&
+      Date.parse(value.retryAt as string) >= Date.parse(value.firstAttemptAt as string))) &&
+    (value.rateLimited === undefined || (value.rateLimited === true && value.retryAt !== undefined));
+}
 export const canonicalId = (v: unknown): v is string => nonempty(v) && !/^(edit|rename|label|reaction):/.test(v);
 const onlyKeys = (v: Record<string, unknown>, ...keys: string[]): boolean => Object.keys(v).every(key => keys.includes(key));
 const sha256 = (v: unknown): boolean => nonempty(v) && /^[a-f0-9]{64}$/.test(v);
@@ -1402,8 +1431,7 @@ export class Inbox {
           (record.status === "delivered" && (!timestamp(record.deliveredAt) || !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
           ((record.source.senderBot || record.source.addressing.kind === "unaddressed") && record.source.reference !== undefined &&
             !onlyKeys(record.source.reference, "origin", "messageId")) ||
-          (feedback !== undefined && (record.status !== "delivered" || !object(feedback) ||
-            !onlyKeys(feedback, "status") || !["queued", "attempted", "applied"].some(status => status === feedback.status)))) {
+          (feedback !== undefined && (record.status !== "delivered" || !validTelegramFeedback(feedback)))) {
           throw new Error("Invalid Telegram inbox record");
         }
         if (record.source.reaction) telegramReactions.push({ source: record.source, contentDigest: record.contentDigest });
