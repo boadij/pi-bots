@@ -689,7 +689,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const fence = () => { if (!telegramOwns(b, run)) throw new TelegramError("conflict"); };
         const config = b.state?.telegram?.config;
         if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages &&
-          (config?.groupEnrollment || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-")))) {
+          (config?.groupEnrollment || config?.peerReception || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-")))) {
           try { await accounts.setGroupReception(operation, signal); }
           catch {
             fence();
@@ -993,7 +993,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const topic = typeof context?.topicName === "string" ? oneLine(context.topicName).replace(/\p{Bidi_Control}/gu, "") : "";
     return { label: oneLine(peerLabel(context?.chat, source.target.chatId, "Chat", false) +
       (source.target.topicId === undefined ? "" : " › " + (topic || "Topic #" + source.target.topicId)) +
-      " · " + peerLabel(context?.sender, source.senderId, "Sender", false) +
+      " · " + peerLabel(context?.sender, source.senderId, source.senderBot ? "Bot" : "Sender", false) +
+      (source.senderBot ? " · peer context" : "") +
       (source.reaction && Array.isArray(source.reaction.old) && Array.isArray(source.reaction.next) ?
         " · reaction " + addedTelegramReactions(source.reaction.old, source.reaction.next).map(value =>
           value?.type === "emoji" && typeof value.emoji === "string" ? value.emoji : "custom emoji").join(" ") :
@@ -1389,8 +1390,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
     // Both pump and startup hold serialization through submission. Consent edits share
     // that queue; local binding edits also invalidate the listener checked by live().
-    const ready = selected.filter(({ record }) => live(record) && (isGitHubRecord(record) || !record.source.senderBot ||
-      matchesTelegramDelivery(record, s.telegram!, run!.operation!.identity.usernames, telegramPeer)));
+    const livePeer = (record: ProviderRecord) => isGitHubRecord(record) || !record.source.senderBot ||
+      matchesTelegramDelivery(record, s.telegram!, run!.operation!.identity.usernames, telegramPeer);
+    const ready = selected.filter(({ record }) => live(record) && livePeer(record));
     if (!ready.length || !canSubmit()) return;
     const messages = { ...s.messages };
     for (const { attempt } of ready) messages[attempt.messageId] = attempt;
@@ -1400,7 +1402,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!bound(b)) return;
     const unsent: ProviderRecord[] = [];
     for (const { record: r, text, bodyStart } of ready) {
-      if (!live(r) || !canSubmit()) {
+      // Peer registration can change in another session while the receipt attempt is saved.
+      if (!live(r) || !canSubmit() || !livePeer(r)) {
         unsent.push(r);
         continue;
       }
@@ -3092,10 +3095,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           parts.push("Runtime status: " + runtimeLabel(operational.telegram) + "\nTelegram: " + connection + " · " + name +
             "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
             "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
-            Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id =>
-              "\nConsenting senders in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) +
-              (telegramPeerSince(state.telegram.config, id) ? "; peer context: " + telegramPeerAllowance(state, id).group + " group / " +
-                telegramPeerAllowance(state, id).total + " binding remaining" : "; peer context: muted or not enabled")).join("") +
+            Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
+              const enabled = telegramPeerSince(state.telegram.config, id) !== undefined;
+              const allowance = enabled ? telegramPeerAllowance(state, id) : undefined;
+              return "\nConsenting senders in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) +
+                (allowance ? "; peer context: " + allowance.group + " group / " + allowance.total + " binding remaining" : "; peer context: muted or not enabled");
+            }).join("") +
             "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") + "; last contact: " + (b.telegramContact ?? "not observed") +
             ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
             [...(b.telegramUnsupported ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, messageId]) =>

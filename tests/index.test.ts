@@ -4074,6 +4074,39 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   assert.equal(removed.telegram.config.conversationConsent, undefined);
 });
 
+test("Telegram existing group peer context requires one confirmation and can be muted independently", async t => {
+  const fakeFetch = telegramFixture(async () => assert.fail("paused listener"));
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "telegram-peer-settings";
+  const s = h.session(id);
+  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = saved.telegram.activatedAt!;
+  const group = "-1001";
+  saved.telegram.config.chats[group] = at;
+  saved.telegram.config.conversationReception = { [group]: { topics: { 13: at } } };
+  await s.inbox.saveState({ ...saved, telegram: { ...saved.telegram, active: false } });
+  await s.start();
+  const settings = async (...choices: (string | number)[]) => {
+    s.selections.push("Telegram", 0, "Chats", ...choices);
+    await s.command("bot-config");
+  };
+  s.confirmations.push(false);
+  await settings("Enable peer bot context");
+  assert.equal((await s.inbox.peekState())?.telegram?.config.peerReception, undefined);
+  await settings("Enable peer bot context");
+  const enabled = await s.inbox.peekState();
+  assert.ok(hasTelegram(enabled) && !enabled.telegram.active && enabled.telegram.config.peerReception);
+  assert.deepEqual(enabled.telegram.config.conversationReception, saved.telegram.config.conversationReception);
+  assert.equal(enabled.telegram.config.conversationConsent, undefined);
+  await settings("Group -1001", "Other bots");
+  const muted = await s.inbox.peekState();
+  assert.equal(muted?.telegram?.config.peerReception?.chats?.[group], false);
+  await settings("Group -1001", "Other bots");
+  const unmuted = await s.inbox.peekState();
+  assert.equal(typeof unmuted?.telegram?.config.peerReception?.chats?.[group], "string");
+  assert.deepEqual(unmuted?.telegram?.config.conversationReception, saved.telegram.config.conversationReception);
+});
+
 test("removing a Telegram sender clears decisions in every group without changing reception", async t => {
   const fakeFetch = telegramFixture(async () => assert.fail("paused listener"));
   const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);

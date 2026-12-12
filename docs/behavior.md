@@ -845,7 +845,9 @@ A human publication in a group replenishes that group's allowance and the
 binding allowance; private human publications replenish only the binding
 allowance. Reaction events, duplicates, restarts and elapsed time do not
 replenish it. Both limits derive from durable accepted-message history and
-apply even to addressed peer messages. Excess messages are excluded and ACKed,
+apply even to addressed peer messages. A same-chat replay older than the
+latest accepted human publication cannot spend its renewed allowance.
+Excess messages are excluded and ACKed,
 not queued for later. Check remaining allowance with `/bot-status`. This is a
 peer-admission bound, not a limit on all independently initiated tool calls.
 Accepted peer records retain native bot authorship and recheck peer

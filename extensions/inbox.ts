@@ -937,7 +937,7 @@ export function matchesTelegramReception(source: TelegramAddressed, state: Teleg
  * Only a newly admitted human publication replenishes it; reactions, replays and time do not.
  * Global scope prevents switching groups or topics to sustain an unattended exchange.
  */
-export function telegramPeerAllowance(state: TelegramState, chatId: string): { group: number; total: number } {
+export function telegramPeerAllowance(state: TelegramState, chatId: string, incomingMessageId?: number): { group: number; total: number } {
   let group = 16, total = 64;
   let groupReset = false, totalReset = false;
   const records = Object.values(state.messages);
@@ -950,7 +950,11 @@ export function telegramPeerAllowance(state: TelegramState, chatId: string): { g
       if (sameChat && !groupReset) group = Math.max(0, group - 1);
     } else {
       totalReset = true;
-      if (sameChat) groupReset = true;
+      if (sameChat && !groupReset) {
+        groupReset = true;
+        // A replay of an excluded prefix must not spend allowance renewed by a later human message.
+        if (incomingMessageId !== undefined && incomingMessageId <= record.source.target.messageId) group = 0;
+      }
     }
     if ((totalReset || !total) && (groupReset || !group)) break;
   }
@@ -1671,7 +1675,7 @@ export class Inbox {
     const { target, senderId, addressing } = source;
     if (!matchesTelegramReception(source, telegram, usernames, peer)) return "irrelevant";
     if (source.senderBot) {
-      const allowance = telegramPeerAllowance(state, target.chatId);
+      const allowance = telegramPeerAllowance(state, target.chatId, target.messageId);
       if (!allowance.group || !allowance.total) return "irrelevant";
     }
     const next = source.context ? { ...state, telegram: { ...telegram, config: observeTelegram(telegram.config, {

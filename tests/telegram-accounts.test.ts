@@ -231,6 +231,7 @@ test('setup sends an ACK only after preceding ordinary backlog and private pairi
 test('managed registration is creator-gated, idempotent and fences the old credential on rotation', async t => {
   const f = fixture(t);
   await f.accounts.importToken(managerToken, { role: 'manager' });
+  assert.equal(f.accounts.isAgentPeer('200'), false);
   const manager = await f.accounts.open('200');
   f.accounts.setManagerCreator(manager, '21');
   assert.throws(() => f.accounts.setManagerCreator(manager, '22'), /another creator/);

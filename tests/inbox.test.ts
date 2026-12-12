@@ -783,13 +783,40 @@ test("peer context shares durable admission, authorization, scope and finite hum
   assert.ok(hasTelegram(reopened));
   assert.equal(telegramPeerAllowance(reopened, chatId).group, 0);
   assert.equal(await inbox.acceptTelegram(reopened, { ...incoming(116), addressing: { kind: "reply" }, conversationTopic: undefined }, [], undefined, isPeer), "irrelevant");
-  assert.equal(await inbox.acceptTelegram(reopened, telegramMessage, ["review_bot"]), "accepted");
+  const human = { ...telegramMessage, target: { ...telegramTarget, messageId: 117 },
+    id: telegramEventId({ ...telegramTarget, messageId: 117 }) };
+  assert.equal(await inbox.acceptTelegram(reopened, human, ["review_bot"]), "accepted");
   assert.deepEqual(telegramPeerAllowance(reopened, chatId), { group: 16, total: 64 });
-  assert.equal(await inbox.acceptTelegram(reopened, incoming(117), [], undefined, isPeer), "accepted");
+  assert.equal(await inbox.acceptTelegram(reopened, incoming(116), [], undefined, isPeer), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(reopened, incoming(118), [], undefined, isPeer), "accepted");
   const muted = { ...reopened.telegram.config, peerReception: { since: cutoff, chats: { [chatId]: false as const } } };
   assert.equal(telegramPeerSince(muted, chatId), undefined);
   assert.equal(matchesTelegramDelivery(first, { ...reopened.telegram, config: muted }, [], isPeer), false);
   assert.equal(disconnectTelegramChat(muted, chatId, cutoff).peerReception?.chats, undefined);
+});
+
+test("global peer allowance cannot be bypassed by switching groups", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const groups = ["-21", "-22", "-23", "-24", "-25"];
+  binding.telegram.config.chats = Object.fromEntries(groups.map(id => [id, cutoff]));
+  binding.telegram.config.peerReception = { since: cutoff };
+  binding.telegram.config.conversationReception = Object.fromEntries(groups.map(id => [id, { allSince: cutoff, topics: {} }]));
+  const isPeer = (id: string) => id === "33";
+  const peer = (chatId: string, messageId: number): TelegramIncoming => ({
+    ...telegramMessage, target: { ...telegramTarget, chatId, messageId }, id: telegramEventId({ ...telegramTarget, chatId, messageId }),
+    senderId: "33", senderBot: true, addressing: { kind: "unaddressed" }, conversationTopic: "7", body: "Peer context",
+  });
+  await inbox.saveState(binding);
+  for (const group of groups.slice(0, 4)) {
+    for (let id = 1; id <= 16; id++) assert.equal(await inbox.acceptTelegram(binding, peer(group, id), [], undefined, isPeer), "accepted");
+  }
+  assert.deepEqual(telegramPeerAllowance(binding, groups[4]), { group: 16, total: 0 });
+  assert.equal(await inbox.acceptTelegram(binding, peer(groups[4], 1), [], undefined, isPeer), "irrelevant");
+  const target = { ...telegramTarget, chatId: groups[4], messageId: 2 };
+  assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, target, id: telegramEventId(target) }, ["review_bot"]), "accepted");
+  assert.deepEqual(telegramPeerAllowance(binding, groups[0]), { group: 0, total: 64 });
+  assert.equal(await inbox.acceptTelegram(binding, peer(groups[4], 3), [], undefined, isPeer), "accepted");
 });
 
 test("native membership enrolls only verified informed humans, preserves restrictions and fences stale additions", async t => {
@@ -847,6 +874,7 @@ test("Telegram migration retires only authorized predecessor scope and preserves
   const config = binding.telegram.config;
   config.chats = { [old]: cutoff };
   config.conversationReception = { [old]: { allSince: cutoff, topics: {} } };
+  config.peerReception = { since: cutoff, chats: { [old]: false } };
   config.conversationConsent = { [old]: { "22": { allowed: true, decidedAt: cutoff, messageId: 99 } } };
   const target = { botId: telegramTarget.botId, chatId: old, messageId: telegramTarget.messageId };
   const prior = { ...telegramMessage, target, id: telegramEventId(target) };
@@ -859,6 +887,7 @@ test("Telegram migration retires only authorized predecessor scope and preserves
   const migrated = migrateTelegramChat(binding.telegram, migration);
   assert.deepEqual(migrated.chats, { [nextId]: later });
   assert.deepEqual(migrated.conversationReception, { [nextId]: { allSince: cutoff, topics: {} } });
+  assert.deepEqual(migrated.peerReception, { since: cutoff, chats: { [nextId]: false } });
   assert.deepEqual(migrated.conversationConsent, { [nextId]: { "22": { allowed: false, decidedAt: later } } });
   assert.deepEqual(migrated.senders, config.senders);
   assert.equal(migrated.assignmentId, config.assignmentId);
@@ -866,6 +895,7 @@ test("Telegram migration retires only authorized predecessor scope and preserves
   const independent = migrateTelegramChat(already, migration);
   assert.deepEqual(independent.chats, { [nextId]: cutoff });
   assert.equal(independent.conversationReception, undefined);
+  assert.equal(independent.peerReception?.chats, undefined);
   assert.equal(independent.conversationConsent, undefined);
   binding.telegram.config = migrated;
   await inbox.saveState(binding);
