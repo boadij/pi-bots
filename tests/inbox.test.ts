@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram.ts";
+import { applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation } from "../extensions/inbox.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -742,6 +743,47 @@ const telegramMessage: TelegramIncoming = {
   addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
 };
 
+test("native membership enrolls only verified informed humans, preserves restrictions and fences stale additions", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const chatId = "-99";
+  const event = { botId: binding.telegram.config.botId, chatId, actorId: "22", triggeredAt: "2026-11-30T12:00:02.000Z",
+    updateId: 5, present: true, context: { chat: { type: "supergroup" as const, isForum: true } } };
+  const initial = binding.telegram.config;
+  assert.equal(applyTelegramMembership(binding.telegram, { ...event, actorId: "23" }), initial);
+  assert.equal(applyTelegramMembership(binding.telegram, { ...event, botId: "999" }), initial);
+  const uninformed = applyTelegramMembership(binding.telegram, event);
+  assert.equal(uninformed.chats[chatId], event.triggeredAt);
+  assert.equal(uninformed.conversationConsent?.[chatId], undefined);
+  binding.telegram.config = setupTelegramConversation(initial, "22", [], cutoff);
+  const enrolled = applyTelegramMembership(binding.telegram, event);
+  assert.deepEqual(enrolled.conversationReception?.[chatId], { allSince: event.triggeredAt, topics: {} });
+  assert.deepEqual(enrolled.conversationConsent?.[chatId]?.["22"], { allowed: true, decidedAt: event.triggeredAt, setup: "membership" });
+  binding.telegram.config = enrolled;
+  assert.equal(applyTelegramMembership(binding.telegram, event), enrolled);
+  const ordinary: TelegramIncoming = { ...telegramMessage, target: { ...telegramTarget, chatId }, addressing: { kind: "unaddressed" },
+    conversationTopic: "7", triggeredAt: event.triggeredAt };
+  assert.equal(matchesTelegramReception(ordinary, binding.telegram, []), false);
+  assert.equal(matchesTelegramReception({ ...ordinary, triggeredAt: "2026-11-30T12:00:03.000Z" }, binding.telegram, []), true);
+  enrolled.conversationReception![chatId] = { topics: { 7: event.triggeredAt } };
+  binding.telegram.config = applyTelegramMembership(binding.telegram, { ...event, updateId: 6 });
+  assert.deepEqual(binding.telegram.config.conversationReception?.[chatId], { topics: { 7: event.triggeredAt } });
+  binding.telegram.config = applyTelegramMembership(binding.telegram, { ...event, present: false, actorId: "23", updateId: 7 });
+  assert.equal(binding.telegram.config.chats[chatId], undefined);
+  assert.equal(binding.telegram.config.conversationConsent?.[chatId], undefined);
+  await inbox.saveState(binding);
+  const saved = await inbox.peekState();
+  assert.ok(hasTelegram(saved));
+  assert.equal(applyTelegramMembership(saved.telegram, event), saved.telegram.config);
+  saved.telegram.config = applyTelegramMembership(saved.telegram, { ...event, updateId: 8 });
+  assert.ok(saved.telegram.config.chats[chatId]);
+  saved.telegram.config = disconnectTelegramChat(saved.telegram.config, chatId, event.triggeredAt);
+  assert.equal(applyTelegramMembership(saved.telegram, { ...event, updateId: 9 }), saved.telegram.config);
+  const upgraded = setupTelegramConversation(uninformed, "22", [chatId], "2026-11-30T12:00:03.000Z");
+  assert.equal(upgraded.conversationConsent?.[chatId]?.["22"].setup, "pairing");
+  assert.equal(upgraded.conversationConsent?.[chatId]?.["23"], undefined);
+});
+
 test("Telegram migration retires only authorized predecessor scope and preserves immutable history", async t => {
   const { inbox, state } = await fixture(t);
   const binding = telegramBinding(state);
@@ -867,9 +909,6 @@ test("Telegram ordinary messages require current consent, historical admission w
   assert.deepEqual(resolveTelegramReplyTarget(binding, telegramReference(telegramTarget)), telegramTarget);
   assert.equal(await inbox.acceptTelegramReaction(binding, "10", { updateId: 1, chatId, messageId: 42, senderId: "22",
     triggeredAt: cutoff, old: [], next: [{ type: "emoji", emoji: "👍" }], context: { chat: { type: "supergroup" } } }, []), "irrelevant");
-  const feedback = { ...record, status: "delivered" as const, deliveredAt: cutoff, dispatchedAt: cutoff,
-    envelopeDigest: digest("receipt"), feedback: { status: "queued" as const } };
-  await assert.rejects(inbox.saveState({ ...binding, messages: { [ordinary.id]: feedback } }), /Invalid Telegram inbox record/);
   const revoke = { ...control, allowed: false, target: { ...telegramTarget, messageId: 43 } };
   assert.equal(await inbox.acceptTelegramConsent(binding, revoke), "accepted");
   assert.equal(await inbox.acceptTelegramConsent(binding, control), "irrelevant");

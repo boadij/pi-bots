@@ -64,7 +64,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     const body = JSON.parse(String(init?.body));
     if (method === "setMessageReaction") {
       reactions.push(body.message_id);
-      assert.equal(String(body.chat_id), chatId);
+      assert.equal(String(body.chat_id), body.message_id === b.message.message_id ? groupId : chatId);
       return ok(true);
     }
     if (method === "getUpdates") {
@@ -149,10 +149,6 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   const delivered = (id: number) => until(async () => {
     const value = await record(id);
     if (value?.status !== "delivered" || isGitHubRecord(value)) return;
-    if (id === b.message.message_id) {
-      assert.equal(value.feedback, undefined);
-      return value;
-    }
     return value.feedback?.status === "applied" ? value : undefined;
   }, "delivery and feedback " + id);
   const exactEnvelope = async (id: number, body: string) => {
@@ -227,7 +223,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   for (const [i, value] of confirmed.entries()) assert.deepEqual(await record(i + 1), value);
   assert.ok(modelInputs[2].includes(textE));
   assert.equal(faux.state.callCount, 3);
-  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 3, 4, 5]);
+  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
 });

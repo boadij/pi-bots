@@ -35,12 +35,28 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
     requests.push(request);
     return ok(requests.length === 1 ? values : []);
   }), { signal, fence() {}, handle(value) { received.push(value); },
-    shouldStop: () => received.length === values.length, allowedUpdates: ["message", "managed_bot", "message_reaction"], onError(error) { throw error; } });
+    shouldStop: () => received.length === values.length, allowedUpdates: ["message", "managed_bot", "message_reaction", "my_chat_member"], onError(error) { throw error; } });
   assert.equal(signal.aborted, false);
   assert.equal(received.length, values.length);
-  assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot", "message_reaction"], limit: 20, timeout: 30 });
+  assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot", "message_reaction", "my_chat_member"], limit: 20, timeout: 30 });
   return received;
 }
+
+void test("native bot membership distinguishes addition, removal and role changes", async () => {
+  const membership = (status: string, is_member?: boolean) => ({ status, user: bot, is_member });
+  const event = (oldStatus: string, newStatus: string, isMember?: boolean) => ({
+    chat, from: human, date: base.date, old_chat_member: membership(oldStatus), new_chat_member: membership(newStatus, isMember),
+  });
+  const received = await receive([event("left", "member"), event("member", "administrator"),
+    event("administrator", "restricted", true), event("member", "restricted", false), event("member", "kicked")].map((value, i) =>
+      ({ update_id: i + 1, my_chat_member: value })));
+  assert.deepEqual(received.map(v => v.kind === "membership" ? v.present : v.kind), [true, "ignored", "ignored", false, false]);
+  const first = received[0];
+  assert.ok(first.kind === "membership");
+  assert.equal(first.actorId, "42");
+  assert.equal(first.botId, "123");
+  assert.equal(first.chatId, "-1001");
+});
 
 void test("native group migration is a service event independent of sender and addressing", async () => {
   const old = { message_id: 7, date: base.date, chat: { id: -22, type: "group" } };

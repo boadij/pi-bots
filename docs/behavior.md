@@ -517,13 +517,15 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    persists authorization and activation together; the listener starts
    automatically after verification. Pairing is single-use, expires in five
    minutes and does not itself deliver a request.
-3. For groups or forums, open the assigned bot's **Chats → Connect group /
-   forum**. An already paired human must complete pairing. This explicitly
-   opts in to full group reception; Pi requests and verifies the capability.
-   Remove and re-add the bot if needed after BotFather privacy changes.
-   Transport visibility is distinct from [group reception](#group-conversations).
-   Both sender and chat must be authorized by ID. Names and usernames shown
-   in settings are last observed descriptions, not authorization keys.
+3. Add the configured bot directly to a Telegram group or forum as an
+   authorized human. Native membership transitions enroll and disconnect
+   groups while the listener is available. The first private self-pairing
+   includes informed group-participation disclosure. Pi prepares full group
+   visibility when starting the listener; remove and re-add the bot if needed
+   after BotFather privacy changes. **Chats → Connect group / forum** remains
+   a recovery path if an enrollment event was missed. Transport visibility
+   is distinct from [group reception](#group-conversations). Both sender and
+   chat must be authorized by ID, never by display name.
 
 Escape or Cancel stops the waiting attempt and returns to settings. An
 expired attempt can be retried. Reopening `/bot-config` cancels and settles
@@ -577,9 +579,28 @@ successor settings take precedence. If the migration update is missed or expired
 use **Connect group / forum** again and remove the obsolete chat authorization.
 Enabling topics in an existing supergroup does not require re-pairing.
 
-Pairing grants no personal consent. Re-pairing an authorized group preserves
-its settings. Older v6 inboxes have no implicit grants. Older extensions may
-reject v6 inboxes containing the new fields or records; avoid downgrading.
+An informed human who completes self-pairing explicitly accepts that their
+subsequent deliberate native addition of the bot to a group opts in their
+own ordinary messages in that group. The resulting membership update
+establishes only that actor's group-specific grant; it grants no permission
+for other participants. An authorized but not yet informed human can enroll a
+group, but ordinary reception still requires their individual consent.
+
+For previously configured bots, **Chats → Enable my group participation**
+lets the operator select existing groups and verify their own identity once.
+This explicitly expands selected addressed-only groups to all messages with
+fresh cutoffs, preserves selected-topic restrictions and grants consent only
+for that verified person's own messages. Existing grants are retained.
+Older v6 inboxes have no implicit grants or disclosure acceptance.
+Older extensions may reject the new fields; avoid downgrading.
+
+Native membership decisions are saved before ACK and ordered per chat using
+event time and update ID. Removing or banning the bot disconnects the group
+regardless of the actor, and local removal fences older replayed additions.
+Promotion and demotion do not change reception. A later authorized addition
+establishes fresh cutoffs. Membership changes that expire while the listener
+is offline cannot be inferred; use the recovery connection or remove and
+re-add the bot. No complete membership inventory is available.
 
 The Bot API provides no general topic list. To surface a missing topic, have
 an authorized sender mention the bot there. Names may be unavailable; use
@@ -600,8 +621,9 @@ that the intended use, disclosure, data handling, retention and deletion meet
 and applicable law. Do not enable broader processing without that assessment.
 Consent is not permission to scrape public groups or collect AI datasets.
 
-Each authorized human sends one exact plain-text command in the connected
-group, using the receiving bot's verified username or alias:
+Other authorized humans (or those who have not completed informed setup)
+can send one exact plain-text command in the connected group using the
+receiving bot's verified username or alias:
 
 - `/allow_conversation@reviewer_bot` to opt in for that bot and group.
 - `/revoke_conversation@reviewer_bot` to withdraw.
@@ -611,6 +633,8 @@ are saved before ACK and do not reach the agent or get delivery feedback.
 The latest decision, including withdrawal, prevents stale controls from
 restoring consent. Telegram message IDs order same-second events in the chat;
 a local withdrawal requires a strictly later timestamp to grant again.
+Membership and verified setup grants do not have a chat-local message ID;
+ordinary messages must have a strictly later timestamp than these grants.
 The operator can withdraw locally even while paused, but cannot grant consent.
 Remote withdrawal takes effect only once observed and saved; offline controls
 can be delayed or lost to Telegram's retention limit.
@@ -798,8 +822,8 @@ for a first request without a verifiable transcript. Oversized artifacts
 not truncated. Fan-in still uses the total envelope byte budget. Delivery
 is not task completion.
 
-Unaddressed messages use the same delivery path and internal receipts, but
-never trigger automatic 👀 feedback. The agent decides whether to participate.
+Unaddressed messages use the same delivery path, internal receipts and
+automatic 👀 feedback when enabled. The agent decides whether to participate.
 These messages remain valid reply destinations; conversational scope limits
 reception, not publication.
 

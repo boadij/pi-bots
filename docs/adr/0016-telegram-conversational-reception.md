@@ -1,6 +1,6 @@
 # 0016: Telegram conversational reception
 
-**Status:** Accepted
+**Status:** Accepted; group enrollment, informed operator setup and automatic delivery feedback superseded by [0017](0017-telegram-native-enrollment.md).
 
 ## Context
 

@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote } from "./inbox.ts";
+import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent } from "./inbox.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -118,7 +118,7 @@ export function selectTelegramPublication(body: string): TelegramPublication {
   if (!body.trim() || unpairedSurrogate.test(body) || Buffer.byteLength(body) > 262_144) throw new TelegramError("invalid_request", true);
   return [...body].length <= 32_768 ? "rich" : "document";
 }
-export type TelegramUpdateKind = "message" | "managed_bot" | "message_reaction";
+export type TelegramUpdateKind = "message" | "managed_bot" | "message_reaction" | "my_chat_member";
 
 export class TelegramClient {
   readonly #token: string;
@@ -191,7 +191,7 @@ export class TelegramClient {
   }
 
   async getUpdates(allowedUpdates: readonly TelegramUpdateKind[], offset?: number, signal?: AbortSignal) {
-    if (!allowedUpdates.length || allowedUpdates.some(kind => kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction") ||
+    if (!allowedUpdates.length || allowedUpdates.some(kind => kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction" && kind !== "my_chat_member") ||
       (offset !== undefined && (!Number.isSafeInteger(offset) || offset <= 0))) throw new TelegramError("invalid_request", true);
     const batch = array(await this.#call("getUpdates", {
       allowed_updates: allowedUpdates, limit: 20, offset, timeout: offset === undefined ? 30 : 0,
@@ -292,6 +292,7 @@ export type TelegramMessage = {
 export type TelegramUpdate =
   | { updateId: number; kind: "message"; message: TelegramMessage }
   | { updateId: number; kind: "managed_bot"; creatorId: string; botId: string }
+  | ({ kind: "membership" } & TelegramMembershipEvent)
   | ({ kind: "reaction" } & TelegramReactionInput)
   | { updateId: number; kind: "unsupported"; message: TelegramMessage }
   | { updateId: number; kind: "migration"; fromChatId: string; toChatId: string; triggeredAt: string; context?: TelegramContext }
@@ -428,9 +429,34 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   if (fields.length !== 1) invalid();
   const kind = fields[0];
   const ignored = { updateId, kind: "ignored" } as const;
-  if ((kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction") || !allowed.includes(kind)) {
+  if ((kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction" && kind !== "my_chat_member") || !allowed.includes(kind)) {
     object(value[kind]);
     return ignored;
+  }
+  if (kind === "my_chat_member") {
+    const event = object(value.my_chat_member);
+    const chat = object(event.chat);
+    const chatType = chat.type;
+    if (chatType !== "group" && chatType !== "supergroup") return ignored;
+    const chatId = String(integer(chat.id, -MAX_ID, -1));
+    const actor = user(event.from);
+    const member = (raw: unknown) => {
+      const entry = object(raw);
+      const subject = user(entry.user);
+      if (!subject.bot) invalid();
+      const status = entry.status;
+      const present = status === "creator" || status === "administrator" || status === "member" ? true :
+        status === "restricted" ? boolean(entry.is_member) : status === "left" || status === "kicked" ? false : invalid();
+      return { botId: subject.id, present };
+    };
+    const previous = member(event.old_chat_member);
+    const next = member(event.new_chat_member);
+    if (previous.botId !== next.botId) invalid();
+    if (previous.present === next.present) return ignored;
+    return { updateId, kind: "membership", botId: next.botId, chatId, actorId: actor.bot ? undefined : actor.id,
+      triggeredAt: new Date(integer(event.date, 1, 8_640_000_000_000) * 1000).toISOString(), present: next.present,
+      context: { sender: actor.bot ? undefined : actor.peer, chat: { ...peer(chat, chat.title), type: chatType,
+        isForum: chatType === "supergroup" && typeof chat.is_forum === "boolean" ? chat.is_forum : undefined } } };
   }
   if (kind === "message_reaction") {
     const event = object(value.message_reaction);

@@ -3533,11 +3533,13 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
             entities: [{ type: "mention", offset: 0, length: 11 }],
           } })),
         ]);
+        if (phase === "group") return telegramOk([{ update_id: 4, my_chat_member: { chat: basicGroup, from: telegramHuman, date: now(),
+          old_chat_member: { user: telegramBot, status: "left" }, new_chat_member: { user: telegramBot, status: "member" } } }]);
         const link = s.telegramWaits.at(-1)?.match(/https:\/\/t\.me\/\S+/)?.[0];
         assert.ok(link);
-        const challenge = new URL(link).searchParams.get(phase === "private" ? "start" : "startgroup");
+        const challenge = new URL(link).searchParams.get("start");
         assert.ok(challenge);
-        return telegramOk([{ update_id: 4, message: { chat: phase === "private" ? privateChat : basicGroup,
+        return telegramOk([{ update_id: 4, message: { chat: privateChat,
           message_id: 4, from: telegramHuman, date: now(), text: "/start " + challenge, entities: [{ type: "bot_command", offset: 0, length: 6 }] } }]);
       } finally { activePolls--; }
     }
@@ -3576,10 +3578,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(h.sent.length, 0);
   phase = "listen";
   await waitFor(() => activePolls === 1);
+  await s.command("bot-stop");
   phase = "group";
   queued = false;
-  s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
-  await s.command("bot-config");
+  await s.command("bot");
+  await waitFor(async () => (await s.observeState())?.telegram?.config.chats["-22"]);
   await waitFor(() => activePolls === 1);
   assert.equal(s.statuses.at(-1), "● TG @Review_bot");
   assert.deepEqual(s.footerColors.slice(-2), [["success", "●"], ["accent", "TG"]]);
@@ -3589,7 +3592,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   const paused = await s.inbox.peekState();
   assert.ok(hasTelegram(paused) && !paused.telegram.active && paused.telegram.activatedAt);
   assert.deepEqual(paused.telegram.config.conversationReception, { "-22": { allSince: paused.telegram.config.chats["-22"], topics: {} } });
-  assert.equal(paused.telegram.config.conversationConsent, undefined);
+  assert.equal(paused.telegram.config.conversationConsent?.["-22"]?.["42"].setup, "membership");
   assert.equal(s.statuses.at(-1), "○ TG @Review_bot · paused");
   phase = "topic";
   queued = false;
@@ -4578,7 +4581,7 @@ test("Telegram native context and reactions share durable admission, including p
   let s: ReturnType<Awaited<ReturnType<typeof harness>>["session"]>;
   const fakeFetch = telegramFixture(async (method, body, signal) => {
     if (method === "getUpdates") {
-      assert.deepEqual(body.allowed_updates, ["message", "message_reaction"]);
+      assert.deepEqual(body.allowed_updates, ["message", "message_reaction", "my_chat_member"]);
       if (++polls === 1) {
         polling.release();
         await publishing.promise;
