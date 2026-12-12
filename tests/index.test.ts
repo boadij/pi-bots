@@ -4545,7 +4545,7 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     });
     const both = await s.inbox.peekState();
     assert.ok(both?.github?.active && both.telegram?.active);
-    assert.equal(s.statuses.at(-1), "● GH @bot · 1 pending │ ● TG @Review_bot · 1 pending");
+    await waitFor(() => s.statuses.at(-1) === "● GH @bot · 1 pending │ ● TG @Review_bot · 1 pending");
     const context = await s.promptContext("custom");
     assert.match(String(context.message?.content), /"platform":"GitHub"/);
     assert.match(String(context.message?.content), /"platform":"Telegram"/);
