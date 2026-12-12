@@ -3498,7 +3498,7 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.ok(s.telegramWaits[0].includes("https://t.me/newbot/Manager_bot\n"));
   assert.equal(s.confirmationTitles.length, 1);
   assert.equal(s.confirmationTitles[0], "Connect @Review_bot?");
-  assert.equal(s.confirmationMessages[0], "Your Telegram user: 42\n\nConnecting enables AI processing and stored group context, including other bots’ messages, with your consent.");
+  assert.equal(s.confirmationMessages[0], "Your Telegram user: 42\n\nConnecting enables AI processing and stored context from your messages in groups you add the bot to, and other bots’ messages.");
   assert.ok(accounts.list().some(account => account.botId === "710"));
   assert.equal(s.selectionTitles.some(title => title.startsWith("Telegram › @Review_bot")), accepted);
   if (!accepted) {
@@ -3515,7 +3515,7 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.deepEqual(Object.keys(config.senders), ["42"]);
   assert.deepEqual(Object.keys(config.chats).sort(), ["-1001", "42"]);
   assert.ok(config.groupEnrollment?.["42"]);
-  assert.ok(config.peerReception);
+  assert.equal(config.peerReception, undefined, "peer reception needs no opt-in");
   assert.equal(config.conversationConsent?.["-1001"]?.["42"]?.allowed, true);
   s.selections.push("Telegram", 0, "Add to group link");
   await s.command("bot-config");
@@ -4157,7 +4157,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   s.setIdle(false);
   await s.start();
   await waitFor(() => listening);
-  s.selections.push("Telegram", 0, "Chats", "Advanced", "Recover missing group");
+  s.selections.push("Telegram", 0, "Chats", "Recover missing group");
   await s.command("bot-config");
   assert.ok(ack);
   assert.ok(!s.notifications.some(message => message.startsWith("Unsupported Telegram request")));
@@ -4205,7 +4205,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   assert.equal(removed.telegram.config.conversationConsent, undefined);
 });
 
-test("Telegram existing group peer context requires one confirmation and can be muted independently", async t => {
+test("Telegram peer context is enabled by default and can be muted independently", async t => {
   const fakeFetch = telegramFixture(async () => assert.fail("paused listener"));
   const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
   const id = "telegram-peer-settings";
@@ -4221,13 +4221,9 @@ test("Telegram existing group peer context requires one confirmation and can be 
     s.selections.push("Telegram", 0, "Chats", ...choices);
     await s.command("bot-config");
   };
-  s.confirmations.push(false);
-  await settings("Advanced", "Enable other bot messages");
-  assert.equal((await s.inbox.peekState())?.telegram?.config.peerReception, undefined);
-  await settings("Advanced", "Enable other bot messages");
   const enabled = await s.inbox.peekState();
-  assert.ok(hasTelegram(enabled) && !enabled.telegram.active && enabled.telegram.config.peerReception);
-  assert.ok(enabled.telegram.config.peerReception.externalSince);
+  assert.ok(hasTelegram(enabled) && !enabled.telegram.active);
+  assert.equal(enabled.telegram.config.peerReception, undefined);
   assert.deepEqual(enabled.telegram.config.conversationReception, saved.telegram.config.conversationReception);
   assert.equal(enabled.telegram.config.conversationConsent, undefined);
   await settings("Group -1001", "Messages from other bots");
@@ -4296,7 +4292,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
     await s.inbox.saveState({ ...state, telegram: { ...state.telegram, config: { ...state.telegram.config, senders: { "43": state.telegram.activatedAt! }, chats: { "43": state.telegram.activatedAt! } } } });
   } finally { await lock.close(); }
   await s.start(); // reload the changed scope under the session writer
-  s.selections.push("Telegram", 0, "Chats", "Advanced", "Recover missing group");
+  s.selections.push("Telegram", 0, "Chats", "Recover missing group");
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(hasTelegram(current));

@@ -231,13 +231,6 @@ export class TelegramAccounts {
     });
   }
 
-  /** Registration is the operator's profile-local peer trust boundary. No token leaves the registry. */
-  isAgentPeer(botId: string): boolean {
-    this.#ensure();
-    const account = this.#credential(botId);
-    return account?.role === 'agent' && !account.needsAttention;
-  }
-
   reservation(botId: string): TelegramOwner | undefined {
     if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
     this.#ensure();

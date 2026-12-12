@@ -8,7 +8,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, kn
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent, setupTelegramConversation, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
+  applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent, setupTelegramConversation, grantTelegramGroupEnrollment, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
   telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord,
   addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramGeneral, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
@@ -480,10 +480,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   const registry = () => new TelegramAccounts(agentDir(), telegramFetch);
-  const telegramPeer = (senderId: string) => {
-    try { return registry().isAgentPeer(senderId); }
-    catch { return false; } // A missing or unreadable peer credential grants no authority.
-  };
   const owner = telegramOwner;
   const telegramOwns = (b: Binding, run: TelegramRuntime | undefined) => Boolean(run && b.telegram === run && bound(b) &&
     !b.blocked && !run.controller.signal.aborted && run.operation?.fence());
@@ -505,7 +501,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (!telegramLive(b, run) || !state?.telegram?.active || !sameTelegramAuthorization(state.telegram.config, config)) {
         throw new WritePreparationError("authority_changed");
       }
-      const resolved = resolveTelegramReplyTarget(state, thread, telegramPeer);
+      const resolved = resolveTelegramReplyTarget(state, thread);
       if (!resolved || telegramReference(resolved) !== telegramReference(target)) throw new WritePreparationError("destination_rejected");
     };
     return { b, run, operation, signal, sameSession, assertLive };
@@ -557,7 +553,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           const config = latest.telegram.config;
           const previous = config.metadata?.chats[chatId];
           if (!chat && !previous) return;
-          const snapshot = telegramConversationSnapshot(latest, chatId, operation.identity.usernames, telegramPeer);
+          const snapshot = telegramConversationSnapshot(latest, chatId, operation.identity.usernames);
           if (details.administratorIds) details.administratorIds = details.administratorIds.filter(id =>
             id === config.botId || snapshot?.observedParticipants.some(p => p.id === id)).sort().slice(0, 64);
           const { observedAt: priorAt, ...priorDetails } = previous?.details ?? {};
@@ -657,7 +653,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (update.kind === "unsupported") {
         const source = telegramMessageSource(operation.identity, update.message);
         observePeer(source, "unsupported publication");
-        if (source && source.addressing.kind !== "unaddressed" && matchesTelegramReception(source, state.telegram, operation.identity.usernames, telegramPeer)) {
+        if (source && source.addressing.kind !== "unaddressed" && matchesTelegramReception(source, state.telegram, operation.identity.usernames)) {
           const chat = source.target.chatId;
           const problems = b.telegramUnsupported ??= new Map();
           if ((problems.get(chat) ?? 0) < source.target.messageId) {
@@ -690,9 +686,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         const message = normalizeTelegramMessage(operation.identity, update.message);
         if (message) {
-          const result = await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic, telegramPeer);
+          const result = await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic);
           observePeer(message, result === "irrelevant" ?
-            telegramReceptionExclusion(message, state.telegram, operation.identity.usernames, telegramPeer) ?? result : result);
+            telegramReceptionExclusion(message, state.telegram, operation.identity.usernames) ?? result : result);
           if (result === "accepted") {
             schedulePump(b);
             refreshTelegramGroup(b, message.target.chatId);
@@ -763,8 +759,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const fence = () => { if (!telegramOwns(b, run)) throw new TelegramError("conflict"); };
         const config = b.state?.telegram?.config;
         run.groupVisibility = operation.identity.canReadAllGroupMessages ? "account setting verified" : "not verified";
-        if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages &&
-          (config?.groupEnrollment || config?.peerReception || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-")))) {
+        const groupContext = !!config?.groupEnrollment || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
+        if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages && groupContext) {
           try { await accounts.setGroupReception(operation, signal); run.groupVisibility = "account setting verified; re-add if needed"; }
           catch {
             run.groupVisibility = "verification failed";
@@ -773,7 +769,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }
         }
         fence();
-        if (config?.peerReception && operation.identity.canJoinGroups) {
+        if (groupContext && operation.identity.canJoinGroups) {
           try { await accounts.enablePeerReception(operation, signal); run.peerVisibility = "requested; coverage unverified"; }
           catch {
             run.peerVisibility = "enable request failed";
@@ -1179,7 +1175,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (telegram) {
         const { b, run, operation, signal, sameSession, assertLive } = telegram;
         const { thread, body } = params;
-        const target = b.state && resolveTelegramReplyTarget(b.state, thread, telegramPeer);
+        const target = b.state && resolveTelegramReplyTarget(b.state, thread);
         if (!target) return reject("destination_rejected");
         let mode;
         try { mode = selectTelegramPublication(body); }
@@ -1267,7 +1263,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
 
   async function queueTelegramFeedback(b: Binding, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
     if (isGitHubRecord(r) || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
-        !matchesTelegramBinding(r.source, state.telegram, telegramPeer)) return r;
+        !matchesTelegramBinding(r.source, state.telegram)) return r;
     // Receipt reconciliation can precede Telegram verification at session startup.
     // Queue only the durable receipt intent; actual feedback still requires live
     // account ownership and full current addressing/username validation.
@@ -1290,7 +1286,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined);
     const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
       ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);
-    const eligibleRecords = records.filter(r => matchesTelegramDelivery(r, state.telegram, operation.identity.usernames, telegramPeer));
+    const eligibleRecords = records.filter(r => matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));
     const due = (r: TelegramRecord) => r.feedback?.status === "queued" ? now : telegramFeedbackRetryAt(r.feedback, now) ?? Infinity;
     const earliest = eligibleRecords.reduce((at, r) => Math.min(at, due(r)), Infinity);
     if (!Number.isFinite(earliest)) return;
@@ -1312,7 +1308,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const eligible = () => {
           const telegram = b.state?.telegram;
           return telegramLive(b, run) && !!telegram?.config.writesEnabled &&
-            matchesTelegramDelivery(candidate, telegram, operation.identity.usernames, telegramPeer);
+            matchesTelegramDelivery(candidate, telegram, operation.identity.usernames);
         };
         const saved = await serialized(async () => eligible() && b.state?.messages[candidate.messageId] === candidate && patchRecord(b, attempt));
         if (!saved || !eligible() || Date.now() >= Date.parse(firstAttemptAt) + telegramFeedbackWindow) return;
@@ -1478,7 +1474,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (!bound(b)) return;
       if (!live(r)) continue;
       const eligible = isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, s.replies) :
-        matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames, telegramPeer);
+        matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames);
       if (!eligible) {
         b.holds.set(r.messageId, "excluded by current configuration");
         continue;
@@ -1502,9 +1498,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
     // Both pump and startup hold serialization through submission. Consent edits share
     // that queue; local binding edits also invalidate the listener checked by live().
-    const livePeer = (record: ProviderRecord) => isGitHubRecord(record) || !record.source.senderBot ||
-      matchesTelegramDelivery(record, s.telegram!, run!.operation!.identity.usernames, telegramPeer);
-    const ready = selected.filter(({ record }) => live(record) && livePeer(record));
+    const ready = selected.filter(({ record }) => live(record));
     if (!ready.length || !canSubmit()) return;
     const messages = { ...s.messages };
     for (const { attempt } of ready) messages[attempt.messageId] = attempt;
@@ -1513,8 +1507,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (!bound(b)) return;
     const unsent: ProviderRecord[] = [];
     for (const { record: r, text, bodyStart } of ready) {
-      // Peer registration can change in another session while the receipt attempt is saved.
-      if (!live(r) || !canSubmit() || !livePeer(r) || (!startup && passivePeer(r) && !hasPersistedTranscript(b.file))) {
+      if (!live(r) || !canSubmit() || (!startup && passivePeer(r) && !hasPersistedTranscript(b.file))) {
         unsent.push(r);
         continue;
       }
@@ -2182,7 +2175,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         chats: Object.keys(tg.config.chats).sort(), authorizedSenders: Object.keys(tg.config.senders).sort(),
         groupReception: Object.keys(tg.config.chats).filter(id => id.startsWith("-")).sort().map(chatId => ({
           chatId, mode: receptionLabel(tg.config, chatId, true), hasConsent: consentingSenders(tg.config, chatId) > 0,
-          peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : tg.config.peerReception?.externalSince ? "all bots, passive" : "registered peers, passive",
+          peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
         })),
         receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled,
       }] : []),
@@ -2198,7 +2191,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const relevant = (startup && groupRecords.find(r => matchesStartup(r, startup))) || groupRecords.at(-1);
     const chatId = relevant && !isGitHubRecord(relevant) ? relevant.source.target.chatId : undefined;
     const conversation = chatId && hasTelegram(b.state) ? telegramConversationSnapshot(b.state, chatId,
-      b.telegram?.operation?.identity.usernames ?? [], telegramPeer) : undefined;
+      b.telegram?.operation?.identity.usernames ?? []) : undefined;
     if (chatId) refreshTelegramGroup(b, chatId);
     const data = JSON.stringify(config.length ? { bindings: config, ...(conversation ? { telegramConversation: conversation } : {}) } : { binding: "not configured or unavailable" })
       .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
@@ -2399,7 +2392,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const policies = retained?.telegram.config.conversationReception;
         const peerReception = retained?.telegram.config.peerReception;
         let config: TelegramConfig = { botId, assignmentId: claim.owner.assignmentId,
-          peerReception: peerReception && { since: at, externalSince: peerReception.externalSince && at, chats: peerReception.chats && Object.fromEntries(
+          peerReception: peerReception && { since: at, chats: peerReception.chats && Object.fromEntries(
             Object.entries(peerReception.chats).map(([id, value]) => [id, value === false ? false as const : at])) },
           conversationReception: policies && Object.fromEntries(Object.entries(policies).map(([id, policy]) =>
             [id, policy.allSince ? { allSince: at, topics: {} } : { topics: floors(policy.topics) }])),
@@ -2407,7 +2400,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           senders: retained ? floors(retained.telegram.config.senders) : {}, chats: retained ? floors(retained.telegram.config.chats) : {},
           metadata: retained?.telegram.config.metadata };
         if (setup) {
-          config = setupTelegramConversation(authorizeTelegramChat(config, setup.creatorId, setup.creatorId, at), setup.creatorId, [], at);
+          config = setupTelegramConversation(authorizeTelegramChat(config, setup.creatorId, setup.creatorId, at), setup.creatorId, at);
         }
         const next: BoundTelegramState = retained || setup
           ? { ...sessionHistory(b), telegram: { config, active: true, activatedAt: at } }
@@ -2431,10 +2424,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       chats: { ...config.chats, [chatId]: config.chats[chatId] ?? at } };
   }
 
-  const telegramDisclosure = "Connecting enables AI processing and stored group context, including other bots’ messages, with your consent.";
+  const telegramDisclosure = "Connecting enables AI processing and stored context from your messages in groups you add the bot to, and other bots’ messages.";
 
-  async function pairTelegram(b: Binding, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal,
-    upgradeGroups?: readonly string[]) {
+  async function pairTelegram(b: Binding, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal) {
     const state = b.state;
     const manager = account.role === "manager";
     if (!manager && (!hasTelegram(state) || state.telegram.config.botId !== account.botId)) throw new ConfigError("Select and bind this Telegram account first.");
@@ -2457,8 +2449,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         if (refreshed && !refreshed.telegram.active && refreshed.telegram.activatedAt && telegramReady(refreshed)) {
           throw new ConfigError("Resume the paused listener with /bot before pairing, so its authorized backlog is preserved.");
         }
-        const informedSetup = !manager && kind === "private" && (!refreshed?.telegram.activatedAt || upgradeGroups !== undefined);
-        const groupLabels = upgradeGroups?.map(id => telegramChatLabel(refreshed!.telegram.config, id)).join(", ");
+        const informedSetup = !manager && kind === "private" && !refreshed?.telegram.activatedAt;
         if (kind === "group") {
           if (!refreshed || !Object.keys(refreshed.telegram.config.senders).length) throw new ConfigError("Pair a private chat before enrolling a group.");
           if (!await b.ctx.ui.confirm("Recover Telegram group connection?",
@@ -2481,11 +2472,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             shouldStop: () => saved, onError: error => telegramError(b, error),
             handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
               const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
-              if (!await b.ctx.ui.confirm(initial ? "Connect @" + account.username + "?" : informedSetup ? "Confirm your group participation?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
+              if (!await b.ctx.ui.confirm(initial ? "Connect @" + account.username + "?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
                 (kind === "group" ? "\nChat: " + peerLabel(context?.chat, chatId, "Chat") : "") +
-                (informedSetup ? "\n\n" + telegramDisclosure +
-                  (groupLabels ? "\nAlso opt in my messages in: " + groupLabels +
-                    ". Addressed-only groups switch to All messages; topic restrictions stay." : "") : ""), { signal })) {
+                (informedSetup ? "\n\n" + telegramDisclosure : ""), { signal })) {
                 cancel();
                 throw new ConfigError("Pairing was not confirmed.");
               }
@@ -2503,13 +2492,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
                   let config = authorizeTelegramChat(latest.telegram.config, senderId, chatId, at);
                   if (kind === "group" && !Object.hasOwn(latest.telegram.config.chats, chatId)) {
                     config.conversationReception = { ...config.conversationReception, [chatId]: { allSince: at, topics: {} } };
+                    config = grantTelegramGroupEnrollment(config, chatId, senderId, at, "pairing");
                   }
-                  if (informedSetup) {
-                    // A concurrent membership change must not reinterpret a selected group's consent.
-                    if (upgradeGroups?.some(id => !Object.hasOwn(latest.telegram.config.chats, id) ||
-                      latest.telegram.config.chats[id] !== refreshed.telegram.config.chats[id])) throw new TelegramError("conflict");
-                    config = setupTelegramConversation(config, senderId, upgradeGroups ?? [], at);
-                  }
+                  if (informedSetup) config = setupTelegramConversation(config, senderId, at);
                   const configured = { ...latest, telegram: { ...latest.telegram, config: context ? observeTelegram(config, {
                     chatId, senderId, context, triggeredAt: triggeredAt ?? at,
                   }) : config } };
@@ -2807,7 +2792,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         const scope = reuse ? "\nAuthorized chats: " + telegramScopeLabel(reuse.telegram.config, true) +
           "\nConversational consent must be granted again for this session." +
-          (reuse.telegram.config.peerReception ? "\nPeer context remains enabled with fresh cutoffs and existing mutes." : "") +
+          "\nPassive peer context uses fresh cutoffs and preserves existing mutes." +
           "\nAuthorized senders: " + telegramScopeLabel(reuse.telegram.config, false) +
           "\nReplies & feedback: " + (reuse.telegram.config.writesEnabled ? "Enabled" : "Disabled") : "\nConnect and confirm a private chat again.";
         if (!await confirm(sameSession(observed) ? "Finish interrupted setup for @" + account.username + "?" :
@@ -2895,14 +2880,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       // exact account and creator must be explicitly approved before claiming.
       return registered?.managedSetup && !registered.needsAttention ? registered : undefined;
     };
-    const pair = async (account: TelegramAccount, kind: "private" | "group", upgradeGroups?: readonly string[]) => {
+    const pair = async (account: TelegramAccount, kind: "private" | "group") => {
       const state = currentBinding(account.botId);
       if (!state) return;
       if (!state.telegram.active && state.telegram.activatedAt && telegramReady(state)) {
         if (!await confirm("Resume listening to connect another chat?", "Resume first so already authorized requests are preserved.")) return;
         await activateTelegram(b, signal);
       }
-      await pairTelegram(b, account, kind, signal, upgradeGroups);
+      await pairTelegram(b, account, kind, signal);
     };
     const saveAccess = async (change: (config: TelegramConfig) => TelegramConfig) => {
       try {
@@ -2942,7 +2927,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const expansion = selection.kind === "all" ? !previous?.allSince :
         selection.kind === "topics" && selection.topics.some(topic => !conversationSince(previous, topic));
       if (expansion && !await confirm("Receive more group messages?", title +
-        ": messages from allowed participants who opted in may start AI runs and be stored. Share consent instructions and your privacy policy first.")) return;
+        ": messages from allowed, consenting humans may start AI runs; other bots provide passive context unless muted. Share consent instructions and your privacy policy first.")) return;
       await saveAccess(latest => {
         const policies = { ...latest.conversationReception };
         const policy = updateConversationReception(policies[id], selection, new Date().toISOString());
@@ -2975,21 +2960,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         telegramSenderLabel(config, sender) + " in " + telegramChatLabel(config, id) + ". Addressed requests and existing history are unaffected.")) {
         await saveAccess(latest => revokeConversationConsent(latest, id, sender, new Date().toISOString()));
       }
-    };
-    const groupSetup = async (account: TelegramAccount, config: TelegramConfig) => {
-      const groups = Object.keys(config.chats).filter(id => id.startsWith("-"));
-      const selected = new Set(groups);
-      for (;;) {
-        const choice = await choose("Group participation › Select existing groups", [
-          ...groups.map(id => ({ id, label: telegramChatLabel(config, id),
-            value: selected.has(id) ? "[x]" : "[ ]", description: receptionLabel(config, id) })),
-          { id: "apply", label: "Confirm my participation", description: "Direct-request-only groups switch to All messages; topic restrictions stay." },
-        ]);
-        if (!choice) return;
-        if (choice === "apply") break;
-        if (!selected.delete(choice)) selected.add(choice);
-      }
-      await pair(account, "private", [...selected]);
     };
     const removeAccess = async (config: TelegramConfig, item: string, chats: boolean) => {
       if (!await confirm(chats ? "Disconnect chat?" : "Remove access for this person?", (chats ? telegramChatLabel(config, item) : telegramSenderLabel(config, item)) +
@@ -3029,36 +2999,19 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             value: chats && id.startsWith("-") ? receptionLabel(state.telegram.config, id) : undefined })),
           { id: "private", label: chats ? "Add private chat" : "Add person" },
           ...(chats ? groupLink(account) : []),
-          ...(chats && Object.keys(state.telegram.config.senders).length ? [{ id: "advanced", label: "Advanced", value: "›" }] : []),
+          ...(chats && Object.keys(state.telegram.config.senders).length ? [{ id: "group", label: "Recover missing group", description: "Reconnect a group if an enrollment event was missed." }] : []),
         ]);
         if (!item) return;
-        if (item === "advanced") item = await choose(title + " › Advanced", [
-          { id: "group", label: "Recover missing group", description: "Already added the bot but the group is missing? Reconnect it." },
-          { id: "group-setup", label: "Enable my group messages", description: "Opt in your own messages in existing groups and future additions." },
-          ...(!state.telegram.config.peerReception?.externalSince ? [{ id: "peer-setup", label: "Enable other bot messages" }] : []),
-        ]);
-        if (!item) continue;
         if (item === "group-link") { showGroupLink(account); continue; }
         if (item === "private" || item === "group") { await pair(account, item === "private" ? "private" : "group"); continue; }
-        if (item === "group-setup") { await groupSetup(account, state.telegram.config); continue; }
-        if (item === "peer-setup") {
-          if (await confirm("Enable other bot messages?", "Receive supported messages from any bot in enabled conversations, including independently operated bots, as stored context for your model. They never start AI runs. Only enable where authorized.")) {
-            await saveAccess(latest => {
-              const at = new Date().toISOString();
-              return { ...latest, peerReception: { ...latest.peerReception, since: latest.peerReception?.since ?? at,
-                externalSince: latest.peerReception?.externalSince ?? at } };
-            });
-          }
-          continue;
-        }
         if (chats && item.startsWith("-")) {
           for (;;) {
             const config = currentBinding(account.botId)?.telegram.config;
             if (!config || !Object.hasOwn(config.chats, item)) break;
             const action = await choose(telegramChatLabel(config, item), [
               { id: "reception", label: "Group messages", value: receptionLabel(config, item) },
+              { id: "peers", label: "Messages from other bots", value: telegramPeerSince(config, item) ? "Passive in covered topics" : "Muted" },
               { id: "consent", label: "Participant consent", value: consentingSenders(config, item) + " opted in" },
-              ...(config.peerReception ? [{ id: "peers", label: "Messages from other bots", value: telegramPeerSince(config, item) ? "Enabled" : "Muted" }] : []),
               { id: "remove", label: "Disconnect chat" },
             ]);
             if (!action) break;
@@ -3067,8 +3020,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             if (action === "peers") {
               const enable = telegramPeerSince(config, item) === undefined;
               await saveAccess(latest => {
-                if (!latest.peerReception || !Object.hasOwn(latest.chats, item)) throw new ConfigError("Group changed; reopen settings.");
-                return { ...latest, peerReception: { ...latest.peerReception, chats: { ...latest.peerReception.chats,
+                if (!Object.hasOwn(latest.chats, item)) throw new ConfigError("Group changed; reopen settings.");
+                return { ...latest, peerReception: { ...latest.peerReception, chats: { ...latest.peerReception?.chats,
                   [item]: enable ? new Date().toISOString() : false } } };
               });
             }
@@ -3280,13 +3233,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
               const enabled = telegramPeerSince(state.telegram.config, id) !== undefined;
               return "\nConsenting senders in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) +
-                (enabled ? "; peer context: " + (state.telegram.config.peerReception?.externalSince ? "all bots, passive" : "registered peers, passive") : "; peer context: muted or not enabled") +
+                (enabled ? "; peer context: passive in covered conversations" : "; peer context: muted") +
                 (b.telegram?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.peerObservation.get(id) : "");
             }).join("") +
             "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") + "; last contact: " + (b.telegramContact ?? "not observed") +
             ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
             (b.telegram?.groupVisibility ? "\nGroup visibility: " + b.telegram.groupVisibility : "") +
-            (state.telegram.config.peerReception ? "\nPeer visibility: " + (b.telegram?.peerVisibility ?? "not verified") : "") +
+            (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram?.peerVisibility ?? "not verified") : "") +
             [...(b.telegramUnsupported ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, messageId]) =>
               "\nUnsupported addressed request: " + telegramChatLabel(state.telegram.config, id) + " · message " + messageId).join("") +
             [...(b.telegramFeedbackProblems ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, problem]) =>
