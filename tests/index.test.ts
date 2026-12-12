@@ -3457,6 +3457,51 @@ async function untilAborted(signal: AbortSignal): Promise<never> {
   throw signal.reason;
 }
 
+test("managed Telegram creation activates verified private and group scope without pairing again", async t => {
+  const managerToken = "720:synthetic_manager_token";
+  const managerBot = { ...telegramBot, id: 720, username: "Manager_bot", can_manage_bots: true };
+  let registered = false;
+  const agentFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (body.offset !== undefined) return telegramOk([]);
+    return untilAborted(signal);
+  });
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname.split("/")[1] !== "bot" + managerToken) return agentFetch(input, init);
+    const method = url.pathname.split("/")[2];
+    if (method === "getMe") return telegramOk(managerBot);
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    if (method === "getManagedBotToken") return telegramOk(telegramToken);
+    assert.equal(method, "getUpdates");
+    if (registered) return telegramOk([]);
+    registered = true;
+    return telegramOk([{ update_id: 1, managed_bot: { user: telegramHuman, bot: telegramBot } }]);
+  };
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(managerToken, { role: "manager" });
+  const manager = await accounts.open("720");
+  accounts.setManagerCreator(manager, "42");
+  await manager.close();
+  const s = h.session("managed-onboarding");
+  await s.start();
+  s.selections.push("Telegram", "Create new bot");
+  await s.command("bot-config");
+  const saved = await s.inbox.peekState();
+  assert.ok(hasTelegram(saved) && saved.telegram.active);
+  const config = saved.telegram.config;
+  assert.deepEqual(Object.keys(config.senders), ["42"]);
+  assert.deepEqual(Object.keys(config.chats), ["42"]);
+  assert.ok(config.groupEnrollment?.["42"]);
+  assert.ok(config.peerReception);
+  assert.equal(s.telegramWaits.length, 1);
+  assert.ok(s.telegramWaits[0].includes("https://t.me/newbot/Manager_bot\n"));
+  assert.equal(s.confirmationTitles.length, 1);
+  assert.match(s.confirmationMessages[0], /Verified Telegram creator ID: 42/);
+  await s.command("bot-stop");
+});
+
 test("reopening settings cancels pending Telegram pairing and releases its operation lock", async t => {
   let polling = false;
   const fakeFetch = telegramFixture(async (method, _body, signal) => {

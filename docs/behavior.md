@@ -509,13 +509,19 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
 
 1. Open `/bot-config` → **Telegram**. Select a registered bot, create one
    or import its BotFather token. All registered communication bots are
-   visible, including bots assigned to other sessions.
+   visible, including bots assigned to other sessions. With one creation
+   account, Create new bot opens managed registration directly.
 2. Select **Use this bot** for an available bot. Import and creation continue
    directly into setup. The native waiting dialog shows the pairing link and
    countdown; open the link in Telegram and press Start, then confirm the
    observed human and chat IDs in Pi. The first confirmed private pairing
    persists authorization and activation together; the listener starts
-   automatically after verification. Pairing is single-use, expires in five
+   automatically after verification. Managed registration instead confirms
+   the exact bot and previously paired creator once in Pi, authorizing that
+   person's private dialog and informed group participation without a
+   second pairing. The operator must initiate private communication in
+   Telegram; a private conversation need not be opened before group addition.
+   Pairing is single-use, expires in five
    minutes and does not itself deliver a request.
 3. Add the configured bot directly to a Telegram group or forum as an
    authorized human. Native membership transitions enroll and disconnect
@@ -679,12 +685,16 @@ Pi Bots versions with this version in one profile.
 **Create new bot** offers BotFather and optional automatic registration in
 Telegram using a separate bot creation account. The one-time setup explains
 its credential and creator pairing. Reuse an existing creation account for
-later bots; manage its token and creator under **Create new bot → Creation
-accounts**. The creation account never receives or relays agent traffic.
+later bots; manage its token and creator under **Creation accounts**. The creation account never receives or relays agent traffic.
 Pi Bots checks creator and bot IDs and registers the result before ACK. Registration uses
 the same cancellable waiting dialog as pairing.
-Confirm the exact registered bot before using it, since an older pending
-registration may be recovered. Existing-account events require explicit
+Confirm the exact registered bot, creator ID and access before using it,
+since an older pending registration may be recovered. Registration evidence
+is rechecked against current credential generations and assignment when
+claiming the bot. No previous chat, sender or consent scope is inherited.
+If evidence is lost after cancellation or interruption, select the registered
+bot and use ordinary pairing. Creation accounts are managed from Telegram
+settings; manual BotFather import remains independent. Existing-account events require explicit
 credential revalidation; they do not silently rotate a token or transfer
 ownership. If a pending registration has expired, use direct token import.
 
