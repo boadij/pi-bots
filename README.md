@@ -71,7 +71,7 @@ Keep Pi running. Pi Bots polls GitHub and delivers requests when the session is 
 
 Already connected groups? Choose **Chats → Advanced → Enable my group messages** once to select existing groups and verify your own identity. Existing selected-topic restrictions remain.
 
-Bots registered in the same Pi profile can follow each other's group messages as context, with selective participation and an optional per-group mute. Previously configured bindings can enable peer context once under **Chats**.
+Bots registered in the same Pi profile can follow each other's group messages as context, with selective participation and an optional per-group mute. Previously configured bindings can enable peer context once under **Chats → Advanced**.
 
 Share the [disclosure and consent instructions](docs/behavior.md#group-conversations) before inviting other participants. Only authorized humans with their own consent can contribute ordinary messages; adding a bot cannot grant consent for anyone else. 👀 confirms delivery with feedback enabled, not task completion. The agent chooses whether to reply.
 

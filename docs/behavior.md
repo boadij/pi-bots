@@ -169,7 +169,7 @@ selections retain their stable IDs.
 
 The default for new bots is stored in `<agent-dir>/pi-bots/settings.json`.
 A global-only save does not create, validate or restart the current bot;
-a changed named default is independently verified. Selecting **Copy global default** in the GitHub account editor saves the
+a changed named default is independently verified. Selecting **Use profile default** in the GitHub account editor saves the
 draft's proposed default as a concrete choice, not a live link to the preference.
 When both parts change, validation precedes saving, then the bot is saved
 before the profile preference. If only the latter write fails, the applied
@@ -553,8 +553,8 @@ Use `/bot-status` for diagnostics and `/bot-inbox` to inspect held deliveries.
 Telegram operations are durable on confirmation. Browsing providers does not
 change the binding. **Advanced → Disconnect bot** releases the
 assignment without deleting the registered bot. **Remove bot from Pi Bots** is
-under Advanced for a connected bot and directly available for an idle registration: confirm once to disconnect the current
-session and remove its local token. An idle assignment elsewhere may be
+under Advanced for a connected bot and directly available for an idle
+registration: confirm once to disconnect the bot and remove its local token. An idle assignment elsewhere may be
 revoked after explicit confirmation; an operation lock must not be broken.
 Removal never deletes the actual Telegram bot. Token replacement is available
 for idle credentials and verifies the same bot ID and role. An interrupted
@@ -573,7 +573,7 @@ another bot:
 | --- | --- |
 | All messages (newly connected groups) | Throughout the group |
 | Selected topics (verified forums) | Only in identified, selected topics |
-| Addressed only (existing groups on upgrade) | None |
+| Direct requests only (existing groups on upgrade) | None |
 
 When Telegram reports an authorized basic group migrating to a supergroup,
 Pi Bots transfers current chat authorization before acknowledging the update.
@@ -685,8 +685,8 @@ Pi Bots versions with this version in one profile.
 exists. First-time setup offers a separate creation account or BotFather;
 manual tokens can always be imported. The one-time setup explains the
 creation credential and creator pairing. Manage existing creation accounts
-under **Bot creation accounts**, where another creation account can be added. The creation account never receives or relays
-agent traffic. Pi Bots checks creator and bot IDs and registers the result
+under **Bot creation accounts**, where another account can be added.
+The creation account never receives or relays agent traffic. Pi Bots checks creator and bot IDs and registers the result
 before ACK. Registration uses the same cancellable waiting dialog as pairing.
 Confirm the exact registered bot, creator ID and access before using it,
 since an older pending registration may be recovered. Registration evidence
@@ -835,7 +835,7 @@ addressed or able to materially advance the discussion.
 Informed group setup enables context from registered agent bots in the same
 trusted Pi profile by default. Existing bindings can select **Chats → Enable
 peer bot context** once without expanding human consent or topic scope.
-Use a group's **Other bots** setting to mute or unmute all peers, including
+Use a group's **Messages from other bots** setting to mute or unmute all peers, including
 explicitly addressed messages. Unmuting starts a fresh admission cutoff.
 Private bot-to-bot messages, the receiving bot, management accounts, unknown
 bots, and peers whose local credentials are unavailable or need attention are

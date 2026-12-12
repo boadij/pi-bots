@@ -3516,6 +3516,9 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.ok(config.groupEnrollment?.["42"]);
   assert.ok(config.peerReception);
   assert.equal(config.conversationConsent?.["-1001"]?.["42"]?.allowed, true);
+  s.selections.push("Telegram", 0, "Add to group link");
+  await s.command("bot-config");
+  assert.ok(s.notifications.includes("https://t.me/Review_bot?startgroup"));
   await s.command("bot-stop");
 });
 
@@ -4163,6 +4166,11 @@ test("Telegram existing group peer context requires one confirmation and can be 
   await settings("Group -1001", "Messages from other bots");
   const muted = await s.inbox.peekState();
   assert.equal(muted?.telegram?.config.peerReception?.chats?.[group], false);
+  const navigationStart = s.selectionTitles.length;
+  await settings("Group -1001", "Messages from other bots", "Messages from other bots");
+  const stillMuted = await s.inbox.peekState();
+  assert.equal(stillMuted?.telegram?.config.peerReception?.chats?.[group], false);
+  assert.ok(s.selectionTitles.slice(navigationStart).filter(title => title === "Group -1001").length >= 3);
   await settings("Group -1001", "Messages from other bots");
   const unmuted = await s.inbox.peekState();
   assert.equal(typeof unmuted?.telegram?.config.peerReception?.chats?.[group], "string");

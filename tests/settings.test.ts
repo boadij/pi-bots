@@ -236,7 +236,7 @@ test("the provider chooser displays both providers, selects the current provider
     const lines = component.render(60).map(stripVTControlCharacters);
     assert.equal(lines[0], "─".repeat(60));
     assert.equal(lines.at(-1), "─".repeat(60));
-    assert.equal(lines[1].trimEnd(), "Pi Bots settings · Choose provider");
+    assert.equal(lines[1].trimEnd(), "Pi Bots settings");
     assert.equal(lines[2].trim(), "");
     assert.match(lines[3], /^>/);
     assert.match(lines.join("\n"), /GitHub.*Not configured/);
@@ -244,8 +244,8 @@ test("the provider chooser displays both providers, selects the current provider
     keys(enter)(component);
   }, keys(esc)]);
   const rows = [{ id: "github", label: "GitHub", value: "Not configured" }, { id: "telegram", label: "Telegram", value: "Current · paused" }];
-  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Choose provider", rows, "telegram"), "telegram");
-  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Choose provider", rows), undefined);
+  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows, "telegram"), "telegram");
+  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows), undefined);
 });
 
 test("native immediate settings rows return stable IDs and Escape cancels", async () => {
@@ -318,6 +318,26 @@ test("GitHub writes toggle refreshes the draft; Escape requires explicit saving"
     },
   });
   assert.equal(saves, 1);
+});
+
+test("GitHub draft saves only by an explicit action and can be discarded on exit", async () => {
+  for (const apply of [true, false]) {
+    const { ctx, draft, controller } = fixture([
+      keys(down, down, down, down, enter),
+      ...(apply ? [keys(down, down, enter)] : [keys(esc), keys(up, enter)]),
+    ]);
+    let saves = 0;
+    await editSettings(ctx, draft, {
+      signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
+      save: async candidate => {
+        saves++;
+        assert.equal(candidate.writesEnabled, false);
+        candidate.botDirty = false;
+        return undefined;
+      },
+    });
+    assert.equal(saves, Number(apply));
+  }
 });
 
 test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
