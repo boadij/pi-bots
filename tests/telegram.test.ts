@@ -42,6 +42,28 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   return received;
 }
 
+void test("group details verify native chat, count, self membership and administrators", async () => {
+  const client = fixture((method, body) => {
+    assert.equal((body as { chat_id: number }).chat_id, -1001);
+    if (method === "getChat") return ok({ ...chat, title: "Development", description: "Group", is_forum: true });
+    if (method === "getChatMemberCount") return ok(3);
+    if (method === "getChatMember") {
+      assert.deepEqual(body, { chat_id: -1001, user_id: 123 });
+      return ok({ status: "member", user: bot });
+    }
+    assert.equal(method, "getChatAdministrators");
+    assert.deepEqual(body, { chat_id: -1001, return_bots: true });
+    return ok([{ status: "creator", user: human }]);
+  });
+  const result = await client.getGroupDetails("-1001");
+  assert.deepEqual(result.details, { description: "Group", memberCount: 3, selfStatus: "member", administratorIds: ["42"] });
+  assert.equal(result.chat?.name, "Development");
+  await assert.rejects(fixture(() => ok({ ...chat, id: -1002 })).getGroupDetails("-1001"), TelegramError);
+  const forum = { ...base, chat: { ...chat, is_forum: true } };
+  const events = await receive([update(1, { ...forum, forum_topic_closed: {} }), update(2, { ...forum, forum_topic_reopened: {} })]);
+  assert.deepEqual(events.map(event => event.kind === "topic" ? event.observation.topic?.state : undefined), ["closed", "open"]);
+});
+
 void test("native bot membership distinguishes addition, removal and role changes", async () => {
   const membership = (status: string, is_member?: boolean) => ({ status, user: bot, is_member });
   const event = (oldStatus: string, newStatus: string, isMember?: boolean) => ({
@@ -155,10 +177,10 @@ void test("forum policy and discovery distinguish topics from General reply thre
   ].map((message, index) => update(index + 1, message)));
   const messages = updates.map(v => { assert.equal(v.kind, "message"); return v.message; });
   const sources = messages.map(message => normalizeTelegramMessage(identity, message)!);
-  assert.deepEqual(sources.map(s => s.conversationTopic), ["13", "1", "1", undefined, undefined, "13"]);
+  assert.deepEqual(sources.map(s => s.conversationTopic), ["13", "1", "1", undefined, "13", "13"]);
   assert.deepEqual(sources.map(s => s.target.topicId), [13, undefined, 13, 13, 13, 13]);
   assert.deepEqual(messages.map(m => m.topic?.id), [13, undefined, undefined, undefined, 13, 13]);
-  assert.equal(Object.hasOwn(sources[4], "conversationTopic"), false);
+  assert.equal(sources[4].conversationTopic, "13");
   await assert.rejects(receive([update(1, { ...forum, message_thread_id: undefined })]), TelegramError);
 });
 
@@ -178,6 +200,9 @@ void test("peer authorship is native evidence, never private access or human con
   if (values[0].kind !== "message" || values[1].kind !== "message" || values[2].kind !== "message") assert.fail("peer decode");
   assert.equal(normalizeTelegramMessage(identity, values[0].message)?.senderBot, true);
   assert.equal(telegramConversationConsent(identity, values[1].message), undefined);
+  const addressed = normalizeTelegramMessage(identity, { ...values[1].message, conversationTopic: "13", topicId: 13 });
+  assert.equal(addressed?.addressing.kind, "username");
+  assert.equal(addressed?.conversationTopic, "13");
   assert.equal(normalizeTelegramMessage(identity, values[2].message), undefined);
 });
 
@@ -388,7 +413,7 @@ void test("native context and topic observations do not turn service activity in
     { ...named, new_chat_members: [human] }, { ...named, forum_topic_edited: { name: "Review" } },
   ].map((message, index) => update(index + 1, message)));
   assert.equal(created.kind, "topic");
-  assert.deepEqual(created.observation.topic, { id: 13, name: "Development", messageId: 13 });
+  assert.deepEqual(created.observation.topic, { id: 13, name: "Development", messageId: 13, state: "open" });
   assert.equal(ordinary.kind, "message");
   assert.equal(ordinary.message.topic?.name, "Development");
   const source = normalizeTelegramMessage(identity, ordinary.message)!;
