@@ -108,7 +108,7 @@ scopes can each receive a matching authorized request. Sessions sharing a
 GitHub account share its visible author identity and account-level reactions;
 registered replies retain their session-specific ownership.
 
-**Remove from Pi Bots** in GitHub settings stops monitoring and clears the
+**Disconnect GitHub bot** in GitHub settings stops monitoring and clears the
 session binding without changing `gh` credentials or the profile default.
 Accepted history stays available in `/bot-inbox`. Reconfiguration starts new
 reception windows for that binding. Removing GitHub does not pause or detach Telegram.
@@ -137,15 +137,14 @@ independent tools or GitHub permissions.
 
 ## Settings saves and account identity
 
-`/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. Escape from the GitHub settings page validates
-and applies changes; a failed save keeps unapplied edits in the draft.
-**Discard changes** explicitly abandons unapplied edits. Editing alone does
-not restart polling. Saving a new bot configuration activates it; saving an existing
-paused bot keeps it paused. Esc cancels an individual field edit; return to
-the main list before saving. Listening sources, thread filters, polling
-interval and receipt label are under **Advanced**. Select a repository and
-thread kind to edit its filter, or explicitly clear all filters. The profile
-default is under **GitHub → Advanced → Default account (profile)**.
+`/bot-config` opens a native provider chooser with GitHub and Telegram. Enter a provider to edit its settings; Escape returns to the chooser without changing the binding. The GitHub editor edits a draft. **Save changes** validates and applies
+it; a failed save keeps unapplied edits. Escape from a dirty draft offers
+save, discard or continue editing. Editing alone does not restart polling.
+**Save & start listening** activates a new bot; saving an existing paused
+bot keeps it paused. Esc cancels an individual field edit. Message sources,
+specific threads, polling interval and receipt label are under **Advanced**.
+Select a repository and thread kind to edit its filter, or explicitly listen
+to all threads. The profile default is under **GitHub → Advanced → Default GitHub account**.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -511,7 +510,7 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    or import its BotFather token. All registered communication bots are
    visible, including bots assigned to other sessions. With one creation
    account, Create new bot opens managed registration directly.
-2. Select **Use this bot** for an available bot. Import and creation continue
+2. Select **Connect to this session** for an available bot. Import and creation continue
    directly into setup. The native waiting dialog shows the pairing link and
    countdown; open the link in Telegram and press Start, then confirm the
    observed human and chat IDs in Pi. The first confirmed private pairing
@@ -529,7 +528,7 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    includes informed group-participation disclosure. Pi prepares full group
    visibility when starting an informed or previously group-connected listener;
    remove and re-add the bot if needed
-   after BotFather privacy changes. **Chats → Connect group / forum** remains
+   after BotFather privacy changes. **Chats → Advanced → Recover missing group** remains
    a recovery path if an enrollment event was missed. Transport visibility
    is distinct from [group reception](#group-conversations). Both sender and
    chat must be authorized by ID, never by display name.
@@ -545,16 +544,16 @@ paused bot remains paused when browsing its settings. Pairing more chats on a
 previously activated, paused bot with authorized backlog requires an explicit
 resume; if no scope is authorized, pairing can proceed while it remains paused.
 
-Use **Authorized senders** to pair another human or remove a sender; use
+Use **Allowed senders** to pair another human or remove a sender; use
 **Chats** to remove a chat. Continuously authorized IDs retain their reception
 cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause listening** or
 `/bot-stop` to pause without releasing the assignment or clearing history.
 Use `/bot-status` for diagnostics and `/bot-inbox` to inspect held deliveries.
 
 Telegram operations are durable on confirmation. Browsing providers does not
-change the binding. **Advanced → Disconnect from this session** releases the
-assignment without deleting the registered bot. **Remove from Pi Bots** is
-available directly in the bot menu: confirm once to disconnect the current
+change the binding. **Advanced → Disconnect bot** releases the
+assignment without deleting the registered bot. **Remove bot from Pi Bots** is
+under Advanced for a connected bot and directly available for an idle registration: confirm once to disconnect the current
 session and remove its local token. An idle assignment elsewhere may be
 revoked after explicit confirmation; an operation lock must not be broken.
 Removal never deletes the actual Telegram bot. Token replacement is available
@@ -583,7 +582,7 @@ references remain unchanged, and pending old-chat requests may be held.
 All-message reception preferences are retained, but each human must grant
 fresh conversational consent in the successor. Existing independently authorized
 successor settings take precedence. If the migration update is missed or expired,
-use **Connect group / forum** again and remove the obsolete chat authorization.
+use **Recover missing group** again and remove the obsolete chat authorization.
 Enabling topics in an existing supergroup does not require re-pairing.
 
 An informed human who completes self-pairing explicitly accepts that their
@@ -593,7 +592,7 @@ establishes only that actor's group-specific grant; it grants no permission
 for other participants. An authorized but not yet informed human can enroll a
 group, but ordinary reception still requires their individual consent.
 
-For previously configured bots, **Chats → Enable my group participation**
+For previously configured bots, **Chats → Advanced → Enable my group messages**
 lets the operator select existing groups and verify their own identity once.
 This explicitly expands selected addressed-only groups to all messages with
 fresh cutoffs, preserves selected-topic restrictions and grants consent only
@@ -686,7 +685,7 @@ Pi Bots versions with this version in one profile.
 exists. First-time setup offers a separate creation account or BotFather;
 manual tokens can always be imported. The one-time setup explains the
 creation credential and creator pairing. Manage existing creation accounts
-under **Creation accounts**. The creation account never receives or relays
+under **Bot creation accounts**, where another creation account can be added. The creation account never receives or relays
 agent traffic. Pi Bots checks creator and bot IDs and registers the result
 before ACK. Registration uses the same cancellable waiting dialog as pairing.
 Confirm the exact registered bot, creator ID and access before using it,
