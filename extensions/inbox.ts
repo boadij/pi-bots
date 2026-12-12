@@ -836,10 +836,18 @@ function withConversationConsent(config: TelegramConfig, chatId: string, senderI
   return { ...config, conversationConsent: { ...groups, [chatId]: { ...groups?.[chatId], [senderId]: decision } } };
 }
 
-/** Verified, informed private pairing authorizes future deliberate group additions. */
+/** Verified, informed operator setup authorizes future deliberate group additions. */
 export function setupTelegramConversation(config: TelegramConfig, senderId: string, at: string): TelegramConfig {
   if (!Object.hasOwn(config.senders, senderId) || !timestamp(at)) throw new Error("Invalid Telegram conversational setup");
   return { ...config, groupEnrollment: { ...config.groupEnrollment, [senderId]: config.groupEnrollment?.[senderId] ?? at } };
+}
+
+/** Only a verified informed actor's deliberate group connection grants their own consent. */
+export function grantTelegramGroupEnrollment(config: TelegramConfig, chatId: string, senderId: string, at: string,
+  setup: "membership" | "pairing"): TelegramConfig {
+  const informed = config.groupEnrollment?.[senderId];
+  if (!informed || Date.parse(at) < Date.parse(informed) || config.conversationConsent?.[chatId]?.[senderId]) return config;
+  return withConversationConsent(config, chatId, senderId, { allowed: true, decidedAt: at, setup });
 }
 
 /** Record local revocation as a timestamp fence; native decisions retain their update order. */
@@ -887,18 +895,14 @@ export function applyTelegramMembership(state: TelegramBinding, event: TelegramM
   const policy = !current || previous?.allSince ? { allSince: triggeredAt, topics: {} } : previous ?
     { topics: Object.fromEntries(Object.keys(previous.topics).map(id => [id, triggeredAt])) } : undefined;
   const peerReception = disconnected.peerReception;
-  let next: TelegramConfig = observeTelegram({ ...disconnected, chats: { ...disconnected.chats, [chatId]: triggeredAt },
+  const next: TelegramConfig = observeTelegram({ ...disconnected, chats: { ...disconnected.chats, [chatId]: triggeredAt },
     peerReception: current && config.peerReception?.chats?.[chatId] === false && peerReception ?
       { ...peerReception, chats: { ...peerReception.chats, [chatId]: false } } : peerReception,
     conversationReception: policy ? { ...disconnected.conversationReception, [chatId]: policy } : disconnected.conversationReception,
     membershipEvents: { ...disconnected.membershipEvents, [chatId]: { at: triggeredAt, updateId } } },
   { chatId, senderId: actorId, triggeredAt, context });
-  const informed = config.groupEnrollment?.[actorId];
-  if (informed && time >= Date.parse(informed)) {
-    // Membership events have no chat message ID. Same-second messages cannot prove they follow the grant.
-    next = withConversationConsent(next, chatId, actorId, { allowed: true, decidedAt: triggeredAt, setup: "membership" });
-  }
-  return next;
+  // Membership events have no chat message ID. Same-second messages cannot prove they follow the grant.
+  return grantTelegramGroupEnrollment(next, chatId, actorId, triggeredAt, "membership");
 }
 
 export function revokeConversationConsent(config: TelegramConfig, chatId: string, senderId: string, at: string): TelegramConfig {

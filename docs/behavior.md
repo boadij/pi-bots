@@ -535,7 +535,7 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    deliver a request.
 3. Add the configured bot directly to a Telegram group or forum as an
    authorized human. Native membership transitions enroll and disconnect
-   groups while the listener is available. Private self-pairing
+   groups while the listener is available. The first private self-pairing
    and managed setup use a one-sentence confirmation summary. Review the
    full [group-conversation disclosure](#group-conversations) before
    confirming: adding the bot yourself opts in only your own messages for
@@ -607,7 +607,11 @@ establishes only that actor's group-specific grant; it grants no permission
 for other participants. An authorized but not yet informed human can enroll a
 group, but ordinary reception still requires their individual consent.
 
-Verified private pairing includes informed group participation by default. It does not grant consent for already connected groups or other people; use the group consent command where a grant is missing. Existing explicit reception restrictions and withdrawals remain in effect.
+Initial operator setup includes informed group participation by default.
+Recovering a missing group through verified pairing grants only the informed
+adding person's own consent. Pairing additional people does not consent on
+their behalf. For existing groups with missing grants, use the group consent
+command. Explicit reception restrictions and withdrawals remain in effect.
 
 Native membership decisions are saved before ACK and ordered per chat using
 event time and update ID. Removing or banning the bot disconnects the group
