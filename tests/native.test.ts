@@ -45,6 +45,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   });
   const a = message(1, "Request A\r\nUnicode: café 雪\n  ");
   const b = message(2, "The build is ready.\n", { id: Number(groupId), type: "group" });
+  b.message.from = { id: 711, is_bot: true, first_name: "Peer" };
   const c = message(3, "Request C");
   const d = message(4, "Request D");
   const e = message(5, "Request E");
@@ -56,12 +57,21 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   const telegramFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     assert.equal(url.origin, "https://api.telegram.org");
-    assert.equal(url.pathname.split("/")[1], "bot" + token);
+    const credential = url.pathname.split("/")[1];
     const method = url.pathname.split("/")[2];
+    if (credential === "bot711:synthetic_peer_fixture") {
+      assert.equal(method, "getMe");
+      return ok({ id: 711, is_bot: true, first_name: "Peer", username: "Peer_bot", can_join_groups: true, can_read_all_group_messages: true });
+    }
+    assert.equal(credential, "bot" + token);
     if (method === "getMe") return ok({ id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot",
       can_join_groups: true, can_read_all_group_messages: true });
     if (method === "getWebhookInfo") return ok({ url: "" });
     const body = JSON.parse(String(init?.body));
+    if (method === "setMySettings") {
+      assert.deepEqual(body, { can_communicate_with_bots: true });
+      return ok(true);
+    }
     if (method === "setMessageReaction") {
       reactions.push(body.message_id);
       assert.equal(String(body.chat_id), body.message_id === b.message.message_id ? groupId : chatId);
@@ -134,10 +144,12 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     return created.session;
   }
   await accounts.importToken(token);
+  await accounts.importToken("711:synthetic_peer_fixture");
   accounts.reserve(botId, { sessionId, sessionFile, assignmentId });
   const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
       senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff, [groupId]: cutoff },
+      peerReception: { since: cutoff },
       conversationReception: { [groupId]: { allSince: cutoff, topics: {} } },
       conversationConsent: { [groupId]: { [chatId]: { allowed: true, decidedAt: new Date((b.message.date - 1) * 1000).toISOString(), messageId: 1 } } } } } };
   await inbox.saveState(state);
@@ -182,6 +194,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   const textA = await exactEnvelope(1, a.message.text);
   const textB = await exactEnvelope(2, b.message.text);
   assert.match(textB, /^Addressing: unaddressed$/m);
+  assert.match(textB, /^Sender type: bot \(conversation context\)$/m);
   assert.ok(modelInputs[0].includes(textA));
   assert.ok(modelInputs[0].includes(textB));
   const expected = [{ kind: "user", text: textA }, { kind: "custom", text: textB }];

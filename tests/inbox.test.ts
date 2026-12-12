@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram.ts";
-import { applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation } from "../extensions/inbox.ts";
+import { applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation, telegramPeerAllowance, telegramPeerSince } from "../extensions/inbox.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -742,6 +742,55 @@ const telegramMessage: TelegramIncoming = {
   provider: "telegram", id: telegramEventId(telegramTarget), target: telegramTarget, senderId: "22", triggeredAt: cutoff,
   addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
 };
+
+test("peer context shares durable admission, authorization, scope and finite human-reset allowance", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const chatId = telegramTarget.chatId;
+  const config = binding.telegram.config;
+  config.peerReception = { since: cutoff };
+  config.conversationReception = { [chatId]: { allSince: cutoff, topics: {} } };
+  const isPeer = (id: string) => id === "33";
+  const incoming = (messageId: number): TelegramIncoming => ({
+    ...telegramMessage, target: { ...telegramTarget, messageId }, id: telegramEventId({ ...telegramTarget, messageId }),
+    senderId: "33", senderBot: true, addressing: { kind: "unaddressed" }, conversationTopic: "7", body: "Peer context",
+  });
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, incoming(100), [], undefined), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(binding, { ...incoming(100), triggeredAt: "2026-11-30T12:00:00.000Z" }, [], undefined, isPeer), "irrelevant");
+  config.peerReception.chats = { [chatId]: false };
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, incoming(100), [], undefined, isPeer), "irrelevant");
+  config.peerReception.chats = { [chatId]: cutoff };
+  config.conversationReception = { [chatId]: { topics: { 8: cutoff } } };
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, incoming(100), [], undefined, isPeer), "irrelevant");
+  config.conversationReception = { [chatId]: { allSince: cutoff, topics: {} } };
+  await inbox.saveState(binding);
+  const peerMessage = { ...incoming(100), reference: { origin: "telegram" as const, messageId: 99,
+    content: { format: "text" as const, digest: digest("private parent") } }, referenceBody: "private parent" };
+  assert.equal(await inbox.acceptTelegram(binding, peerMessage, [], undefined, isPeer), "accepted");
+  const first = binding.messages[peerMessage.id];
+  assert.ok(!isGitHubRecord(first));
+  assert.deepEqual(first.source.reference, { origin: "telegram", messageId: 99 });
+  assert.equal(matchesTelegramDelivery(first, binding.telegram, [], isPeer), true);
+  assert.equal(matchesTelegramDelivery(first, binding.telegram, []), false);
+  assert.match(envelope(first, "", peerMessage.body), /Sender type: bot/);
+  assert.equal(await inbox.acceptTelegram(binding, peerMessage, [], undefined, isPeer), "duplicate");
+  assert.deepEqual(telegramPeerAllowance(binding, chatId), { group: 15, total: 63 });
+  for (let id = 101; id < 116; id++) assert.equal(await inbox.acceptTelegram(binding, incoming(id), [], undefined, isPeer), "accepted");
+  const reopened = await inbox.peekState();
+  assert.ok(hasTelegram(reopened));
+  assert.equal(telegramPeerAllowance(reopened, chatId).group, 0);
+  assert.equal(await inbox.acceptTelegram(reopened, { ...incoming(116), addressing: { kind: "reply" }, conversationTopic: undefined }, [], undefined, isPeer), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(reopened, telegramMessage, ["review_bot"]), "accepted");
+  assert.deepEqual(telegramPeerAllowance(reopened, chatId), { group: 16, total: 64 });
+  assert.equal(await inbox.acceptTelegram(reopened, incoming(117), [], undefined, isPeer), "accepted");
+  const muted = { ...reopened.telegram.config, peerReception: { since: cutoff, chats: { [chatId]: false as const } } };
+  assert.equal(telegramPeerSince(muted, chatId), undefined);
+  assert.equal(matchesTelegramDelivery(first, { ...reopened.telegram, config: muted }, [], isPeer), false);
+  assert.equal(disconnectTelegramChat(muted, chatId, cutoff).peerReception?.chats, undefined);
+});
 
 test("native membership enrolls only verified informed humans, preserves restrictions and fences stale additions", async t => {
   const { inbox, state } = await fixture(t);

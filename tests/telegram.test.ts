@@ -93,10 +93,12 @@ void test("verify identity aliases, webhook state and management wire contracts"
   assert.deepEqual(await client.getMe(), identity);
   assert.deepEqual(await client.getWebhookInfo(), { active: true });
   await client.setMySettings({ can_manage_bots: true });
+  await client.setMySettings({ can_communicate_with_bots: true });
   assert.equal(await client.getManagedBotToken("612"), "612:synthetic_managed_token");
   await client.react(target);
   assert.deepEqual(calls.slice(2), [
-    ["setMySettings", { can_manage_bots: true }], ["getManagedBotToken", { user_id: 612 }],
+    ["setMySettings", { can_manage_bots: true }], ["setMySettings", { can_communicate_with_bots: true }],
+    ["getManagedBotToken", { user_id: 612 }],
     ["setMessageReaction", { chat_id: -1001, message_id: 50, reaction: [{ type: "emoji", emoji: "👀" }] }],
   ]);
   assert.deepEqual(await receive([{ update_id: 22, managed_bot: { user: human, bot } }]),
@@ -158,6 +160,25 @@ void test("forum policy and discovery distinguish topics from General reply thre
   assert.deepEqual(messages.map(m => m.topic?.id), [13, undefined, undefined, undefined, 13, 13]);
   assert.equal(Object.hasOwn(sources[4], "conversationTopic"), false);
   await assert.rejects(receive([update(1, { ...forum, message_thread_id: undefined })]), TelegramError);
+});
+
+void test("peer authorship is native evidence, never private access or human consent", async () => {
+  const peer = { ...bot, id: 456 };
+  const control = "/allow_conversation@Review_bot";
+  const values = await receive([
+    { ...base, from: peer, text: "The build is ready." },
+    { ...base, from: peer, text: control, entities: [entity("bot_command", 0, control.length)] },
+    { ...base, from: bot, text: "self" },
+    { message_id: 51, chat: { id: 456, type: "private" }, date: base.date, from: peer, text: "private" },
+  ].map((message, index) => update(index + 1, message)));
+  assert.equal(values[0].kind, "message");
+  assert.equal(values[1].kind, "message");
+  assert.equal(values[2].kind, "message");
+  assert.equal(values[3].kind, "ignored");
+  if (values[0].kind !== "message" || values[1].kind !== "message" || values[2].kind !== "message") assert.fail("peer decode");
+  assert.equal(normalizeTelegramMessage(identity, values[0].message)?.senderBot, true);
+  assert.equal(telegramConversationConsent(identity, values[1].message), undefined);
+  assert.equal(normalizeTelegramMessage(identity, values[2].message), undefined);
 });
 
 void test("private provenance, same-topic replies, and gated messages", async () => {

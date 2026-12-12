@@ -172,6 +172,10 @@ test('pairing requires native command, account fence, expected chat and authoriz
   assert.equal(normal, 1);
   assert.equal(approvals, 1);
   assert.equal((await f.accounts.setGroupReception(operation)).canReadAllGroupMessages, true);
+  assert.equal(f.accounts.isAgentPeer('100'), true);
+  assert.equal(f.accounts.isAgentPeer('999'), false);
+  await f.accounts.enablePeerReception(operation);
+  assert.equal(f.calls.at(-1), 'setMySettings');
   await operation.close();
 });
 

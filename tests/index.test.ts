@@ -3442,6 +3442,10 @@ function telegramFixture(handle: (method: string, body: Record<string, unknown>,
     const method = url.pathname.split("/")[2];
     if (method === "getMe") return telegramOk(telegramBot);
     if (method === "getWebhookInfo") return webhook();
+    if (method === "setMySettings") {
+      assert.deepEqual(JSON.parse(String(init?.body)), { can_communicate_with_bots: true });
+      return telegramOk(true);
+    }
     assert.equal(typeof init?.body, "string");
     assert.ok(init?.signal);
     return handle(method, JSON.parse(init.body as string) as Record<string, unknown>, init.signal);
@@ -4034,7 +4038,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   const notice = await s.promptContext();
   assert.match(String(notice.message?.content), /Selected topics: 13, 99/);
   assert.doesNotMatch(String(notice.message?.content), /decidedAt|allow_conversation/);
-  assert.match(notice.sections.pi_bots, /not every message requires a response/);
+  assert.match(notice.sections.pi_bots, /Messages from other bots are primarily informational/);
   await s.command("bot-stop");
   const settings = async (...choices: (string | number)[]) => {
     s.selections.push("Telegram", 0, "Chats", "Pi Bots (-1001)", ...choices);
