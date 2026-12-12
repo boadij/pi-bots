@@ -250,6 +250,7 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   assert.ok(first.managedSetup);
   assert.equal(first.managedSetup.creatorId, '21');
   assert.deepEqual(await f.accounts.registerManaged(manager, update), first);
+  await assert.rejects(f.accounts.claimBinding('100', owner, undefined, undefined, { ...first.managedSetup, creatorId: '22' }), /registration changed/);
   const claim = await f.accounts.claimBinding('100', owner, undefined, undefined, first.managedSetup);
   assert.equal(claim.fence(), true);
   await claim.close();
@@ -262,14 +263,15 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   await agent.close();
   await assert.rejects(f.accounts.open('100', owner), /needs explicit/);
   await f.accounts.importToken(token, { replaceBotId: '100' });
+  f.accounts.unreserve('100', owner);
+  await assert.rejects(f.accounts.claimBinding('100', owner, undefined, undefined, first.managedSetup), /registration changed/);
+  f.accounts.reserve('100', owner);
   const revalidated = await f.accounts.open('100', owner);
   const count = f.calls.length;
   assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 7, creatorId: '22' }))?.needsAttention, true);
   assert.equal(f.calls.length, count);
   assert.equal(revalidated.fence(), false);
   await revalidated.close();
-  f.accounts.unreserve('100', owner);
-  await assert.rejects(f.accounts.claimBinding('100', owner, undefined, undefined, first.managedSetup));
   await manager.close();
 });
 

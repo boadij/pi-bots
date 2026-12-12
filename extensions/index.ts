@@ -2660,7 +2660,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const replaces = hasTelegram(previous);
       if (setup) {
         if (!await confirm("Connect @" + account.username + " and start listening?",
-          "Verified Telegram creator ID: " + setup.creatorId + ". I am this human. Authorize my private chat in this session. " +
+          "Bot ID: " + account.botId + ". Verified Telegram creator ID: " + setup.creatorId + ". I am this human. Authorize my private chat in this session. " +
           telegramDisclosure(account.username, true) + " When I add this bot to a group, I opt my own messages in for that group." +
           (replaces ? " This session's previous binding will stop; its inbox and reply history stay here." : ""))) return;
       } else if (observed) {
@@ -2949,7 +2949,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         if (reservation && !state) rows.push({ id: "assignment", label: "View assignment", value: oneLine(reservation.sessionId) });
         if (account) rows.push({ id: "link", label: "Open private chat", value: "https://t.me/" + account.username });
-        if (account && state?.telegram.active && telegramReady(state)) rows.push({ id: "group-link", label: "Add to group", value: "https://t.me/" + account.username + "?startgroup" });
+        if (account && state?.telegram.active && telegramReady(state)) rows.push({ id: "group-link", label: "Add to group", value: "https://t.me/" + account.username + "?startgroup",
+          description: "Add in Telegram after the listener is ready." });
         if (!blocked && (!state || !account || account.needsAttention)) {
           if (account && !lock) rows.push({ id: "replace", label: "Replace token" });
           if (state) rows.push({ id: "disconnect", label: "Disconnect from this session" });
@@ -3017,8 +3018,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (signal.aborted || !bound(b) || b.blocked) return;
       try {
         let registered: TelegramAccount[] = [];
-        try { registered = accounts.list().filter(account => account.role === "agent"); }
-        catch (error) { report(error); }
+        let hasCreationAccounts = false;
+        try {
+          const known = accounts.list();
+          registered = known.filter(account => account.role === "agent");
+          hasCreationAccounts = known.some(account => account.role === "manager");
+        } catch (error) { report(error); }
         const reservations = accounts.reservations();
         const locks = accounts.staleLocks();
         const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId),
@@ -3037,7 +3042,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const action = await choose("Pi Bots settings › Telegram", [
           ...rows, { id: "create", label: "Create new bot" },
           { id: "import", label: "Import existing bot", description: "Create with BotFather or paste an existing token." },
-          ...(accounts.list().some(account => account.role === "manager") ? [{ id: "creation-accounts", label: "Creation accounts" }] : []),
+          ...(hasCreationAccounts ? [{ id: "creation-accounts", label: "Creation accounts" }] : []),
           ...locks.filter(l => l.name === "registry.lock" || l.name === "management.lock").map(l => ({
             id: l.name, label: l.name === "registry.lock" ? "Recover registry lock" : "Recover bot creation operation",
           })),
