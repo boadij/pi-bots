@@ -2311,10 +2311,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       chats: { ...config.chats, [chatId]: config.chats[chatId] ?? at } };
   }
 
-  function telegramDisclosure(username: string, informedSetup: boolean): string {
-    return "Ordinary messages may start Pi model runs, reach your configured model provider, remain in session and inbox history, and receive replies and 👀 delivery feedback. " +
-      "Share your privacy policy and contact details. Consent is only for your own messages and can be withdrawn in Chats or with /revoke_conversation@" + username + "." +
-      (informedSetup ? " Registered agent bots in this trusted Pi profile can also supply conversational context in authorized groups, subject to reception and mute settings." : "");
+  function telegramDisclosure(informedSetup: boolean): string {
+    return "Messages may trigger AI runs and costs, reach your model provider, be stored in session and inbox history and receive replies and delivery feedback (public in groups)." +
+      (informedSetup ? " Groups can include messages without a mention and context from other bots registered in this profile.\nWhen I add this bot to a group, I opt in only my own messages. Manage consent in Chats." : "");
   }
 
   async function pairTelegram(b: Binding, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal,
@@ -2343,7 +2342,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         const informedSetup = !manager && kind === "private" && (!refreshed?.telegram.activatedAt || upgradeGroups !== undefined);
         const groupLabels = upgradeGroups?.map(id => telegramChatLabel(refreshed!.telegram.config, id)).join(", ");
-        const disclosure = telegramDisclosure(operation.identity.username, informedSetup);
+        const disclosure = telegramDisclosure(informedSetup);
         if (kind === "group") {
           if (!refreshed || !Object.keys(refreshed.telegram.config.senders).length) throw new ConfigError("Pair a private chat before enrolling a group.");
           if (!await b.ctx.ui.confirm("Recover Telegram group connection?",
@@ -2359,20 +2358,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         const pair = createTelegramPairing(operation, { kind, authorizedHumans: kind === "group" && refreshed ? Object.keys(refreshed.telegram.config.senders) : [] });
         let saved = false;
         const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram pairing\n" + pair.url +
-          "\nOpen this link in Telegram and press Start (or add the bot to the group)." +
-          (informedSetup ? "\n" + disclosure + " Adding this bot to a group yourself after setup is your group-specific opt-in." +
-            (groupLabels ? " This setup also opts your own messages into: " + groupLabels + "." : "") : ""), async (signal, cancel) => {
+          (kind === "private" ? "\nOpen in Telegram and press Start." : "\nOpen in Telegram and select the group."), async (signal, cancel) => {
           const check = () => { signal.throwIfAborted(); fence(); };
           await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: manager ? ["message"] : ["message", "message_reaction", "my_chat_member"],
             shouldStop: () => saved, onError: error => telegramError(b, error),
             handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
               const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
-              if (!await b.ctx.ui.confirm(initial ? "Connect chat and enable my group participation?" : informedSetup ? "Confirm your group participation?" : "Authorize Telegram pairing?", "Human: " + peerLabel(context?.sender, senderId, "Sender") +
-                " · Chat: " + peerLabel(context?.chat, chatId, "Chat") +
-                (informedSetup ? "\nI am this human. " + disclosure +
-                  " When I add this bot to a group, I opt my own messages in for that group." +
-                  (groupLabels ? " I also opt my own messages in for these existing groups: " + groupLabels +
-                    ". Selected addressed-only groups switch to All messages; selected-topic restrictions remain." : "") : ""), { signal })) {
+              if (!await b.ctx.ui.confirm(initial ? "Connect chat and start listening?" : informedSetup ? "Confirm your group participation?" : manager ? "Connect creation account?" : "Connect Telegram chat?", "Telegram user: " + peerLabel(context?.sender, senderId, "Sender") +
+                (kind === "group" ? "\nChat: " + peerLabel(context?.chat, chatId, "Chat") : "") +
+                (informedSetup ? "\nI confirm this is my account.\n" + disclosure +
+                  (groupLabels ? "\nAlso opt in my messages in: " + groupLabels +
+                    ". Addressed-only groups switch to All messages; topic restrictions stay." : "") : ""), { signal })) {
                 cancel();
                 throw new ConfigError("Pairing was not confirmed.");
               }
@@ -2660,9 +2656,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const replaces = hasTelegram(previous);
       if (setup) {
         if (!await confirm("Connect @" + account.username + " and start listening?",
-          "Bot ID: " + account.botId + ". Verified Telegram creator ID: " + setup.creatorId + ". I am this human. Authorize my private chat in this session. " +
-          telegramDisclosure(account.username, true) + " When I add this bot to a group, I opt my own messages in for that group." +
-          (replaces ? " This session's previous binding will stop; its inbox and reply history stay here." : ""))) return;
+          "Bot ID: " + account.botId + " · Telegram user: " + setup.creatorId + "\nI confirm this is my account and authorize private communication.\n" +
+          telegramDisclosure(true) +
+          (replaces ? "\nThe current bot will be disconnected; its history stays here." : ""))) return;
       } else if (observed) {
         let saved: BoundTelegramState | undefined;
         try { saved = await assignedTelegram(account.botId, observed); }

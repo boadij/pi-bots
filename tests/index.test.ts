@@ -3497,7 +3497,10 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.equal(s.telegramWaits.length, 1);
   assert.ok(s.telegramWaits[0].includes("https://t.me/newbot/Manager_bot\n"));
   assert.equal(s.confirmationTitles.length, 1);
-  assert.match(s.confirmationMessages[0], /Verified Telegram creator ID: 42/);
+  assert.match(s.confirmationMessages[0], /Telegram user: 42/);
+  assert.match(s.confirmationMessages[0], /I opt in only my own messages/);
+  assert.match(s.confirmationMessages[0], /Manage consent in Chats/);
+  assert.doesNotMatch(s.confirmationMessages[0], /revoke_conversation|privacy policy/);
   assert.ok(accounts.list().some(account => account.botId === "710"));
   if (!accepted) {
     assert.equal(accounts.reservation("710"), undefined);
@@ -3535,6 +3538,8 @@ test("reopening settings cancels pending Telegram pairing and releases its opera
   const pending = s.command("bot-config");
   await waitFor(() => polling);
   assert.equal(s.telegramWaits.length, 1);
+  assert.doesNotMatch(s.telegramWaits[0], /consent|privacy policy|revoke_conversation/);
+  assert.match(s.telegramWaits[0], /press Start/);
   s.selections.push("Telegram");
   await s.command("bot-config");
   await pending;
@@ -4226,7 +4231,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
   assert.ok(hasTelegram(current));
   assert.deepEqual(Object.keys(current.telegram.config.senders), ["43"]);
   assert.deepEqual(Object.keys(current.telegram.config.chats).sort(), ["-43", "43"]);
-  assert.ok(!s.confirmationMessages.some(message => /Human: .*\(42\).*Chat: .*\(-42\)/.test(message)));
+  assert.ok(!s.confirmationMessages.some(message => /Telegram user: .*\(42\)\s+Chat: .*\(-42\)/.test(message)));
 });
 
 test("adding Telegram retains GitHub reply provenance and explicit GitHub removal resets its reaction floor", async t => {
