@@ -29,5 +29,5 @@ invalidate a newer authority generation.
 ## References
 
 - History: [#30](https://github.com/boadij/pi-bots/issues/30), [#35](https://github.com/boadij/pi-bots/issues/35).
-- Implementation: [index.ts](../../extensions/index.ts), [github.ts](../../extensions/github.ts).
+- Implementation: [github/runtime.ts](../../extensions/github/runtime.ts), [github/github.ts](../../extensions/github/github.ts).
 - [Behavior and recovery](../behavior.md).

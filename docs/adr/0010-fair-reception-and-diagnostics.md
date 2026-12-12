@@ -29,5 +29,5 @@ delivery latency.
 ## References
 
 - History: [#6](https://github.com/boadij/pi-bots/issues/6), [#27](https://github.com/boadij/pi-bots/issues/27), [#28](https://github.com/boadij/pi-bots/issues/28), [#29](https://github.com/boadij/pi-bots/issues/29), [#31](https://github.com/boadij/pi-bots/issues/31).
-- Implementation: [index.ts](../../extensions/index.ts), [github.ts](../../extensions/github.ts).
+- Implementation: [github/runtime.ts](../../extensions/github/runtime.ts), [github/github.ts](../../extensions/github/github.ts).
 - [Behavior and recovery](../behavior.md).

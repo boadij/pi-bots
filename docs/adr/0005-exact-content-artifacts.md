@@ -28,5 +28,5 @@ content representation, but must preserve the information-integrity guarantee.
 ## References
 
 - History: [#10](https://github.com/boadij/pi-bots/issues/10), [#12](https://github.com/boadij/pi-bots/issues/12).
-- Implementation: [inbox.ts](../../extensions/inbox.ts).
+- Implementation: [core/artifacts.ts](../../extensions/core/artifacts.ts), [core/inbox.ts](../../extensions/core/inbox.ts).
 - [Behavior and recovery](../behavior.md).

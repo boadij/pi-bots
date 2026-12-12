@@ -54,17 +54,30 @@ history; supersede contradictory active ADRs in the same change.
 
 ## Code map
 
-- `extensions/index.ts`: Pi extension entry point, commands, configuration,
-  session lifecycle, polling coordination, delivery and receipt reconciliation.
-- `extensions/settings.ts`: native settings UI and draft editing.
-- `extensions/github.ts`: GitHub CLI transport, credentials, identity checks,
+- `extensions/index.ts`: Pi registration, static composition and lifecycle hooks.
+- `extensions/commands.ts`: command dispatch, cancellation and configuration flows.
+- `extensions/settings.ts`: native settings UI, draft editing and shared prompts.
+- `extensions/presentation.ts`: message cards, configuration notices and status.
+- `extensions/core/session.ts`: session lifecycle, exclusive writer, serialized
+  state changes and shared storage failure handling.
+- `extensions/core/model.ts`: shared state and record types, validation and digests.
+- `extensions/core/inbox.ts`: complete state validation, transactional admission,
+  persistence, recovery, profile preferences and envelope dispatch.
+- `extensions/core/artifacts.ts`: atomic file operations, artifact naming,
+  immutable publication and verified reads.
+- `extensions/core/delivery.ts`: shared pump, Pi submission and receipt reconciliation.
+- `extensions/core/publication.ts`: reply schemas, intent reservation and outcomes.
+- `extensions/{github,telegram}/model.ts`: native types, addressing, reception
+  policy, validation and envelope formatting.
+- `extensions/{github,telegram}/runtime.ts`: independent binding lifecycle,
+  authority, polling coordination, publication and feedback.
+- `extensions/github/github.ts`: GitHub CLI transport, credentials, identity checks,
   REST/GraphQL discovery, pagination, rate limits and provenance verification.
-- `extensions/inbox.ts`: shared types, addressing and reception rules, persistent
-  inbox, profile preferences, deduplication, artifacts, recovery and envelopes.
-- `extensions/telegram.ts`: Telegram Bot API transport, long polling, native
-  addressing, reply publication and feedback.
-- `extensions/telegram-accounts.ts`: Telegram credential registry, pairing,
-  management, reservations and operation ownership.
+- `extensions/telegram/telegram.ts`: Bot API transport, long polling, update
+  normalization, reply publication and feedback.
+- `extensions/telegram/accounts.ts`: credentials, pairing, management,
+  reservations and operation ownership.
+- `extensions/telegram/settings.ts`: Telegram account and conversation settings UI.
 - `tests/{github,inbox,index,settings,telegram,telegram-accounts}.test.ts`:
   corresponding Node.js test suites.
 - `tests/native.test.ts`: real Pi SDK acceptance with native faux inference and
@@ -83,7 +96,7 @@ During development, prefer focused checks:
 
 ```sh
 npm test -- tests/inbox.test.ts
-npm run lint -- extensions/inbox.ts
+npm run lint -- extensions/core/inbox.ts
 ```
 
 Before committing, run:

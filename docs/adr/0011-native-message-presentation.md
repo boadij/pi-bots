@@ -33,6 +33,6 @@ the relevant released Pi persistence contract is verified.
 ## References
 
 - History: [#33](https://github.com/boadij/pi-bots/issues/33), [#34](https://github.com/boadij/pi-bots/issues/34).
-- Implementation: [index.ts](../../extensions/index.ts).
+- Implementation: [presentation.ts](../../extensions/presentation.ts), [core/delivery.ts](../../extensions/core/delivery.ts).
 - [Behavior and recovery](../behavior.md).
 - [Revised persistence decision](https://github.com/boadij/pi-bots/issues/33#issuecomment-7389055909) and [accepted routing trade-off](https://github.com/boadij/pi-bots/issues/33#issuecomment-7391812507).
