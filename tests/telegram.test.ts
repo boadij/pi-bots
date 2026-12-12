@@ -42,6 +42,28 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   return received;
 }
 
+void test("group details verify native chat, count, self membership and administrators", async () => {
+  const client = fixture((method, body) => {
+    assert.equal((body as { chat_id: number }).chat_id, -1001);
+    if (method === "getChat") return ok({ ...chat, title: "Development", description: "Group", is_forum: true });
+    if (method === "getChatMemberCount") return ok(3);
+    if (method === "getChatMember") {
+      assert.deepEqual(body, { chat_id: -1001, user_id: 123 });
+      return ok({ status: "member", user: bot });
+    }
+    assert.equal(method, "getChatAdministrators");
+    assert.deepEqual(body, { chat_id: -1001, return_bots: true });
+    return ok([{ status: "creator", user: human }]);
+  });
+  const result = await client.getGroupDetails("-1001");
+  assert.deepEqual(result.details, { description: "Group", memberCount: 3, selfStatus: "member", administratorIds: ["42"] });
+  assert.equal(result.chat?.name, "Development");
+  await assert.rejects(fixture(() => ok({ ...chat, id: -1002 })).getGroupDetails("-1001"), TelegramError);
+  const forum = { ...base, chat: { ...chat, is_forum: true } };
+  const events = await receive([update(1, { ...forum, forum_topic_closed: {} }), update(2, { ...forum, forum_topic_reopened: {} })]);
+  assert.deepEqual(events.map(event => event.kind === "topic" ? event.observation.topic?.state : undefined), ["closed", "open"]);
+});
+
 void test("native bot membership distinguishes addition, removal and role changes", async () => {
   const membership = (status: string, is_member?: boolean) => ({ status, user: bot, is_member });
   const event = (oldStatus: string, newStatus: string, isMember?: boolean) => ({

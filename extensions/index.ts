@@ -8,7 +8,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, kn
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent, setupTelegramConversation, telegramPeerSince, telegramPeerAllowance, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
+  applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent, setupTelegramConversation, telegramPeerSince, telegramPeerAllowance, telegramConversationSnapshot, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
   addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramGeneral, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
   hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
@@ -190,7 +190,7 @@ const renderGithubMessage = messageRenderer<GithubMessageDetails>("GitHub messag
 // The saved model payload remains authoritative; this is presentation only.
 function configurationSummary(content: string): string[] | undefined {
   if (!content.startsWith(configMessagePrefix)) return;
-  let data: { binding?: unknown; bindings?: unknown };
+  let data: { binding?: unknown; bindings?: unknown; telegramConversation?: { name?: unknown; chatId?: unknown } };
   try { data = JSON.parse(content.slice(configMessagePrefix.length)); }
   catch { return; }
   if (!data || typeof data !== "object") return;
@@ -216,6 +216,8 @@ function configurationSummary(content: string): string[] | undefined {
         "Authorized chats: " + binding.chats.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
     } else return;
   }
+  if (data.telegramConversation && typeof data.telegramConversation.chatId === "string") lines.push("Conversation: " +
+    (typeof data.telegramConversation.name === "string" ? data.telegramConversation.name : data.telegramConversation.chatId) + " · partial observations");
   return lines.map(line => oneLine(line).replace(/\p{Bidi_Control}/gu, ""));
 }
 
@@ -436,6 +438,8 @@ type TelegramRuntime = {
   task?: Promise<void>;
   ready?: boolean;
   feedback?: boolean;
+  metadataRefresh?: Promise<void>;
+  metadataDue?: Map<string, number>;
   writes: Set<Promise<unknown>>;
 };
 
@@ -524,6 +528,51 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       error instanceof Error && error.message === "Telegram webhook is active; polling was not started." ? error.message :
         "Telegram operation stopped; check account credentials, reservation and local runtime locks.";
     status(b);
+  }
+
+  function refreshTelegramGroup(b: Binding, chatId: string) {
+    const run = b.telegram;
+    const state = b.state;
+    if (!telegramLive(b, run) || !run || run.metadataRefresh || !hasTelegram(state) ||
+        !Object.hasOwn(state.telegram.config.chats, chatId) || !chatId.startsWith("-")) return;
+    const now = Date.now();
+    const due = run.metadataDue ??= new Map();
+    if ((due.get(chatId) ?? 0) > now) return;
+    due.set(chatId, now + 300_000);
+    const cutoff = state.telegram.config.chats[chatId];
+    const operation = run.operation!;
+    const work = (async () => {
+      try {
+        const { chat, details, retryAfter } = await operation.client.getGroupDetails(chatId, run.controller.signal);
+        if (retryAfter !== undefined) due.set(chatId, Date.now() + retryAfter * 1000);
+        await serialized(async () => {
+          const latest = b.state;
+          if (!telegramLive(b, run) || !hasTelegram(latest) || latest.telegram.config.chats[chatId] !== cutoff) return;
+          const config = latest.telegram.config;
+          const previous = config.metadata?.chats[chatId];
+          if (!chat && !previous) return;
+          const snapshot = telegramConversationSnapshot(latest, chatId, operation.identity.usernames, telegramPeer);
+          if (details.administratorIds) details.administratorIds = details.administratorIds.filter(id =>
+            id === config.botId || snapshot?.observedParticipants.some(p => p.id === id)).sort().slice(0, 64);
+          const { observedAt: priorAt, ...priorDetails } = previous?.details ?? {};
+          const nextDetails = { ...priorDetails, ...Object.fromEntries(Object.entries(details).filter(([, value]) => value !== undefined)) };
+          const at = new Date().toISOString();
+          const observed = chat ? observeTelegram(config, { chatId, triggeredAt: at, context: { chat } }) : config;
+          const metadata = observed.metadata!;
+          const entry = metadata.chats[chatId];
+          if (!entry) return;
+          const changed = !samePersistedValue(priorDetails, nextDetails);
+          const next = { ...observed, metadata: { ...metadata, chats: { ...metadata.chats, [chatId]: {
+            ...entry, details: changed ? { ...nextDetails, observedAt: at } : previous?.details,
+          } } } };
+          if (!changed && priorAt && previous && samePersistedValue({ ...entry, observedAt: previous.observedAt }, previous)) return;
+          if (!samePersistedValue(config, next)) await commit(b, { ...latest, telegram: { ...latest.telegram, config: next } });
+        });
+      } catch { /* Optional metadata is never required for delivery. */ }
+    })();
+    run.metadataRefresh = work;
+    // Join the existing operation lifecycle; no independent timer or listener.
+    void trackTelegram(run, work).then(() => { if (run.metadataRefresh === work) run.metadataRefresh = undefined; });
   }
 
   async function admitTelegram(b: Binding, operation: TelegramOperation, update: TelegramUpdate, fence: () => void,
@@ -623,7 +672,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           }
         }
         const message = normalizeTelegramMessage(operation.identity, update.message);
-        if (message && await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic, telegramPeer) === "accepted") schedulePump(b);
+        if (message && await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic, telegramPeer) === "accepted") {
+          schedulePump(b);
+          refreshTelegramGroup(b, message.target.chatId);
+        }
       } catch (error) {
         if (bound(b)) failStorage(b);
         throw error;
@@ -2080,7 +2132,16 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     const previous = ctx.sessionManager.buildSessionProjection().messages.slice().reverse()
       .find(message => message.role === "custom" && message.customType === configMessageType);
     if (!config.length && !previous) return;
-    const data = JSON.stringify(config.length ? { bindings: config } : { binding: "not configured or unavailable" })
+    // Only the latest relevant configured group is described; topic routing remains in the exact envelopes.
+    const groupRecords = Object.values(b.state?.messages ?? {}).filter(r => !isGitHubRecord(r) &&
+      r.status !== "discarded" && r.source.target.chatId.startsWith("-") &&
+      tg && r.source.target.botId === tg.config.botId && Object.hasOwn(tg.config.chats, r.source.target.chatId));
+    const relevant = (startup && groupRecords.find(r => matchesStartup(r, startup))) || groupRecords.at(-1);
+    const chatId = relevant && !isGitHubRecord(relevant) ? relevant.source.target.chatId : undefined;
+    const conversation = chatId && hasTelegram(b.state) ? telegramConversationSnapshot(b.state, chatId,
+      b.telegram?.operation?.identity.usernames ?? [], telegramPeer) : undefined;
+    if (chatId) refreshTelegramGroup(b, chatId);
+    const data = JSON.stringify(config.length ? { bindings: config, ...(conversation ? { telegramConversation: conversation } : {}) } : { binding: "not configured or unavailable" })
       .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
     const content = configMessagePrefix + data;
     if (previous?.role === "custom" && previous.content === content) return;
