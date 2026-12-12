@@ -172,6 +172,10 @@ test('pairing requires native command, account fence, expected chat and authoriz
   assert.equal(normal, 1);
   assert.equal(approvals, 1);
   assert.equal((await f.accounts.setGroupReception(operation)).canReadAllGroupMessages, true);
+  assert.equal(f.accounts.isAgentPeer('100'), true);
+  assert.equal(f.accounts.isAgentPeer('999'), false);
+  await f.accounts.enablePeerReception(operation);
+  assert.equal(f.calls.at(-1), 'setMySettings');
   await operation.close();
 });
 
@@ -227,6 +231,7 @@ test('setup sends an ACK only after preceding ordinary backlog and private pairi
 test('managed registration is creator-gated, idempotent and fences the old credential on rotation', async t => {
   const f = fixture(t);
   await f.accounts.importToken(managerToken, { role: 'manager' });
+  assert.equal(f.accounts.isAgentPeer('200'), false);
   const manager = await f.accounts.open('200');
   f.accounts.setManagerCreator(manager, '21');
   assert.throws(() => f.accounts.setManagerCreator(manager, '22'), /another creator/);

@@ -206,9 +206,9 @@ export class TelegramClient {
     });
   }
 
-  async setMySettings(settings: { can_manage_bots?: boolean; can_read_all_group_messages?: boolean }, signal?: AbortSignal): Promise<void> {
-    const { can_manage_bots, can_read_all_group_messages } = settings;
-    if (await this.#call("setMySettings", { can_manage_bots, can_read_all_group_messages }, signal) !== true) invalid();
+  async setMySettings(settings: { can_manage_bots?: boolean; can_read_all_group_messages?: boolean; can_communicate_with_bots?: boolean }, signal?: AbortSignal): Promise<void> {
+    const { can_manage_bots, can_read_all_group_messages, can_communicate_with_bots } = settings;
+    if (await this.#call("setMySettings", { can_manage_bots, can_read_all_group_messages, can_communicate_with_bots }, signal) !== true) invalid();
   }
 
   async getManagedBotToken(botId: string, signal?: AbortSignal): Promise<string> {
@@ -279,6 +279,7 @@ export type TelegramMessage = {
   conversationTopic?: string;
   messageId: number;
   senderId: string;
+  senderBot?: true;
   triggeredAt: string;
   text?: string;
   entities: readonly Entity[];
@@ -519,7 +520,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
       : ignored;
   }
   const sender = m.from === undefined ? undefined : user(m.from);
-  if (!sender || sender.bot || m.sender_chat !== undefined || (chatType === "private" && location.chatId !== sender.id)) return ignored;
+  if (!sender || m.sender_chat !== undefined || (chatType === "private" && (sender.bot || location.chatId !== sender.id))) return ignored;
   context.sender = sender.peer;
   // Service messages without a request-shaped payload are ordinary activity.
   const media = ["animation", "audio", "document", "paid_media", "photo", "live_photo", "sticker", "video", "video_note", "voice",
@@ -562,7 +563,8 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   const caption = m.caption === undefined ? undefined : string(m.caption);
   const captionEntities = m.caption_entities === undefined || caption === undefined ? [] : array(m.caption_entities).map(v => entity(v, caption));
   // Never address or pair from a parallel text projection of a rich message.
-  const message: TelegramMessage = { ...location, chatType, senderId: sender.id, context, topic, replyBotId, reference, referenceBody,
+  const message: TelegramMessage = { ...location, chatType, senderId: sender.id, ...(sender.bot ? { senderBot: true as const } : {}),
+    context, topic, replyBotId, reference, referenceBody,
     text: rich ? undefined : text ?? caption, entities: rich ? [] : text === undefined ? captionEntities : entities, rich: usableRich };
   // General may have a generic reply thread. Only the native topic flag
   // identifies a forum thread; locator rejects flagged messages without an ID.
@@ -578,7 +580,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
 /** Recognize controls only on supported, decoded message updates. Authorization is separate. */
 export function telegramConversationConsent(identity: TelegramIdentity, message: TelegramMessage): boolean | undefined {
   const { text, entities } = message;
-  if (message.chatType === "private" || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
+  if (message.chatType === "private" || message.senderBot || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
   const command = entities[0];
   if (command.type !== "bot_command" || command.offset !== 0 || command.length !== text.length) return;
   const match = /^\/(allow|revoke)_conversation@([A-Za-z0-9_]+)$/.exec(text);
@@ -586,7 +588,7 @@ export function telegramConversationConsent(identity: TelegramIdentity, message:
 }
 
 export function telegramMessageSource(identity: TelegramIdentity, message: TelegramMessage) {
-  if (message.senderId === identity.botId) return;
+  if (message.senderId === identity.botId || (message.senderBot && message.chatType === "private")) return;
   const { chatId, topicId, messageId, senderId, triggeredAt, rich, text } = message;
   let addressing: TelegramIncoming["addressing"] | undefined;
   if (message.chatType === "private") addressing = { kind: "private" };
@@ -611,7 +613,7 @@ export function telegramMessageSource(identity: TelegramIdentity, message: Teleg
   }
   addressing ??= { kind: "unaddressed" };
   const target = { botId: identity.botId, chatId, topicId, messageId };
-  return { target, senderId, triggeredAt, addressing,
+  return { target, senderId, ...(message.senderBot ? { senderBot: true as const } : {}), triggeredAt, addressing,
     ...(addressing.kind === "unaddressed" && message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
 }
 export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {

@@ -777,14 +777,15 @@ senders or chats. A changed chat ID does not carry over authorization.
 
 Accepted plain text is kept verbatim as UTF-8 with its native entity metadata.
 Supported rich content is stored as the structured rich-message JSON, not
-as reconstructed Markdown. Oversized accepted artifacts remain intact. Bot
-senders, anonymous and forwarded messages, and channel posts are excluded.
+as reconstructed Markdown. Oversized accepted artifacts remain intact. Registered peer agent bots may
+supply group context under the policy below. Other bot senders, anonymous and
+forwarded messages, and channel posts are excluded.
 Edits, inbound documents and arbitrary media,
 unsupported rich blocks, service messages and Guest Mode are not ordinary
 request inputs. The transport does not turn a caption or a text projection
 of unsupported content into a partial request.
 
-For unaddressed replies, Pi Bots retains the verified reply relationship but
+For unaddressed replies and all peer bot messages, Pi Bots retains the verified reply relationship but
 omits the embedded author, parent body and quote. The sender's own message
 is unchanged. For addressed same-chat/same-topic replies, the envelope
 also includes the referenced message identity, observed author, available
@@ -815,6 +816,44 @@ is explicitly unavailable. For new replies, exact submitted Markdown is
 stored before publication; it is not claimed to be a snapshot of Telegram's
 rendering. Neither feature creates additional reply destinations or changes
 session/account ownership. No additional polling or history retrieval.
+
+### Peer bot context
+
+Group conversations primarily provide awareness. Other bots' messages are
+informational, not an invitation to interact. The agent prefers silence unless
+addressed or able to materially advance the discussion.
+
+Informed group setup enables context from registered agent bots in the same
+trusted Pi profile by default. Existing bindings can select **Chats → Enable
+peer bot context** once without expanding human consent or topic scope.
+Use a group's **Other bots** setting to mute or unmute all peers, including
+explicitly addressed messages. Unmuting starts a fresh admission cutoff.
+Private bot-to-bot messages, the receiving bot, management accounts, unknown
+bots, and peers whose local credentials are unavailable or need attention are
+excluded. Separate profiles do not share peer authorization. A peer cannot
+pair a human, enroll a group or change individual consent.
+
+Pi requests Telegram's native bot-to-bot communication setting during listener
+startup when peer context is enabled. A successful request is not proof of
+group coverage; ordinary peer reception also needs group privacy mode disabled
+or administrator rights. See [Bot API settings](https://core.telegram.org/bots/api#setmysettings)
+and [bot-to-bot communication](https://core.telegram.org/bots/features#bot-to-bot-communication).
+
+To bound unattended exchanges, the inbox admits at most 16 peer publications
+per group and 64 across the binding between newly accepted human messages.
+A human publication in a group replenishes that group's allowance and the
+binding allowance; private human publications replenish only the binding
+allowance. Reaction events, duplicates, restarts and elapsed time do not
+replenish it. Both limits derive from durable accepted-message history and
+apply even to addressed peer messages. A same-chat replay older than the
+latest accepted human publication cannot spend its renewed allowance.
+Excess messages are excluded and ACKed,
+not queued for later. Check remaining allowance with `/bot-status`. This is a
+peer-admission bound, not a limit on all independently initiated tool calls.
+Accepted peer records retain native bot authorship and recheck peer
+authorization, mute and reception scope before delivery. Peer messages can
+receive ordinary delivery feedback; incoming bot reactions and human reactions
+to peer records are not new agent inputs.
 
 ### Delivery, replies and feedback
 

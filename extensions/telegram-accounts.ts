@@ -229,6 +229,13 @@ export class TelegramAccounts {
     });
   }
 
+  /** Registration is the operator's profile-local peer trust boundary. No token leaves the registry. */
+  isAgentPeer(botId: string): boolean {
+    this.#ensure();
+    const account = this.#credential(botId);
+    return account?.role === 'agent' && !account.needsAttention;
+  }
+
   reservation(botId: string): TelegramOwner | undefined {
     if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
     this.#ensure();
@@ -493,6 +500,14 @@ export class TelegramAccounts {
   setManagementEnabled(operation: TelegramOperation, signal?: AbortSignal) { return this.#enable(operation, 'manager', signal); }
   setGroupReception(operation: TelegramOperation, signal?: AbortSignal) { return this.#enable(operation, 'agent', signal); }
 
+  async enablePeerReception(operation: TelegramOperation, signal?: AbortSignal) {
+    this.#operation(operation, 'agent');
+    if (!operation.identity.canJoinGroups) throw new Error('Telegram bot is not permitted to join groups.');
+    await operation.client.setMySettings({ can_communicate_with_bots: true }, signal);
+    this.#operation(operation, 'agent');
+    // getMe has no documented peer-mode flag. The successful request is not proof of actual group coverage.
+  }
+
   #manager(operation: TelegramOperation) {
     const { identity } = this.#operation(operation, 'manager');
     const manager = this.#credential(identity.botId);
@@ -585,7 +600,7 @@ export function createTelegramPairing(
         const elapsed = Date.now() - started;
         return !consumed && elapsed >= 0 && elapsed < lifetime && performance.now() - monotonic < lifetime && operation.fence();
       };
-      if (!fence() || start?.[0] !== text || start[2] !== challenge ||
+      if (update.message.senderBot || !fence() || start?.[0] !== text || start[2] !== challenge ||
         (address !== undefined && ![operation.identity.username, ...operation.identity.usernames].some(value => value.toLowerCase() === address)) ||
         !entities.some(entity => entity.type === 'bot_command' && entity.offset === 0 && entity.length === commandLength) ||
         !positiveId(senderId) || (options.kind === 'private' ? chatType !== 'private' || chatId !== senderId :
