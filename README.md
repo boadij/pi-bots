@@ -47,15 +47,15 @@ With an authenticated [GitHub CLI](https://cli.github.com/), open Pi in your rep
 
 Post a GitHub comment: `@reviewer Review this PR and reply here.`
 
-By default, the bot listens in the current repository for requests from your verified GitHub CLI identity.
+By default, the bot listens in the current repository for requests from your verified normal GitHub CLI identity.
 
 ### Telegram
 
-Open `/bot-config` → **Telegram**. Create, select or import a bot and follow the setup in Pi. Then send it a message in Telegram.
+Open `/bot-config` → **Telegram**. Create, select or import a bot and follow the [setup](docs/behavior.md#setup-and-controls) in Pi. Then send it a message in Telegram.
 
-You can also add your bot to groups, where it can follow the conversation and reply when useful. Before adding it, review and share the [group disclosure and consent instructions](docs/behavior.md#group-conversations). Each participant must consent individually to ordinary message reception.
+As an authorized operator, you can also add your bot to groups, where it can follow the conversation and reply when useful. Before adding it, review and share the [group disclosure and consent instructions](docs/behavior.md#group-conversations). Ordinary human messages require both sender authorization and individual consent.
 
-Keep Pi running to receive messages. Configure either or both providers in the same session; they share the agent's context.
+Keep Pi running to receive messages. Both providers can run in the same session and share the agent's context, not separate privacy boundaries. Replies are not forwarded automatically.
 
 ## Ways to communicate
 
@@ -65,7 +65,7 @@ Keep Pi running to receive messages. Configure either or both providers in the s
 | GitHub label | Apply the exact label `@reviewer` to an issue or PR. |
 | GitHub edit | Edit an addressed message to send revised instructions. |
 | Telegram message | Message your bot or mention it in a connected group. |
-| Reaction | React to a supported message or bot reply. |
+| Reaction | Add 👍 to an addressed post or supported bot reply. |
 
 Ask your agent to reply in the conversation using `bot_reply`. Reactions are messages, not predefined workflow commands.
 
