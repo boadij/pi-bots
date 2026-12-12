@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
 import { debuglog } from "node:util";
-import { addressesTarget, isGitHubRecord, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./inbox.ts";
-import type { GitHubState, GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./inbox.ts";
+import { addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./model.ts";
+import { isGitHubRecord } from "../core/model.ts";
+import type { GitHubState } from "../core/model.ts";
+import type { GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./model.ts";
 
 const childProcessDebug = debuglog("child_process");
 

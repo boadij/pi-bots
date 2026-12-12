@@ -4,18 +4,29 @@ import { readFile } from "node:fs/promises";
 import { getAgentDir, getMarkdownTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github.ts";
+import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets, validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest, type ReactionPageResult, type ScanGroup } from "./github/github.ts";
 import {
-  DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
-  matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent, setupTelegramConversation, grantTelegramGroupEnrollment, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
-  telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord,
-  addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramGeneral, telegramReference,
-  type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
-  hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
-} from "./inbox.ts";
-import { TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing, isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type RegisteredTelegramAccount, type ManagedTelegramSetup, type TelegramOperation, type TelegramOwner } from "./telegram-accounts.ts";
-import { TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram.ts";
+  DEFAULT_WRITES_ENABLED, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isReceiptLabel, matchingOwnedReply, matchesDelivery,
+  matchesScope, matchesThreadScope, addressesTarget, matchesSender, reactionEmoji, receiptLabelName, receptionWindow,
+  validAccountLogin, type FeedbackAction, type BotConfig, type GitHubRecord, type IncomingMessage, type ReplyIntent,
+  type SourceKind,
+} from "./github/model.ts";
+import { Inbox, envelope, readGlobalSettings, saveGlobalSettings, sameReplyRequest, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter } from "./core/inbox.ts";
+import {
+  digest, isGitHubRecord, samePersistedValue, type GitHubState, hasGitHub, hasTelegram, type BoundTelegramState,
+  type ProviderRecord, type ProviderReply, type ProviderState, type TelegramState,
+} from "./core/model.ts";
+import {
+  applyTelegramMembership, conversationSince, disconnectTelegramChat, migrateTelegramChat, revokeConversationConsent,
+  setupTelegramConversation, grantTelegramGroupEnrollment, telegramPeerSince, telegramReceptionExclusion,
+  telegramConversationSnapshot, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
+  telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, addedTelegramReactions, knownTelegramMessage,
+  matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata,
+  resolveTelegramReplyTarget, telegramEventId, telegramGeneral, telegramReference, type TelegramReply, type TelegramTarget,
+  type TelegramSource, type TelegramPeer,
+} from "./telegram/model.ts";
+import { TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing, isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type RegisteredTelegramAccount, type ManagedTelegramSetup, type TelegramOperation, type TelegramOwner } from "./telegram/accounts.ts";
+import { TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate } from "./telegram/telegram.ts";
 import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft, type SettingsRow } from "./settings.ts";
 
 const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });

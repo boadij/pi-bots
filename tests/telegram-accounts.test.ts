@@ -3,8 +3,8 @@ import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symli
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram-accounts.ts';
-import { pollTelegram, type TelegramUpdate } from '../extensions/telegram.ts';
+import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram/accounts.ts';
+import { pollTelegram, type TelegramUpdate } from '../extensions/telegram/telegram.ts';
 
 const token = '100:fixture_agent';
 const managerToken = '200:fixture_manager';

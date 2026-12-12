@@ -1,5 +1,11 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent, type TelegramGroupDetails, type TelegramChat } from "./inbox.ts";
+import {
+  addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget,
+  type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput,
+  type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
+  type TelegramGroupDetails, type TelegramChat,
+} from "./model.ts";
+import { digest } from "../core/model.ts";
 
 export type TelegramIdentity = {
   botId: string;

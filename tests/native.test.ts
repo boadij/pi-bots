@@ -8,9 +8,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
-import { Inbox, digest, envelope, isGitHubRecord, telegramEventId, type ProviderState, type TelegramState } from "../extensions/inbox.ts";
+import { Inbox, envelope } from "../extensions/core/inbox.ts";
+import { digest, isGitHubRecord, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
+import { telegramEventId } from "../extensions/telegram/model.ts";
 import { registerBot } from "../extensions/index.ts";
-import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
+import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 
 async function until<T>(check: () => T | Promise<T>, description: string): Promise<NonNullable<T>> {
   const deadline = performance.now() + 10_000;

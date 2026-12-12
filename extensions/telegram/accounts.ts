@@ -579,7 +579,7 @@ export class TelegramAccounts {
   }
 }
 
-export type TelegramPairingCandidate = { senderId: string; chatId: string; context?: import('./inbox.ts').TelegramContext; triggeredAt?: string };
+export type TelegramPairingCandidate = { senderId: string; chatId: string; context?: import('./model.ts').TelegramContext; triggeredAt?: string };
 
 /** A handler for the existing receiver, not a second poller. Normal must finish durable admission before returning. */
 export function createTelegramPairing(
