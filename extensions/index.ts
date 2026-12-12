@@ -593,7 +593,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         return;
       }
-      const observePeer = (source: ReturnType<typeof telegramMessageSource>, result: string) => {
+      const observePeer = (source: Pick<TelegramSource, "senderBot" | "target" | "triggeredAt"> | undefined, result: string) => {
         if (!source?.senderBot || !Object.hasOwn(state.telegram.config.chats, source.target.chatId) || !b.telegram) return;
         const chatId = source.target.chatId;
         if (telegramPeerSince(state.telegram.config, chatId) === undefined) return;
