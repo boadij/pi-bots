@@ -123,12 +123,16 @@ export type TelegramTarget = { botId: string; chatId: string; topicId?: number; 
 export type TelegramPeer = { name?: string; username?: string };
 export type TelegramChat = TelegramPeer & { type: "private" | "group" | "supergroup"; isForum?: boolean };
 export type TelegramContext = { botUsername?: string; sender?: TelegramPeer; chat: TelegramChat; topicName?: string };
-export type TelegramTopic = { id: number; name?: string; messageId: number };
+export type TelegramTopic = { id: number; name?: string; messageId: number; state?: "closed" | "open" | "hidden" | "visible" };
+export type TelegramGroupDetails = { description?: string | null; memberCount?: number; selfStatus?: string; administratorIds?: string[] };
 export type TelegramObservation = { chatId: string; senderId?: string; triggeredAt: string; context: TelegramContext; topic?: TelegramTopic };
 type Observed<T> = T & { observedAt: string };
 export type TelegramMetadata = {
   senders: Record<string, Observed<TelegramPeer>>;
-  chats: Record<string, Observed<TelegramChat> & { topics?: Record<string, Omit<TelegramTopic, "id">> }>;
+  chats: Record<string, Observed<TelegramChat> & {
+    topics?: Record<string, Omit<TelegramTopic, "id"> & { stateMessageId?: number }>;
+    details?: Observed<TelegramGroupDetails>;
+  }>;
 };
 export type TelegramEmoji = { type: "emoji"; emoji: string } | { type: "custom_emoji"; custom_emoji_id: string };
 export type TelegramReactionInput = {
@@ -632,10 +636,17 @@ function validTelegramMetadata(v: unknown, senders: object, chats: object): bool
     Object.entries(v.senders).every(([id, entry]) => Object.hasOwn(senders, id) && object(entry) &&
       onlyKeys(entry, "name", "username", "observedAt") && validPeerFields(entry) && timestamp(entry.observedAt)) &&
     Object.entries(v.chats).every(([id, entry]) => Object.hasOwn(chats, id) && object(entry) &&
-      onlyKeys(entry, "name", "username", "type", "isForum", "observedAt", "topics") && validChatFields(entry, id) &&
+      onlyKeys(entry, "name", "username", "type", "isForum", "observedAt", "topics", "details") && validChatFields(entry, id) &&
+      (entry.details === undefined || (id.startsWith("-") && object(entry.details) &&
+        onlyKeys(entry.details, "description", "memberCount", "selfStatus", "administratorIds", "observedAt") &&
+        timestamp(entry.details.observedAt) && (entry.details.description === undefined || entry.details.description === null || telegramName(entry.details.description)) &&
+        (entry.details.memberCount === undefined || Number.isSafeInteger(entry.details.memberCount) && Number(entry.details.memberCount) >= 0) &&
+        (entry.details.selfStatus === undefined || ["creator", "administrator", "member", "restricted", "left", "kicked"].includes(String(entry.details.selfStatus))) &&
+        (entry.details.administratorIds === undefined || Array.isArray(entry.details.administratorIds) && entry.details.administratorIds.length <= 64 && entry.details.administratorIds.every(telegramId)))) &&
       timestamp(entry.observedAt) && (entry.topics === undefined || (object(entry.topics) &&
         Object.entries(entry.topics).every(([topicId, topic]) => telegramId(topicId) && object(topic) &&
-          onlyKeys(topic, "name", "messageId") && (topic.name === undefined || telegramName(topic.name)) && positiveInteger(topic.messageId)))));
+          onlyKeys(topic, "name", "messageId", "state", "stateMessageId") && (topic.name === undefined || telegramName(topic.name)) && positiveInteger(topic.messageId) &&
+          (topic.state === undefined ? topic.stateMessageId === undefined : ["closed", "open", "hidden", "visible"].includes(String(topic.state)) && positiveInteger(topic.stateMessageId))))));
 }
 function validReception(v: unknown): v is TelegramConversationReception {
   if (!object(v) || !onlyKeys(v, "topics", "allSince") || !object(v.topics)) return false;
@@ -719,7 +730,7 @@ function validTelegramSource(v: unknown, id: string): v is TelegramSource {
     object(entity) && nonempty(entity.type) && typeof entity.offset === "number" && Number.isSafeInteger(entity.offset) &&
     entity.offset >= 0 && positiveInteger(entity.length)))) return false;
   if (v.reference !== undefined && !validTelegramReferenceContext(v.reference)) return false;
-  if (v.conversationTopic !== undefined && ((v.addressing.kind !== "unaddressed" && !v.senderBot) || !telegramId(v.conversationTopic) ||
+  if (v.conversationTopic !== undefined && (!v.target.chatId.startsWith("-") || v.addressing.kind === "reaction" || v.addressing.kind === "private" || !telegramId(v.conversationTopic) ||
     (v.conversationTopic !== "1" && Number(v.conversationTopic) !== v.target.topicId))) return false;
   if (v.addressing.kind === "reaction") return onlyKeys(v.addressing, "kind") && validTelegramReaction(v.reaction) &&
     id === telegramReactionEventId(v.target.botId, v.reaction.updateId, v.triggeredAt as string) &&
@@ -997,14 +1008,54 @@ export function observeTelegram<T extends TelegramConfig>(config: T, { chatId, s
   if (Object.hasOwn(config.chats, chatId)) {
     const prior = metadata.chats[chatId];
     const chat = !prior || triggeredAt >= prior.observedAt
-      ? { ...context.chat, observedAt: triggeredAt, topics: prior?.topics } : { ...prior };
+      ? { ...context.chat, observedAt: triggeredAt, topics: prior?.topics, details: prior?.details } : { ...prior };
     const known = topic && chat.topics?.[topic.id];
-    if (topic && (!known || (topic.name !== undefined && (known.name === undefined || known.messageId < topic.messageId)))) {
-      chat.topics = { ...chat.topics, [topic.id]: { name: topic.name, messageId: topic.messageId } };
+    if (topic) {
+      const current: NonNullable<typeof known> = known ?? { name: topic.name, messageId: topic.messageId };
+      const named = topic.name !== undefined && (current.name === undefined || current.messageId < topic.messageId)
+        ? { ...current, name: topic.name, messageId: topic.messageId } : current;
+      const next = topic.state !== undefined && (current.stateMessageId === undefined || current.stateMessageId < topic.messageId)
+        ? { ...named, state: topic.state, stateMessageId: topic.messageId } : named;
+      if (!known || next !== known) chat.topics = { ...chat.topics, [topic.id]: next };
     }
     metadata.chats[chatId] = chat;
   }
   return { ...config, metadata };
+}
+
+// Derive a bounded participant view from admitted publications, not credentials or a second roster.
+export function telegramConversationSnapshot(state: TelegramState, chatId: string, usernames: readonly string[], peer?: PeerAuthorization) {
+  const { config } = state.telegram;
+  if (!state.telegram.active || !chatId.startsWith("-") || !Object.hasOwn(config.chats, chatId)) return;
+  const chat = config.metadata?.chats[chatId];
+  const participants = new Map<string, TelegramPeer & { id: string; type: "human" | "bot" }>();
+  const policy = config.conversationReception?.[chatId];
+  let receiver: string | undefined;
+  for (const record of Object.values(state.messages).reverse()) {
+    if (isGitHubRecord(record) || record.status === "discarded" || record.source.reaction) continue;
+    const source = record.source;
+    if (source.target.chatId !== chatId || source.target.botId !== config.botId ||
+        Date.parse(source.triggeredAt) < Date.parse(config.chats[chatId]) ||
+        !matchesTelegramDelivery(record, state.telegram, usernames, peer)) continue;
+    receiver ??= source.context?.botUsername;
+    // Selected-topic coverage is independent of addressing; unknown historical topic evidence is not inferred.
+    if (policy && !policy.allSince && !conversationSince(policy, source.conversationTopic)) continue;
+    if (!participants.has(source.senderId)) participants.set(source.senderId, {
+      id: source.senderId, type: source.senderBot ? "bot" : "human", ...source.context?.sender,
+    });
+    if (participants.size >= 64) break;
+  }
+  const knownTopics = Object.entries(chat?.topics ?? {}).slice(-64).map(([id, topic]) => ({
+    id, name: topic.name, state: topic.state,
+  }));
+  const details = chat?.details;
+  return { chatId, name: chat?.name, type: chat?.isForum ? "forum" : chat?.type,
+    receiver: { id: config.botId, username: receiver, membership: details?.selfStatus },
+    description: details?.description, memberCount: details?.memberCount,
+    knownAdministrators: details?.administratorIds?.filter(id => id === config.botId || participants.has(id)),
+    observedParticipants: [...participants.values()].sort((a, z) => a.id.localeCompare(z.id)),
+    knownTopics, nativeFactsAsOf: details?.observedAt,
+    coverage: "Partial observations, not a member or topic inventory; no online-presence evidence." };
 }
 
 // Only ordinary accepted publications and successfully registered replies establish ownership.
@@ -1643,10 +1694,9 @@ export class Inbox {
       if ((before === "username" && (after === "username" || after === "unaddressed")) ||
         (before === "unaddressed" && after === "username")) {
         identity.addressing = priorIdentity.addressing;
-        identity.conversationTopic = priorIdentity.conversationTopic;
       }
-      // Older addressed peer records did not retain conversational topic evidence.
-      if (identity.senderBot && priorIdentity.conversationTopic === undefined && before !== "unaddressed") identity.conversationTopic = undefined;
+      // Older addressed records did not retain conversational topic evidence.
+      if (priorIdentity.conversationTopic === undefined && before !== "unaddressed") identity.conversationTopic = undefined;
       if (!samePersistedValue(priorIdentity, identity) ||
         (reference && priorReference && reference.messageId !== priorReference.messageId) ||
         await this.readArtifact(prior) !== body) {

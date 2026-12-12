@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent } from "./inbox.ts";
+import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent, type TelegramGroupDetails, type TelegramChat } from "./inbox.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -112,7 +112,7 @@ async function responseJson(response: Response): Promise<unknown> {
 }
 
 type Method = "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
-  "sendRichMessage" | "sendDocument" | "setMessageReaction";
+  "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators";
 export type TelegramPublication = "rich" | "document";
 export function selectTelegramPublication(body: string): TelegramPublication {
   if (!body.trim() || unpairedSurrogate.test(body) || Buffer.byteLength(body) > 262_144) throw new TelegramError("invalid_request", true);
@@ -183,6 +183,47 @@ export class TelegramClient {
     return { botId: actor.id, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
       canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
       canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
+  }
+
+  async getGroupDetails(chatId: string, signal?: AbortSignal): Promise<{ chat?: TelegramChat; details: TelegramGroupDetails; retryAfter?: number }> {
+    if (!decimal(chatId, true) || !chatId.startsWith("-")) throw new TelegramError("invalid_request", true);
+    const params = { chat_id: Number(chatId) };
+    const details: TelegramGroupDetails = {};
+    let chat: TelegramChat | undefined;
+    let retryAfter: number | undefined;
+    // Optional read failures do not affect admission. Stop this refresh on a provider cooldown.
+    const read = async (method: Method, extra: ObjectValue = {}) => {
+      if (retryAfter !== undefined || signal?.aborted) return;
+      try { return await this.#call(method, { ...params, ...extra }, signal); }
+      catch (error) {
+        if (error instanceof TelegramError && error.kind === "rate_limited") retryAfter = error.retryAfter ?? 60;
+        return;
+      }
+    };
+    const info = await read("getChat");
+    if (info !== undefined) {
+      const v = object(info);
+      if (String(integer(v.id, -MAX_ID, -1)) !== chatId || (v.type !== "group" && v.type !== "supergroup")) invalid();
+      chat = { ...peer(v, v.title), type: v.type, isForum: v.type === "supergroup" && typeof v.is_forum === "boolean" ? v.is_forum : undefined };
+      details.description = v.description === undefined ? null : description(v.description);
+    }
+    const count = await read("getChatMemberCount");
+    if (count !== undefined) details.memberCount = integer(count, 0);
+    const self = await read("getChatMember", { user_id: Number(this.#botId) });
+    if (self !== undefined) {
+      const v = object(self);
+      const actor = user(v.user);
+      const status = string(v.status);
+      if (!actor.bot || actor.id !== this.#botId || !["creator", "administrator", "member", "restricted", "left", "kicked"].includes(status)) invalid();
+      details.selfStatus = status;
+    }
+    const admins = await read("getChatAdministrators", { return_bots: true });
+    if (admins !== undefined) details.administratorIds = [...new Set(array(admins).map(entry => {
+      const v = object(entry);
+      if (v.status !== "creator" && v.status !== "administrator") invalid();
+      return user(v.user).id;
+    }))];
+    return { chat, details, retryAfter };
   }
 
   async getWebhookInfo(signal?: AbortSignal): Promise<{ active: boolean }> {
@@ -507,14 +548,24 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
     if (topicId === undefined || id <= 0) return;
     if (chatType === "supergroup" && (chat.is_forum !== true || m.is_topic_message !== true || message.is_topic_message !== true)) return;
     const event = message.forum_topic_created ?? message.forum_topic_edited;
-    if (event === undefined) return;
-    const name = description(object(event).name);
-    return name ? { id: topicId, name, messageId: id } : undefined;
+    const name = event === undefined ? undefined : description(object(event).name);
+    if (message.forum_topic_closed !== undefined) object(message.forum_topic_closed);
+    if (message.forum_topic_reopened !== undefined) object(message.forum_topic_reopened);
+    const state = message.forum_topic_closed !== undefined ? "closed" : message.forum_topic_reopened !== undefined ? "open" :
+      message.forum_topic_created !== undefined ? "open" : undefined;
+    return name || state ? { id: topicId, name, messageId: id, state } : undefined;
   }
   // Native service events are observations, not requests. A topic can be
   // renamed by an anonymous admin; only its already-authorized chat matters.
-  if (m.forum_topic_created !== undefined || m.forum_topic_edited !== undefined) {
-    const topic = topicObservation(m, location.messageId, location.topicId);
+  if (m.forum_topic_created !== undefined || m.forum_topic_edited !== undefined ||
+      m.forum_topic_closed !== undefined || m.forum_topic_reopened !== undefined ||
+      m.general_forum_topic_hidden !== undefined || m.general_forum_topic_unhidden !== undefined) {
+    if (m.general_forum_topic_hidden !== undefined) object(m.general_forum_topic_hidden);
+    if (m.general_forum_topic_unhidden !== undefined) object(m.general_forum_topic_unhidden);
+    const generalState = m.general_forum_topic_hidden !== undefined ? "hidden" as const :
+      m.general_forum_topic_unhidden !== undefined ? "visible" as const : undefined;
+    const topic = generalState && chatType === "supergroup" && chat.is_forum === true
+      ? { id: 1, messageId: location.messageId, state: generalState } : topicObservation(m, location.messageId, location.topicId);
     return topic && m.text === undefined && m.rich_message === undefined && m.caption === undefined
       ? { updateId, kind: "topic", observation: { chatId: location.chatId, triggeredAt: location.triggeredAt, context, topic } }
       : ignored;
@@ -614,7 +665,7 @@ export function telegramMessageSource(identity: TelegramIdentity, message: Teleg
   addressing ??= { kind: "unaddressed" };
   const target = { botId: identity.botId, chatId, topicId, messageId };
   return { target, senderId, ...(message.senderBot ? { senderBot: true as const } : {}), triggeredAt, addressing,
-    ...((message.senderBot || addressing.kind === "unaddressed") && message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
+    ...(message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
 }
 export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
   const body = message.rich ? JSON.stringify(message.rich) : message.text;

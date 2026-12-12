@@ -69,6 +69,10 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
     if (method === "getMe") return ok({ id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot",
       can_join_groups: true, can_read_all_group_messages: true });
     if (method === "getWebhookInfo") return ok({ url: "" });
+    if (method === "getChat") return ok({ id: Number(groupId), type: "group", title: "Native group", description: "Fixture group" });
+    if (method === "getChatMemberCount") return ok(3);
+    if (method === "getChatMember") return ok({ status: "member", user: { id: 710, is_bot: true, first_name: "Fixture" } });
+    if (method === "getChatAdministrators") return ok([]);
     const body = JSON.parse(String(init?.body));
     if (method === "setMySettings") {
       assert.deepEqual(body, { can_communicate_with_bots: true });

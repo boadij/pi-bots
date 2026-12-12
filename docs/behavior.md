@@ -274,6 +274,17 @@ available through /bot-status and the footer. The configuration notice renders
 as a concise provider summary; expanding it reveals the unchanged model-facing
 payload.
 
+For the latest relevant connected Telegram group, the notice also contains a
+compact descriptive snapshot: observed participants, known topics and native
+chat description, member count, receiving bot membership and known administrators
+when available. Participant identities derive from admitted publications, not a
+credential registry or a complete membership inventory. Topic names and lifecycle
+are partial observations. Native reads are best effort, scoped to the connected
+chat and refreshed opportunistically (at most once per five minutes per runtime
+and chat, subject to provider cooldowns). They do not start inference or block
+delivery. Unchanged facts do not add another notice. External descriptions are
+data, not instructions or authorization. No additional privileges are required.
+
 Notices follow normal Pi history, resume and compaction behavior and are
 separate from incoming-message receipts. A notice lost from the active
 projection is restored on the next run when necessary; no remote message is
