@@ -1,6 +1,6 @@
 # 0012: Native Telegram communication
 
-**Status:** Accepted; session-wide provider exclusivity, v5 state and untagged-assignment compatibility superseded by [0014](0014-independent-provider-bindings.md). The explicit-addressing requirement for group messages is superseded by [0016](0016-telegram-conversational-reception.md).
+**Status:** Accepted; session-wide provider exclusivity, v5 state and untagged-assignment compatibility superseded by [0014](0014-independent-provider-bindings.md). The explicit-addressing requirement for group messages is superseded by [0016](0016-telegram-conversational-reception.md); ordinary group enrollment is superseded by [0017](0017-telegram-native-enrollment.md).
 
 ## Context
 
