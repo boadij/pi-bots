@@ -32,5 +32,5 @@ ownership require separate design when needed.
 ## References
 
 - History: [#21](https://github.com/boadij/pi-bots/issues/21), [#22](https://github.com/boadij/pi-bots/issues/22), [#23](https://github.com/boadij/pi-bots/issues/23), [#25](https://github.com/boadij/pi-bots/issues/25).
-- Implementation: [settings.ts](../../extensions/settings.ts), [index.ts](../../extensions/index.ts), [github.ts](../../extensions/github.ts).
+- Implementation: [settings.ts](../../extensions/settings.ts), [github/runtime.ts](../../extensions/github/runtime.ts), [github/github.ts](../../extensions/github/github.ts).
 - [Behavior and recovery](../behavior.md).

@@ -29,5 +29,5 @@ orchestration or general-purpose API proxies.
 ## References
 
 - History: [#14](https://github.com/boadij/pi-bots/issues/14), [#18](https://github.com/boadij/pi-bots/issues/18), [#24](https://github.com/boadij/pi-bots/issues/24).
-- Implementation: [index.ts](../../extensions/index.ts), [github.ts](../../extensions/github.ts).
+- Implementation: [core/publication.ts](../../extensions/core/publication.ts), [github/github.ts](../../extensions/github/github.ts).
 - [Behavior and recovery](../behavior.md).

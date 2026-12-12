@@ -32,6 +32,7 @@ See [principles](../principles.md) for enduring goals and
 | [0017: Telegram native enrollment](0017-telegram-native-enrollment.md) | Accepted |
 | [0018: Telegram peer context](0018-telegram-peer-context.md) | Superseded by 0019 |
 | [0019: Passive peer context](0019-passive-peer-context.md) | Accepted |
+| [0020: Modular communication core](0020-modular-communication-core.md) | Accepted |
 
 Capture new decisions when a concrete problem and evidence justify them.
 Use the next numeric ID, a descriptive filename, status (Proposed, Accepted,

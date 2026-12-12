@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github.ts";
+import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github/github.ts";
 
-import type { ReactionTarget } from "../extensions/inbox.ts";
+import type { ReactionTarget } from "../extensions/github/model.ts";
 
 interface Response {
   stdinVariables?: Record<string, string>;
@@ -413,7 +413,7 @@ test("child-process debug logging refuses gh before spawn without disclosing cre
     { ...gql({ viewer }), token },
   ]);
   const script = [
-    "import { Github, GithubError, GithubWriteRejected, validateReplyBody } from " + JSON.stringify(new URL("../extensions/github.ts", import.meta.url).href),
+    "import { Github, GithubError, GithubWriteRejected, validateReplyBody } from " + JSON.stringify(new URL("../extensions/github/github.ts", import.meta.url).href),
     "try { console.log((await (await new Github(process.argv[1], [process.execPath, 'gh.cjs']).pin()).account()).id); }",
     "catch (error) { console.error(error instanceof GithubError ? error.message : 'Unexpected error'); process.exitCode = 1; }",
   ].join(String.fromCharCode(10));

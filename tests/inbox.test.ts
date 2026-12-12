@@ -4,10 +4,25 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
-import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
-import { normalizeTelegramMessage } from "../extensions/telegram.ts";
-import { telegramFeedbackRetryAt, applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation, grantTelegramGroupEnrollment, telegramPeerSince, telegramConversationSnapshot } from "../extensions/inbox.ts";
+import {
+  containsHandle, matches, matchesDelivery as currentDelivery, matchesReception as currentReception,
+  matchingOwnedReply as currentOwnedReply, receiptLabelName, receptionCutoff, receptionWindow as currentWindow,
+} from "../extensions/github/model.ts";
+import { digest, hasGitHub, hasTelegram, isGitHubRecord } from "../extensions/core/model.ts";
+import { envelope, Inbox, SessionWriterBusy, sameReplyRequest, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
+import {
+  matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception,
+  revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, telegramEventId,
+  telegramReactionEventId, telegramReference,
+} from "../extensions/telegram/model.ts";
+import type { GitHubState, BoundTelegramState } from "../extensions/core/model.ts";
+import type { GitHubRecord, GitHubReply, IncomingMessage, GitHubBinding } from "../extensions/github/model.ts";
+import type { TelegramIncoming, TelegramReactionInput, TelegramReply } from "../extensions/telegram/model.ts";
+import { normalizeTelegramMessage } from "../extensions/telegram/telegram.ts";
+import {
+  telegramFeedbackRetryAt, applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation,
+  grantTelegramGroupEnrollment, telegramPeerSince, telegramConversationSnapshot,
+} from "../extensions/telegram/model.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -1253,7 +1268,7 @@ test("session writer claims are exclusive, exact-marker recovery fences the old 
   const other = new Inbox(dir, sessionId, sessionFile);
   const first = await inbox.claimWriter();
   try {
-    let observed: import("../extensions/inbox.ts").SessionWriterInfo | undefined;
+    let observed: import("../extensions/core/inbox.ts").SessionWriterInfo | undefined;
     await assert.rejects(other.claimWriter(), error => {
       if (!(error instanceof SessionWriterBusy)) return false;
       observed = error.observed;

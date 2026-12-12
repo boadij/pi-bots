@@ -8,11 +8,14 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type AutocompleteProvider, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github.ts";
+import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
-import { TelegramAccounts } from "../extensions/telegram-accounts.ts";
+import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, digest, envelope, hasGitHub, hasTelegram, isGitHubRecord, readGlobalSettings, telegramEventId, telegramReactionEventId, type GitHubRecord, type GitHubReply, type GitHubState, type IncomingMessage, type ReactionTarget, type ProviderState, type TelegramReply, type TelegramState } from "../extensions/inbox.ts";
+import { Inbox, envelope, readGlobalSettings } from "../extensions/core/inbox.ts";
+import { digest, hasGitHub, hasTelegram, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
+import { telegramEventId, telegramReactionEventId, type TelegramReply } from "../extensions/telegram/model.ts";
+import { type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };

@@ -29,5 +29,5 @@ provider-specific rules belong in the behavioral reference.
 ## References
 
 - History: [#1](https://github.com/boadij/pi-bots/issues/1), [#9](https://github.com/boadij/pi-bots/issues/9), [#11](https://github.com/boadij/pi-bots/issues/11), [#14](https://github.com/boadij/pi-bots/issues/14), [#18](https://github.com/boadij/pi-bots/issues/18).
-- Implementation: [github.ts](../../extensions/github.ts), [inbox.ts](../../extensions/inbox.ts).
+- Implementation: [github/github.ts](../../extensions/github/github.ts), [github/model.ts](../../extensions/github/model.ts), [core/inbox.ts](../../extensions/core/inbox.ts).
 - [Behavior and recovery](../behavior.md).

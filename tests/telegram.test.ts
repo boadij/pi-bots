@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram.ts";
-import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram.ts";
+import { TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
+import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
 
 const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };

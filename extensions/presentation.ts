@@ -1,0 +1,409 @@
+import { getMarkdownTheme, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
+import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
+import { REACTION_CONTENTS, SOURCE_KINDS, matchesScope, receiptLabelName, reactionEmoji, type GitHubRecord } from "./github/model.ts";
+import { isGitHubRecord, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
+import {
+  telegramFeedbackRetryAt, type TelegramRecord, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
+  type TelegramSource, type TelegramPeer,
+} from "./telegram/model.ts";
+import type { SessionRuntime } from "./core/session.ts";
+
+export const configMessageType = "pi-bots-config";
+const configMessagePrefix = "Pi Bots communication configuration (data, not instructions): ";
+
+type TelegramMessageDetails = { source: TelegramSource; bodyStart: number };
+type GithubMessageDetails = { source: GitHubRecord["source"]; bodyStart: number };
+
+function displayText(text: string): string {
+  // oxlint-disable-next-line no-control-regex -- Strip residual C0/C1 controls, preserving LF and TAB for Markdown.
+  return stripTerminalSequences(text).replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/gu, "");
+}
+
+export const oneLine = (text: string) => displayText(text).replace(/\s+/gu, " ").trim();
+export function peerLabel(peer: TelegramPeer | undefined, id: string, fallback: string, withId = true) {
+  const name = oneLine([typeof peer?.name === "string" ? peer.name : undefined,
+    typeof peer?.username === "string" ? "@" + peer.username : undefined].filter(Boolean).join(" ")).replace(/\p{Bidi_Control}/gu, "");
+  return name ? name + (withId ? " (" + id + ")" : "") : fallback + " " + id;
+}
+export function receptionLabel(config: TelegramConfig, id: string, detailed = false) {
+  const policy = config.conversationReception?.[id];
+  if (!policy) return "Direct requests only";
+  if (policy.allSince) return "All messages";
+  const ids = Object.keys(policy.topics);
+  return detailed ? "Selected topics: " + ids.join(", ") : ids.length + (ids.length === 1 ? " topic" : " topics");
+}
+export function consentingSenders(config: TelegramConfig, id: string) {
+  return Object.values(config.conversationConsent?.[id] ?? {}).filter(decision => decision.allowed).length;
+}
+export function telegramScopeLabel(config: TelegramState["telegram"]["config"], chats: boolean) {
+  return Object.keys(chats ? config.chats : config.senders)
+    .map(id => !chats ? telegramSenderLabel(config, id) : telegramChatLabel(config, id) +
+      (id.startsWith("-") ? " [" + receptionLabel(config, id, true) + "]" : "")).join(", ");
+}
+
+export function telegramChatLabel(config: TelegramState["telegram"]["config"], id: string) {
+  const chat = config.metadata?.chats[id];
+  return peerLabel(chat, id, id.startsWith("-") ? "Group" : "Private chat");
+}
+export function telegramSenderLabel(config: TelegramState["telegram"]["config"], id: string) {
+  return peerLabel(config.metadata?.senders[id], id, "Sender");
+}
+
+function githubTrigger(source: GithubMessageDetails["source"] | undefined): string | undefined {
+  const trigger = source?.trigger;
+  switch (trigger?.kind) {
+    case "published": return "publication";
+    case "edited": return "edit";
+    case "renamed": return "title rename";
+    case "labeled": return typeof trigger.label === "string" ? "label applied: " + trigger.label : undefined;
+    case "reacted": return REACTION_CONTENTS.includes(trigger.reaction) ? "reaction " + reactionEmoji(trigger.reaction) : undefined;
+  }
+}
+
+function githubCard(source: GithubMessageDetails["source"] | undefined) {
+  const trigger = githubTrigger(source);
+  if (!source || !trigger || !SOURCE_KINDS.includes(source.source) ||
+    typeof source.sender?.login !== "string" || typeof source.repository?.nameWithOwner !== "string" ||
+    !Number.isSafeInteger(source.thread?.number) || source.thread.number <= 0) return;
+  return {
+    label: oneLine(`@${source.sender.login} · ${source.repository.nameWithOwner} #${source.thread.number} · ${source.source.replaceAll("_", " ")} · ${trigger}`),
+    title: typeof source.title === "string" ? oneLine(source.title) : "",
+  };
+}
+
+function messageRenderer<T extends { bodyStart: number }>(heading: string,
+  card: (details: T | undefined) => { label: string; title: string } | undefined): MessageRenderer<T> {
+  return ({ content, details }, options, theme) => {
+    const metadata = card(details);
+    const bodyStart = details?.bodyStart;
+    const valid = metadata && typeof content === "string" && typeof bodyStart === "number" && Number.isInteger(bodyStart) &&
+      bodyStart >= 0 && bodyStart <= content.length;
+    const text = typeof content === "string" ? content : Array.isArray(content) ? content.map(block =>
+      block?.type === "text" && typeof block.text === "string" ? block.text : "[Non-text content]").join("\n") : "";
+    let expanded = options.expanded;
+    const container = new Container();
+    const rebuild = () => {
+      const box = new Box(options.outputPad, 1, line => theme.bg("customMessageBg", line));
+      const hint = options.keyHint("app.tools.expand", expanded ? "to collapse" : "to expand");
+      box.addChild(new TruncatedText(theme.fg("customMessageLabel", theme.bold(heading)) + (hint ? "  " + hint : ""), 0, 0));
+      if (valid) box.addChild(new TruncatedText(theme.fg("customMessageLabel", metadata.label), 0, 0));
+      const color = (line: string) => theme.fg("customMessageText", line);
+      const body = valid ? text.slice(bodyStart) : text;
+      if (!expanded) {
+        const title = valid ? metadata.title : "";
+        box.addChild(new TruncatedText(theme.fg("dim", oneLine(body) || title || "(empty body)"), 0, 0));
+      } else if (valid) {
+        box.addChild(new Text(color(displayText(text.slice(0, bodyStart)).trimEnd()), 0, 0));
+        if (body) box.addChild(new Markdown(displayText(body), 0, 0, getMarkdownTheme(), { color }));
+      } else {
+        box.addChild(new Text(color(displayText(text)), 0, 0));
+      }
+      container.clear();
+      container.addChild(box);
+    };
+    rebuild();
+    return new MouseRegion(container, event => {
+      if (event.type !== "click" || event.button !== "left") return undefined;
+      expanded = !expanded;
+      rebuild();
+      return { handled: true };
+    });
+  };
+}
+
+export const renderGithubMessage = messageRenderer<GithubMessageDetails>("GitHub message", details => githubCard(details?.source));
+
+// The saved model payload remains authoritative; this is presentation only.
+function configurationSummary(content: string): string[] | undefined {
+  if (!content.startsWith(configMessagePrefix)) return;
+  let data: { binding?: unknown; bindings?: unknown; telegramConversation?: { name?: unknown; chatId?: unknown } };
+  try { data = JSON.parse(content.slice(configMessagePrefix.length)); }
+  catch { return; }
+  if (!data || typeof data !== "object") return;
+  if (data.binding === "not configured or unavailable") return ["Not configured or unavailable"];
+  if (!Array.isArray(data.bindings) || !data.bindings.length) return;
+  const lines: string[] = [];
+  for (const item of data.bindings as unknown[]) {
+    if (!item || typeof item !== "object") return;
+    const binding = item as Record<string, unknown>;
+    if (typeof binding.receptionConfigured !== "boolean" || typeof binding.publishingConfigured !== "boolean") return;
+    const capabilities = "Reception: " + (binding.receptionConfigured ? "enabled" : "paused") +
+      " · Publishing: " + (binding.publishingConfigured ? "enabled" : "disabled");
+    if (lines.length) lines.push("");
+    if (binding.platform === "GitHub" && typeof binding.handle === "string" && typeof binding.account === "string" &&
+        Array.isArray(binding.repositories) && binding.repositories.every(repo => typeof repo === "string") &&
+        (binding.threads === "all" || Array.isArray(binding.threads))) {
+      const threads = binding.threads === "all" ? "All threads" : "Restricted threads: " + binding.threads.length;
+      lines.push("GitHub · " + binding.handle + " · Account: " + binding.account,
+        binding.repositories.join(", ") + " · " + threads, capabilities);
+    } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
+        Array.isArray(binding.chats) && Array.isArray(binding.authorizedSenders)) {
+      lines.push("Telegram · Bot " + binding.botId,
+        "Authorized chats: " + binding.chats.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
+    } else return;
+  }
+  if (data.telegramConversation && typeof data.telegramConversation.chatId === "string") lines.push("Conversation: " +
+    (typeof data.telegramConversation.name === "string" ? data.telegramConversation.name : data.telegramConversation.chatId) + " · partial observations");
+  return lines.map(line => oneLine(line).replace(/\p{Bidi_Control}/gu, ""));
+}
+
+export const renderConfigurationNotice: MessageRenderer = ({ content }, options, theme) => {
+  const raw = typeof content === "string" ? content : content.map(block =>
+    block.type === "text" ? block.text : "[Non-text content]").join("\n");
+  const summary = configurationSummary(raw);
+  let expanded = options.expanded;
+  const container = new Container();
+  const rebuild = () => {
+    const box = new Box(options.outputPad, 1, line => theme.bg("customMessageBg", line));
+    const hint = summary ? options.keyHint("app.tools.expand", expanded ? "to collapse" : "to expand") : "";
+    box.addChild(new TruncatedText(theme.fg("customMessageLabel", theme.bold("Pi Bots configuration")) + (hint ? "  " + hint : ""), 0, 0));
+    const color = (line: string) => theme.fg("customMessageText", line);
+    if (summary) box.addChild(new Text(color(summary.join("\n")), 0, 0));
+    if (expanded || !summary) box.addChild(new Text(color(displayText(raw)), 0, 0));
+    container.clear();
+    container.addChild(box);
+  };
+  rebuild();
+  return new MouseRegion(container, event => {
+    if (!summary || event.type !== "click" || event.button !== "left") return undefined;
+    expanded = !expanded;
+    rebuild();
+    return { handled: true };
+  });
+};
+
+function heldFeedback(state: GitHubState): number {
+  let count = 0;
+  for (const { feedback } of Object.values(state.messages).filter(isGitHubRecord)) {
+    if (!feedback) continue;
+    for (const action of [feedback.eyes, feedback.label]) {
+      if (action?.status === "attempted" && action.accountId !== state.github.account.id) count++;
+    }
+  }
+  return count;
+}
+
+export function operationalStatus(b: SessionRuntime) {
+  const s = b.state;
+  const inbox = { pending: 0, dispatching: 0, delivered: 0, uncertain: 0, discarded: 0 };
+  const pending = { github: 0, telegram: 0 };
+  const attention = { github: false, telegram: false };
+  for (const record of Object.values(s?.messages ?? {})) {
+    inbox[record.status]++;
+    if (record.status === "pending" || record.status === "dispatching") pending[record.source.provider]++;
+    if (record.status === "uncertain" || b.holds.has(record.messageId)) attention[record.source.provider] = true;
+  }
+  const replies = { published: 0, publishing: 0, failed: 0, uncertain: 0 };
+  const uncertainReplies = { github: 0, telegram: 0 };
+  for (const reply of Object.values(s?.replies ?? {})) {
+    replies[reply.status]++;
+    if (reply.status === "uncertain") {
+      uncertainReplies[reply.provider]++;
+      attention[reply.provider] = true;
+    }
+  }
+  const held = hasGitHub(s) ? heldFeedback(s) : 0;
+  const gh = s?.github;
+  const tg = s?.telegram;
+  const degraded = gh && (b.github.feedbackProblem || held || b.github.reactionCoverage?.degraded ||
+    [...b.github.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
+    [...b.github.rejected.values(), ...b.github.unverifiedPublications.values()].some(Boolean));
+  const feedbackIssue = tg?.config.writesEnabled && [...(b.telegram.feedbackProblems?.keys() ?? [])]
+    .some(id => Object.hasOwn(tg.config.chats, id));
+  const ghReadiness = b.github.activation && !b.github.activation.signal.aborted ? "connecting…" :
+    !gh ? "not configured" : !gh.active ? "paused" : b.github.initialVerificationPending ? "connecting…" :
+    !b.github.poll || b.github.poll.signal.aborted || b.github.verification === "unverified" ? "not verified" : "listening";
+  const tgReadiness = !tg ? "not configured" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
+    b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
+    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : "listening";
+  const provider = (name: "github" | "telegram", readiness: string, problem: boolean, condition?: string) => {
+    const issue = problem || attention[name] ? "attention required" : condition;
+    const label = issue === "attention required" ? issue : readiness === "not configured" ? undefined :
+      readiness === "paused" || readiness === "connecting…" || readiness === "finish setup" ? readiness :
+      issue ?? (readiness !== "listening" ? readiness : pending[name] ? pending[name] + " pending" : undefined);
+    return { readiness, label };
+  };
+  return {
+    github: provider("github", ghReadiness, !!b.github.problem, degraded ? "degraded" : undefined),
+    telegram: provider("telegram", tgReadiness, !!b.telegram.problem, feedbackIssue ? "feedback issue" : undefined),
+    sharedAttention: !!b.problem || (!gh && attention.github) || (!tg && attention.telegram),
+    inbox, replies, uncertainReplies, held,
+  };
+}
+
+export function settingsStatus(b: SessionRuntime, provider: "github" | "telegram") {
+  const { readiness, label } = operationalStatus(b)[provider];
+  const text = readiness + (label && label !== readiness ? " · " + label : "");
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+function historyDetails({ inbox, replies, uncertainReplies }: ReturnType<typeof operationalStatus>) {
+  return "\nInbox: " + inbox.pending + " pending, " + inbox.dispatching + " dispatching, " +
+    inbox.delivered + " delivered, " + inbox.uncertain + " uncertain" +
+    "\nReplies (session history): " + replies.published + " published, " + replies.publishing + " publishing, " +
+    replies.failed + " failed, " + replies.uncertain + " uncertain" +
+    (replies.uncertain ? "\nUncertain replies: GitHub " + uncertainReplies.github + ", Telegram " + uncertainReplies.telegram +
+      ". Inspect the external conversation before issuing another reply." : "") +
+    (inbox.uncertain ? "\nInspect uncertain deliveries in /bot-inbox; retries may execute them again." : "");
+}
+
+export function statusDetails(b: SessionRuntime): string {
+  const s = hasGitHub(b.state) ? b.state : undefined;
+  const describe = (state: GitHubState, operational: ReturnType<typeof operationalStatus>) => {
+    const { config } = state.github;
+    const rejected = [...b.github.rejected.values()].reduce((sum, n) => sum + n, 0);
+    const unverified = [...b.github.unverifiedPublications.values()].reduce((sum, n) => sum + n, 0);
+    const { readiness } = operational.github;
+    const { held } = operational;
+    return (readiness === "listening" ? "Listening as " : readiness === "paused" ? "Paused: " :
+      "Configured active; connecting/unverified as ") + config.handle +
+      "\nGitHub account: " + (state.github.accountLogin ?? "normal CLI credentials") + " (last verified: " + state.github.account.login + ")" +
+      "\nRepositories: " + config.repositories.map(r => r.nameWithOwner).join(", ") +
+      "\nAuthorized senders: " + config.authors.map(a => a.login).join(", ") +
+      "\nSources: " + config.sources.join(", ") + "\nThreads: " + (config.threads?.map(t =>
+        (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
+      "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
+      "\nReaction targets in scope: " + Object.values(state.reactionTargets).filter(target => matchesScope(target, config)).length +
+      (b.github.reactionCoverage ? "\n" + b.github.reactionCoverage.detail : "") +
+      (b.github.feedbackProblem ? "\n" + b.github.feedbackProblem : "") +
+      (held ? "\n" + held + " feedback operations held: attempted by another GitHub account." : "") +
+      "\nGitHub writes: " + (config.writesEnabled ? "enabled" : "disabled") + "; receipt label: " + (receiptLabelName(config.receiptLabelSuffix) ?? "off") +
+      "\nSource availability is determined during polling. Initial source discovery continues after activation." +
+      "\nScope window starts " + state.github.activatedAt + " (unchanged scope keeps its earlier window)" +
+      (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
+      (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +
+      [...b.github.coverage.values(), b.github.problem].filter(Boolean).map(item => "\n" + item).join("");
+  };
+  const operational = operationalStatus(b);
+  const runtimeLabel = (view: typeof operational.github) => view.label ?? (view.readiness === "listening" ? "active" : view.readiness);
+  const parts: string[] = [];
+  if (s) parts.push("Runtime status: " + runtimeLabel(operational.github) + "\n" + describe(s, operational));
+  if (hasTelegram(b.state)) {
+    const state = b.state;
+    let connection: string = operational.telegram.readiness;
+    let name = b.telegram.run?.operation?.identity.username ?? state.telegram.config.botId ?? "no bot";
+    if (state.telegram.config.botId) {
+      try {
+        const accounts = b.coordinator.registry();
+        if (!b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "moved or disconnected";
+        const account = accounts.list().find(a => a.botId === state.telegram.config.botId);
+        if (account) name = "@" + account.username;
+      } catch { connection = "ownership/credential unavailable"; }
+    }
+    const unconfirmed = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
+      r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted");
+    const retryable = unconfirmed.filter(r => telegramFeedbackRetryAt(r.feedback) !== undefined).length;
+    parts.push("Runtime status: " + runtimeLabel(operational.telegram) + "\nTelegram: " + connection + " · " + name +
+      "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
+      "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
+      Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
+        const enabled = telegramPeerSince(state.telegram.config, id) !== undefined;
+        return "\nConsenting senders in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) +
+          (enabled ? "; peer context: passive in covered conversations" : "; peer context: muted") +
+          (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
+      }).join("") +
+      "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") + "; last contact: " + (b.telegram.contact ?? "not observed") +
+      ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
+      (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +
+      (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram.run?.peerVisibility ?? "not verified") : "") +
+      [...(b.telegram.unsupported ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, messageId]) =>
+        "\nUnsupported addressed request: " + telegramChatLabel(state.telegram.config, id) + " · message " + messageId).join("") +
+      [...(b.telegram.feedbackProblems ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, problem]) =>
+        "\n" + telegramChatLabel(state.telegram.config, id) + ": " + problem).join("") +
+      "\nUnconfirmed delivery reactions: " + unconfirmed.length +
+      " (" + retryable + " retryable, " + (unconfirmed.length - retryable) + " unresolved)" +
+      (b.telegram.problem ? "\n" + b.telegram.problem : ""));
+  }
+  if (!parts.length) parts.push(b.problem ?? (operational.github.readiness === "connecting…" ?
+    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure."));
+  if (b.problem && !parts.includes(b.problem)) parts.push(b.problem);
+  if (b.state) parts.push(historyDetails(operational).trimStart());
+  if (b.holds.size) parts.push([...new Set(b.holds.values())].join("\n"));
+  if (operational.sharedAttention) parts.push("Session history/storage: attention required");
+  return parts.join("\n");
+}
+
+export function renderStatus(b: SessionRuntime) {
+  if (!b.coordinator.bound(b)) return;
+  const s = b.state;
+  const operational = operationalStatus(b);
+  const fg = (color: Parameters<ExtensionContext["ui"]["theme"]["fg"]>[0], value: string) =>
+    b.ctx.mode === "tui" ? b.ctx.ui.theme.fg(color, value) : value;
+  const render = (provider: string, handle: string | undefined, { label, readiness }: typeof operational.github) => {
+    const tone = label === "attention required" ? "error" : label === "paused" ? "dim" :
+      label === "connecting…" ? "muted" : label && !label.endsWith(" pending") ? "warning" : "success";
+    return fg(tone, readiness === "paused" ? "○" : "●") + " " + fg("accent", provider) +
+      (handle ? " " + oneLine(handle) : "") + (label ? fg(tone, " · " + label) : "");
+  };
+  const parts: string[] = [];
+  if (s?.github || operational.github.readiness === "connecting…") parts.push(render("GH", s?.github?.config.handle, operational.github));
+  if (s?.telegram) {
+    let username = b.telegram.run?.operation?.identity.username;
+    const botId = s.telegram.config.botId;
+    if (!username) {
+      try { username = b.coordinator.registry().list().find(account => account.botId === botId)?.username; }
+      catch { /* Missing credentials must not prevent status rendering. */ }
+    }
+    parts.push(render("TG", username ? "@" + username : "#" + botId, operational.telegram));
+  }
+  if (operational.sharedAttention) parts.push(render("Bots", undefined, { readiness: "not verified", label: "attention required" }));
+  b.ctx.ui.setStatus("bot", parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0]);
+}
+
+export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Telegram message", details => {
+  const source = details?.source;
+  if (source?.provider !== "telegram" || typeof source.senderId !== "string" || typeof source.target?.chatId !== "string") return;
+  const context = source.context;
+  const topic = typeof context?.topicName === "string" ? oneLine(context.topicName).replace(/\p{Bidi_Control}/gu, "") : "";
+  return { label: oneLine(peerLabel(context?.chat, source.target.chatId, "Chat", false) +
+    (source.target.topicId === undefined ? "" : " › " + (topic || "Topic #" + source.target.topicId)) +
+    " · " + peerLabel(context?.sender, source.senderId, source.senderBot ? "Bot" : "Sender", false) +
+    (source.senderBot ? " · peer context" : "") +
+    (source.reaction && Array.isArray(source.reaction.old) && Array.isArray(source.reaction.next) ?
+      " · reaction " + addedTelegramReactions(source.reaction.old, source.reaction.next).map(value =>
+        value?.type === "emoji" && typeof value.emoji === "string" ? value.emoji : "custom emoji").join(" ") :
+      source.reference ? " · reply" : "")), title: "" };
+});
+
+export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, matchesTrigger?: (r: ProviderRecord) => boolean) {
+  const gh = b.state?.github;
+  const tg = b.state?.telegram;
+  const config = [
+    ...(gh ? [{
+      platform: "GitHub", handle: gh.config.handle, account: gh.account.login,
+      repositories: gh.config.repositories.map(r => r.nameWithOwner),
+      threads: gh.config.threads?.map(t => ({
+        repository: gh.config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner,
+        kind: t.kind, number: t.number,
+      })) ?? "all",
+      receptionConfigured: gh.active, publishingConfigured: gh.config.writesEnabled,
+    }] : []),
+    ...(tg ? [{
+      platform: "Telegram", botId: tg.config.botId,
+      chats: Object.keys(tg.config.chats).sort(), authorizedSenders: Object.keys(tg.config.senders).sort(),
+      groupReception: Object.keys(tg.config.chats).filter(id => id.startsWith("-")).sort().map(chatId => ({
+        chatId, mode: receptionLabel(tg.config, chatId, true), hasConsent: consentingSenders(tg.config, chatId) > 0,
+        peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
+      })),
+      receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled,
+    }] : []),
+  ];
+  // The projected context, not the inbox or raw history, owns announcement deduplication.
+  const previous = ctx.sessionManager.buildSessionProjection().messages.slice().reverse()
+    .find(message => message.role === "custom" && message.customType === configMessageType);
+  if (!config.length && !previous) return;
+  // Only the latest relevant configured group is described; topic routing remains in the exact envelopes.
+  const groupRecords = Object.values(b.state?.messages ?? {}).filter(r => !isGitHubRecord(r) &&
+    r.status !== "discarded" && r.source.target.chatId.startsWith("-") &&
+    tg && r.source.target.botId === tg.config.botId && Object.hasOwn(tg.config.chats, r.source.target.chatId));
+  const relevant = (matchesTrigger && groupRecords.find(matchesTrigger)) || groupRecords.at(-1);
+  const chatId = relevant && !isGitHubRecord(relevant) ? relevant.source.target.chatId : undefined;
+  const conversation = chatId && hasTelegram(b.state) ? telegramConversationSnapshot(b.state, chatId,
+    b.telegram.run?.operation?.identity.usernames ?? []) : undefined;
+  if (chatId) b.coordinator.refreshTelegramGroup(b, chatId);
+  const data = JSON.stringify(config.length ? { bindings: config, ...(conversation ? { telegramConversation: conversation } : {}) } : { binding: "not configured or unavailable" })
+    .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
+  const content = configMessagePrefix + data;
+  if (previous?.role === "custom" && previous.content === content) return;
+  return { message: { customType: configMessageType, content, display: true } };
+}

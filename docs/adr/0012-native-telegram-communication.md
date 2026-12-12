@@ -59,4 +59,4 @@ record does not establish native Pi or live Telegram verification. See the
 ## References
 
 - [Issue #42](https://github.com/boadij/pi-bots/issues/42) · [Telegram Bot API](https://core.telegram.org/bots/api).
-- [Telegram transport](../../extensions/telegram.ts), [account ownership](../../extensions/telegram-accounts.ts), [shared inbox](../../extensions/inbox.ts), and [Pi integration](../../extensions/index.ts).
+- [Telegram transport](../../extensions/telegram/telegram.ts), [account ownership](../../extensions/telegram/accounts.ts), [shared inbox](../../extensions/core/inbox.ts), and [Pi integration](../../extensions/index.ts).

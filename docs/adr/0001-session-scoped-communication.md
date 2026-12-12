@@ -27,5 +27,5 @@ must not change session ownership of delivery.
 ## References
 
 - History: [#1](https://github.com/boadij/pi-bots/issues/1), [#23](https://github.com/boadij/pi-bots/issues/23), [#25](https://github.com/boadij/pi-bots/issues/25).
-- Implementation: [index.ts](../../extensions/index.ts), [inbox.ts](../../extensions/inbox.ts).
+- Implementation: [core/session.ts](../../extensions/core/session.ts), [core/inbox.ts](../../extensions/core/inbox.ts).
 - [Behavior and recovery](../behavior.md).

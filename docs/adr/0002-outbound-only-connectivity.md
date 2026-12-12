@@ -29,5 +29,5 @@ for Telegram; this decision does not select a receiver implementation.
 ## References
 
 - History: [#1](https://github.com/boadij/pi-bots/issues/1), [#14](https://github.com/boadij/pi-bots/issues/14), [#6](https://github.com/boadij/pi-bots/issues/6).
-- Implementation: [github.ts](../../extensions/github.ts), [index.ts](../../extensions/index.ts).
+- Implementation: [github/github.ts](../../extensions/github/github.ts), [github/runtime.ts](../../extensions/github/runtime.ts).
 - [Behavior and recovery](../behavior.md).

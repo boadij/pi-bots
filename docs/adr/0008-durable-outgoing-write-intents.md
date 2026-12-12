@@ -28,5 +28,5 @@ Users inspect the platform before deliberately issuing a new call.
 ## References
 
 - History: [#14](https://github.com/boadij/pi-bots/issues/14), [#18](https://github.com/boadij/pi-bots/issues/18), [#22](https://github.com/boadij/pi-bots/issues/22), [#35](https://github.com/boadij/pi-bots/issues/35).
-- Implementation: [index.ts](../../extensions/index.ts), [inbox.ts](../../extensions/inbox.ts).
+- Implementation: [core/publication.ts](../../extensions/core/publication.ts), [core/inbox.ts](../../extensions/core/inbox.ts).
 - [Behavior and recovery](../behavior.md).

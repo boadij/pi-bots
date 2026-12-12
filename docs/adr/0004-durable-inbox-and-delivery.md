@@ -28,5 +28,5 @@ exactly-once execution guarantee is made.
 ## References
 
 - History: [#1](https://github.com/boadij/pi-bots/issues/1), [#12](https://github.com/boadij/pi-bots/issues/12), [#18](https://github.com/boadij/pi-bots/issues/18), [#34](https://github.com/boadij/pi-bots/issues/34).
-- Implementation: [inbox.ts](../../extensions/inbox.ts), [index.ts](../../extensions/index.ts).
+- Implementation: [core/inbox.ts](../../extensions/core/inbox.ts), [core/delivery.ts](../../extensions/core/delivery.ts).
 - [Behavior and recovery](../behavior.md).
