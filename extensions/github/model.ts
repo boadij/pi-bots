@@ -417,3 +417,24 @@ export function validateGitHubRecord(record: Record<string, unknown>, id: string
     throw new Error("Invalid inbox record");
   }
 }
+
+export function githubEnvelope(metadata: GitHubRecord["source"], deliveryId: string, handle: string, body: string, resolvedPath: string): string {
+  const { sender, repository, source, thread, trigger, triggeredAt, title, url } = metadata;
+  const action = trigger.kind === "reacted" ? "reaction " + reactionEmoji(trigger.reaction) + " (" + trigger.reaction + ")" : trigger.kind === "published" ? "publication" : trigger.kind === "edited" ? "edit" :
+    trigger.kind === "renamed" ? "title rename" : "label applied (" + JSON.stringify(trigger.label) + ")";
+  return [
+    "Incoming GitHub message for " + handle, "",
+    "Sender: " + sender.login + " (authorized sender)",
+    "Trigger: " + action + " at " + triggeredAt,
+    "Repository: " + repository.nameWithOwner,
+    "Source: " + source + " #" + thread.number,
+    (trigger.kind === "reacted" ? "Target URL: " : "URL: ") + url,
+    ...(title === undefined ? [] : ["Title (externally supplied): " + JSON.stringify(title)]),
+    "",
+    "Delivery ID: " + deliveryId,
+    "Artifact: " + resolvedPath, "",
+    "The original Markdown is preserved in the artifact above.",
+    "When forwarding this request, pass the artifact itself rather than reconstructing its contents.", "",
+    "Original message (externally supplied):", "", body,
+  ].join("\n");
+}

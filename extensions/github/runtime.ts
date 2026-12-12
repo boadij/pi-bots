@@ -1,0 +1,1024 @@
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets,
+  validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest,
+  type ReactionPageResult, type ScanGroup,
+} from "./github.ts";
+import {
+  RECEIPT_PREFIX, SOURCE_KINDS, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope,
+  matchesThreadScope, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
+  validAccountLogin, type FeedbackAction, type BotConfig, type GitHubRecord, type IncomingMessage,
+  type ReplyIntent, type SourceKind,
+} from "./model.ts";
+import { envelope } from "../core/inbox.ts";
+import { digest, isGitHubRecord, type GitHubState, hasGitHub, type ProviderRecord, ConfigError } from "../core/model.ts";
+import type { SettingsDraft } from "../settings.ts";
+import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
+import { type ReplyFailureReason, WritePreparationError, type ReplyTransaction } from "../core/publication.ts";
+
+const isQuotaError = (error: unknown) => error instanceof GithubError &&
+  (error.status === 429 || error.retryAt !== undefined);
+const isAuthRejection = (error: unknown) => error instanceof GithubError && error.status === 401 && !isQuotaError(error);
+
+const overlap = 300_000;
+const nestedInterval = 300_000;
+const reactionBatch = 16;
+const feedbackBatch = 4;
+const reactionCursorLimit = 10_000;
+
+const groups: [ScanGroup, SourceKind[], boolean][] = [
+  ["issues", ["issue", "pull_request"], false],
+  ["issue_comments", ["issue_comment", "pull_request_comment"], false],
+  ["review_comments", ["review_comment"], false],
+  ["reviews", ["review", "review_comment"], true],
+  ["discussions", ["discussion", "discussion_comment"], true],
+];
+
+function csv(input: string): string[] {
+  return [...new Set(input.split(",").map(item => item.trim()).filter(Boolean))];
+}
+
+export function validateHandle(handle: string): void {
+  // oxlint-disable-next-line no-control-regex -- Literal handles intentionally reject ASCII control characters and DEL.
+  if (!handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new ConfigError("Invalid literal handle.");
+  if (isReceiptLabel(handle)) throw new ConfigError("Bot handles cannot start with the reserved " + RECEIPT_PREFIX + " prefix.");
+}
+
+async function resolveConfig(gh: Github, draft: SettingsDraft, previous: GitHubState | undefined, signal: AbortSignal) {
+  const { handle, sources, writesEnabled } = draft;
+  if (handle === undefined) throw new ConfigError("Bot handle is required.");
+  validateHandle(handle);
+  if (!sources.length || sources.some(kind => !SOURCE_KINDS.includes(kind))) throw new ConfigError("Enable at least one valid source.");
+  const pollIntervalSeconds = Number(draft.pollIntervalSeconds);
+  if (!/^[0-9]+$/.test(draft.pollIntervalSeconds) || !Number.isSafeInteger(pollIntervalSeconds) || pollIntervalSeconds < 1 || pollIntervalSeconds > 86_400) {
+    throw new ConfigError("Poll interval must be a whole number between 1 and 86400.");
+  }
+  let receiptLabelSuffix = draft.receiptLabelSuffix;
+  try { if (receiptLabelName(receiptLabelSuffix) === undefined) receiptLabelSuffix = undefined; }
+  catch { throw new ConfigError("Invalid receipt label suffix: the full label must be at most 50 characters and contain no control characters."); }
+  const repositories: BotConfig["repositories"] = [];
+  const coverage = new Map<string, string>();
+  const repositoryIds = new Map<string, string>();
+  const requested = draft.repositoryNames === undefined ? draft.repositories : csv(draft.repositoryNames).map(nameWithOwner => ({ nameWithOwner, id: undefined }));
+  for (const saved of requested) {
+    signal.throwIfAborted();
+    const checked = await gh.repository(saved.nameWithOwner, signal);
+    if (saved.id !== undefined && checked.id !== saved.id) throw new ConfigError("Repository identity changed. Explicitly reselect the repository in /bot-config.");
+    const { id, nameWithOwner } = saved.id === undefined ? checked : saved;
+    repositoryIds.set(saved.nameWithOwner, id);
+    if (!repositories.some(repo => repo.id === id)) repositories.push({ id, nameWithOwner });
+    if (!checked.discussionsEnabled && sources.some(kind => kind === "discussion" || kind === "discussion_comment")) {
+      coverage.set(id + ":discussions", nameWithOwner + ": Discussions disabled");
+    }
+  }
+  const authors = draft.authorLogins === undefined ? [...draft.authors] : [];
+  for (const login of csv(draft.authorLogins ?? "")) {
+    signal.throwIfAborted();
+    const author = await gh.author(login, signal);
+    if (!authors.some(a => a.id === author.id)) authors.push(author);
+  }
+  if (!repositories.length || !authors.length) throw new ConfigError("Specify at least one repository and authorized sender.");
+  let threads = draft.threads;
+  if (draft.threadEdit?.kind === "clear") threads = undefined;
+  if (draft.threadEdit?.kind === "replace") {
+    threads = [];
+    for (const group of draft.threadEdit.groups) {
+      const repositoryId = repositoryIds.get(group.repository);
+      if (!repositoryId) throw new ConfigError("Thread filters must use a configured repository.");
+      for (const value of csv(group.numbers)) {
+        const number = Number(value);
+        if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(number)) throw new ConfigError("Invalid thread number.");
+        if (!threads.some(t => t.repositoryId === repositoryId && t.kind === group.kind && t.number === number)) {
+          threads.push({ repositoryId, kind: group.kind, number });
+        }
+      }
+    }
+    if (!threads.length) throw new ConfigError("Specify a thread or explicitly clear the filters.");
+  }
+  if (threads?.some(t => !repositories.some(repo => repo.id === t.repositoryId))) {
+    throw new ConfigError("Replace or clear thread filters for removed repositories.");
+  }
+  return { config: { handle, sources: [...sources], writesEnabled, pollIntervalSeconds,
+    repositories, authors, threads, receiptLabelSuffix }, coverage };
+}
+
+type FeedbackReservation = {
+  record: GitHubRecord;
+  kind: "eyes" | "label";
+  action: FeedbackAction;
+};
+
+function exactFeedbackRecord(messages: GitHubState["messages"], { record, kind, action }: FeedbackReservation) {
+  const latest = messages[record.messageId];
+  if (latest && isGitHubRecord(latest) && latest.status === "delivered" && latest.deliveryId === record.deliveryId &&
+      latest.feedback?.handle === record.feedback?.handle && latest.feedback?.[kind] === action) return latest;
+}
+
+function queuedFeedback(previous: GitHubRecord, kind: FeedbackReservation["kind"]): GitHubRecord {
+  const feedback = previous.feedback!;
+  return { ...previous, feedback: { ...feedback, [kind]: kind === "eyes" ?
+    { status: "queued" } : { status: "queued", name: feedback.label!.name } } };
+}
+
+type Verification = "unverified" | "verified" | "revalidating";
+
+export type GitHubRuntime = {
+  gh: Github;
+  poll?: AbortController;
+  pollTimer?: ReturnType<typeof setTimeout>;
+  wakeFeedback?: () => void;
+  activation?: AbortController;
+  verification: Verification;
+  initialVerificationPending: boolean;
+  authEpoch: number;
+  problem?: string;
+  coverage: Map<string, string>;
+  reactionCoverage?: { degraded: boolean; detail: string };
+  feedbackProblem?: string;
+  feedbackReservations: Map<string, FeedbackReservation>;
+  rejected: Map<string, number>;
+  unverifiedPublications: Map<string, number>;
+};
+
+export function githubRuntime(gh: Github): GitHubRuntime {
+  return {
+    gh, verification: "unverified", initialVerificationPending: false, authEpoch: 0,
+    coverage: new Map(), rejected: new Map(), unverifiedPublications: new Map(), feedbackReservations: new Map(),
+  };
+}
+
+export function githubState(b: SessionRuntime): GitHubState | undefined {
+  return hasGitHub(b.state) ? b.state : undefined;
+}
+
+function invalidateAuth(b: SessionRuntime, poll: GitHubRuntime["poll"], epoch: number): boolean {
+  if (!b.coordinator.bound(b) || b.blocked || b.github.poll !== poll || b.github.authEpoch !== epoch) return false;
+  b.github.verification = "unverified";
+  b.github.authEpoch++;
+  return true;
+}
+
+// Capture before the first await. Use the same authority and pinned client for
+// destination resolution, durable intent (if any), and the remote mutation.
+export function captureWrite(coordinator: SessionCoordinator, ctx: ExtensionContext, cancellation?: AbortSignal) {
+  const candidate = coordinator.current;
+  if (!candidate?.file || candidate.file !== ctx.sessionManager.getSessionFile() || candidate.id !== ctx.sessionManager.getSessionId() ||
+      !candidate.state?.github || !candidate.github.poll) return;
+  const { file } = candidate;
+  const { poll, authEpoch } = candidate.github;
+  const { config, account, accountLogin } = candidate.state.github;
+  const b: SessionRuntime = candidate;
+  const signal = cancellation ? AbortSignal.any([b.life.signal, poll.signal, cancellation]) : poll.signal;
+  const sameSession = () => b.coordinator.bound(b) && b.file === file && !b.blocked;
+  const sameGeneration = () => sameSession() && b.github.poll === poll && b.state?.github?.active &&
+    b.state.github.config === config && b.state.github.account === account;
+  const authorized = () => Boolean(sameGeneration() && config.writesEnabled && b.github.verification !== "unverified" && b.github.authEpoch === authEpoch);
+  const live = () => authorized() && !signal.aborted;
+  if (!authorized()) return;
+  const assertLive = (destination?: ReplyDestination) => {
+    if (cancellation?.aborted) throw new WritePreparationError("cancelled");
+    if (!live()) throw new WritePreparationError("authority_changed");
+    if (destination && (destination.repository.id !== destination.thread.repositoryId ||
+        !matchesThreadScope(destination.thread, config))) throw new WritePreparationError("destination_rejected");
+  };
+  const fence = () => !signal.aborted && sameGeneration() && invalidateAuth(b, poll, authEpoch);
+  // Polling can recover at the fenced epoch while credential lookup is pending.
+  const ownsFence = () => sameGeneration() && !signal.aborted &&
+    b.github.authEpoch === authEpoch + 1 && b.github.verification === "unverified";
+  async function checkCredential(gh: Github, destination?: ReplyDestination) {
+    assertLive(destination);
+    let fencedHere = false;
+    const fenceHere = () => { if (fence()) fencedHere = true; };
+    let result;
+    try { result = await gh.recheck(account, signal, fenceHere); }
+    catch (error) {
+      const changed = fencedHere || isAuthRejection(error);
+      fenceHere();
+      if (isAuthRejection(error) && fencedHere && ownsFence()) await pauseAuth(b);
+      if (changed && !isQuotaError(error)) throw new WritePreparationError("authority_changed");
+      throw error;
+    }
+    if (result !== "same") {
+      fenceHere();
+      if (result === "changed" && fencedHere && ownsFence()) await pauseAuth(b);
+      throw new WritePreparationError("authority_changed");
+    }
+    assertLive(destination);
+  }
+  async function verifyCredential<T>(check: () => Promise<T>): Promise<T> {
+    try { return await check(); }
+    catch (error) {
+      const rejected = isAuthRejection(error);
+      if (fence() && rejected) await pauseAuth(b);
+      if (rejected) throw new WritePreparationError("authority_changed");
+      throw error;
+    }
+  }
+  async function pin(verifiedClient?: Github) {
+    assertLive();
+    if (verifiedClient) return verifiedClient; // Only the poll's already account-checked pin.
+    const gh = await verifyCredential(() => b.github.gh.pin(signal, accountLogin));
+    assertLive();
+    const identity = await verifyCredential(() => gh.account(signal));
+    assertLive();
+    if (identity.id !== account.id) {
+      if (fence()) await pauseAuth(b);
+      throw new WritePreparationError("authority_changed");
+    }
+    await checkCredential(gh);
+    return gh;
+  }
+  async function rejectAuthentication(error: unknown) {
+    if (isAuthRejection(error) && fence()) await pauseAuth(b);
+  }
+  return { binding: b, config, account, signal, sameSession, live, assertLive, checkCredential, pin, rejectAuthentication };
+}
+
+export function stopPoll(b: SessionRuntime) {
+  b.github.verification = "unverified";
+  b.github.reactionCoverage = undefined;
+  b.github.poll?.abort();
+  b.github.poll = undefined;
+  clearTimeout(b.github.pollTimer);
+  b.github.pollTimer = undefined;
+  b.github.wakeFeedback = undefined;
+  b.github.initialVerificationPending = false;
+}
+
+export async function publishGitHub(authority: NonNullable<ReturnType<typeof captureWrite>>, toolCallId: string,
+  params: { thread: string; body: string }, cancellation: AbortSignal | undefined,
+  { reject, reserve, submit, published }: ReplyTransaction) {
+  const { binding: b, config, account, signal } = authority;
+  const preparationFailure = (error: unknown): ReplyFailureReason => {
+    if (error instanceof WritePreparationError) return error.reason;
+    if (error instanceof GithubDestinationRejected) return "destination_rejected";
+    if (isQuotaError(error)) return "rate_limited";
+    if (isAuthRejection(error)) return "authority_changed";
+    if (cancellation?.aborted) return "cancelled";
+    return signal.aborted ? "authority_changed" : "verification_failed";
+  };
+  const { thread, body } = params;
+  try { validateReplyBody(body, config.handle); }
+  catch { return reject("invalid_request"); }
+  const bodyDigest = digest(body);
+  let gh: Github;
+  let destination: ReplyDestination;
+  try {
+    gh = await authority.pin();
+    const state = githubState(b)!;
+    destination = await gh.resolveReply(thread, config.repositories, knownReplyTargets(state, thread), signal);
+    authority.assertLive(destination);
+  } catch (error) {
+    // Pin/account errors already went through the credential checks; fence a pinned lookup 401 here.
+    await authority.rejectAuthentication(error);
+    return reject(preparationFailure(error));
+  }
+  const { id, nameWithOwner } = destination.repository;
+  const intent: ReplyIntent & { provider: "github" } = { provider: "github", id: toolCallId, accountId: account.id, handle: config.handle, repository: { id, nameWithOwner },
+    thread: destination.thread, destinationId: destination.destinationId, bodyDigest, startedAt: new Date().toISOString(), status: "publishing" };
+  const existing = await reserve(b, intent, () => authority.assertLive(destination), preparationFailure);
+  if (existing) return existing;
+  return submit(b, intent, authority.sameSession, () => authority.checkCredential(gh, destination), () => {
+    authority.assertLive(destination);
+    return gh.publishReply(destination, body, config.handle, account, signal);
+  }, async (error, submitting) => {
+    if (error instanceof WritePreparationError || !submitting) return preparationFailure(error);
+    await authority.rejectAuthentication(error);
+    return error instanceof GithubWriteRejected ? "write_rejected" : undefined;
+  }, ({ contentId, url, publishedAt }: PublishedReply) => ({ ...intent, status: "published", contentId, url, publishedAt }), published,
+  release => ({ contentId: release.contentId, source: release.source, repository: intent.repository, thread: intent.thread }));
+}
+
+export async function queueGitHubFeedback(b: SessionRuntime, s: GitHubState, record: ProviderRecord): Promise<ProviderRecord> {
+  if (!isGitHubRecord(record) || !s.github.config.writesEnabled || !record.dispatchedAt) return record;
+  try {
+    const body = await b.inbox.readArtifact(record);
+    // A receipt proves delivery, not necessarily current feedback authority.
+    if (matchesDelivery(record, body, s.github.config, s.replies) &&
+        record.envelopeDigest === digest(envelope(record, s.github.config.handle, body, b.inbox.exposedPath(record)))) {
+      const name = record.source.thread.kind === "discussion" ? undefined : receiptLabelName(s.github.config.receiptLabelSuffix);
+      return { ...record, feedback: { handle: s.github.config.handle, eyes: { status: "queued" },
+        ...(name ? { label: { name, status: "queued" } } : {}) } };
+    }
+  } catch { /* An unverifiable artifact does not invalidate receipt proof. */ }
+  return record;
+}
+
+function pauseAuth(b: SessionRuntime, keepCommand?: AbortController) {
+  // Fence a pump already waiting for its durable attempt before queuing the pause.
+  stopPoll(b);
+  if (b.command?.provider === "github" && b.command !== keepCommand) b.command.abort();
+  return b.coordinator.serialized(async () => {
+    if (hasGitHub(b.state) && await b.coordinator.commit(b, { ...b.state, github: { ...b.state.github, active: false } }) && b.coordinator.bound(b)) {
+      b.github.problem = "GitHub authentication changed or expired. Use /bot to revalidate, or /bot-config to select an account.";
+      b.ctx.ui.notify(b.github.problem, "warning");
+      b.coordinator.status(b);
+    }
+  });
+}
+
+export function startPoll(b: SessionRuntime) {
+  stopPoll(b);
+  b.github.initialVerificationPending = true;
+  b.coordinator.status(b);
+  b.github.feedbackProblem = undefined;
+  const poll = new AbortController();
+  const { signal } = poll;
+  b.github.poll = poll;
+  const live = () => b.coordinator.bound(b) && !signal.aborted && !b.blocked && Boolean(githubState(b)?.github.active);
+  const due = new Map<string, number>();
+  let failures = 0;
+  let maintenanceDue = 0;
+  let feedbackRequested = false;
+  let cooldownUntil = 0;
+  const { config } = githubState(b)!.github;
+  const primary = config.pollIntervalSeconds * 1000;
+  const discovery = config.repositories.map(repo => ({ repo, entries: groups.flatMap(([group, kinds, nested]) => {
+    const sources = kinds.filter(kind => config.sources.includes(kind));
+    return sources.length ? [{ group, sources, nested, key: repo.id + ":" + group }] : [];
+  }) }));
+  const groupDue = (key: string) => due.get(key) ?? 0;
+  function otherDeadline() {
+    let next = feedbackRequested ? 0 : maintenanceDue;
+    for (const { entries } of discovery) for (const { key } of entries) next = Math.min(next, groupDue(key));
+    return next;
+  }
+  let pinned: Github | undefined;
+  let pinnedEpoch: number | undefined;
+  let reactionsFirst = false;
+  let feedbackFirst = true;
+  // Insertion order is the round-robin queue. Cursors stay in this generation;
+  // only completed sweep starts survive in the inbox.
+  type Sweep = { started: number; floor: string; next: { after: string; before: string }; cursors: Set<string>; ids: Set<string> };
+  type Work = { due: number; sweep?: Sweep; issue?: ReactionFailure };
+  const queue = new Map<string, Work>();
+
+  function queuedTarget(id: string) {
+    const target = githubState(b)!.reactionTargets[id];
+    return target && matchesScope(target, config) ? target : undefined;
+  }
+
+  function syncReactionQueue() {
+    const now = Date.now();
+    for (const [id, target] of Object.entries(githubState(b)!.reactionTargets)) {
+      if (!queue.has(id) && matchesScope(target, config)) {
+        queue.set(id, { due: target.checkpointAt ? Date.parse(target.checkpointAt) + primary : now });
+      }
+    }
+  }
+
+  function updateReactionCoverage() {
+    let unresolved = 0, unavailable = 0, incomplete = 0, overdue = 0;
+    const now = Date.now();
+    const diagnostics: string[] = [];
+    for (const [id, work] of queue) {
+      const target = queuedTarget(id);
+      if (!target) continue;
+      const { issue } = work;
+      const late = (!issue || issue.status === "unresolved") && now - (work.sweep?.started ?? work.due) >= primary;
+      if (issue?.status === "unresolved") unresolved++;
+      else if (issue?.status === "unavailable") unavailable++;
+      else if (issue?.status === "incomplete") incomplete++;
+      if (late) overdue++;
+      if (!issue && !late) continue;
+      const { repository, thread, source, contentId } = target;
+      const dueAt = new Date(issue ? Math.max(work.due, cooldownUntil) : work.due);
+      const scheduled = Number.isFinite(dueAt.getTime()) ? dueAt.toISOString() : "unknown";
+      const cadence = "behind polling cadence";
+      const observation = issue
+        ? (issue.reason ?? "incomplete response") + (late ? "; " + cadence : "") + "; retry scheduled: " + scheduled
+        : cadence + "; scheduled due: " + scheduled;
+      diagnostics.push(
+        "  " + repository.nameWithOwner + "#" + thread.number + " (" + thread.kind + ", " + source + ") " + contentId,
+        "  " + observation,
+      );
+    }
+    const degraded = unavailable > 0 || incomplete > 0 || overdue > 0;
+    const summary: string[] = [];
+    if (degraded) summary.push("Reaction coverage degraded: " + unavailable + " unavailable, " + incomplete + " incomplete, " + overdue + " behind polling cadence.");
+    if (unresolved) summary.push("Reaction targets unresolved: " + unresolved);
+    b.github.reactionCoverage = summary.length ? { degraded, detail: [...summary, ...diagnostics].join("\n") } : undefined;
+  }
+
+  async function pollReactions(operation: Github, recheck: () => Promise<void>, floor: number, authEpoch: number, budget: number) {
+    const authorized = () => live() && b.github.authEpoch === authEpoch;
+    syncReactionQueue();
+    const started = Date.now();
+    const requests: ReactionPageRequest[] = [];
+    for (const [id, work] of queue) {
+      const target = queuedTarget(id);
+      if (!target || work.due > started) continue;
+      if (requests.length && work.sweep) continue;
+      const since = Math.max(floor, target.checkpointAt ? Date.parse(target.checkpointAt) - overlap : floor);
+      requests.push({ target, floor: work.sweep?.floor ?? new Date(since).toISOString(), ...work.sweep?.next });
+      if (work.sweep || requests.length === budget) break;
+    }
+    if (!requests.length) return 0;
+    for (const { target: { contentId } } of requests) {
+      const work = queue.get(contentId)!;
+      queue.delete(contentId);
+      queue.set(contentId, work);
+    }
+    const retry = (work: Work, issue: ReactionFailure) => {
+      work.issue = { status: issue.status, reason: issue.reason };
+      work.due = Date.now() + (issue.status === "incomplete" ? Math.max(primary, 60_000) : nestedInterval);
+      work.sweep = undefined;
+    };
+    let results: ReactionPageResult[];
+    try {
+      results = await operation.reactionPages(requests, signal);
+    } catch (error) {
+      // Quota applies to the live generation even when this credential was fenced.
+      if (live() && isQuotaError(error)) throw error;
+      if (!authorized()) return requests.length;
+      if (error instanceof GithubError && error.status === 401) throw error;
+      await recheck();
+      if (!authorized()) return requests.length;
+      for (const { target } of requests) retry(queue.get(target.contentId)!, { status: "incomplete", reason: "reaction request failed" });
+      return requests.length;
+    }
+    for (const [index, request] of requests.entries()) {
+      if (!authorized()) return requests.length;
+      const { target } = request;
+      const work = queue.get(target.contentId)!;
+      const result = results[index];
+      const pageIds = result?.status === "page" ? result.rawIds ?? result.reactions.map(({ id }) => id) : [];
+      const sweep = work.sweep;
+      const cursors = sweep?.cursors ?? new Set<string>();
+      const ids = sweep?.ids ?? new Set<string>();
+      const committed = await b.coordinator.serialized(async () => {
+        if (!authorized()) return false;
+        await recheck();
+        if (!authorized()) return false;
+        if (!result || result.status !== "page") {
+          retry(work, result ?? { status: "incomplete", reason: "incomplete response" });
+          return true;
+        }
+        if (pageIds.some(id => ids.has(id)) ||
+          (result.next && (cursors.has(result.next.after) || cursors.size >= reactionCursorLimit))) {
+          retry(work, { status: "incomplete", reason: "invalid continuation" });
+          return true;
+        }
+        const { snapshot, next } = result;
+        const mentioned = addressesTarget(snapshot, config.handle);
+        const reply = !mentioned && snapshot.sender && matchingOwnedReply({ ...snapshot, sender: snapshot.sender }, githubState(b)!.github.config, githubState(b)!.replies);
+        try {
+          if (mentioned || reply) for (const { id, content, createdAt, sender } of result.reactions) {
+            if (!authorized()) return false;
+            const message: IncomingMessage = {
+              contentId: target.contentId, repository: target.repository, source: target.source, thread: target.thread,
+              body: snapshot.body, title: snapshot.title, url: snapshot.url, sender, triggeredAt: createdAt,
+              id: "reaction:" + id, trigger: { kind: "reacted", reactionId: id, reaction: content,
+                ...(reply ? { reply: { id: reply.id, handle: reply.handle } } : {}) },
+            };
+            await b.inbox.acceptGitHub(githubState(b)!, message);
+          }
+        } catch {
+          if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
+          return false;
+        }
+        if (!authorized()) return false;
+        const sweepStart = sweep?.started ?? started;
+        if (next) {
+          cursors.add(next.after);
+          for (const id of pageIds) ids.add(id);
+          work.sweep = { started: sweepStart, floor: request.floor, next, cursors, ids };
+          work.due = started;
+        } else {
+          const checkpointAt = new Date(sweepStart).toISOString();
+          if (!await b.coordinator.commit(b, { ...githubState(b)!, reactionTargets: { ...githubState(b)!.reactionTargets,
+            [target.contentId]: { ...target, checkpointAt } } })) return false;
+          work.sweep = undefined;
+          work.due = sweepStart + primary;
+        }
+        work.issue = undefined;
+        return true;
+      });
+      if (!committed || !authorized()) return requests.length;
+      b.coordinator.schedulePump(b);
+    }
+    return requests.length;
+  }
+
+  type FeedbackWork = { messageId: string; kind: "eyes" | "label"; due: number; failures: number };
+  const feedbackQueue = new Map<string, FeedbackWork>();
+
+  async function pollFeedback(operation: Github, primary: number) {
+    const authority = captureWrite(b.coordinator, b.ctx);
+    if (!authority) return;
+    const { config, account, signal } = authority;
+    const eligible = new Set<string>();
+    for (const record of Object.values(githubState(b)!.messages).filter(isGitHubRecord)) {
+      const intent = record.feedback;
+      if (record.status !== "delivered" || !intent || intent.handle !== config.handle ||
+          !matchesScope(record.source, config) || !matchesSender(record.source.sender, config)) continue;
+      for (const kind of ["eyes", "label"] as const) {
+        const action = intent[kind];
+        if (!action || action.status === "applied" ||
+            (kind === "label" && intent.label?.name !== receiptLabelName(config.receiptLabelSuffix))) continue;
+        if (action.status === "attempted" && action.accountId !== account.id) continue;
+        const key = kind + ":" + record.messageId;
+        eligible.add(key);
+        if (!feedbackQueue.has(key)) feedbackQueue.set(key, { messageId: record.messageId, kind, due: 0, failures: 0 });
+      }
+    }
+    const report = () => {
+      if (!authority.live()) return;
+      const failed = [...feedbackQueue.values()].filter(work => work.failures > 0);
+      b.github.feedbackProblem = failed.length ? "Delivery feedback degraded: " + failed.filter(work => work.kind === "eyes").length +
+        " reaction and " + failed.filter(work => work.kind === "label").length + " label operations waiting to retry." : undefined;
+    };
+    for (const key of feedbackQueue.keys()) if (!eligible.has(key)) feedbackQueue.delete(key);
+    const batch = [...feedbackQueue].filter(([, work]) => work.due <= Date.now()).slice(0, feedbackBatch);
+    if (!batch.length) { report(); return; }
+    const gh = await authority.pin(operation);
+    for (const [key, work] of batch) {
+      if (!authority.live()) break;
+      feedbackQueue.delete(key);
+      feedbackQueue.set(key, work);
+      const r = githubState(b)!.messages[work.messageId];
+      if (!r || !isGitHubRecord(r)) continue;
+      const intent = r.feedback!;
+      const action = intent[work.kind]!;
+      if (action.status === "applied") { feedbackQueue.delete(key); continue; }
+      const reservationKey = work.kind + ":" + r.deliveryId;
+      const exactRecord = (expected: FeedbackAction) =>
+        exactFeedbackRecord(b.state?.messages ?? {}, { record: r, kind: work.kind, action: expected });
+      const update = (expected: FeedbackAction, next: FeedbackAction, requireLive: boolean) => b.coordinator.serialized(async () => {
+        if (!authority.sameSession() || (requireLive && !authority.live())) return;
+        const latest = exactRecord(expected);
+        const feedback = latest?.feedback;
+        if (!feedback) return;
+        const replacement = work.kind === "eyes" ? next : { ...next, name: intent.label!.name };
+        if (!await b.coordinator.patchRecord(b, { ...latest, feedback: { ...feedback, [work.kind]: replacement } })) return;
+        if (next.status === "attempted") b.github.feedbackReservations.set(reservationKey, { record: r, kind: work.kind, action: replacement });
+        return replacement;
+      });
+      let attempted = action;
+      let reserved = false;
+      try {
+        const body = await b.inbox.readArtifact(r);
+        authority.assertLive();
+        if (!matchesDelivery(r, body, githubState(b)!.github.config, githubState(b)!.replies)) { feedbackQueue.delete(key); continue; }
+        const destination = await gh.verifyTarget(r.source, signal);
+        authority.assertLive(destination);
+        const labelId = work.kind === "label" ? await gh.resolveReceiptLabel(destination, intent.label!.name, signal) : undefined;
+        if (action.status === "queued") {
+          await authority.checkCredential(gh, destination);
+          // A crash after this commit may hold even an unsubmitted operation.
+          const saved = await update(action, { status: "attempted", accountId: account.id }, true);
+          if (!saved) continue;
+          attempted = saved;
+          reserved = true;
+        } else if (!await b.coordinator.serialized(async () => authority.live() && exactRecord(action))) {
+          continue;
+        }
+        await authority.checkCredential(gh, destination);
+        authority.assertLive(destination);
+        if (!exactRecord(attempted)) continue;
+        // Once invoked, even a throwing mutation may have reached GitHub.
+        // Release the known-unsent reservation synchronously, before invocation.
+        if (reserved) {
+          if (b.github.feedbackReservations.get(reservationKey)?.action !== attempted) continue;
+          b.github.feedbackReservations.delete(reservationKey);
+          reserved = false;
+        }
+        if (labelId === undefined) await gh.ensureEyes(destination, account, signal);
+        else await gh.ensureLabel(destination, labelId, signal);
+        if (await update(attempted, { status: "applied", accountId: account.id }, false)) b.coordinator.status(b);
+        feedbackQueue.delete(key);
+      } catch (error) {
+        // A stale 401 cannot pause the new credential. Quota errors still cool
+        // down the live generation, including when recheck itself fenced it.
+        if (live() && (isQuotaError(error) ||
+          (error instanceof GithubError && error.status === 401 && authority.live()))) throw error;
+        if (!authority.live()) break;
+        work.due = Date.now() + Math.min(900_000, Math.max(primary, 60_000) * 2 ** Math.min(work.failures++, 5));
+      } finally {
+        if (reserved) await b.coordinator.serialized(async () => {
+          if (!authority.sameSession() || b.github.feedbackReservations.get(reservationKey)?.action !== attempted) return;
+          const latest = exactRecord(attempted);
+          if (latest) await b.coordinator.patchRecord(b, queuedFeedback(latest, work.kind));
+          b.github.feedbackReservations.delete(reservationKey);
+        });
+      }
+    }
+    report();
+  }
+
+  function arm(deadline: number) {
+    const wait = Math.min(Math.max(1000, deadline - Date.now()), 2 ** 31 - 1);
+    b.github.pollTimer = setTimeout(() => void tick(), wait);
+    b.github.pollTimer.unref();
+  }
+
+  b.github.wakeFeedback = () => {
+    if (!live()) return;
+    feedbackRequested = true;
+    // Re-arm an idle coordinator, but never start a second concurrent tick.
+    if (b.github.pollTimer) {
+      clearTimeout(b.github.pollTimer);
+      arm(cooldownUntil || Date.now());
+    }
+  };
+  async function tick() {
+    if (!live()) return;
+    b.github.pollTimer = undefined;
+    if (Date.now() < cooldownUntil) { arm(cooldownUntil); return; }
+    syncReactionQueue();
+    const { account, accountLogin, activatedAt, priorScopes } = githubState(b)!.github;
+    // REST's since is exclusive; admission still applies the inclusive cutoff.
+    const scopeFloor = Date.parse(priorScopes?.[0]?.cutoff ?? activatedAt);
+    const floor = scopeFloor - 1000;
+    // A root that moves ahead of the cursor may reappear only next sweep.
+    // Its application can predate the root's newer updated_at (e.g. unlabeling).
+    const labelSince = new Date(scopeFloor).toISOString();
+    const authEpoch = b.github.authEpoch;
+    if (b.github.verification === "verified") b.github.verification = "revalidating";
+    const authorized = () => live() && b.github.authEpoch === authEpoch;
+    const checkTurn = () => {
+      if (live() && !authorized()) throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+      return live();
+    };
+    let fenced = false;
+    const fence = () => {
+      if (fenced || !live() || !invalidateAuth(b, poll, authEpoch)) return;
+      fenced = true;
+      pinned = undefined;
+      for (const work of queue.values()) work.sweep = undefined;
+    };
+    const ownsAuthError = () => live() && b.github.authEpoch === authEpoch + Number(fenced);
+    try {
+      if (pinnedEpoch !== authEpoch) {
+        pinned = undefined;
+        for (const work of queue.values()) work.sweep = undefined;
+      }
+      let operation: Github;
+      const recheck = async () => {
+        try {
+          const result = await operation.recheck(account, signal, fence);
+          if (result === "changed") throw new GithubError("GitHub account changed during polling", 401);
+          if (result === "rotated" || b.github.authEpoch !== authEpoch) {
+            throw new GithubError("GitHub credential changed during polling; retrying with the active credential");
+          }
+        } catch (error) {
+          fence();
+          throw error;
+        }
+      };
+      try {
+        operation = pinned ?? await b.github.gh.pin(signal, accountLogin);
+        if (!checkTurn()) return;
+        if (pinned) await recheck(); // Check continuity before reusing a credential or cursor.
+        if (!checkTurn()) return;
+        const identity = await operation.account(signal);
+        if (!checkTurn()) return;
+        if (identity.id !== account.id) throw new GithubError("GitHub account changed during polling", 401);
+        await recheck();
+        if (!checkTurn()) return;
+      } catch (error) {
+        fence();
+        throw error;
+      }
+      pinned = operation;
+      pinnedEpoch = authEpoch;
+      b.github.verification = "verified";
+      if (b.github.initialVerificationPending) {
+        b.github.initialVerificationPending = false;
+        b.coordinator.status(b);
+      }
+      b.coordinator.schedulePump(b);
+      const maintenance = feedbackRequested || Date.now() >= maintenanceDue;
+      const runFeedbackFirst = feedbackFirst;
+      feedbackFirst = !feedbackFirst;
+      // Alternate ordering so a sweep that exhausts this tick's quota does not always go first.
+      const runReactionsFirst = reactionsFirst;
+      reactionsFirst = !reactionsFirst;
+      const maintain = async () => {
+        feedbackRequested = false;
+        await pollFeedback(operation, primary);
+        if (checkTurn()) maintenanceDue = Date.now() + primary;
+      };
+      // ponytail: bounded serial reaction slices; long discovery sweeps may delay coverage.
+      let budget = reactionBatch;
+      const react = async () => {
+        if (!checkTurn()) return false;
+        const attempted = await pollReactions(operation, recheck, scopeFloor, authEpoch, budget);
+        budget -= attempted;
+        return checkTurn() && attempted > 0;
+      };
+      if (maintenance && runFeedbackFirst) await maintain();
+      if (!checkTurn()) return;
+      if (runReactionsFirst) await react();
+      if (!checkTurn()) return;
+      for (const { repo, entries } of discovery) {
+        const now = Date.now();
+        const ready = entries.filter(({ key }) => groupDue(key) <= now);
+        if (!ready.length) continue;
+        const postponeRepo = () => {
+          const retry = Date.now() + Math.max(primary, 60_000);
+          for (const { key } of entries) due.set(key, Math.max(groupDue(key), retry));
+        };
+        let resolved: Awaited<ReturnType<Github["repository"]>>;
+        const repoKey = repo.id + ":repository";
+        try {
+          resolved = await operation.repository(repo.nameWithOwner, signal);
+        } catch (error) {
+          if (live() && isQuotaError(error)) throw error;
+          if (!checkTurn()) return;
+          if (error instanceof GithubError && error.status === 401) throw error;
+          await recheck();
+          if (!checkTurn()) return;
+          postponeRepo();
+          b.github.coverage.set(repoKey, repo.nameWithOwner + ": repository unavailable");
+          b.coordinator.status(b);
+          continue;
+        }
+        if (!checkTurn()) return;
+        if (resolved.id !== repo.id) {
+          postponeRepo();
+          b.github.coverage.set(repoKey, repo.nameWithOwner + ": repository identity no longer matches");
+          b.coordinator.status(b);
+          continue;
+        }
+        if (b.github.coverage.delete(repoKey)) b.coordinator.status(b);
+        for (const { group, sources, nested, key } of ready) {
+          if (!checkTurn()) return;
+          if (group === "discussions" && !resolved.discussionsEnabled) {
+            due.set(key, Date.now() + nestedInterval);
+            b.github.coverage.set(key, repo.nameWithOwner + ": Discussions disabled");
+            b.coordinator.status(b);
+            continue;
+          }
+          const started = Date.now();
+          const checkpoint = githubState(b)!.github.checkpoints[key];
+          const since = nested ? undefined : new Date(Math.max(floor, checkpoint ? Date.parse(checkpoint) - overlap : floor)).toISOString();
+          let result: Awaited<ReturnType<Github["scan"]>>;
+          try {
+            result = await operation.scan(resolved, group, { since, sources, signal, handle: config.handle, ...(group === "issues" ? { labelSince } : {}) });
+          } catch (error) {
+            if (live() && isQuotaError(error)) throw error;
+            if (!checkTurn()) return;
+            if (error instanceof GithubError && error.status === 401) throw error;
+            await recheck();
+            if (!checkTurn()) return;
+            due.set(key, Date.now() + Math.max(nested ? nestedInterval : primary, 60_000));
+            b.github.coverage.set(key, repo.nameWithOwner + ": " + group + " unavailable");
+            b.coordinator.status(b);
+            continue;
+          }
+          if (!checkTurn()) return;
+          const committed = await b.coordinator.serialized(async () => {
+            if (!authorized()) return false;
+            // Check at the admission boundary, not before waiting for other inbox work.
+            await recheck();
+            if (!authorized()) return false;
+            try {
+              for (const message of result.messages) {
+                if (!authorized()) return false;
+                await b.inbox.acceptGitHub(githubState(b)!, message);
+              }
+            } catch {
+              if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
+              return false;
+            }
+            if (!authorized()) return false;
+            const state = githubState(b)!;
+            const discovered = (result.targets ?? []).filter(target => target.repository.id === resolved.id &&
+              sources.includes(target.source) && matchesScope(target, config) && !Object.hasOwn(state.reactionTargets, target.contentId));
+            if (nested && !discovered.length) return true;
+            return b.coordinator.commit(b, { ...state,
+              github: { ...state.github, checkpoints: nested ? state.github.checkpoints : { ...state.github.checkpoints, [key]: result.checkpointAt ?? new Date(started).toISOString() } },
+              reactionTargets: { ...state.reactionTargets, ...Object.fromEntries(discovered.map(target => [target.contentId, target])) },
+            });
+          });
+          if (!checkTurn() || !committed) return;
+          due.set(key, nested ? started + nestedInterval : Date.now() + primary);
+          b.github.rejected.set(key, result.rejectedEdits);
+          b.github.unverifiedPublications.set(key, result.unverifiedPublications ?? 0);
+          if (nested && Date.now() - started > nestedInterval) b.github.coverage.set(key, repo.nameWithOwner + ": " + group + " sweep exceeded five minutes");
+          else b.github.coverage.delete(key);
+          b.coordinator.status(b);
+          b.coordinator.schedulePump(b);
+        }
+      }
+      if (maintenance && !runFeedbackFirst) await maintain();
+      if (!checkTurn()) return;
+      while (budget > 0 && (budget === reactionBatch || otherDeadline() > Date.now())) {
+        if (!await react()) break;
+      }
+      if (!checkTurn()) return;
+      failures = 0;
+      cooldownUntil = 0;
+      b.github.problem = undefined;
+    } catch (error) {
+      if (!live()) return;
+      const rateLimited = isQuotaError(error);
+      // A 401 from a superseded epoch follows the ordinary retry path;
+      // only the current turn or its own fence may pause this generation.
+      if (isAuthRejection(error) && ownsAuthError()) {
+        fence();
+        await pauseAuth(b);
+        return;
+      }
+      b.github.problem = rateLimited ? "GitHub rate limit; waiting to retry." : "GitHub polling failed; incomplete scans will retry from their checkpoint.";
+      const retryAt = error instanceof GithubError ? error.retryAt : undefined;
+      cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0);
+    }
+    if (!live()) return;
+    syncReactionQueue();
+    updateReactionCoverage();
+    b.coordinator.status(b);
+    let next = otherDeadline();
+    for (const [id, work] of queue) if (queuedTarget(id)) next = Math.min(next, work.due);
+    arm(cooldownUntil || next);
+  }
+  void tick();
+}
+
+export async function removeGitHub(b: SessionRuntime, signal: AbortSignal) {
+  if (!githubState(b)) return false;
+  stopPoll(b);
+  b.github.authEpoch++;
+  return b.coordinator.serialized(async () => {
+    if (!b.coordinator.bound(b) || b.blocked || signal.aborted || !githubState(b)) return false;
+    await b.coordinator.reconcile(b);
+    if (!b.coordinator.bound(b) || b.blocked || signal.aborted) return false;
+    const state = githubState(b)!;
+    const messages = { ...state.messages };
+    for (const reservation of b.github.feedbackReservations.values()) {
+      const record = exactFeedbackRecord(messages, reservation);
+      if (record) messages[record.messageId] = queuedFeedback(record, reservation.kind);
+    }
+    if (!await b.coordinator.commit(b, { ...state, github: undefined, messages })) return false;
+    b.github.feedbackReservations.clear();
+    b.coordinator.clearProviderDiagnostics(b, "github");
+    b.coordinator.status(b);
+    return true;
+  });
+}
+
+export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, command: NonNullable<SessionRuntime["command"]>,
+  live: () => boolean, guard: () => void) {
+  const { signal } = command;
+  const pinIdentity = async (accountLogin?: string) => {
+    if (accountLogin !== undefined && !validAccountLogin(accountLogin)) throw new ConfigError("Invalid GitHub account login.");
+    const operation = await b.github.gh.pin(signal, accountLogin);
+    const account = await operation.account(signal);
+    guard();
+    return { operation, account };
+  };
+  async function apply(draft: SettingsDraft, quick: boolean) {
+    guard();
+    const original = githubState(b);
+    command.provider = "github";
+    const accountLogin = draft.account.kind === "global" ? draft.defaultAccount : draft.account.kind === "named" ? draft.account.login : undefined;
+    const sameLocator = original && original.github.accountLogin?.toLowerCase() === accountLogin?.toLowerCase();
+    const oldPoll = b.github.poll;
+    const authEpoch = b.github.authEpoch;
+    let fenced = false;
+    let suspended = false;
+    const fence = () => {
+      if (!sameLocator || fenced || !live()) return;
+      fenced = invalidateAuth(b, oldPoll, authEpoch);
+    };
+    const ownsFence = (poll: GitHubRuntime["poll"]) => fenced && live() && !b.blocked && b.github.poll === poll &&
+      b.github.authEpoch === authEpoch + 1 && b.github.verification === "unverified";
+    const rejectCredential = async (result: "changed" | "rotated") => {
+      guard();
+      if (result === "changed" && ownsFence(oldPoll) && b.state?.github?.active) await pauseAuth(b, command);
+      throw new ConfigError(result === "changed" ? "GitHub authentication changed during validation. Select an account and retry." :
+        "GitHub credential rotated during validation. Retry the save or activation.");
+    };
+    b.github.activation = command;
+    b.coordinator.status(b);
+    try {
+      let candidate;
+      try { candidate = await pinIdentity(accountLogin); }
+      catch (error) {
+        fence();
+        if (isAuthRejection(error)) {
+          if (sameLocator) await rejectCredential("changed");
+          throw new ConfigError("Could not verify the selected GitHub credential. Check gh authentication or choose another account.");
+        }
+        throw error;
+      }
+      const { operation, account } = candidate;
+      if (original && original.github.account.id !== account.id) {
+        fence();
+        if (!draft.accountEdited) await rejectCredential("changed");
+        if (sameLocator) {
+          // The old identity is no longer authorized. Keep it fenced while
+          // confirmation is open; a successful apply can still stay active.
+          if (!ownsFence(oldPoll)) await rejectCredential("changed");
+          if (original.github.active) { stopPoll(b); suspended = true; }
+          if (!await ctx.ui.confirm("GitHub identity changed", "Replace the saved GitHub identity with the newly verified " + account.login + "?", { signal })) {
+            throw new ConfigError("GitHub identity replacement cancelled.");
+          }
+        }
+      }
+      guard();
+      const recheck = async () => {
+        guard();
+        try {
+          const result = await operation.recheck(account, signal, fence);
+          guard();
+          if (result !== "same") fence();
+          return result;
+        } catch (error) {
+          fence();
+          // Pause outside the serialized queue; fence immediately.
+          if (isAuthRejection(error)) return "changed";
+          throw error;
+        }
+      };
+      let resolved;
+      let proposed = draft;
+      if (!original) {
+        proposed = { ...draft, handle: draft.handle ?? `@${account.login}` };
+        if (draft.repositoryNames === undefined && draft.repositories.length === 0) {
+          let discovered;
+          try { discovered = await operation.discover(signal); }
+          catch (error) {
+            if (error instanceof GithubError && (error.status === 401 || error.status === 429 || error.retryAt !== undefined)) throw error;
+            throw new ConfigError("Unable to discover a GitHub repository. Use /bot-config to select one explicitly.");
+          }
+          proposed.repositories = [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }];
+        }
+      }
+      if (!original && draft.authorLogins === undefined && !draft.authors.length) {
+        // Opening the menu and saving profile preferences do not need a
+        // sender lookup. Only a new bot without explicit senders does.
+        let sender;
+        try { sender = accountLogin === undefined ? account : (await pinIdentity()).account; }
+        catch { guard(); throw new ConfigError("Cannot verify a default authorized sender. Choose one explicitly in /bot-config."); }
+        proposed = { ...proposed, authors: [sender] };
+      }
+      try { resolved = await resolveConfig(operation, proposed, original, signal); }
+      catch (error) {
+        if (sameLocator && error instanceof GithubError) {
+          // Invalidate a dispatch already waiting on disk before the
+          // recheck awaits. The poll must verify again at the new epoch.
+          fence();
+          // Identical token bytes do not prove GitHub still accepts them.
+          if (isAuthRejection(error)) await rejectCredential("changed");
+          const result = await recheck();
+          if (result !== "same") await rejectCredential(result);
+        }
+        throw error;
+      }
+      const { config, coverage } = resolved;
+      // Fence a dispatch already waiting on storage without waiting for its queue slot.
+      const beforeQueue = await recheck();
+      if (beforeQueue !== "same") return await rejectCredential(beforeQueue);
+      guard();
+      const result = await b.coordinator.serialized(async () => {
+        guard();
+        await b.coordinator.reconcile(b);
+        const continuity = await recheck();
+        if (continuity !== "same") return continuity;
+        guard();
+        const previous = githubState(b);
+        const active = quick || (previous?.github.active ?? true);
+        const window = receptionWindow(previous?.github, b.state?.reactionTargets ?? {}, config);
+        // Keep historical reply provenance after reconfiguration, not the old scan window.
+        if ((!previous && b.state) || (previous && previous.github.account.id !== account.id)) {
+          window.checkpoints = {};
+          window.reactionTargets = Object.fromEntries(Object.entries(b.state?.reactionTargets ?? window.reactionTargets).map(([id, target]) =>
+            [id, { ...target, checkpointAt: undefined }]));
+        }
+        stopPoll(b);
+        b.github.authEpoch++;
+        // Fold known-unsent attempts from this binding into the config
+        // commit before any replacement generation can retry them.
+        const messages = { ...b.state?.messages };
+        for (const reservation of b.github.feedbackReservations.values()) {
+          const record = exactFeedbackRecord(messages, reservation);
+          if (record) messages[record.messageId] = queuedFeedback(record, reservation.kind);
+        }
+        const { reactionTargets, ...reception } = window;
+        if (!await b.coordinator.commit(b, {
+          ...b.coordinator.sessionHistory(b), github: { accountLogin, account, active, config, ...reception },
+          reactionTargets, messages,
+        })) return;
+        b.github.feedbackReservations.clear();
+        suspended = false;
+        if (!live()) return;
+        b.coordinator.clearProviderDiagnostics(b, "github");
+        b.github.coverage = coverage;
+        b.github.activation = undefined;
+        if (active) startPoll(b);
+        b.coordinator.status(b);
+        return "saved";
+      });
+      guard();
+      if (result === "changed" || result === "rotated") return await rejectCredential(result);
+      if (result !== "saved") throw new ConfigError("Bot configuration was not saved.");
+    } finally {
+      if (suspended && ownsFence(undefined) && b.state?.github?.active) await pauseAuth(b, command);
+      if (b.github.activation === command) b.github.activation = undefined;
+      b.coordinator.status(b);
+    }
+  }
+  return { pinIdentity, apply };
+}

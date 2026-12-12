@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import type { TelegramRecord, TelegramReply, TelegramBinding } from "../telegram/model.ts";
 import type { ReactionTarget, GitHubRecord, GitHubBinding, GitHubReply } from "../github/model.ts";
 
+export class ConfigError extends Error {}
+
 export type DeliveryStatus = "pending" | "dispatching" | "delivered" | "uncertain" | "discarded";
 export type RecordBase = {
   messageId: string;
