@@ -1,6 +1,6 @@
 # 0018: Telegram peer context
 
-**Status:** Accepted
+**Status:** Superseded by [0019](0019-passive-peer-context.md)
 
 ## Context
 

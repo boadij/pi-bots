@@ -177,10 +177,10 @@ void test("forum policy and discovery distinguish topics from General reply thre
   ].map((message, index) => update(index + 1, message)));
   const messages = updates.map(v => { assert.equal(v.kind, "message"); return v.message; });
   const sources = messages.map(message => normalizeTelegramMessage(identity, message)!);
-  assert.deepEqual(sources.map(s => s.conversationTopic), ["13", "1", "1", undefined, undefined, "13"]);
+  assert.deepEqual(sources.map(s => s.conversationTopic), ["13", "1", "1", undefined, "13", "13"]);
   assert.deepEqual(sources.map(s => s.target.topicId), [13, undefined, 13, 13, 13, 13]);
   assert.deepEqual(messages.map(m => m.topic?.id), [13, undefined, undefined, undefined, 13, 13]);
-  assert.equal(Object.hasOwn(sources[4], "conversationTopic"), false);
+  assert.equal(sources[4].conversationTopic, "13");
   await assert.rejects(receive([update(1, { ...forum, message_thread_id: undefined })]), TelegramError);
 });
 
@@ -200,6 +200,9 @@ void test("peer authorship is native evidence, never private access or human con
   if (values[0].kind !== "message" || values[1].kind !== "message" || values[2].kind !== "message") assert.fail("peer decode");
   assert.equal(normalizeTelegramMessage(identity, values[0].message)?.senderBot, true);
   assert.equal(telegramConversationConsent(identity, values[1].message), undefined);
+  const addressed = normalizeTelegramMessage(identity, { ...values[1].message, conversationTopic: "13", topicId: 13 });
+  assert.equal(addressed?.addressing.kind, "username");
+  assert.equal(addressed?.conversationTopic, "13");
   assert.equal(normalizeTelegramMessage(identity, values[2].message), undefined);
 });
 

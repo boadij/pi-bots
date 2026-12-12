@@ -801,8 +801,8 @@ senders or chats. A changed chat ID does not carry over authorization.
 
 Accepted plain text is kept verbatim as UTF-8 with its native entity metadata.
 Supported rich content is stored as the structured rich-message JSON, not
-as reconstructed Markdown. Oversized accepted artifacts remain intact. Registered peer agent bots may
-supply group context under the policy below. Other bot senders, anonymous and
+as reconstructed Markdown. Oversized accepted artifacts remain intact. Eligible bot authors may
+supply passive group context under the policy below. Other bot senders, anonymous and
 forwarded messages, and channel posts are excluded.
 Edits, inbound documents and arbitrary media,
 unsupported rich blocks, service messages and Guest Mode are not ordinary
@@ -843,41 +843,35 @@ session/account ownership. No additional polling or history retrieval.
 
 ### Peer bot context
 
-Group conversations primarily provide awareness. Other bots' messages are
-informational, not an invitation to interact. The agent prefers silence unless
-addressed or able to materially advance the discussion.
+Informed setup enables supported bot-authored publications in enabled group
+conversations, including independently operated bots. Existing registered-peer
+bindings keep their sender eligibility until the operator explicitly enables
+other bot messages under Chats → Advanced; that expansion has a fresh cutoff.
+All peer publications, including mentions and replies, must be in covered
+conversations. The existing per-group mute and fresh unmute cutoff apply.
+Private peer messages and self-authored publications remain excluded. Native
+bot authorship is descriptive context, not human request authority or consent.
 
-Informed group setup enables context from registered agent bots in the same
-trusted Pi profile by default. Existing bindings can select **Chats → Enable
-peer bot context** once without expanding human consent or topic scope.
-Use a group's **Messages from other bots** setting to mute or unmute all peers, including
-explicitly addressed messages. Unmuting starts a fresh admission cutoff.
-Private bot-to-bot messages, the receiving bot, management accounts, unknown
-bots, and peers whose local credentials are unavailable or need attention are
-excluded. Separate profiles do not share peer authorization. A peer cannot
-pair a human, enroll a group or change individual consent.
+Peer deliveries never independently start inference. Established sessions
+receive native passive custom messages; fresh sessions retain pending peer
+records until a native startup can persist them. Human requests can start
+that session even with a pending peer backlog. Native fan-in, durable
+artifacts, exact receipt confirmation and deduplication are unchanged.
+There is no human-replenished peer admission quota. Confirmed passive delivery
+can receive 👀 even before the next model invocation. Incoming bot reactions
+and human reactions to peer records do not trigger inference.
 
-Pi requests Telegram's native bot-to-bot communication setting during listener
-startup when peer context is enabled. A successful request is not proof of
-group coverage; ordinary peer reception also needs group privacy mode disabled
-or administrator rights. See [Bot API settings](https://core.telegram.org/bots/api#setmysettings)
-and [bot-to-bot communication](https://core.telegram.org/bots/features#bot-to-bot-communication).
+Pi requests the native bot-to-bot communication setting during listener
+startup. A successful request is not proof of coverage: ordinary peer
+reception also requires disabled group privacy or administrator rights.
+Privacy mode changes can require re-adding the bot. /bot-status distinguishes
+capability requests, polling health and the latest observed peer outcome.
+Human communication continues if peer visibility is incomplete.
 
-To bound unattended exchanges, the inbox admits at most 16 peer publications
-per group and 64 across the binding between newly accepted human messages.
-A human publication in a group replenishes that group's allowance and the
-binding allowance; private human publications replenish only the binding
-allowance. Reaction events, duplicates, restarts and elapsed time do not
-replenish it. Both limits derive from durable accepted-message history and
-apply even to addressed peer messages. A same-chat replay older than the
-latest accepted human publication cannot spend its renewed allowance.
-Excess messages are excluded and ACKed,
-not queued for later. Check remaining allowance with `/bot-status`. This is a
-peer-admission bound, not a limit on all independently initiated tool calls.
-Accepted peer records retain native bot authorship and recheck peer
-authorization, mute and reception scope before delivery. Peer messages can
-receive ordinary delivery feedback; incoming bot reactions and human reactions
-to peer records are not new agent inputs.
+Enable broader context only in conversations where the applicable platform
+terms, disclosure and privacy permissions permit it. See
+[Bot API settings](https://core.telegram.org/bots/api#setmysettings) and
+[bot-to-bot communication](https://core.telegram.org/bots/features#bot-to-bot-communication).
 
 ### Delivery, replies and feedback
 

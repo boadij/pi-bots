@@ -1,0 +1,41 @@
+# 0019: Passive peer context
+
+**Status:** Accepted
+
+## Context
+
+ADR 0018 coupled peer reception to local credential ownership and bounded
+peer admission because peer messages could trigger inference. Native Pi 1.10
+supports passive custom messages, removing the need for that interaction bound.
+
+## Decision
+
+All peer publications are passive. Explicitly enabled conversation scope
+can admit native bot authors regardless of credential locality. Existing
+registered-peer eligibility remains until informed expansion with a fresh
+cutoff. Enforce conversational topic coverage regardless of addressing;
+preserve human authorization, consent, provenance, assignment and write
+authority. Remove human-replenished peer admission quotas.
+
+Reuse the existing inbox, fan-in and receipts. Fresh passive-only sessions
+retain pending records until native startup. An established idle session
+can append passive context without inference. Confirm exact native and disk
+receipts before feedback. Do not equate feedback with model processing.
+
+Report native visibility request failures separately from polling health.
+Do not claim complete group coverage from a successful settings request.
+
+## Consequences
+
+No additional credential registry, queue or inference scheduler. A peer
+cannot independently wake a session, including by direct mention. Passive
+traffic still consumes resources; retain native processing bounds and
+verify sustained traffic. The operator must ensure applicable privacy
+permissions before enabling broader reception. Live visibility and privacy
+assessment remain release gates.
+
+## References
+
+- [ADR 0018](0018-telegram-peer-context.md)
+- [Pi native custom messages](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/docs/extensions.md#pisendmessagemessage-options)
+- [Telegram bot-to-bot communication](https://core.telegram.org/bots/features#bot-to-bot-communication)

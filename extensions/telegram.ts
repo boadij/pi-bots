@@ -665,7 +665,7 @@ export function telegramMessageSource(identity: TelegramIdentity, message: Teleg
   addressing ??= { kind: "unaddressed" };
   const target = { botId: identity.botId, chatId, topicId, messageId };
   return { target, senderId, ...(message.senderBot ? { senderBot: true as const } : {}), triggeredAt, addressing,
-    ...(addressing.kind === "unaddressed" && message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
+    ...(message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
 }
 export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
   const body = message.rich ? JSON.stringify(message.rich) : message.text;
