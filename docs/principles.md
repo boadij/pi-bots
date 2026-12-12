@@ -50,6 +50,10 @@ implementation's guarantees and limitations.
 
 ## Engineering principles
 
+- **Permissive within established trust boundaries.** Enable legitimate native
+  communication within authorized scope. Justify restrictions by concrete
+  security, privacy, correctness, platform or operational needs; apply them
+  at the narrowest appropriate boundary.
 - **Deliberate minimalism.** Prefer existing code, native capabilities and the
   standard library before adding dependencies or abstractions. Prefer clear
   product decisions over speculative options. Minimize implementation, not

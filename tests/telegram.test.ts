@@ -178,6 +178,9 @@ void test("peer authorship is native evidence, never private access or human con
   if (values[0].kind !== "message" || values[1].kind !== "message" || values[2].kind !== "message") assert.fail("peer decode");
   assert.equal(normalizeTelegramMessage(identity, values[0].message)?.senderBot, true);
   assert.equal(telegramConversationConsent(identity, values[1].message), undefined);
+  const addressed = normalizeTelegramMessage(identity, { ...values[1].message, conversationTopic: "13", topicId: 13 });
+  assert.equal(addressed?.addressing.kind, "username");
+  assert.equal(addressed?.conversationTopic, "13");
   assert.equal(normalizeTelegramMessage(identity, values[2].message), undefined);
 });
 

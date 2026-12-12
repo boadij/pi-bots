@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram.ts";
-import { applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation, telegramPeerAllowance, telegramPeerSince } from "../extensions/inbox.ts";
+import { applyTelegramMembership, disconnectTelegramChat, setupTelegramConversation, telegramPeerSince } from "../extensions/inbox.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
 
@@ -743,7 +743,7 @@ const telegramMessage: TelegramIncoming = {
   addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
 };
 
-test("peer context shares durable admission, authorization, scope and finite human-reset allowance", async t => {
+test("peer context shares durable admission, authorization and topic scope without human-reset allowance", async t => {
   const { inbox, state } = await fixture(t);
   const binding = telegramBinding(state);
   const chatId = telegramTarget.chatId;
@@ -777,25 +777,25 @@ test("peer context shares durable admission, authorization, scope and finite hum
   assert.equal(matchesTelegramDelivery(first, binding.telegram, []), false);
   assert.match(envelope(first, "", peerMessage.body), /Sender type: bot/);
   assert.equal(await inbox.acceptTelegram(binding, peerMessage, [], undefined, isPeer), "duplicate");
-  assert.deepEqual(telegramPeerAllowance(binding, chatId), { group: 15, total: 63 });
   for (let id = 101; id < 116; id++) assert.equal(await inbox.acceptTelegram(binding, incoming(id), [], undefined, isPeer), "accepted");
   const reopened = await inbox.peekState();
   assert.ok(hasTelegram(reopened));
-  assert.equal(telegramPeerAllowance(reopened, chatId).group, 0);
-  assert.equal(await inbox.acceptTelegram(reopened, { ...incoming(116), addressing: { kind: "reply" }, conversationTopic: undefined }, [], undefined, isPeer), "irrelevant");
-  const human = { ...telegramMessage, target: { ...telegramTarget, messageId: 117 },
-    id: telegramEventId({ ...telegramTarget, messageId: 117 }) };
-  assert.equal(await inbox.acceptTelegram(reopened, human, ["review_bot"]), "accepted");
-  assert.deepEqual(telegramPeerAllowance(reopened, chatId), { group: 16, total: 64 });
-  assert.equal(await inbox.acceptTelegram(reopened, incoming(116), [], undefined, isPeer), "irrelevant");
-  assert.equal(await inbox.acceptTelegram(reopened, incoming(118), [], undefined, isPeer), "accepted");
+  assert.equal(await inbox.acceptTelegram(reopened, { ...incoming(116), addressing: { kind: "reply" } }, [], undefined, isPeer), "accepted");
+  reopened.telegram.config.peerReception = { since: cutoff, externalSince: cutoff };
+  reopened.telegram.config.conversationReception = { [chatId]: { topics: { 8: cutoff } } };
+  await inbox.saveState(reopened);
+  assert.equal(await inbox.acceptTelegram(reopened, { ...incoming(117), addressing: { kind: "reply" } }, []), "irrelevant");
+  reopened.telegram.config.conversationReception = { [chatId]: { allSince: cutoff, topics: {} } };
+  await inbox.saveState(reopened);
+  assert.equal(await inbox.acceptTelegram(reopened, incoming(118), []), "accepted");
+  assert.equal(await inbox.acceptTelegram(reopened, { ...incoming(119), addressing: { kind: "reply" } }, []), "accepted");
   const muted = { ...reopened.telegram.config, peerReception: { since: cutoff, chats: { [chatId]: false as const } } };
   assert.equal(telegramPeerSince(muted, chatId), undefined);
   assert.equal(matchesTelegramDelivery(first, { ...reopened.telegram, config: muted }, [], isPeer), false);
   assert.equal(disconnectTelegramChat(muted, chatId, cutoff).peerReception?.chats, undefined);
 });
 
-test("global peer allowance cannot be bypassed by switching groups", async t => {
+test("passive peer admissions do not exhaust a binding-wide allowance", async t => {
   const { inbox, state } = await fixture(t);
   const binding = telegramBinding(state);
   const groups = ["-21", "-22", "-23", "-24", "-25"];
@@ -811,11 +811,9 @@ test("global peer allowance cannot be bypassed by switching groups", async t => 
   for (const group of groups.slice(0, 4)) {
     for (let id = 1; id <= 16; id++) assert.equal(await inbox.acceptTelegram(binding, peer(group, id), [], undefined, isPeer), "accepted");
   }
-  assert.deepEqual(telegramPeerAllowance(binding, groups[4]), { group: 16, total: 0 });
-  assert.equal(await inbox.acceptTelegram(binding, peer(groups[4], 1), [], undefined, isPeer), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(binding, peer(groups[4], 1), [], undefined, isPeer), "accepted");
   const target = { ...telegramTarget, chatId: groups[4], messageId: 2 };
   assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, target, id: telegramEventId(target) }, ["review_bot"]), "accepted");
-  assert.deepEqual(telegramPeerAllowance(binding, groups[0]), { group: 0, total: 64 });
   assert.equal(await inbox.acceptTelegram(binding, peer(groups[4], 3), [], undefined, isPeer), "accepted");
 });
 
