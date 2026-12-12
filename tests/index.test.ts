@@ -3499,6 +3499,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   let activePolls = 0;
   const now = () => Math.ceil(Date.now() / 1000) + 1;
   const groupLocation = { chat: forum, message_thread_id: 13, is_topic_message: true };
+  const basicGroup = { id: -22, type: "group", title: "Pi Bots" };
   const fakeFetch = telegramFixture(async (method, body, signal) => {
     if (method === "getUpdates") {
       assert.equal(++activePolls, 1, "setup and receiver must never overlap");
@@ -3508,13 +3509,19 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
           const state = await s.inbox.peekState();
           assert.ok(hasTelegram(state));
           if (phase === "private") assert.ok(state.telegram.config.chats["42"]);
-          if (phase === "group") assert.ok(state.telegram.config.chats["-1001"]);
-          if (phase === "topic") assert.ok(state.messages["telegram:710:-1001:9"] && state.messages["telegram:710:-1001:10"]);
+          if (phase === "group") assert.ok(state.telegram.config.chats["-22"]);
+          if (phase === "topic") {
+            assert.ok(state.telegram.config.chats["-1001"]);
+            assert.equal(state.telegram.config.chats["-22"], undefined);
+            assert.ok(state.messages["telegram:710:-1001:9"] && state.messages["telegram:710:-1001:10"]);
+          }
           return telegramOk([]);
         }
         if (phase === "listen" || queued) return await untilAborted(signal);
         queued = true;
         if (phase === "topic") return telegramOk([
+          { update_id: 1, message: { chat: basicGroup, message_id: 5, date: now(), migrate_to_chat_id: -1001 } },
+          { update_id: 2, message: { chat: forum, message_id: 1, date: now(), migrate_from_chat_id: -22 } },
           { update_id: 3, message: { ...groupLocation, message_id: 5, date: now(), from: telegramHuman, sticker: {} } },
           { update_id: 4, message: { ...groupLocation, message_id: 6, date: now(), from: { ...telegramHuman, id: 43 },
             photo: [], caption: "@Review_bot", caption_entities: [{ type: "mention", offset: 0, length: 11 }] } },
@@ -3530,7 +3537,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
         assert.ok(link);
         const challenge = new URL(link).searchParams.get(phase === "private" ? "start" : "startgroup");
         assert.ok(challenge);
-        return telegramOk([{ update_id: 4, message: { chat: phase === "private" ? privateChat : forum,
+        return telegramOk([{ update_id: 4, message: { chat: phase === "private" ? privateChat : basicGroup,
           message_id: 4, from: telegramHuman, date: now(), text: "/start " + challenge, entities: [{ type: "bot_command", offset: 0, length: 6 }] } }]);
       } finally { activePolls--; }
     }
@@ -3581,7 +3588,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(activePolls, 0);
   const paused = await s.inbox.peekState();
   assert.ok(hasTelegram(paused) && !paused.telegram.active && paused.telegram.activatedAt);
-  assert.deepEqual(paused.telegram.config.conversationReception, { "-1001": { allSince: paused.telegram.config.chats["-1001"], topics: {} } });
+  assert.deepEqual(paused.telegram.config.conversationReception, { "-22": { allSince: paused.telegram.config.chats["-22"], topics: {} } });
   assert.equal(paused.telegram.config.conversationConsent, undefined);
   assert.equal(s.statuses.at(-1), "○ TG @Review_bot · paused");
   phase = "topic";
@@ -3609,6 +3616,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.match(s.notifications.at(-1) ?? "", /Pi Bots/);
   assert.match(s.notifications.at(-1) ?? "", /Unsupported addressed request: Pi Bots.*message 7/);
   assert.equal(s.notifications.filter(message => message.startsWith("Unsupported Telegram request")).length, 1);
+  assert.equal(s.notifications.filter(message => message.startsWith("Telegram group migrated:")).length, 1);
   assert.equal(reactions, 0);
   const entry = userEntry(delivered.text);
   s.entries.push(entry);

@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
+import { containsHandle, digest, envelope, Inbox, SessionWriterBusy, hasGitHub, hasTelegram, isGitHubRecord, matches, matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception, revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, sameReplyRequest, telegramEventId, telegramReactionEventId, telegramReference, matchesDelivery as currentDelivery, matchesReception as currentReception, matchingOwnedReply as currentOwnedReply, readGlobalSettings, receiptLabelName, receptionCutoff, receptionWindow as currentWindow, saveGlobalSettings } from "../extensions/inbox.ts";
 import type { GitHubState, GitHubRecord, BoundTelegramState, GitHubReply, IncomingMessage, TelegramIncoming, TelegramReactionInput, TelegramReply, GitHubBinding } from "../extensions/inbox.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram.ts";
 
@@ -741,6 +741,49 @@ const telegramMessage: TelegramIncoming = {
   provider: "telegram", id: telegramEventId(telegramTarget), target: telegramTarget, senderId: "22", triggeredAt: cutoff,
   addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
 };
+
+test("Telegram migration retires only authorized predecessor scope and preserves immutable history", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const old = "-22";
+  const nextId = telegramTarget.chatId;
+  const later = "2026-11-30T12:00:02.000Z";
+  const config = binding.telegram.config;
+  config.chats = { [old]: cutoff };
+  config.conversationReception = { [old]: { allSince: cutoff, topics: {} } };
+  config.conversationConsent = { [old]: { "22": { allowed: true, decidedAt: cutoff, messageId: 99 } } };
+  const target = { botId: telegramTarget.botId, chatId: old, messageId: telegramTarget.messageId };
+  const prior = { ...telegramMessage, target, id: telegramEventId(target) };
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, prior, ["review_bot"]), "accepted");
+  const history = binding.messages[prior.id];
+  const migration = { fromChatId: old, toChatId: nextId, triggeredAt: later };
+  assert.equal(migrateTelegramChat(binding.telegram, { ...migration, triggeredAt: "2026-11-30T12:00:00.000Z" }), config);
+  assert.equal(migrateTelegramChat(binding.telegram, { ...migration, fromChatId: "-999" }), config);
+  const migrated = migrateTelegramChat(binding.telegram, migration);
+  assert.deepEqual(migrated.chats, { [nextId]: later });
+  assert.deepEqual(migrated.conversationReception, { [nextId]: { allSince: cutoff, topics: {} } });
+  assert.deepEqual(migrated.conversationConsent, { [nextId]: { "22": { allowed: false, decidedAt: later } } });
+  assert.deepEqual(migrated.senders, config.senders);
+  assert.equal(migrated.assignmentId, config.assignmentId);
+  const already = { ...binding.telegram, config: { ...config, chats: { ...config.chats, [nextId]: cutoff } } };
+  const independent = migrateTelegramChat(already, migration);
+  assert.deepEqual(independent.chats, { [nextId]: cutoff });
+  assert.equal(independent.conversationReception, undefined);
+  assert.equal(independent.conversationConsent, undefined);
+  binding.telegram.config = migrated;
+  await inbox.saveState(binding);
+  assert.equal(migrateTelegramChat(binding.telegram, migration), migrated);
+  assert.ok(!isGitHubRecord(history));
+  assert.equal(matchesTelegramDelivery(history, binding.telegram, ["review_bot"]), false);
+  assert.equal(resolveTelegramReplyTarget(binding, telegramReference(target)), undefined);
+  assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["review_bot"]), "irrelevant");
+  assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, triggeredAt: later }, ["review_bot"]), "accepted");
+  assert.deepEqual((await inbox.peekState())?.messages[prior.id], history);
+  assert.equal(await inbox.readArtifact(history), prior.body);
+  const revoked = { ...binding.telegram, config: { ...migrated, chats: {} } };
+  assert.equal(migrateTelegramChat(revoked, migration), revoked.config);
+});
 
 test("Telegram conversation windows retain only continuously covered topics", () => {
   const later = "2026-11-30T12:00:02.000Z";

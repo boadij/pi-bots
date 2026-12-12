@@ -294,6 +294,7 @@ export type TelegramUpdate =
   | { updateId: number; kind: "managed_bot"; creatorId: string; botId: string }
   | ({ kind: "reaction" } & TelegramReactionInput)
   | { updateId: number; kind: "unsupported"; message: TelegramMessage }
+  | { updateId: number; kind: "migration"; fromChatId: string; toChatId: string; triggeredAt: string; context?: TelegramContext }
   | { updateId: number; kind: "topic"; observation: TelegramObservation }
   | { updateId: number; kind: "ignored" };
 
@@ -461,6 +462,20 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   const chat = object(m.chat);
   const context: TelegramContext = { chat: { ...peer(chat, chat.title), type: chatType,
     isForum: typeof chat.is_forum === "boolean" && chatType !== "group" ? chat.is_forum : undefined } };
+  // Migration is a platform service event, not an instruction from its actor.
+  if (Object.hasOwn(m, "migrate_to_chat_id") || Object.hasOwn(m, "migrate_from_chat_id")) {
+    const to = Object.hasOwn(m, "migrate_to_chat_id");
+    if (to === Object.hasOwn(m, "migrate_from_chat_id") || location.topicId !== undefined ||
+        chatType !== (to ? "group" : "supergroup") ||
+        Object.keys(m).some(k => !["message_id", "date", "from", "chat", "sender_chat",
+          "migrate_to_chat_id", "migrate_from_chat_id"].includes(k))) return ignored;
+    const other = m[to ? "migrate_to_chat_id" : "migrate_from_chat_id"];
+    if (typeof other !== "number" || !Number.isSafeInteger(other) || other < -MAX_ID || other >= 0 ||
+        String(other) === location.chatId) return ignored;
+    return { updateId, kind: "migration", fromChatId: to ? location.chatId : String(other),
+      toChatId: to ? String(other) : location.chatId, triggeredAt: location.triggeredAt,
+      context: to ? undefined : context };
+  }
   function topicObservation(message: ObjectValue, id: number, topicId: number | undefined): TelegramTopic | undefined {
     if (topicId === undefined || id <= 0) return;
     if (chatType === "supergroup" && (chat.is_forum !== true || m.is_topic_message !== true || message.is_topic_message !== true)) return;
