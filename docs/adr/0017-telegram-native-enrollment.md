@@ -32,7 +32,9 @@ semantics are unchanged.
 
 The native action is sufficient for the informed operator's normal workflow.
 Lost or expired membership updates require recovery; there is no complete
-Bot API membership inventory. Same-second messages following a setup grant
+Bot API membership inventory. A fresh addition proves a new membership,
+including when a removal was missed; it cannot preserve old consent or
+enrollment by an unauthorized actor. Same-second messages following a setup grant
 without chat-local ordering evidence are conservatively excluded. Preserve
 accepted history and do not retroactively apply feedback.
 

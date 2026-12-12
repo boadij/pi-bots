@@ -683,7 +683,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         }
         run.operation = operation;
         const fence = () => { if (!telegramOwns(b, run)) throw new TelegramError("conflict"); };
-        if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages) {
+        const config = b.state?.telegram?.config;
+        if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages &&
+          (config?.groupEnrollment || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-")))) {
           try { await accounts.setGroupReception(operation, signal); }
           catch {
             fence();
@@ -2332,11 +2334,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
             shouldStop: () => saved, onError: error => telegramError(b, error),
             handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
               const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
-              if (!await b.ctx.ui.confirm(initial ? "Connect chat and start listening?" : informedSetup ? "Confirm your group participation?" : "Authorize Telegram pairing?", "Human: " + peerLabel(context?.sender, senderId, "Sender") +
+              if (!await b.ctx.ui.confirm(initial ? "Connect chat and enable my group participation?" : informedSetup ? "Confirm your group participation?" : "Authorize Telegram pairing?", "Human: " + peerLabel(context?.sender, senderId, "Sender") +
                 " · Chat: " + peerLabel(context?.chat, chatId, "Chat") +
                 (informedSetup ? "\nI am this human. " + disclosure +
                   " When I add this bot to a group, I opt my own messages in for that group." +
-                  (groupLabels ? " I also opt my own messages in for these existing groups: " + groupLabels + "." : "") : ""), { signal })) {
+                  (groupLabels ? " I also opt my own messages in for these existing groups: " + groupLabels +
+                    ". Selected addressed-only groups switch to All messages; selected-topic restrictions remain." : "") : ""), { signal })) {
                 cancel();
                 throw new ConfigError("Pairing was not confirmed.");
               }

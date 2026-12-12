@@ -521,7 +521,8 @@ Telegram uses a dedicated bot per session. See [development evidence](#developme
    authorized human. Native membership transitions enroll and disconnect
    groups while the listener is available. The first private self-pairing
    includes informed group-participation disclosure. Pi prepares full group
-   visibility when starting the listener; remove and re-add the bot if needed
+   visibility when starting an informed or previously group-connected listener;
+   remove and re-add the bot if needed
    after BotFather privacy changes. **Chats → Connect group / forum** remains
    a recovery path if an enrollment event was missed. Transport visibility
    is distinct from [group reception](#group-conversations). Both sender and
@@ -598,7 +599,9 @@ Native membership decisions are saved before ACK and ordered per chat using
 event time and update ID. Removing or banning the bot disconnects the group
 regardless of the actor, and local removal fences older replayed additions.
 Promotion and demotion do not change reception. A later authorized addition
-establishes fresh cutoffs. Membership changes that expire while the listener
+establishes fresh cutoffs and only the adding human's informed grant. A fresh
+addition by an unauthorized actor disconnects stale prior authorization even
+if the preceding removal was missed. Membership changes that expire while the listener
 is offline cannot be inferred; use the recovery connection or remove and
 re-add the bot. No complete membership inventory is available.
 

@@ -3725,6 +3725,64 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   return state;
 }
 
+test("Telegram native enrollment admits ordinary discussion and disconnects before acknowledging removal", async t => {
+  const id = "telegram-native-membership";
+  const group = "-1001";
+  const date = Math.ceil(Date.now() / 1000) + 1;
+  let sent = false;
+  let acknowledged = false;
+  const membership = (update_id: number, chat: object, from: object, oldStatus: string, newStatus: string, at: number) => ({
+    update_id, my_chat_member: { chat, from, date: at, old_chat_member: { user: telegramBot, status: oldStatus },
+      new_chat_member: { user: telegramBot, status: newStatus } },
+  });
+  const message = (update_id: number, from: object, at: number) => ({
+    update_id, message: { chat: forum, from, message_id: update_id, date: at, text: "Ordinary discussion",
+      message_thread_id: 13, is_topic_message: true },
+  });
+  const other = { ...telegramHuman, id: 43 };
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (body.offset) {
+      assert.equal(body.offset, 7);
+      const saved = await s.inbox.peekState();
+      assert.ok(hasTelegram(saved));
+      assert.equal(saved.telegram.config.chats[group], undefined);
+      assert.equal(saved.telegram.config.chats["-200"], undefined);
+      assert.equal(saved.telegram.config.conversationConsent?.[group], undefined);
+      assert.deepEqual(Object.keys(saved.messages), ["telegram:710:-1001:3"]);
+      acknowledged = true;
+      return telegramOk([]);
+    }
+    if (sent) return untilAborted(signal);
+    sent = true;
+    return telegramOk([
+      membership(1, { ...forum, id: -200 }, { ...other, id: 99 }, "left", "member", date),
+      membership(2, forum, telegramHuman, "left", "member", date),
+      message(3, telegramHuman, date + 1),
+      message(4, other, date + 1),
+      membership(5, forum, other, "member", "left", date + 2),
+      message(6, telegramHuman, date + 3),
+    ]);
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session(id);
+  const state = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = state.telegram.activatedAt!;
+  state.telegram.config.senders["43"] = at;
+  state.telegram.config.groupEnrollment = { "42": at };
+  await s.inbox.saveState(state);
+  s.setIdle(false);
+  await s.start();
+  await waitFor(() => acknowledged);
+  const saved = await s.inbox.peekState();
+  assert.ok(hasTelegram(saved));
+  const record = saved.messages["telegram:710:-1001:3"];
+  assert.ok(record && !isGitHubRecord(record));
+  assert.equal(record.source.addressing.kind, "unaddressed");
+  assert.equal(record.status, "pending");
+  assert.equal(h.sent.length, 0);
+});
+
 test("Telegram acknowledges an accepted command replay without granting consent to a newly adopted username", async t => {
   const id = "telegram-alias-replay";
   const target = { botId: "710", chatId: "-1001", messageId: 50 };

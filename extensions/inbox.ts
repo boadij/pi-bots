@@ -838,11 +838,16 @@ export function applyTelegramMembership(state: TelegramBinding, event: TelegramM
     if (delta < 0 || (delta === 0 && (prior.updateId === undefined || updateId <= prior.updateId))) return config;
   }
   if (!present) return current || prior ? disconnectTelegramChat(config, chatId, triggeredAt, updateId) : config;
-  if (current) return { ...config, membershipEvents: { ...config.membershipEvents, [chatId]: { at: triggeredAt, updateId } } };
-  if (!actorId || !Object.hasOwn(config.senders, actorId) || time < Date.parse(config.senders[actorId])) return config;
-  let next: TelegramConfig = observeTelegram({ ...config, chats: { ...config.chats, [chatId]: triggeredAt },
-    conversationReception: { ...config.conversationReception, [chatId]: { allSince: triggeredAt, topics: {} } },
-    membershipEvents: { ...config.membershipEvents, [chatId]: { at: triggeredAt, updateId } } },
+  // A fresh absent-to-present event proves a new membership, even if its removal was missed.
+  // Never preserve the previous authorization or other humans' grants across that boundary.
+  const disconnected = current ? disconnectTelegramChat(config, chatId, triggeredAt, updateId) : config;
+  if (!actorId || !Object.hasOwn(config.senders, actorId) || time < Date.parse(config.senders[actorId])) return disconnected;
+  const previous = config.conversationReception?.[chatId];
+  const policy = !current || previous?.allSince ? { allSince: triggeredAt, topics: {} } : previous ?
+    { topics: Object.fromEntries(Object.keys(previous.topics).map(id => [id, triggeredAt])) } : undefined;
+  let next: TelegramConfig = observeTelegram({ ...disconnected, chats: { ...disconnected.chats, [chatId]: triggeredAt },
+    conversationReception: policy ? { ...disconnected.conversationReception, [chatId]: policy } : disconnected.conversationReception,
+    membershipEvents: { ...disconnected.membershipEvents, [chatId]: { at: triggeredAt, updateId } } },
   { chatId, senderId: actorId, triggeredAt, context });
   const informed = config.groupEnrollment?.[actorId];
   if (informed && time >= Date.parse(informed)) {
