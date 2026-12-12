@@ -42,6 +42,26 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   return received;
 }
 
+void test("native group migration is a service event independent of sender and addressing", async () => {
+  const old = { message_id: 7, date: base.date, chat: { id: -22, type: "group" } };
+  const successor = { message_id: 1, date: base.date, chat: { id: -1001, type: "supergroup", is_forum: true } };
+  const to = { ...old, migrate_to_chat_id: -1001 };
+  const from = { ...successor, migrate_from_chat_id: -22, from: bot };
+  const received = await receive([to, from, { ...to, migrate_to_chat_id: -22 }, { ...to, migrate_to_chat_id: 1 },
+    { ...to, migrate_from_chat_id: -23 }, { ...to, text: "@Review_bot" }, { ...to, forward_origin: {} },
+    { ...successor, migrate_to_chat_id: -23 }].map((message, i) => update(i + 1, message)));
+  for (const [i, event] of received.entries()) {
+    if (i > 1) assert.equal(event.kind, "ignored");
+    else {
+      assert.equal(event.kind, "migration");
+      if (event.kind !== "migration") assert.fail("migration expected");
+      assert.equal(event.fromChatId, "-22");
+      assert.equal(event.toChatId, "-1001");
+      assert.equal(event.triggeredAt, new Date(base.date * 1000).toISOString());
+    }
+  }
+});
+
 void test("verify identity aliases, webhook state and management wire contracts", async () => {
   const calls: unknown[] = [];
   const client = fixture((method, body) => {

@@ -816,6 +816,39 @@ export function matchesTelegramReception(source: TelegramAddressed, state: Teleg
   return matchesTelegramScope(source, state, usernames, "admission") && withinTelegramWindow(source, state);
 }
 
+/** Transfer current scope only; native message IDs and accepted history never move. */
+export function migrateTelegramChat(state: TelegramBinding, migration: {
+  fromChatId: string; toChatId: string; triggeredAt: string; context?: TelegramContext;
+}): TelegramConfig {
+  const { config } = state;
+  const { fromChatId, toChatId, triggeredAt, context } = migration;
+  if (!state.active || state.activatedAt === undefined || !telegramChatId(fromChatId) || !telegramChatId(toChatId) ||
+      !fromChatId.startsWith("-") || !toChatId.startsWith("-") || fromChatId === toChatId ||
+      !timestamp(triggeredAt) || !Object.hasOwn(config.chats, fromChatId) ||
+      Date.parse(triggeredAt) < Math.max(Date.parse(state.activatedAt), Date.parse(config.chats[fromChatId]))) return config;
+  const chats = { ...config.chats };
+  const policies = { ...config.conversationReception };
+  const decisions = { ...config.conversationConsent };
+  if (!Object.hasOwn(chats, toChatId)) {
+    chats[toChatId] = triggeredAt;
+    // Basic groups cannot have forum topics. Never transfer topic-local IDs.
+    const allSince = policies[fromChatId]?.allSince;
+    if (allSince !== undefined) policies[toChatId] = { allSince, topics: {} };
+    // Consent and same-second message ordering are chat-local. Renew grants,
+    // preserving withdrawal barriers without comparing IDs across chats.
+    const prior = decisions[fromChatId];
+    if (prior) decisions[toChatId] = Object.fromEntries(Object.entries(prior).map(([id, decision]) =>
+      [id, { allowed: false, decidedAt: new Date(Math.max(Date.parse(triggeredAt), Date.parse(decision.decidedAt))).toISOString() }]));
+  }
+  delete chats[fromChatId];
+  delete policies[fromChatId];
+  delete decisions[fromChatId];
+  const next = { ...config, chats, conversationReception: Object.keys(policies).length ? policies : undefined,
+    conversationConsent: Object.keys(decisions).length ? decisions : undefined };
+  next.metadata = pruneTelegramMetadata(next);
+  return context ? observeTelegram(next, { chatId: toChatId, triggeredAt, context }) : next;
+}
+
 /** Descriptions never authorize an identity. Keep only the currently authorized scope. */
 export function pruneTelegramMetadata(config: TelegramConfig): TelegramMetadata | undefined {
   const metadata = config.metadata;

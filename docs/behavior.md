@@ -567,6 +567,16 @@ another bot:
 | Selected topics (verified forums) | Only in identified, selected topics |
 | Addressed only (existing groups on upgrade) | None |
 
+When Telegram reports an authorized basic group migrating to a supergroup,
+Pi Bots transfers current chat authorization before acknowledging the update.
+Addressed requests continue in the successor; historical message and reply
+references remain unchanged, and pending old-chat requests may be held.
+All-message reception preferences are retained, but each human must grant
+fresh conversational consent in the successor. Existing independently authorized
+successor settings take precedence. If the migration update is missed or expired,
+use **Connect group / forum** again and remove the obsolete chat authorization.
+Enabling topics in an existing supergroup does not require re-pairing.
+
 Pairing grants no personal consent. Re-pairing an authorized group preserves
 its settings. Older v6 inboxes have no implicit grants. Older extensions may
 reject v6 inboxes containing the new fields or records; avoid downgrading.

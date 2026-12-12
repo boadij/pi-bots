@@ -8,7 +8,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, kn
 import {
   DEFAULT_WRITES_ENABLED, Inbox, REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, digest, envelope, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope, matchesThreadScope, addressesTarget,
   matchesSender, reactionEmoji, readGlobalSettings, receiptLabelName, receptionWindow, saveGlobalSettings, validAccountLogin,
-  conversationSince, revokeConversationConsent, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
+  conversationSince, migrateTelegramChat, revokeConversationConsent, updateConversationReception, type TelegramConfig, type TelegramReceptionSelection,
   addedTelegramReactions, isGitHubRecord, knownTelegramMessage, matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, samePersistedValue, sameReplyRequest, telegramEventId, telegramGeneral, telegramReference,
   type FeedbackAction, type BotConfig, type GitHubRecord, type GitHubState, type IncomingMessage,
   hasGitHub, hasTelegram, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter, type BoundTelegramState, type ProviderRecord, type ProviderReply, type ProviderState, type ReplyIntent, type SourceKind, type TelegramState, type TelegramReply, type TelegramTarget, type TelegramSource, type TelegramPeer,
@@ -523,7 +523,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   }
 
   async function admitTelegram(b: Binding, operation: TelegramOperation, update: TelegramUpdate, fence: () => void,
-    consentSaved?: (config: TelegramConfig) => void) {
+    authorizationSaved?: (config: TelegramConfig) => void) {
     if (update.kind === "ignored" || update.kind === "managed_bot" || isTelegramPairingControl(update)) return;
     if (update.kind === "reaction" && b.state?.telegram && b.telegram) {
       const locator = { botId: operation.identity.botId, chatId: update.chatId, messageId: update.messageId };
@@ -540,6 +540,20 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const state = b.state;
       if (!hasTelegram(state) || state.telegram.config.botId !== operation.identity.botId) throw new TelegramError("conflict");
       if (!state.telegram.active) return;
+      if (update.kind === "migration") {
+        const config = migrateTelegramChat(state.telegram, update);
+        if (config === state.telegram.config) return;
+        const label = telegramChatLabel(state.telegram.config, update.fromChatId);
+        if (!await commit(b, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
+        authorizationSaved?.(config);
+        b.telegramFeedbackProblems?.delete(update.fromChatId);
+        b.telegramUnsupported?.delete(update.fromChatId);
+        b.ctx.ui.notify("Telegram group migrated: " + label + ". Authorization transferred; historical destinations unchanged." +
+          (config.conversationReception?.[update.toChatId] ? " Check conversational consent in Chats." : ""), "info");
+        status(b);
+        schedulePump(b);
+        return;
+      }
       if (update.kind === "topic") {
         const observation = update.observation;
         if (!Object.hasOwn(state.telegram.config.chats, observation.chatId) ||
@@ -578,7 +592,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           // A newly adopted alias must not turn an accepted conversation replay into consent.
           if (!Object.hasOwn(state.messages, telegramEventId(target))) {
             if (await b.inbox.acceptTelegramConsent(state, { target, senderId, triggeredAt, allowed }) === "accepted") {
-              consentSaved?.(state.telegram.config);
+              authorizationSaved?.(state.telegram.config);
               schedulePump(b);
             }
             return;
@@ -2267,7 +2281,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           fence();
           await accounts.setGroupReception(operation, signal);
         }
-        // Normal updates during finite pairing can durably change consent, even
+        // Normal updates during finite pairing can durably change authorization, even
         // after another commit has replaced the original state object.
         let expected = refreshed?.telegram.config;
         const pair = createTelegramPairing(operation, { kind, authorizedHumans: kind === "group" && refreshed ? Object.keys(refreshed.telegram.config.senders) : [] });
@@ -2314,7 +2328,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
                 saved = true;
               });
             }, update => manager ? undefined : admitTelegram(b, operation, update, check, config => {
-              if (expected) expected = { ...expected, conversationConsent: config.conversationConsent };
+              if (expected) expected = config;
             })),
           });
         });
