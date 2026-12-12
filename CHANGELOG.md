@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.10.0](https://github.com/boadij/pi-bots/compare/v0.9.0...v0.10.0) (2026-12-12)
+
+
+### Features
+
+* **settings:** simplify communication and recovery flows ([#100](https://github.com/boadij/pi-bots/issues/100)) ([93cd84e](https://github.com/boadij/pi-bots/commit/93cd84e3ba18dba9a1c7e0a28deda7fa0dc9e231))
+* **telegram:** enable passive conversation-scoped peer context ([#101](https://github.com/boadij/pi-bots/issues/101)) ([7e0dcb3](https://github.com/boadij/pi-bots/commit/7e0dcb3803ffe3d70803b79e9a953bae3549e2f5))
+* **telegram:** enroll groups through native membership events ([#96](https://github.com/boadij/pi-bots/issues/96)) ([5184e07](https://github.com/boadij/pi-bots/commit/5184e07d6d3481397db66c72cdd092e3310cbee3))
+* **telegram:** expose conversation metadata snapshots ([#102](https://github.com/boadij/pi-bots/issues/102)) ([41a6d48](https://github.com/boadij/pi-bots/commit/41a6d480a49702936fd1d5a26d23675cafbd033c))
+* **telegram:** receive trusted peer bots as conversation context ([#97](https://github.com/boadij/pi-bots/issues/97)) ([5124c26](https://github.com/boadij/pi-bots/commit/5124c26e44e978701c13b0fb112c9518f2455837))
+* **telegram:** streamline managed bot onboarding ([#98](https://github.com/boadij/pi-bots/issues/98)) ([781300b](https://github.com/boadij/pi-bots/commit/781300b983a96c2d7a1b1bd305e4241e33fdd52e))
+* **telegram:** support natural group conversation participation ([#93](https://github.com/boadij/pi-bots/issues/93)) ([bee3789](https://github.com/boadij/pi-bots/commit/bee378902a8c42ca539c7ed02fee0e077b0bb6aa))
+
+
+### Fixes
+
+* **telegram:** preserve chat authorization across group migration ([#95](https://github.com/boadij/pi-bots/issues/95)) ([475cc91](https://github.com/boadij/pi-bots/commit/475cc91072914898c0c0e175d28756d737cfede7))
+* **telegram:** recover interrupted delivery feedback ([#103](https://github.com/boadij/pi-bots/issues/103)) ([9f39ed0](https://github.com/boadij/pi-bots/commit/9f39ed075a460b31edc0f755655f72b1746d9c33))
+* **telegram:** shorten onboarding confirmations ([#99](https://github.com/boadij/pi-bots/issues/99)) ([28b07d6](https://github.com/boadij/pi-bots/commit/28b07d68e4a9608f1f6e043c47098ced163f1e5f))
+* **test:** wait for mixed-provider footer refresh ([#106](https://github.com/boadij/pi-bots/issues/106)) ([4b10e35](https://github.com/boadij/pi-bots/commit/4b10e35559b84b33237bbc01bc80a250513e278a))
+
+
+### Refactoring
+
+* **telegram:** default to natural group participation ([#104](https://github.com/boadij/pi-bots/issues/104)) ([8f8590d](https://github.com/boadij/pi-bots/commit/8f8590da33917448cff165ed9234fc504ed9acb6))
+
+
+### Documentation
+
+* simplify README landing page ([#105](https://github.com/boadij/pi-bots/issues/105)) ([7dc6fd0](https://github.com/boadij/pi-bots/commit/7dc6fd066941d166f7eb45332d95611f2be8055e))
+
 ## [0.9.0](https://github.com/boadij/pi-bots/compare/v0.8.0...v0.9.0) (2026-12-11)
 
 
