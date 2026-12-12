@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.10.1](https://github.com/boadij/pi-bots/compare/v0.10.0...v0.10.1) (2026-12-12)
+
+
+### Fixes
+
+* **test:** await Telegram admission before General replies ([#107](https://github.com/boadij/pi-bots/issues/107)) ([29503cd](https://github.com/boadij/pi-bots/commit/29503cd5b8e64899308959e837ca4bc282636dc4))
+
 ## [0.10.0](https://github.com/boadij/pi-bots/compare/v0.9.0...v0.10.0) (2026-12-12)
 
 
