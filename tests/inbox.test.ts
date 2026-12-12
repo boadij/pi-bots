@@ -752,7 +752,7 @@ test("Telegram migration retires only authorized predecessor scope and preserves
   config.chats = { [old]: cutoff };
   config.conversationReception = { [old]: { allSince: cutoff, topics: {} } };
   config.conversationConsent = { [old]: { "22": { allowed: true, decidedAt: cutoff, messageId: 99 } } };
-  const target = { ...telegramTarget, chatId: old, topicId: undefined };
+  const target = { botId: telegramTarget.botId, chatId: old, messageId: telegramTarget.messageId };
   const prior = { ...telegramMessage, target, id: telegramEventId(target) };
   await inbox.saveState(binding);
   assert.equal(await inbox.acceptTelegram(binding, prior, ["review_bot"]), "accepted");
