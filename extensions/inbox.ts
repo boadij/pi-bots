@@ -1031,7 +1031,7 @@ export function observeTelegram<T extends TelegramConfig>(config: T, { chatId, s
       ? { ...context.chat, observedAt: triggeredAt, topics: prior?.topics, details: prior?.details } : { ...prior };
     const known = topic && chat.topics?.[topic.id];
     if (topic) {
-      const current = known ?? { name: topic.name, messageId: topic.messageId };
+      const current: NonNullable<typeof known> = known ?? { name: topic.name, messageId: topic.messageId };
       const named = topic.name !== undefined && (current.name === undefined || current.messageId < topic.messageId)
         ? { ...current, name: topic.name, messageId: topic.messageId } : current;
       const next = topic.state !== undefined && (current.stateMessageId === undefined || current.stateMessageId < topic.messageId)

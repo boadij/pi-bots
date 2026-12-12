@@ -555,7 +555,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (details.administratorIds) details.administratorIds = details.administratorIds.filter(id =>
             id === config.botId || snapshot?.observedParticipants.some(p => p.id === id)).sort().slice(0, 64);
           const { observedAt: priorAt, ...priorDetails } = previous?.details ?? {};
-          const nextDetails = { ...priorDetails, ...Object.fromEntries(Object.entries(details).filter(([, value]) => value !== undefined)) };
+          const refreshed = Object.fromEntries(Object.entries(details).filter(([, value]) => value !== undefined));
+          const nextDetails = Object.keys(refreshed).length ? refreshed : priorDetails;
           const at = new Date().toISOString();
           const observed = chat ? observeTelegram(config, { chatId, triggeredAt: at, context: { chat } }) : config;
           const metadata = observed.metadata!;
@@ -572,7 +573,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     })();
     run.metadataRefresh = work;
     // Join the existing operation lifecycle; no independent timer or listener.
-    void trackTelegram(run, work).then(() => { if (run.metadataRefresh === work) run.metadataRefresh = undefined; });
+    void work.then(() => { if (run.metadataRefresh === work) run.metadataRefresh = undefined; });
   }
 
   async function admitTelegram(b: Binding, operation: TelegramOperation, update: TelegramUpdate, fence: () => void,
@@ -604,6 +605,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
           if (!connected) {
             b.telegramFeedbackProblems?.delete(update.chatId);
             b.telegramUnsupported?.delete(update.chatId);
+            b.telegram?.metadataDue?.delete(update.chatId);
           }
           b.ctx.ui.notify("Telegram group " + (connected ? "connected: " + telegramChatLabel(config, update.chatId) :
             "disconnected: " + telegramChatLabel(state.telegram.config, update.chatId)) +
@@ -621,6 +623,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
         authorizationSaved?.(config);
         b.telegramFeedbackProblems?.delete(update.fromChatId);
         b.telegramUnsupported?.delete(update.fromChatId);
+        b.telegram?.metadataDue?.delete(update.fromChatId);
         b.ctx.ui.notify("Telegram group migrated: " + label + ". Authorization transferred; historical destinations unchanged." +
           (config.conversationReception?.[update.toChatId] ? " Check conversational consent in Chats." : ""), "info");
         status(b);
@@ -783,6 +786,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       } finally {
         run.controller.abort();
         await Promise.allSettled(run.writes);
+        await run.metadataRefresh;
         try { await run.operation?.close(); }
         catch (error) {
           const detail = error instanceof TelegramLockCleanupError ? error.message : new TelegramLockCleanupError().message;

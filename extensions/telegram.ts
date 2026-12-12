@@ -549,6 +549,8 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
     if (chatType === "supergroup" && (chat.is_forum !== true || m.is_topic_message !== true || message.is_topic_message !== true)) return;
     const event = message.forum_topic_created ?? message.forum_topic_edited;
     const name = event === undefined ? undefined : description(object(event).name);
+    if (message.forum_topic_closed !== undefined) object(message.forum_topic_closed);
+    if (message.forum_topic_reopened !== undefined) object(message.forum_topic_reopened);
     const state = message.forum_topic_closed !== undefined ? "closed" : message.forum_topic_reopened !== undefined ? "open" :
       message.forum_topic_created !== undefined ? "open" : undefined;
     return name || state ? { id: topicId, name, messageId: id, state } : undefined;
@@ -558,6 +560,8 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   if (m.forum_topic_created !== undefined || m.forum_topic_edited !== undefined ||
       m.forum_topic_closed !== undefined || m.forum_topic_reopened !== undefined ||
       m.general_forum_topic_hidden !== undefined || m.general_forum_topic_unhidden !== undefined) {
+    if (m.general_forum_topic_hidden !== undefined) object(m.general_forum_topic_hidden);
+    if (m.general_forum_topic_unhidden !== undefined) object(m.general_forum_topic_unhidden);
     const generalState = m.general_forum_topic_hidden !== undefined ? "hidden" as const :
       m.general_forum_topic_unhidden !== undefined ? "visible" as const : undefined;
     const topic = generalState && chatType === "supergroup" && chat.is_forum === true
