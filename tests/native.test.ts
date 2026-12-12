@@ -35,15 +35,16 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   const inbox = new Inbox(agentDir, sessionId, sessionFile);
   const botId = "710";
   const chatId = "42";
+  const groupId = "-73";
   const token = "710:synthetic_native_fixture";
   const assignmentId = randomUUID();
   const cutoff = new Date(Date.now() - 60_000).toISOString();
-  const message = (id: number, text: string) => ({
+  const message = (id: number, text: string, chat = { id: 42, type: "private" }) => ({
     update_id: id, message: { message_id: id, date: Math.floor(Date.now() / 1000), text,
-      chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false, first_name: "Fixture" } },
+      chat, from: { id: 42, is_bot: false, first_name: "Fixture" } },
   });
   const a = message(1, "Request A\r\nUnicode: café 雪\n  ");
-  const b = message(2, "Request B\n");
+  const b = message(2, "The build is ready.\n", { id: Number(groupId), type: "group" });
   const c = message(3, "Request C");
   const d = message(4, "Request D");
   const e = message(5, "Request E");
@@ -62,8 +63,8 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
     if (method === "getWebhookInfo") return ok({ url: "" });
     const body = JSON.parse(String(init?.body));
     if (method === "setMessageReaction") {
-      assert.equal(String(body.chat_id), chatId);
       reactions.push(body.message_id);
+      assert.equal(String(body.chat_id), chatId);
       return ok(true);
     }
     if (method === "getUpdates") {
@@ -136,16 +137,23 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   accounts.reserve(botId, { sessionId, sessionFile, assignmentId });
   const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
-      senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff } } } };
+      senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff, [groupId]: cutoff },
+      conversationReception: { [groupId]: { allSince: cutoff, topics: {} } },
+      conversationConsent: { [groupId]: { [chatId]: { allowed: true, decidedAt: new Date((b.message.date - 1) * 1000).toISOString(), messageId: 1 } } } } } };
   await inbox.saveState(state);
   // Observe atomically replaced state snapshots without taking ownership or
   // running validation concurrently with the writer (particularly on Windows).
   const snapshot = async () => JSON.parse(await readFile(join(agentDir, "pi-bots", "sessions", sessionId, "state.json"), "utf8")) as ProviderState;
-  const recordId = (id: number) => telegramEventId({ botId, chatId, messageId: id });
+  const recordId = (id: number) => telegramEventId({ botId, chatId: id === b.message.message_id ? groupId : chatId, messageId: id });
   const record = async (id: number) => (await snapshot()).messages[recordId(id)];
   const delivered = (id: number) => until(async () => {
     const value = await record(id);
-    return value?.status === "delivered" && !isGitHubRecord(value) && value.feedback?.status === "applied" ? value : undefined;
+    if (value?.status !== "delivered" || isGitHubRecord(value)) return;
+    if (id === b.message.message_id) {
+      assert.equal(value.feedback, undefined);
+      return value;
+    }
+    return value.feedback?.status === "applied" ? value : undefined;
   }, "delivery and feedback " + id);
   const exactEnvelope = async (id: number, body: string) => {
     const value = await record(id);
@@ -177,6 +185,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   assert.equal(session.isIdle, false);
   const textA = await exactEnvelope(1, a.message.text);
   const textB = await exactEnvelope(2, b.message.text);
+  assert.match(textB, /^Addressing: unaddressed$/m);
   assert.ok(modelInputs[0].includes(textA));
   assert.ok(modelInputs[0].includes(textB));
   const expected = [{ kind: "user", text: textA }, { kind: "custom", text: textB }];
@@ -218,7 +227,7 @@ test("native Pi fans in first and subsequent bot deliveries and deduplicates aft
   for (const [i, value] of confirmed.entries()) assert.deepEqual(await record(i + 1), value);
   assert.ok(modelInputs[2].includes(textE));
   assert.equal(faux.state.callCount, 3);
-  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3, 4, 5]);
+  assert.deepEqual(reactions.sort((x, y) => x - y), [1, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
 });

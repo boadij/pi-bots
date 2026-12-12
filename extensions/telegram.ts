@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { addedTelegramReactions, digest, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote } from "./inbox.ts";
+import { addedTelegramReactions, digest, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget, type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput, type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote } from "./inbox.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -231,28 +231,34 @@ export class TelegramClient {
       reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
   }
 
-  async publish(target: TelegramTarget, body: string, mode: TelegramPublication, signal?: AbortSignal): Promise<TelegramTarget> {
+  async publish(target: TelegramTarget, body: string, mode: TelegramPublication, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
     this.#checkTarget(target);
     if (selectTelegramPublication(body) !== mode) throw new TelegramError("invalid_request", true);
+    // General's generic reply thread is identity evidence, not a forum topic to route to.
+    const threadId = general ? undefined : target.topicId;
     const reply = { message_id: target.messageId, allow_sending_without_reply: false };
     let sent: unknown;
     if (mode === "rich") {
-      sent = await this.#call("sendRichMessage", { chat_id: Number(target.chatId), message_thread_id: target.topicId,
+      sent = await this.#call("sendRichMessage", { chat_id: Number(target.chatId), message_thread_id: threadId,
         reply_parameters: reply, rich_message: { markdown: body } }, signal);
     } else {
       const form = new FormData();
       form.set("chat_id", target.chatId);
-      if (target.topicId !== undefined) form.set("message_thread_id", String(target.topicId));
+      if (threadId !== undefined) form.set("message_thread_id", String(threadId));
       form.set("reply_parameters", JSON.stringify(reply));
       form.set("document", new Blob([body], { type: "text/markdown;charset=utf-8" }), "reply.md");
       sent = await this.#call("sendDocument", form, signal);
     }
     const message = object(sent);
     const location = locator(message);
-    const original = locator(message.reply_to_message, 0);
+    const anchor = object(message.reply_to_message);
+    const original = locator(anchor, 0);
     const sender = message.from === undefined ? undefined : user(message.from);
     if (location.messageId === 0 || location.messageId === target.messageId || location.chatType === "channel" || location.chatId !== target.chatId ||
-      location.topicId !== target.topicId || original.chatId !== target.chatId || original.chatType !== location.chatType ||
+      !matchesTelegramReplyThread(target, location.topicId, general) ||
+      (general && (message.is_topic_message === true || anchor.is_topic_message === true)) ||
+      (message.is_topic_message === true) !== (anchor.is_topic_message === true) ||
+      original.chatId !== target.chatId || original.chatType !== location.chatType ||
       original.topicId !== target.topicId || original.messageId !== target.messageId || message.sender_chat !== undefined ||
       (sender && (!sender.bot || sender.id !== target.botId))) invalid();
     if (mode === "rich") array(object(message.rich_message).blocks);
@@ -261,7 +267,7 @@ export class TelegramClient {
       if (!string(document.file_id).trim() || !string(document.file_unique_id).trim() ||
         (document.file_size !== undefined && integer(document.file_size) !== Buffer.byteLength(body))) invalid();
     }
-    return { ...target, messageId: location.messageId };
+    return { ...target, ...(location.topicId === undefined ? {} : { topicId: location.topicId }), messageId: location.messageId };
   }
 }
 
@@ -270,6 +276,7 @@ export type TelegramMessage = {
   chatId: string;
   chatType: "private" | "group" | "supergroup";
   topicId?: number;
+  conversationTopic?: string;
   messageId: number;
   senderId: string;
   triggeredAt: string;
@@ -456,6 +463,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
     isForum: typeof chat.is_forum === "boolean" && chatType !== "group" ? chat.is_forum : undefined } };
   function topicObservation(message: ObjectValue, id: number, topicId: number | undefined): TelegramTopic | undefined {
     if (topicId === undefined || id <= 0) return;
+    if (chatType === "supergroup" && (chat.is_forum !== true || m.is_topic_message !== true || message.is_topic_message !== true)) return;
     const event = message.forum_topic_created ?? message.forum_topic_edited;
     if (event === undefined) return;
     const name = description(object(event).name);
@@ -515,10 +523,28 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   // Never address or pair from a parallel text projection of a rich message.
   const message: TelegramMessage = { ...location, chatType, senderId: sender.id, context, topic, replyBotId, reference, referenceBody,
     text: rich ? undefined : text ?? caption, entities: rich ? [] : text === undefined ? captionEntities : entities, rich: usableRich };
+  // General may have a generic reply thread. Only the native topic flag
+  // identifies a forum thread; locator rejects flagged messages without an ID.
+  if (chatType === "supergroup" && chat.is_forum === true) {
+    if (m.is_topic_message === true && location.topicId !== undefined) {
+      message.conversationTopic = String(location.topicId);
+      message.topic ??= { id: location.topicId, messageId: location.messageId };
+    } else message.conversationTopic = "1";
+  }
   return unsupported ? { updateId, kind: "unsupported", message } : { updateId, kind, message };
 }
 
-export function telegramAddressedSource(identity: TelegramIdentity, message: TelegramMessage) {
+/** Recognize controls only on supported, decoded message updates. Authorization is separate. */
+export function telegramConversationConsent(identity: TelegramIdentity, message: TelegramMessage): boolean | undefined {
+  const { text, entities } = message;
+  if (message.chatType === "private" || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
+  const command = entities[0];
+  if (command.type !== "bot_command" || command.offset !== 0 || command.length !== text.length) return;
+  const match = /^\/(allow|revoke)_conversation@([A-Za-z0-9_]+)$/.exec(text);
+  if (match && identity.usernames.includes(match[2].toLowerCase())) return match[1] === "allow";
+}
+
+export function telegramMessageSource(identity: TelegramIdentity, message: TelegramMessage) {
   if (message.senderId === identity.botId) return;
   const { chatId, topicId, messageId, senderId, triggeredAt, rich, text } = message;
   let addressing: TelegramIncoming["addressing"] | undefined;
@@ -542,13 +568,14 @@ export function telegramAddressedSource(identity: TelegramIdentity, message: Tel
       if (addressing) break;
     }
   }
-  if (!addressing) return;
+  addressing ??= { kind: "unaddressed" };
   const target = { botId: identity.botId, chatId, topicId, messageId };
-  return { target, senderId, triggeredAt, addressing };
+  return { target, senderId, triggeredAt, addressing,
+    ...(addressing.kind === "unaddressed" && message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
 }
 export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
   const body = message.rich ? JSON.stringify(message.rich) : message.text;
-  const source = telegramAddressedSource(identity, message);
+  const source = telegramMessageSource(identity, message);
   if (!body?.trim() || !source) return;
   return { provider: "telegram", id: telegramEventId(source.target), ...source, body,
     context: message.context ? { ...message.context, botUsername: identity.username } : undefined,

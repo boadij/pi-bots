@@ -3581,6 +3581,8 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(activePolls, 0);
   const paused = await s.inbox.peekState();
   assert.ok(hasTelegram(paused) && !paused.telegram.active && paused.telegram.activatedAt);
+  assert.deepEqual(paused.telegram.config.conversationReception, { "-1001": { allSince: paused.telegram.config.chats["-1001"], topics: {} } });
+  assert.equal(paused.telegram.config.conversationConsent, undefined);
   assert.equal(s.statuses.at(-1), "○ TG @Review_bot · paused");
   phase = "topic";
   queued = false;
@@ -3712,6 +3714,86 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   return state;
 }
 
+test("Telegram acknowledges an accepted command replay without granting consent to a newly adopted username", async t => {
+  const id = "telegram-alias-replay";
+  const target = { botId: "710", chatId: "-1001", messageId: 50 };
+  const text = "/allow_conversation@Review_bot";
+  const entities = [{ type: "bot_command", offset: 0, length: text.length }];
+  const date = 1_800_000_000;
+  let received = false;
+  let acknowledged = false;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (!received) {
+      received = true;
+      return telegramOk([{ update_id: 1, message: { chat: forum, message_id: 50, date, from: telegramHuman, text, entities } }]);
+    }
+    if (body.offset === 2) acknowledged = true;
+    return untilAborted(signal);
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session(id);
+  const state = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = state.telegram.activatedAt!;
+  const config = state.telegram.config;
+  config.chats[target.chatId] = at;
+  config.conversationReception = { [target.chatId]: { allSince: at, topics: {} } };
+  config.conversationConsent = { [target.chatId]: { "42": { allowed: true, decidedAt: at, messageId: 1 } } };
+  await s.inbox.saveState(state);
+  assert.equal(await s.inbox.acceptTelegram(state, { provider: "telegram", id: telegramEventId(target), target, senderId: "42",
+    triggeredAt: new Date(date * 1000).toISOString(), format: "text", addressing: { kind: "unaddressed" }, conversationTopic: "1",
+    entities, body: text }, ["old_bot"]), "accepted");
+  delete state.telegram.config.conversationConsent;
+  await s.inbox.saveState(state);
+  s.setIdle(false);
+  await s.start();
+  await waitFor(() => acknowledged);
+  const saved = await s.inbox.peekState();
+  assert.ok(hasTelegram(saved));
+  assert.equal(saved.telegram.config.conversationConsent, undefined);
+});
+
+test("Telegram replies to General roots and registered results preserve generic threads without routing to them", async t => {
+  const id = "telegram-general";
+  const target = { botId: "710", chatId: "-1001", messageId: 50 };
+  const original = { chat: forum, message_id: 50, date: 1_800_000_000, from: telegramHuman, text: "Discussion" };
+  const sent = { chat: forum, message_id: 51, message_thread_id: 50, date: original.date, from: telegramBot, rich_message: { blocks: [] } };
+  let first = true;
+  let received = false;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      if (received) return untilAborted(signal);
+      received = true;
+      return telegramOk([{ update_id: 1, message: original }]);
+    }
+    assert.equal(method, "sendRichMessage");
+    assert.equal(body.chat_id, -1001);
+    assert.equal(Object.hasOwn(body, "message_thread_id"), false);
+    assert.deepEqual(body.reply_parameters, { message_id: first ? 50 : 51, allow_sending_without_reply: false });
+    const intent = (await s.inbox.peekState())?.replies[first ? "general" : "followup"];
+    assert.ok(intent?.provider === "telegram" && intent.status === "publishing");
+    assert.deepEqual(intent.target, first ? target : { ...target, topicId: 50, messageId: 51 });
+    if (!first) return telegramOk({ ...sent, message_id: 52, reply_to_message: sent });
+    first = false;
+    return telegramOk({ ...sent, reply_to_message: original });
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session(id);
+  const state = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = state.telegram.activatedAt!;
+  state.telegram.config.chats[target.chatId] = at;
+  state.telegram.config.conversationReception = { [target.chatId]: { topics: { "1": at } } };
+  state.telegram.config.conversationConsent = { [target.chatId]: { "42": { allowed: true, decidedAt: at, messageId: 1 } } };
+  await s.inbox.saveState(state);
+  s.setIdle(false);
+  await s.start();
+  await waitFor(async () => (await s.observeState())?.messages[telegramEventId(target)]);
+  const reply = await s.reply("general", "Reply", undefined, "telegram:710:-1001:0:50");
+  assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:50:51", registered: true });
+  const followup = await s.reply("followup", "More", undefined, "telegram:710:-1001:50:51");
+  assert.deepEqual(followup.structuredContent, { status: "published", thread: "telegram:710:-1001:50:52", registered: true });
+});
+
 test("Telegram reply authority survives metadata admission while awaiting intent reservation", async t => {
   let polls = 0;
   let sends = 0;
@@ -3820,6 +3902,126 @@ for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram 
     assert.equal((await s.inbox.peekState())?.telegram?.active, outcome !== "pause");
     assert.equal(accounts.staleLocks().length, 0);
   }
+});
+
+test("Telegram re-pairing preserves scope through consent updates; paused withdrawal holds pending conversation", async t => {
+  const id = "telegram-conversation";
+  const group = "-1001";
+  const location = { chat: forum, message_thread_id: 13, is_topic_message: true };
+  const date = Math.floor(Date.now() / 1000);
+  const grant = "/allow_conversation@Review_bot";
+  let ack = false;
+  let listening = false;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "sendRichMessage") {
+      assert.deepEqual(body.reply_parameters, { message_id: 3, allow_sending_without_reply: false });
+      assert.equal(body.message_thread_id, 13);
+      return telegramOk({ ...location, date, message_id: 90, from: telegramBot, rich_message: { blocks: [] },
+        reply_to_message: { ...location, date, message_id: 3 } });
+    }
+    assert.equal(method, "getUpdates");
+    if (body.offset) {
+      const saved = await s.inbox.peekState();
+      assert.ok(hasTelegram(saved));
+      assert.equal(body.offset, 6, "acknowledge through the confirmed pairing");
+      assert.equal(saved.telegram.config.conversationConsent?.[group]["42"].messageId, 2);
+      assert.deepEqual(Object.keys(saved.messages), ["telegram:710:-1001:3"]);
+      ack = true;
+      return telegramOk([]);
+    }
+    const link = s.telegramWaits.at(-1)?.match(/https:\/\/t\.me\/\S+/)?.[0];
+    if (!link || ack) {
+      listening = true;
+      return untilAborted(signal);
+    }
+    const challenge = new URL(link).searchParams.get("startgroup");
+    return telegramOk([
+      { forum_topic_edited: { name: "Development" } },
+      { text: grant, entities: [{ type: "bot_command", offset: 0, length: grant.length }] },
+      { text: "ordinary discussion" },
+      { sticker: {} },
+      { text: "/start " + challenge, entities: [{ type: "bot_command", offset: 0, length: 6 }] },
+    ].map((message, index) => ({ update_id: index + 1, message: {
+      ...location, message_id: index + 1, date, from: telegramHuman, ...message,
+    } })));
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session(id);
+  const initial = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = initial.telegram.activatedAt!;
+  initial.telegram.config.chats[group] = at;
+  initial.telegram.config.conversationReception = { [group]: { topics: { "13": at, "99": at } } };
+  await s.inbox.saveState(initial);
+  s.setIdle(false);
+  await s.start();
+  await waitFor(() => listening);
+  s.selections.push("Telegram", 0, "Chats", "Connect group / forum");
+  await s.command("bot-config");
+  assert.ok(ack);
+  assert.ok(!s.notifications.some(message => message.startsWith("Unsupported Telegram request")));
+  await s.command("bot-status");
+  assert.match(s.notifications.at(-1)!, /Selected topics: 13, 99/);
+  assert.match(s.notifications.at(-1)!, /Consenting senders in Pi Bots.*: 1/);
+  const notice = await s.promptContext();
+  assert.match(String(notice.message?.content), /Selected topics: 13, 99/);
+  assert.doesNotMatch(String(notice.message?.content), /decidedAt|allow_conversation/);
+  assert.match(notice.sections.pi_bots, /not every message requires a response/);
+  await s.command("bot-stop");
+  const settings = async (...choices: (string | number)[]) => {
+    s.selections.push("Telegram", 0, "Chats", "Pi Bots (-1001)", ...choices);
+    await s.command("bot-config");
+  };
+  await settings("Reception", "Selected topics", "Development (13)"); // cancel draft
+  assert.deepEqual((await s.inbox.peekState())?.telegram?.config.conversationReception, initial.telegram.config.conversationReception);
+  s.confirmations.push(false);
+  await settings("Reception", "All messages");
+  assert.deepEqual((await s.inbox.peekState())?.telegram?.config.conversationReception, initial.telegram.config.conversationReception);
+  await settings("Reception", "Selected topics", "Topic 99", "Apply selection");
+  await settings("Conversational consent", "Copy disclosure");
+  assert.match(s.edited.at(-1)!.body, /allow_conversation@Review_bot.*revoke_conversation@Review_bot/);
+  await settings("Conversational consent", 1);
+  const paused = await s.inbox.peekState();
+  assert.ok(hasTelegram(paused) && !paused.telegram.active);
+  assert.deepEqual(paused.telegram.config.conversationReception, { [group]: { topics: { "13": at } } });
+  assert.equal(paused.telegram.config.conversationConsent?.[group]["42"].allowed, false);
+  s.setIdle(true);
+  await s.command("bot");
+  await waitFor(async () => {
+    await s.command("bot-status");
+    return s.notifications.at(-1)?.includes("excluded by current configuration");
+  });
+  assert.equal(h.sent.length, 0);
+  assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:3"].status, "pending");
+  const reply = await s.reply("observed", undefined, undefined, "telegram:710:-1001:13:3");
+  assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:13:90", registered: true });
+  await settings("Remove chat");
+  const removed = await s.inbox.peekState();
+  assert.ok(hasTelegram(removed));
+  assert.equal(removed.telegram.config.conversationReception, undefined);
+  assert.equal(removed.telegram.config.conversationConsent, undefined);
+});
+
+test("removing a Telegram sender clears decisions in every group without changing reception", async t => {
+  const fakeFetch = telegramFixture(async () => assert.fail("paused listener"));
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const id = "remove-conversation-sender";
+  const s = h.session(id);
+  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const at = saved.telegram.activatedAt!;
+  const grant = { allowed: true, decidedAt: at, messageId: 5 };
+  const config = saved.telegram.config;
+  config.senders["43"] = at;
+  config.chats = { ...config.chats, "-10": at, "-11": at };
+  config.conversationReception = { "-10": { allSince: at, topics: {} } };
+  config.conversationConsent = { "-10": { "42": grant }, "-11": { "42": grant, "43": { ...grant, messageId: 6 } } };
+  await s.inbox.saveState({ ...saved, telegram: { ...saved.telegram, active: false } });
+  await s.start();
+  s.selections.push("Telegram", 0, "Authorized senders", "Sender 42");
+  await s.command("bot-config");
+  const removed = await s.inbox.peekState();
+  assert.ok(hasTelegram(removed) && !removed.telegram.active);
+  assert.deepEqual(removed.telegram.config.conversationConsent, { "-11": { "43": { ...grant, messageId: 6 } } });
+  assert.deepEqual(removed.telegram.config.conversationReception, config.conversationReception);
 });
 
 test("Telegram group pairing never restores a sender revoked by the former runtime owner", async t => {
@@ -3943,6 +4145,11 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   const b = h.session("move-b");
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   const original = await seedTelegram(a.inbox, "move-a", a.file, accounts);
+  const at = original.telegram.activatedAt!;
+  original.telegram.config.chats["-1001"] = at;
+  original.telegram.config.conversationReception = { "-1001": { topics: { "13": at } } };
+  original.telegram.config.conversationConsent = { "-1001": { "42": { allowed: true, decidedAt: at, messageId: 5 } } };
+  await a.inbox.saveState(original);
   const originalOwner = accounts.reservation("710")!;
   const oldLock = await accounts.lockBinding("710", originalOwner);
   await b.start();
@@ -3958,7 +4165,10 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   const moved = await b.inbox.peekState();
   assert.ok(hasTelegram(moved) && moved.telegram.active && moved.telegram.config.assignmentId);
   assert.ok(moved.telegram.activatedAt! > original.telegram.activatedAt!);
-  assert.deepEqual(Object.keys(moved.telegram.config.chats), ["42"]);
+  assert.deepEqual(Object.keys(moved.telegram.config.chats), ["42", "-1001"]);
+  assert.deepEqual(moved.telegram.config.conversationReception, { "-1001": { topics: { "13": moved.telegram.activatedAt } } });
+  assert.equal(moved.telegram.config.conversationConsent, undefined);
+  assert.match(b.confirmationMessages.at(-1) ?? "", /Selected topics: 13/);
   assert.deepEqual(Object.keys(moved.telegram.config.senders), ["42"]);
   assert.match(b.confirmationMessages.at(-1) ?? "", /Authorized chats: Private chat 42/);
   assert.deepEqual(await a.inbox.peekState(), original);
