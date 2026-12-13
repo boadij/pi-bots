@@ -34,6 +34,6 @@ answer. Its success or failure cannot establish delivery.
 
 ## References
 
-- [Issue #111](https://github.com/boadij/pi-bots/issues/111) and [behavior](../behavior.md#telegram-inline-buttons)
+- [Issue #111](https://github.com/boadij/pi-bots/issues/111) and [behavior](../telegram.md#telegram-inline-buttons)
 - [Durable intents](0008-durable-outgoing-write-intents.md) and [independent authority](0009-independent-reception-and-write-authority.md)
 - Telegram [CallbackQuery](https://core.telegram.org/bots/api#callbackquery) and [answerCallbackQuery](https://core.telegram.org/bots/api#answercallbackquery)

@@ -36,5 +36,5 @@ storage and deletion. The additive inbox format limits downgrade.
 ## References
 
 - [Issue #110](https://github.com/boadij/pi-bots/issues/110)
-- [Reception](../behavior.md#receiving-telegram-files), [uploads](../behavior.md#telegram-file-uploads) and [operator responsibilities](../behavior.md#telegram-data-protection-and-retention)
+- [Reception](../telegram.md#receiving-telegram-files), [uploads](../telegram.md#telegram-file-uploads) and [operator responsibilities](../telegram.md#telegram-data-protection-and-retention)
 - Telegram Bot API: [getFile](https://core.telegram.org/bots/api#getfile), [sendDocument](https://core.telegram.org/bots/api#senddocument), [sendPhoto](https://core.telegram.org/bots/api#sendphoto)

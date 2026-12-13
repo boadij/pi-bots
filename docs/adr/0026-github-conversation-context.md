@@ -40,7 +40,7 @@ not. Revocation stops delivery without rewriting accepted history.
 ## References
 
 - [Issue #115](https://github.com/boadij/pi-bots/issues/115)
-- [GitHub conversation context](../behavior.md#github-conversation-context)
+- [GitHub conversation context](../github.md#github-conversation-context)
 - [Deterministic addressing and verified provenance](0003-deterministic-addressing-and-provenance.md)
 - [Recipient-side fan-in](0015-recipient-side-fan-in.md)
 - [Passive peer context](0019-passive-peer-context.md)

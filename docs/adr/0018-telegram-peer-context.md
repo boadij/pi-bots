@@ -40,4 +40,4 @@ Live Telegram coverage and privacy assessment remain release gates.
 - [ADR 0016](0016-telegram-conversational-reception.md) and [0017](0017-telegram-native-enrollment.md).
 - [Telegram Bot API settings](https://core.telegram.org/bots/api#setmysettings).
 - [Telegram bot-to-bot communication and loop prevention](https://core.telegram.org/api/bots/bot-to-bot).
-- [Behavioral contract](../behavior.md#peer-bot-context).
+- [Behavioral contract](../telegram.md#peer-bot-context).
