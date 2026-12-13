@@ -1,6 +1,6 @@
 import { getMarkdownTheme, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
-import { REACTION_CONTENTS, SOURCE_KINDS, matchesScope, receiptLabelName, reactionEmoji, type GitHubRecord } from "./github/model.ts";
+import { REACTION_CONTENTS, SOURCE_KINDS, isGitHubContextSource, matchesScope, receiptLabelName, reactionEmoji, type GitHubRecord } from "./github/model.ts";
 import { isGitHubRecord, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
 import {
   telegramFeedbackRetryAt, type TelegramRecord, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
@@ -52,6 +52,7 @@ export function telegramSenderLabel(config: TelegramState["telegram"]["config"],
 function githubTrigger(source: GithubMessageDetails["source"] | undefined): string | undefined {
   const trigger = source?.trigger;
   switch (trigger?.kind) {
+    case "context": return "context (not a request)";
     case "published": return "publication";
     case "edited": return "edit";
     case "renamed": return "title rename";
@@ -62,11 +63,12 @@ function githubTrigger(source: GithubMessageDetails["source"] | undefined): stri
 
 function githubCard(source: GithubMessageDetails["source"] | undefined) {
   const trigger = githubTrigger(source);
-  if (!source || !trigger || !SOURCE_KINDS.includes(source.source) ||
-    typeof source.sender?.login !== "string" || typeof source.repository?.nameWithOwner !== "string" ||
+  if (!source || !trigger || !SOURCE_KINDS.includes(source.source)) return;
+  const login = isGitHubContextSource(source) ? source.snapshot?.author?.login : source.sender?.login;
+  if (typeof login !== "string" || typeof source.repository?.nameWithOwner !== "string" ||
     !Number.isSafeInteger(source.thread?.number) || source.thread.number <= 0) return;
   return {
-    label: oneLine(`@${source.sender.login} · ${source.repository.nameWithOwner} #${source.thread.number} · ${source.source.replaceAll("_", " ")} · ${trigger}`),
+    label: oneLine(`@${login} · ${source.repository.nameWithOwner} #${source.thread.number} · ${source.source.replaceAll("_", " ")} · ${trigger}`),
     title: typeof source.title === "string" ? oneLine(source.title) : "",
   };
 }
@@ -265,6 +267,7 @@ export function statusDetails(b: SessionRuntime): string {
       "\nAuthorized senders: " + config.authors.map(a => a.login).join(", ") +
       "\nSources: " + config.sources.join(", ") + "\nThreads: " + (config.threads?.map(t =>
         (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
+      "\nConversation context: " + (config.contextSince ? "enabled" : "off") +
       "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
       "\nReaction targets in scope: " + Object.values(state.reactionTargets).filter(target => matchesScope(target, config)).length +
       (b.github.reactionCoverage ? "\n" + b.github.reactionCoverage.detail : "") +

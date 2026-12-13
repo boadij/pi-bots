@@ -51,7 +51,7 @@ accepts whole seconds from 1 to 86,400.
   For example, write `@herdsman summarize the tradeoffs.` A publication with a
   match in both fields is one request. Comments and reviews do not inherit
   their parent’s title. Discussion titles are not used for addressing or sent
-  as title metadata.
+  as request title metadata.
 - **Edit:** A verifiable edit to published content (including an issue or PR
   title rename) can run as a new request if the resulting title or body
   matches. The handle need not be newly added: fixing a typo while leaving the
@@ -125,7 +125,7 @@ with directions to `/bot-config`, `/bot-inbox` and `/bot-stop`. Continuously eli
 reception window. A newly included or re-added sender, repository, source, or thread
 only admits newly discovered actions taken from that change onward.
 Changing the handle starts a new discovery window for the entire listener.
-Already accepted pending items remain inspectable and can be delivered when
+Already accepted pending requests remain inspectable and can be delivered when
 they match the current filters again. This also applies if a previously accepted
 partial handle match becomes ineligible under qualified address matching. In configuration,
 choose explicitly whether to keep, replace, or clear existing thread filters.
@@ -134,6 +134,64 @@ GitHub write settings do not reset reception windows. Writes default to on;
 turn them off in `/bot-config` to disable receipt feedback and `bot_send`
 without disabling reaction reception. This does not change the agent's
 independent tools or GitHub permissions.
+
+## GitHub conversation context
+
+In `/bot-config`, choose **GitHub → Advanced → Conversation context**
+(off by default). Confirm on save to include and retain contributions
+from other verified authors, including bots and people who cannot send requests.
+Only enabled sources in the exact issue, pull request or Discussion qualify,
+even for the root or a parent. Context is untrusted background, not a request,
+consent or authorization. It creates no reaction target or receipt feedback.
+
+Pi Bots uses verified current snapshots rather than reconstructing the
+conversation as it stood when the request was made. Context may include
+contributions posted or edited after the request but before Pi Bots fetched them.
+
+For example, with issue bodies and comments enabled:
+
+1. Alice comments “Reproduced on Linux.” An authorized sender writes
+   `@developer investigate`. Pi can receive the issue and Alice’s comment
+   alongside that request.
+2. Bob adds “Also on Windows.” The next request gets only Bob’s new comment
+   as context. A verified edit to Alice’s comment can likewise appear once.
+3. With nothing new or pending, another request adds no context message or
+   repeated body. Independent addressing actions still count as requests.
+
+Learning a previously unknown parent, review, file path or diff does not by
+itself make a contribution new. Pi Bots does not repeat an unchanged body
+just because more metadata became available after context was enabled.
+
+The grant is independent of writes and does not reset reception windows.
+Changing the account, handle, repositories, thread filters or sources requires
+fresh confirmation to keep context enabled. Disabling it preserves history;
+re-enabling it does not reactivate pending context from a previous grant.
+
+Only new eligible requests prompt context checks. Requests in one admission
+batch share a lookup per conversation. Pi Bots reuses verified discovery data
+and may need freshness checks even if nothing changed. Targeted queries sample
+up to 16 recent comments, four PR reviews and eight replies per relevant
+Discussion parent. Later issue and PR comment checks can use a five-minute
+overlap with the last covered interval. This does not cover nested replies or
+reviews. Older history and busy threads can have gaps even on success.
+
+Optional lookups share a five-second deadline per batch. Each poll turn allows
+at most four extra API calls per exact conversation and eight in total across
+all batches, including follow-up calls for newly identified parents or reviews.
+Each lookup can add up to 16 snapshots and 64 KiB of rendered context. Bodies
+over 128 KiB are skipped. Missing evidence, limits or lookup failures can yield
+**Context
+partial** or **Context unavailable** on the request. There is no background
+retry. The request can still proceed if its own authority is verified.
+
+Pi Bots saves new snapshots and the request together. Each snapshot keeps its
+exact Markdown artifact and a separate receipt for the native message, which
+includes up to 8 KiB of body text. Truncated previews identify the artifact
+and its digest; host permissions still govern file access. Context never starts
+a turn or appends while idle. It joins startup only with an eligible request
+in that conversation under the same account and grant. Context that exceeds
+[startup limits](#inbox-and-recovery) stays pending for a later matching request.
+Restart and Pi compaction do not replay delivered snapshots or guarantee recall.
 
 ## Settings saves and account identity
 
@@ -239,7 +297,7 @@ Status does not guarantee complete visibility or a fixed delivery interval.
 
 ## Confirmed-delivery feedback
 
-When Pi history confirms delivery, Pi Bots records the receipt and, if writes are
+When Pi history confirms request delivery, Pi Bots records the receipt and, if writes are
 enabled, saves a feedback intent in the same commit. It then ensures 👀 is present
 on the original content, including the target of an incoming reaction. An optional
 suffix in `/bot-config` selects an existing `pi-bots:received:<suffix>` label
@@ -491,7 +549,7 @@ prevents another artifact from reusing a public name even if the public link
 is removed. Treat received artifacts as read-only: editing either name changes
 the same file. Paths are stable across worktrees, listener restarts, pause,
 reconfiguration, delivery, and discard.
-Pi receives source metadata (including the sender, trigger, and verified title
+For GitHub requests, Pi receives source metadata (including the sender, trigger, and verified title
 when available), the absolute artifact path, and the original body. Forward
 the artifact itself when delegating. Messages over 128 KiB are
 preserved in full. Use `/bot-inbox` to inspect the full Markdown or discard the
@@ -499,7 +557,7 @@ pending delivery; Pi Bots does not send oversized messages automatically or
 offer file-only delivery. Discarding keeps the artifact and deduplication record.
 
 If the bound Pi session already has a nonempty regular transcript file, Pi Bots
-submits the envelope as a native `pi-bots-github` custom message. Pi still sends
+submits the triggering request as a native `pi-bots-github` custom message. Pi still sends
 the full, unchanged envelope to the model as user-role content. The compact card
 and expanded Markdown are presentation only: a fullscreen left click toggles
 one card, and Pi's global expand shortcut (Ctrl+O by default) controls all cards
@@ -529,7 +587,8 @@ run, Pi Bots includes additional independently eligible pending requests as nati
 custom messages in the same initial model context. It does not delay delivery to
 form a batch, attach requests to unrelated local prompts, or interrupt an active turn.
 The oldest eligible request triggers the run; additional requests follow in reception
-order, up to 32 messages and 256 KiB of combined envelopes (including the trigger).
+order, up to 32 messages and 256 KiB of combined envelopes (including the trigger and
+[GitHub conversation context](#github-conversation-context)).
 An individually eligible trigger may exceed the aggregate budget, in which case it
 runs alone. An eligible request that does not fit remains pending with later requests.
 Startup artifact verification is bounded to 31 additional attempts. Each request keeps

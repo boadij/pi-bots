@@ -22,6 +22,7 @@ export type SettingsDraft = {
   threadEdit?: { kind: "clear" } | { kind: "replace"; groups: ThreadGroup[] };
   pollIntervalSeconds: string;
   writesEnabled: boolean;
+  contextEnabled: boolean;
   receiptLabelSuffix?: string;
 };
 type Options = {
@@ -32,7 +33,7 @@ type Options = {
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
-type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount" | "defaultHandle";
+type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "context" | "interval" | "label" | "defaultAccount" | "defaultHandle";
 type Action = { kind: "close" | "discard" | "refresh" | "advanced" | "lifecycle" | "remove" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
@@ -299,6 +300,9 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         if (value !== undefined) draft.receiptLabelSuffix = value || undefined;
         break;
       }
+      case "context":
+        draft.contextEnabled = !draft.contextEnabled;
+        break;
       case "sources": {
         const enabled = new Set(draft.sources);
         for (;;) {
@@ -422,6 +426,8 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           const fields: (SettingsRow & { id: Field })[] = [
             { id: "sources", label: "Message sources", value: draft.sources.length === SOURCE_KINDS.length ? "All" : summary(draft.sources.map(kind => sourceLabels[kind]), "None") },
             { id: "threads", label: "Specific threads", value: threads === undefined ? "All threads" : threads + " selected" },
+            { id: "context", label: "Conversation context", value: draft.contextEnabled ? "On" : "Off",
+              description: "Include and retain earlier contributions by other authors. Confirm on save." },
             { id: "interval", label: "Polling interval", value: draft.pollIntervalSeconds + "s" },
             { id: "label", label: "Receipt label", value: draft.receiptLabelSuffix ? RECEIPT_PREFIX + draft.receiptLabelSuffix : "Disabled" },
             { id: "defaultHandle", label: "Default GitHub handle", value: draft.defaults.defaultHandle ?? "Automatic (GitHub login)",

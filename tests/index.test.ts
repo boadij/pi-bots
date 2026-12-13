@@ -8,7 +8,7 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type AutocompleteProvider, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
+import { GithubDestinationRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
 import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 import { registerBot } from "../extensions/index.ts";
@@ -1098,6 +1098,7 @@ for (const kind of ["edited", "labeled"] as const) {
     const record = admitted.messages[message.id];
     assert.equal(record.status, "pending");
     assert.deepEqual(record.source.trigger, message.trigger);
+    assert.ok("sender" in record.source);
     assert.equal(record.source.sender.id, account.id);
     assert.deepEqual(await readFile(record.artifactPath), Buffer.from(message.body));
     assert.equal(h.sent.length, 0);
@@ -1386,6 +1387,35 @@ for (const switchedAccount of [false, true]) {
   });
 }
 
+test("conversation context requires confirmation and only renews on grant or scope change", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("context-grant");
+  const saved = state("context-grant", s.file, false);
+  await s.inbox.saveState(saved);
+  await s.start();
+  s.confirmations.push(false);
+  await s.configure({ contextEnabled: true });
+  assert.match(s.confirmationMessages.at(-1)!, /including other authors' content.*do not authorize requests/);
+  assert.equal((await s.state())!.github.config.contextSince, undefined);
+  await s.configure({ contextEnabled: true });
+  const granted = (await s.state())!.github;
+  assert.ok(granted.config.contextSince);
+  assert.equal(granted.activatedAt, saved.github.activatedAt);
+  assert.equal(granted.priorScopes, undefined);
+  await s.configure({ writesEnabled: false });
+  assert.equal((await s.state())!.github.config.contextSince, granted.config.contextSince);
+  assert.equal(s.confirmationMessages.length, 2);
+  await s.configure({ sources: ["issue_comment", "issue"] });
+  const renewed = (await s.state())!.github.config.contextSince!;
+  assert.ok(renewed > granted.config.contextSince);
+  assert.equal(s.confirmationMessages.length, 3);
+  await s.configure({ contextEnabled: false });
+  assert.equal((await s.state())!.github.config.contextSince, undefined);
+  await s.configure({ contextEnabled: true });
+  assert.ok((await s.state())!.github.config.contextSince! > renewed);
+  assert.equal(s.confirmationMessages.length, 4);
+});
+
 test("editing only poll interval can explicitly keep existing thread restrictions", async t => {
   const h = await harness(t, async () => noMessages);
   const s = h.session("thread-filters");
@@ -1625,6 +1655,234 @@ function pollClock(t: TestContext) {
     async scheduled() { await waitFor(() => pending.length); },
     async tick(lateBy = 0) { await waitFor(() => pending.length); pending.shift()!(lateBy); },
   };
+}
+
+test("issue, comment and paginated reaction admissions share one native context query per turn", async t => {
+  const clock = pollClock(t);
+  const rootId = "issue-1";
+  const snapshot = { rootId, author: { ...account, kind: "user" as const }, publishedAt: reactionAt };
+  const root = { ...original(rootId, undefined, reactionAt), ...target(rootId, "issue"), title: "Issue", snapshot };
+  const scans: string[] = [];
+  const h = await harness(t, async (_repo, group) => {
+    scans.push(group);
+    const action = group === "issues" ? root : { ...original("comment", undefined, reactionAt), snapshot };
+    return { ...noMessages, messages: [action] };
+  }, undefined, undefined, async requests => requests.map(({ target, after }) => {
+    const result = page(target, [after ? "older" : "newer"], after ? undefined : "cursor");
+    result.snapshot.snapshot = snapshot;
+    return result;
+  }));
+  const node = { __typename: "Issue", id: rootId, number: 1, repository: { id: repository.id },
+    comments: { nodes: [], pageInfo: { hasPreviousPage: false } } };
+  const gh = new Github(h.dir, [process.execPath, "-e",
+    'require("node:fs").appendFileSync("queries", JSON.stringify(process.argv.slice(1)) + "\\n");' +
+    'console.log("HTTP/2 200 OK\\r\\n\\r\\n" + JSON.stringify(' + JSON.stringify({ data: { node } }) + '));', "--"]);
+  h.github.acquireContext = gh.acquireContext.bind(gh);
+  const s = h.session("context-native-queries");
+  s.setIdle(false);
+  const saved = state("context-native-queries", s.file, true);
+  saved.github.config.contextSince = saved.github.activatedAt;
+  saved.github.config.sources.push("issue");
+  saved.reactionTargets = { tracked: target("tracked") };
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  assert.deepEqual(scans, ["issues", "issue_comments"]);
+  const admitted = (await s.state())!;
+  assert.deepEqual(Object.keys(admitted.messages), [rootId, "comment", "reaction:newer", "reaction:older"]);
+  const queries = (await readFile(join(h.dir, "queries"), "utf8")).trim().split("\n");
+  assert.equal(queries.length, 1);
+  assert.match(queries[0], /comments\(last:16\)/);
+  const cursors = Object.values(admitted.messages).filter(r => "contextCoverage" in r.source && r.source.contextCoverage?.commentsThrough);
+  assert.deepEqual(cursors.map(r => r.messageId), [rootId]);
+});
+
+test("context acquisition groups eligible scan and reaction actions and skips duplicates and unauthorized actors", async t => {
+  const clock = pollClock(t);
+  const rootId = "issue-1";
+  const author = { ...account, kind: "user" as const };
+  const snapshot = { rootId, author, publishedAt: reactionAt };
+  const messages = ["first", "second"].map(id => ({ ...original(id, undefined, reactionAt), ...target(id), snapshot }));
+  const outsider = { id: "outsider", login: "outsider" };
+  messages.push({ ...original("unauthorized", undefined, reactionAt), ...target("unauthorized"), sender: outsider, snapshot: { ...snapshot, author: { ...outsider, kind: "user" } } });
+  const hints = new Map([[rootId, {}]]);
+  const wanted: boolean[][] = [];
+  const h = await harness(t, async (_repo, group, options) => {
+    if (group !== "issue_comments") return noMessages;
+    wanted.push(messages.map(message => !!options.wantsContext?.(message)));
+    return { ...noMessages, messages, contextHints: hints };
+  }, undefined, undefined, async requests => requests.map(({ target }) => {
+    const result = page(target, [target.contentId]);
+    result.snapshot.snapshot = { ...snapshot, author: { ...outsider, kind: "user" } };
+    return result;
+  }));
+  const calls: Parameters<Github["acquireContext"]>[] = [];
+  const through = "2026-02-02T00:00:00.000Z";
+  h.github.acquireContext = async (actions, options) => {
+    calls.push([actions, options]);
+    options.budget.calls++;
+    return { candidates: [{ ...target("earlier"), url: original("earlier").url, body: "Not a request", snapshot }],
+      coverage: { rootId, status: "bounded", commentsThrough: through } };
+  };
+  const s = h.session("context-groups");
+  s.setIdle(false);
+  const saved = state("context-groups", s.file, true);
+  saved.github.config.contextSince = saved.github.activatedAt;
+  saved.github.config.sources.push("issue");
+  saved.reactionTargets = { one: target("one"), two: target("two") };
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  assert.deepEqual(calls.map(([actions]) => actions.map(a => a.id)), [["first", "second"]]);
+  assert.equal(calls[0][1].hints, hints);
+  assert.deepEqual(calls[0][1].sources, saved.github.config.sources);
+  const admitted = (await s.state())!;
+  assert.ok(admitted.messages["reaction:one"] && admitted.messages["reaction:two"]);
+  assert.equal(Object.keys(admitted.messages).length, 5);
+  const passive = Object.values(admitted.messages).filter(r => r.source.trigger.kind === "context");
+  assert.equal(passive.length, 1);
+  assert.equal(passive[0].source.contentId, "earlier");
+  assert.equal(admitted.reactionTargets.earlier, undefined);
+  await clock.tick();
+  await clock.scheduled();
+  assert.deepEqual(wanted, [[true, true, false], [false, false, false]]);
+  assert.equal(calls.length, 1);
+  messages.push({ ...original("next-turn", undefined, reactionAt), ...target("next-turn"), snapshot });
+  await clock.tick();
+  await clock.scheduled();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1][1].through, through);
+  assert.notEqual(calls[1][1].budget, calls[0][1].budget);
+});
+
+test("later inline actions acquire newly relevant parents without repeating the PR baseline", async t => {
+  const clock = pollClock(t);
+  const rootId = "pr";
+  const thread = { ...target(rootId).thread, kind: "pull_request" as const };
+  const snapshot = { rootId, author: { ...account, kind: "user" as const }, publishedAt: reactionAt };
+  const h = await harness(t, async (_repo, group) => {
+    const action: IncomingMessage = group === "issues" ? { ...original(rootId, undefined, reactionAt), thread,
+      source: "pull_request", title: "PR", snapshot } : { ...original(group, undefined, reactionAt), thread,
+      source: "review_comment", snapshot: { ...snapshot, parentId: "parent" } };
+    return { ...noMessages, messages: [action] };
+  });
+  const calls: Parameters<Github["acquireContext"]>[] = [];
+  h.github.acquireContext = async (actions, options) => {
+    calls.push([actions, options]);
+    options.budget.calls++;
+    return { candidates: actions[0].snapshot?.parentId ? [{ ...target("parent", "review_comment"), thread,
+      body: "Earlier inline thread", url: original("parent").url, snapshot }] : [], coverage: { rootId, status: "bounded" } };
+  };
+  const s = h.session("context-parent");
+  s.setIdle(false);
+  const saved = state("context-parent", s.file, true);
+  saved.github.config.contextSince = saved.github.activatedAt;
+  saved.github.config.sources = ["pull_request", "review_comment"];
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  assert.deepEqual(calls.map(([, options]) => options.sources), [saved.github.config.sources, ["review_comment"]]);
+  assert.equal(calls[0][1].budget, calls[1][1].budget);
+  const records = Object.values((await s.state())!.messages);
+  assert.deepEqual(records.map(r => r.source.contentId), [rootId, "review_comments", "parent", "reviews"]);
+});
+
+test("new review relationships share four context calls per PR across admissions in one poll", async t => {
+  const clock = pollClock(t);
+  const roots = [1, 2].map(number => ({ __typename: "PullRequest", id: "pr-" + number, number,
+    repository: { id: repository.id }, reviews: { nodes: [], pageInfo: { hasPreviousPage: false } } }));
+  const h = await harness(t, async (_repo, group) => ({ ...noMessages, messages: roots.map(({ id, number }): IncomingMessage => {
+    const thread = { ...target(id).thread, kind: "pull_request" as const, number };
+    const snapshot = { rootId: id, author: { ...account, kind: "user" as const }, publishedAt: reactionAt };
+    return group === "issues" ? { ...original(id, undefined, reactionAt), thread, source: "pull_request", title: "PR", snapshot } :
+      { ...original(id + group, undefined, reactionAt), thread, source: "review_comment",
+        snapshot: { ...snapshot, reviewId: id + "-" + group } };
+  }) }));
+  const responses = Object.fromEntries(roots.flatMap(node => [
+    ["id=" + node.id, { node }],
+    ...["review_comments", "reviews"].map(group => {
+      const id = node.id + "-" + group;
+      return ["review[]=" + id, { review: [{ id, __typename: "PullRequestReview", pullRequest: node,
+        repository: node.repository, state: "COMMENTED", createdAt: reactionAt, submittedAt: reactionAt, body: "Earlier review", url: original(id).url,
+        lastEditedAt: null, editor: null, author: { __typename: "User", ...account } }] }];
+    }),
+  ]));
+  const gh = new Github(h.dir, [process.execPath, "-e",
+    'const key = process.argv.at(-1); require("node:fs").appendFileSync("queries", key + "\\n");' +
+    'const data = ' + JSON.stringify(responses) + '[key]; console.log("HTTP/2 200 OK\\r\\n\\r\\n" + JSON.stringify({data}));', "--"]);
+  h.github.acquireContext = gh.acquireContext.bind(gh);
+  const s = h.session("context-review-budget");
+  s.setIdle(false);
+  const saved = state("context-review-budget", s.file, true);
+  saved.github.config.contextSince = saved.github.activatedAt;
+  saved.github.config.sources = ["pull_request", "review_comment", "review"];
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  const calls = (await readFile(join(h.dir, "queries"), "utf8")).trim().split("\n");
+  const { messages } = (await s.state())!;
+  for (const { id } of roots) {
+    // One baseline, two calls for the first relationship, only one left for the next.
+    assert.deepEqual(calls.filter(call => call.includes(id)), ["id=" + id, "id=" + id, "review[]=" + id + "-review_comments", "id=" + id]);
+    assert.ok(messages[id] && messages[id + "review_comments"]);
+    const last = messages[id + "reviews"].source;
+    assert.ok("contextCoverage" in last && last.contextCoverage?.status === "unavailable");
+    assert.ok(Object.values(messages).some(r => r.source.contentId === id + "-review_comments"));
+  }
+  assert.equal(calls.length, 8);
+});
+
+for (const outcome of ["deadline", "quota", "turn budget", "stop", "401"] as const) {
+  test("context preparation respects the batch fence: " + outcome, async t => {
+    const clock = pollClock(t);
+    const timer = new AbortController();
+    const timeouts: number[] = [];
+    t.mock.method(AbortSignal, "timeout", (ms: number) => { timeouts.push(ms); return timer.signal; });
+    const messages = [1, 2, 3].map(number => ({ ...original("active-" + number, undefined, reactionAt),
+      ...target("active-" + number, "issue_comment", number), snapshot: { rootId: "issue-" + number,
+        author: { ...account, kind: "user" as const }, publishedAt: reactionAt } }));
+    const h = await harness(t, async () => ({ ...noMessages, messages }));
+    const resume = gate<void>();
+    const signals: AbortSignal[] = [];
+    const retryAt = Date.now() + 120_000;
+    h.github.acquireContext = async ([action], { signal, budget }) => {
+      signals.push(signal);
+      budget.calls += 4;
+      if (outcome === "stop") await resume.promise;
+      if (outcome === "401") throw new GithubError("Account changed", 401);
+      if (outcome === "deadline") timer.abort();
+      if (outcome === "quota") budget.retryAt = retryAt;
+      return { candidates: [], coverage: { rootId: action.snapshot!.rootId, status: "unavailable" } };
+    };
+    const s = h.session("context-fence");
+    s.setIdle(false);
+    const saved = state("context-fence", s.file, true);
+    saved.github.config.contextSince = saved.github.activatedAt;
+    await s.inbox.saveState(saved);
+    await s.start();
+    await waitFor(() => signals.length);
+    if (outcome === "stop" || outcome === "401") {
+      if (outcome === "stop") {
+        try { await s.command("bot-stop"); } finally { resume.release(); }
+      }
+      await waitFor(async () => !(await s.state())!.github.active);
+      assert.equal(signals[0].aborted, true);
+      assert.deepEqual((await s.state())!.messages, {});
+      assert.deepEqual((await s.state())!.github.checkpoints, {});
+      return;
+    }
+    await clock.scheduled();
+    assert.deepEqual(timeouts, [5000]);
+    assert.equal(signals.length, outcome === "turn budget" ? 2 : 1);
+    assert.ok(signals.every(signal => signal === signals[0]));
+    const records = Object.values((await s.state())!.messages);
+    assert.equal(records.length, 3);
+    assert.ok(records.every(r => "contextCoverage" in r.source && r.source.contextCoverage?.status === "unavailable"));
+    if (outcome === "quota") {
+      await clock.tick();
+      assert.equal(Date.now(), retryAt);
+    }
+  });
 }
 
 test("durable discovery, fair reaction slices and same-credential quota continuation", async t => {

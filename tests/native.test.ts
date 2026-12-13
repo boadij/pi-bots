@@ -7,12 +7,33 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai";
-import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
+import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../extensions/core/inbox.ts";
-import { digest, isGitHubRecord, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
+import { digest, hasGitHub, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
+import type { Github } from "../extensions/github/github.ts";
+import { contextPreview, isGitHubContext, type IncomingMessage } from "../extensions/github/model.ts";
 import { telegramEventId } from "../extensions/telegram/model.ts";
 import { registerBot } from "../extensions/index.ts";
 import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
+
+async function nativeRuntime(dir: string, agentDir: string, sessionManager: SessionManager,
+  faux: ReturnType<typeof fauxProvider>, configure: (pi: ExtensionAPI) => void) {
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
+    allowModelNetwork: false, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(faux.provider);
+  return createAgentSessionRuntime(async options => {
+    const services = await createAgentSessionServices({
+      cwd: options.cwd, agentDir: options.agentDir, modelRuntime,
+      settingsManager: SettingsManager.inMemory({ cacheWarming: "off" }),
+      resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
+        extensionFactories: [configure] },
+    });
+    assert.deepEqual(services.diagnostics, []);
+    return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager,
+      sessionStartEvent: options.sessionStartEvent, model: faux.getModel(), tools: ["bot_send"] })), services, diagnostics: services.diagnostics };
+  }, { cwd: dir, agentDir, sessionManager });
+}
 
 async function until<T>(check: () => T | Promise<T>, description: string): Promise<NonNullable<T>> {
   const deadline = performance.now() + 10_000;
@@ -172,48 +193,34 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   };
   faux.setResponses([response(gate), response(continuation), response()]);
   async function open(sessionManager: SessionManager) {
-    const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
-      allowModelNetwork: false, refreshOnCreate: false });
-    modelRuntime.registerNativeProvider(faux.provider);
-    const created = await createAgentSessionRuntime(async options => {
-      const services = await createAgentSessionServices({
-        cwd: options.cwd, agentDir: options.agentDir, modelRuntime,
-        settingsManager: SettingsManager.inMemory({ cacheWarming: "off" }),
-        resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-          disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"],
-          extensionFactories: [pi => {
-            pi.on("before_agent_start", async () => {
-              if (firstStartup) {
-                firstStartup = false;
-                await startupGate;
-              }
-            });
-            pi.on("agent_start", (_event, ctx) => { lifecycle.push(["start", ctx.isIdle()]); });
-            pi.on("message_start", ({ message }) => {
-              if (message.role === "user") lifecycle.push(message.content);
-              if (message.role === "custom" && ["pi-bots-telegram", "fixture"].includes(message.customType)) {
-                lifecycle.push(message.content);
-              }
-            });
-            pi.on("agent_end", () => {
-              lifecycle.push("end");
-              if (faux.state.callCount === 1) {
-                pi.sendMessage({ customType: "fixture", content: "Continue", display: false }, { deliverAs: "followUp" });
-              }
-            });
-            pi.on("agent_settled", (_event, ctx) => { lifecycle.push(["settled", ctx.isIdle()]); });
-            pi.on("tool_call", event => {
-              if (event.toolName !== "bot_send" || !("attachment" in event.input)) return;
-              blocked.push(event.input);
-              return { block: true, reason: "Fixture policy denied upload" };
-            });
-            registerBot(pi, () => agentDir, undefined, undefined, telegramFetch);
-          }] },
-      });
-      assert.deepEqual(services.diagnostics, []);
-      return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager,
-        sessionStartEvent: options.sessionStartEvent, model: faux.getModel(), tools: ["bot_send"] })), services, diagnostics: services.diagnostics };
-    }, { cwd: dir, agentDir, sessionManager });
+    const created = await nativeRuntime(dir, agentDir, sessionManager, faux, pi => {
+    pi.on("before_agent_start", async () => {
+      if (firstStartup) {
+        firstStartup = false;
+        await startupGate;
+      }
+    });
+    pi.on("agent_start", (_event, ctx) => { lifecycle.push(["start", ctx.isIdle()]); });
+    pi.on("message_start", ({ message }) => {
+      if (message.role === "user") lifecycle.push(message.content);
+      if (message.role === "custom" && ["pi-bots-telegram", "fixture"].includes(message.customType)) {
+        lifecycle.push(message.content);
+      }
+    });
+    pi.on("agent_end", () => {
+      lifecycle.push("end");
+      if (faux.state.callCount === 1) {
+        pi.sendMessage({ customType: "fixture", content: "Continue", display: false }, { deliverAs: "followUp" });
+      }
+    });
+    pi.on("agent_settled", (_event, ctx) => { lifecycle.push(["settled", ctx.isIdle()]); });
+    pi.on("tool_call", event => {
+      if (event.toolName !== "bot_send" || !("attachment" in event.input)) return;
+      blocked.push(event.input);
+      return { block: true, reason: "Fixture policy denied upload" };
+    });
+    registerBot(pi, () => agentDir, undefined, undefined, telegramFetch);
+  });
     runtime = created;
     await created.session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.event + ": " + error.error) });
     return created.session;
@@ -402,4 +409,128 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   assert.deepEqual(reactions, [1, 2, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
+});
+
+test("native Pi appends only new GitHub context alongside its request across reopen", { timeout: 60_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-"));
+  const agentDir = join(dir, "agent");
+  const sessions = join(dir, "sessions");
+  await mkdir(agentDir);
+  let manager = SessionManager.create(dir, sessions);
+  const sessionId = manager.getSessionId();
+  const sessionFile = manager.getSessionFile()!;
+  const inbox = new Inbox(agentDir, sessionId, sessionFile);
+  let runtime: AgentSessionRuntime | undefined;
+  t.after(async () => {
+    try { await runtime?.dispose(); }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  const account = { id: "A", login: "sender" };
+  const repository = { id: "R", nameWithOwner: "owner/repo" };
+  const github = { pin: async () => ({ account: async () => account, recheck: async () => "same",
+    repository: async () => repository, scan: async () => ({ messages: [], rejectedEdits: 0 }) }) } as unknown as Github;
+  const contextSince = "2025-01-01T00:00:00.000Z";
+  let state: GitHubState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
+    github: { active: true, account, activatedAt: contextSince, checkpoints: {}, config: { contextSince,
+      repositories: [repository], authors: [account], sources: ["issue", "issue_comment"], handle: "@bot",
+      pollIntervalSeconds: 30, writesEnabled: false } } };
+  const contribution = (contentId: string, body: string, number = 1) => ({
+    contentId, body, repository, thread: { repositoryId: repository.id, kind: "issue" as const, number },
+    source: "issue_comment" as const, url: "https://github.com/owner/repo/issues/" + number + "#issuecomment-" + contentId,
+    snapshot: { rootId: "root" + number, publishedAt: contextSince, author: { id: "P", login: "peer", kind: "user" as const } },
+  });
+  const root = { ...contribution("root1", "雪".repeat(3000)), source: "issue" as const,
+    title: "Restart", url: "https://github.com/owner/repo/issues/1" };
+  const a = contribution("1", "Reproduced on Linux.");
+  const c = contribution("3", "Also on Windows.");
+  const admit = async (id: string, number: number, candidates: (typeof a | typeof root)[]) => {
+    const item = contribution(id, "@bot request " + id, number);
+    const request: IncomingMessage = { ...item, id, sender: account, triggeredAt: contextSince, trigger: { kind: "published" },
+      snapshot: { ...item.snapshot, author: { ...account, kind: "user" } } };
+    const coverage = { rootId: item.snapshot.rootId, contextSince, accountId: account.id, status: "bounded" as const };
+    assert.deepEqual(await inbox.acceptGitHubBatch(state, [request], [{ coverage, candidates }]), [request]);
+  };
+  await inbox.saveState(state);
+  // Leave a valid passive reservation with no participating request, even on local startup.
+  await admit("9", 2, [contribution("8", "Unrelated", 2)]);
+  state.messages["9"].status = "discarded";
+  await inbox.saveState(state);
+  const faux = fauxProvider();
+  const inputs: string[][] = [];
+  const errors: string[] = [];
+  const expected: string[] = [];
+  for (const [id, fresh] of [["2", [root, a]], ["4", [c]], ["5", []]] as const) {
+    if (id === "5") {
+      // Exercise Pi's native compacted history without a summarization call.
+      manager.appendCompaction("Fixture summary", null, 3000);
+      expected.length = 0;
+    }
+    await admit(id, 1, id === "2" ? [root, a] : [root, a, c]);
+    const start = manager.getEntries().length;
+    const calls = inputs.length;
+    faux.setResponses([async context => {
+      inputs.push(context.messages.flatMap(m => m.role !== "user" ? [] : typeof m.content === "string" ? [m.content] :
+        m.content.flatMap(p => p.type === "text" ? [p.text] : [])));
+      return fauxAssistantMessage("Received");
+    }]);
+    runtime = await nativeRuntime(dir, agentDir, manager, faux, pi => registerBot(pi, () => agentDir, () => github));
+    await runtime.session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
+    await until(() => inputs.length > calls, "GitHub request " + id);
+    await runtime.session.waitForIdle();
+    await until(async () => {
+      const snapshot: ProviderState = JSON.parse(await readFile(join(agentDir, "pi-bots", "sessions", sessionId, "state.json"), "utf8"));
+      return snapshot.messages[id].status === "delivered" && !Object.values(snapshot.messages).some(r => r.status === "dispatching");
+    }, "GitHub receipts " + id);
+    if (id === "5") {
+      faux.setResponses([fauxAssistantMessage("Local")]);
+      await runtime.session.prompt("Local prompt");
+    }
+    await runtime.dispose();
+    runtime = undefined;
+    const saved = await inbox.loadState();
+    assert.ok(hasGitHub(saved));
+    state = saved;
+    manager = SessionManager.open(sessionFile, sessions);
+    const records = Object.values(state.messages).filter(isGitHubRecord);
+    const entries = manager.getEntries().slice(start).flatMap(e => {
+      if (e.type === "custom_message" && e.customType === "pi-bots-github") return [{ text: e.content, details: e.details }];
+      if (e.type === "message" && e.message.role === "user") {
+        const body = e.message.content;
+        const text = typeof body === "string" ? body : body[0].type === "text" ? body[0].text : "";
+        if (text.startsWith("Incoming GitHub")) return [{ text, details: undefined }];
+      }
+      return [];
+    });
+    assert.equal(entries.length, 1 + fresh.length);
+    const active = state.messages[id];
+    assert.equal(active.status, "delivered");
+    assert.doesNotMatch(String(entries[0].text), /^(?:GitHub )?Context /im);
+    assert.equal(active.envelopeDigest, digest(String(entries[0].text)));
+    assert.ok(inputs[calls].includes(String(entries[0].text)));
+    const passive = entries.slice(1);
+    const bytes = passive.reduce((sum, entry) => sum + Buffer.byteLength(String(entry.text)), 0);
+    t.diagnostic("request " + id + ": " + passive.length + " passive messages, " + bytes + " UTF-8 bytes");
+    assert.ok(fresh.length ? bytes > 0 && bytes <= 65536 : bytes === 0);
+    for (const item of fresh) {
+      const record = records.find(r => r.source.contentId === item.contentId);
+      assert.ok(record && isGitHubContext(record));
+      assert.equal(record.status, "delivered");
+      assert.equal(record.feedback, undefined);
+      assert.equal(await inbox.readArtifact(record), item.body);
+      const text = envelope(record, "@bot", item.body, inbox.exposedPath(record));
+      assert.equal(record.envelopeDigest, digest(text));
+      const receipt = passive.find(e => e.text === text);
+      assert.ok(receipt);
+      assert.equal(text.slice((receipt.details as { bodyStart: number }).bodyStart), contextPreview(item.body));
+      expected.push(text);
+    }
+    assert.deepEqual(inputs[calls].filter(text => text.startsWith("GitHub context")).sort(), [...expected].sort());
+    assert.equal(records.find(r => r.source.contentId === "8")?.status, "pending");
+    assert.equal(faux.state.callCount, calls + (id === "5" ? 2 : 1));
+    assert.deepEqual(errors, []);
+  }
+  const branch = manager.createBranchedSession(manager.getLeafId()!);
+  assert.ok(branch);
+  assert.notEqual(manager.getSessionId(), sessionId);
+  assert.equal(await new Inbox(agentDir, manager.getSessionId(), branch).loadState(), undefined);
 });

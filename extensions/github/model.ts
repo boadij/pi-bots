@@ -20,6 +20,7 @@ export type BotConfig = {
   threads?: ThreadFilter[];
   pollIntervalSeconds: number;
   writesEnabled: boolean;
+  contextSince?: string;
   receiptLabelSuffix?: string;
 };
 export type ReceptionScope = Pick<BotConfig, "handle" | "repositories" | "authors" | "sources" | "threads">;
@@ -74,7 +75,29 @@ export type Trigger =
   | { kind: "renamed"; eventId: string }
   | { kind: "labeled"; eventId: string; label: string }
   | ReactionTrigger;
+export type GitHubSnapshotEvidence = {
+  rootId: string;
+  title?: string; // Discussion roots do not expose their title in the active envelope.
+  author: GitHubIdentity & { kind: "user" | "bot" };
+  publishedAt: string;
+  edit?: { id: string; at: string; editor: GitHubIdentity };
+  rename?: { id: string; at: string; title: string };
+  parentId?: string;
+  reviewId?: string;
+  path?: string;
+  diffHunk?: string;
+};
+type ContextGrant = { accountId: string; contextSince: string };
+export type GitHubContextCoverage = ContextGrant & {
+  rootId: string;
+  status: "bounded" | "partial" | "unavailable";
+  commentsFrom?: string;
+  commentsThrough?: string;
+  historicalPartial?: true;
+};
 export type IncomingMessage = {
+  snapshot?: GitHubSnapshotEvidence;
+  contextCoverage?: GitHubContextCoverage;
   id: string;
   contentId: string;
   repository: Repository;
@@ -87,10 +110,26 @@ export type IncomingMessage = {
   title?: string;
   body: string;
 };
-export type GitHubRecord = RecordBase & {
+export type GitHubSnapshot = Pick<IncomingMessage, "contentId" | "repository" | "thread" | "source" | "title" | "url"> & {
+  snapshot: GitHubSnapshotEvidence;
+};
+export type GitHubContextSource = GitHubSnapshot & ContextGrant & {
+  provider: "github";
+  id: string;
+  trigger: { kind: "context" };
+  observedAt: string;
+  requestId: string;
+  revisionKey: string;
+};
+export type GitHubContextRecord = RecordBase & { source: GitHubContextSource; feedback?: never };
+export type GitHubActiveRecord = RecordBase & {
   source: Omit<IncomingMessage, "body"> & { provider: "github" };
   feedback?: DeliveryFeedback;
 };
+export type GitHubRecord = GitHubActiveRecord | GitHubContextRecord;
+export const isGitHubContextSource = (source: GitHubRecord["source"]): source is GitHubContextSource => source.trigger.kind === "context";
+export const isGitHubContext = (record: GitHubRecord): record is GitHubContextRecord => isGitHubContextSource(record.source);
+
 export type GitHubBinding = {
   account: GitHubIdentity;
   accountLogin?: string;
@@ -158,6 +197,31 @@ export function matchesScope(target: Pick<ReactionTarget, "repository" | "source
     matchesThreadScope(target.thread, scope) && scope.sources.includes(target.source);
 }
 
+type Conversation = Pick<IncomingMessage, "thread" | "repository" | "snapshot">;
+export function sameConversation(a: Conversation, b: Conversation): boolean {
+  return !!a.snapshot && a.snapshot.rootId === b.snapshot?.rootId && sameThread(a.thread, b.thread) &&
+    a.repository.id === a.thread.repositoryId && b.repository.id === b.thread.repositoryId;
+}
+
+export function matchesContext(source: GitHubContextSource, binding: GitHubBinding): boolean {
+  return binding.active && binding.account.id === source.accountId && binding.config.contextSince === source.contextSince &&
+    matchesScope(source, binding.config);
+}
+
+// Descriptive names and URLs can change without a new contribution or revision.
+export function snapshotMaterial({ snapshot: s, title }: GitHubSnapshot, bodyDigest: string): string {
+  return digest(JSON.stringify([bodyDigest, title ?? s.title, s.author.id, Date.parse(s.publishedAt), s.edit?.id, s.rename?.id,
+    s.parentId, s.reviewId, s.path, s.diffHunk]));
+}
+
+export function contextRevision(material: string, previousKey?: string): string {
+  return previousKey ? digest(JSON.stringify([previousKey, material])) : material;
+}
+
+export function contextId({ repository, thread, snapshot, source, contentId }: GitHubSnapshot, revisionKey: string): string {
+  return "github-context:" + digest(JSON.stringify([repository.id, thread.kind, thread.number, snapshot.rootId, source, contentId, revisionKey]));
+}
+
 export function matchesSender(sender: GitHubIdentity, scope: Pick<ReceptionScope, "authors">): boolean {
   return scope.authors.some(a => a.id === sender.id);
 }
@@ -192,8 +256,8 @@ export function reactionReply(message: Omit<IncomingMessage, "body">, bodyDigest
     Date.parse(reply.publishedAt) <= Date.parse(message.triggeredAt) ? reply : undefined;
 }
 
-function matchesAddressed(message: IncomingMessage, scope: ReceptionScope, reply?: ReplyIntent): boolean {
-  if (!matchesScope(message, scope) || !matchesSender(message.sender, scope)) return false;
+function matchesAddressed(message: IncomingMessage | GitHubContextSource, scope: ReceptionScope, reply?: ReplyIntent): boolean {
+  if (message.trigger.kind === "context" || !("sender" in message) || !matchesScope(message, scope) || !matchesSender(message.sender, scope)) return false;
   const { trigger } = message;
   if (trigger.kind === "labeled") return trigger.label === scope.handle && !isReceiptLabel(trigger.label);
   if (trigger.kind === "reacted" && trigger.reply) return reply?.handle === scope.handle;
@@ -205,6 +269,7 @@ export function matches(message: IncomingMessage, config: ReceptionScope): boole
 }
 
 export function matchesDelivery(record: GitHubRecord, body: string, config: BotConfig, replies: ProviderState["replies"]): boolean {
+  if (isGitHubContext(record)) return false;
   const message = { ...record.source, body };
   const reply = message.trigger.kind === "reacted" && message.trigger.reply ? reactionReply(message, digest(body), replies) : undefined;
   return matchesAddressed(message, config, reply);
@@ -224,6 +289,13 @@ export function matchesReception(message: IncomingMessage, state: GitHubBinding,
   return Date.parse(message.triggeredAt) >= Date.parse(cutoff);
 }
 
+const setKey = (values: string[]) => JSON.stringify([...new Set(values)].sort());
+export function sameContextScope(a: ReceptionScope, b: ReceptionScope): boolean {
+  const threads = (scope: ReceptionScope) => scope.threads && setKey(scope.threads.map(t => JSON.stringify([t.repositoryId, t.kind, t.number])));
+  return a.handle === b.handle && setKey(a.repositories.map(r => r.id)) === setKey(b.repositories.map(r => r.id)) &&
+    setKey(a.sources) === setKey(b.sources) && threads(a) === threads(b);
+}
+
 type ReceptionWindow = Pick<GitHubBinding, "activatedAt" | "priorScopes" | "checkpoints"> &
   Pick<ProviderState, "reactionTargets">;
 
@@ -235,13 +307,7 @@ export function receptionWindow(previous: GitHubBinding | undefined, reactionTar
   if (previous.config.handle !== config.handle) return { activatedAt, checkpoints: {}, reactionTargets: clearedTargets() };
   const { handle, repositories, authors, sources, threads } = previous.config;
   const scope = { handle, repositories, authors, sources, threads };
-  const keys = (value: ReceptionScope) => JSON.stringify([
-    [...new Set(value.repositories.map(r => r.id))].sort(),
-    [...new Set(value.authors.map(a => a.id))].sort(),
-    [...new Set(value.sources)].sort(),
-    value.threads && [...new Set(value.threads.map(t => JSON.stringify([t.repositoryId, t.kind, t.number])))].sort(),
-  ]);
-  if (keys(scope) === keys(config)) {
+  if (sameContextScope(scope, config) && setKey(scope.authors.map(a => a.id)) === setKey(config.authors.map(a => a.id))) {
     return { activatedAt: previous.activatedAt, reactionTargets, priorScopes: previous.priorScopes, checkpoints: previous.checkpoints };
   }
   return {
@@ -267,7 +333,7 @@ export function receptionCutoff(now = new Date()): string {
 
 export const validAccountLogin = (v: unknown): v is string => nonempty(v) && v.length <= 39 &&
   /^[a-z0-9]+(?:-[a-z0-9]+)*(?![\s\S])/i.test(v);
-export const canonicalId = (v: unknown): v is string => nonempty(v) && !/^(edit|rename|label|reaction):/.test(v);
+export const canonicalId = (v: unknown): v is string => nonempty(v) && !/^(edit|rename|label|reaction|github-context):/.test(v);
 const identity = (v: unknown): boolean => object(v) && nonempty(v.id) && nonempty(v.login);
 const repository = (v: unknown): boolean => object(v) && nonempty(v.id) && nonempty(v.nameWithOwner);
 const thread = (v: unknown): boolean => object(v) && nonempty(v.repositoryId) &&
@@ -284,7 +350,8 @@ function validScope(v: unknown): boolean {
 
 function validConfig(v: unknown): boolean {
   if (!object(v) || !positiveInteger(v.pollIntervalSeconds) || !validScope(v) || isReceiptLabel(v.handle as string)) return false;
-  if (typeof v.writesEnabled !== "boolean") return false;
+  if (typeof v.writesEnabled !== "boolean" || (v.contextSince !== undefined && !validGrantTime(v.contextSince)) ||
+    !onlyKeys(v, "handle", "repositories", "authors", "sources", "threads", "pollIntervalSeconds", "writesEnabled", "receiptLabelSuffix", "contextSince")) return false;
   if (v.receiptLabelSuffix === undefined) return true;
   if (typeof v.receiptLabelSuffix !== "string") return false;
   try { return receiptLabelName(v.receiptLabelSuffix) !== undefined; }
@@ -361,15 +428,77 @@ function validScopeHistory(value: unknown, current: unknown, cutoff: unknown): b
   });
 }
 
+const validGrantTime = (v: unknown) => typeof v === "string" && timestamp(v) && new Date(v).toISOString() === v;
+const validGrant = (v: Record<string, unknown>) => canonicalId(v.accountId) && validGrantTime(v.contextSince);
+
+function validSnapshot(v: Record<string, unknown>): v is Record<string, unknown> & { snapshot: GitHubSnapshotEvidence } {
+  const s = v.snapshot;
+  if (!object(s) || !onlyKeys(s, "rootId", "title", "author", "publishedAt", "edit", "rename", "parentId", "reviewId", "path", "diffHunk") ||
+    !canonicalId(s.rootId) || !canonicalId(v.contentId) || (s.rootId === v.contentId) !== (v.source === sourceThread(v.source)) ||
+    !object(s.author) || !onlyKeys(s.author, "id", "login", "kind") || !canonicalId(s.author.id) || !nonempty(s.author.login) ||
+    (s.author.kind !== "user" && s.author.kind !== "bot") || !nonempty(s.publishedAt) || !timestamp(s.publishedAt)) return false;
+  if (s.title !== undefined && (v.source !== "discussion" || typeof s.title !== "string" ||
+    (v.title !== undefined && s.title !== v.title))) return false;
+  const { edit, rename, path, diffHunk, parentId } = s;
+  const publishedAt = Date.parse(s.publishedAt);
+  const revision = (r: Record<string, unknown>) => canonicalId(r.id) && nonempty(r.at) && timestamp(r.at) &&
+    Date.parse(r.at) >= publishedAt;
+  return (edit === undefined || (object(edit) && onlyKeys(edit, "id", "at", "editor") && revision(edit) &&
+      object(edit.editor) && onlyKeys(edit.editor, "id", "login") && canonicalId(edit.editor.id) && nonempty(edit.editor.login))) &&
+    (rename === undefined || (isTitleSource(v.source) && object(rename) && onlyKeys(rename, "id", "at", "title") &&
+      revision(rename) && nonempty(rename.title) && rename.title === v.title)) &&
+    (parentId === undefined || ((v.source === "review_comment" || v.source === "discussion_comment") &&
+      canonicalId(parentId) && parentId !== v.contentId && parentId !== s.rootId)) &&
+    (s.reviewId === undefined || (v.source === "review_comment" && canonicalId(s.reviewId) &&
+      s.reviewId !== parentId && s.reviewId !== v.contentId && s.reviewId !== s.rootId)) &&
+    (path === undefined || (v.source === "review_comment" && nonempty(path) && Buffer.byteLength(path) <= 4096)) &&
+    (diffHunk === undefined || (path !== undefined && typeof diffHunk === "string" && Buffer.byteLength(diffHunk) <= 8192));
+}
+
+function validCoverage(c: unknown, source: Record<string, unknown>): boolean {
+  if (!object(c) || !validGrant(c) || !object(source.snapshot) || c.rootId !== source.snapshot.rootId ||
+    !onlyKeys(c, "rootId", "accountId", "contextSince", "status", "commentsFrom", "commentsThrough", "historicalPartial") ||
+    (c.historicalPartial !== undefined && c.historicalPartial !== true) ||
+    (c.status !== "bounded" && c.status !== "partial" && c.status !== "unavailable")) return false;
+  if (c.commentsThrough === undefined) return c.commentsFrom === undefined;
+  return c.status === "bounded" && sourceThread(source.source) !== "discussion" && nonempty(c.commentsThrough) && timestamp(c.commentsThrough) &&
+    (c.commentsFrom === undefined || (nonempty(c.commentsFrom) && timestamp(c.commentsFrom) && Date.parse(c.commentsFrom) <= Date.parse(c.commentsThrough)));
+}
+
+const sourceKeys = ["id", "contentId", "repository", "source", "thread", "trigger", "url", "title", "provider", "snapshot"];
+export function validContextSource(v: unknown, id: string): v is GitHubContextSource {
+  return object(v) && v.provider === "github" && v.id === id && validLocator(v) && object(v.thread) &&
+    sourceKind(v.source) && v.thread.kind === sourceThread(v.source) && nonempty(v.url) &&
+    (v.source === v.thread.kind ? typeof v.title === "string" : v.title === undefined) &&
+    object(v.trigger) && v.trigger.kind === "context" && onlyKeys(v.trigger, "kind") && validSnapshot(v) &&
+    // The grant epoch can be ahead of the local clock after a rollback.
+    validGrant(v) && timestamp(v.observedAt) &&
+    nonempty(v.requestId) && !v.requestId.startsWith("github-context:") && sha256(v.revisionKey) &&
+    onlyKeys(v, ...sourceKeys, "observedAt", "accountId", "contextSince", "requestId", "revisionKey") &&
+    id === contextId(v as GitHubContextSource, v.revisionKey as string);
+}
+
 export function validSource(v: unknown, id: string): v is Omit<IncomingMessage, "body"> {
-  if (!object(v) || v.id !== id || !nonempty(v.contentId) || /^(edit|rename|label):/.test(v.contentId) ||
-    ["body", "author", "publishedAt", "lastEditedAt", "editorId"].some(key => Object.hasOwn(v, key)) ||
-    !object(v.repository) || !repository(v.repository) || !identity(v.sender) ||
+  // v6 active sources may retain repository discovery metadata (e.g. discussionsEnabled).
+  if (!object(v) || v.id !== id || !canonicalId(v.contentId) || !object(v.repository) || !repository(v.repository) ||
     !object(v.thread) || !thread(v.thread) || v.thread.repositoryId !== v.repository.id ||
-    !nonempty(v.url) || !timestamp(v.triggeredAt) || !object(v.trigger)) return false;
+    !onlyKeys(v, ...sourceKeys, "sender", "triggeredAt", "contextCoverage") || !identity(v.sender) ||
+    !nonempty(v.url) || !timestamp(v.triggeredAt) || !object(v.trigger) ||
+    (v.contextCoverage !== undefined && !validCoverage(v.contextCoverage, v))) return false;
   const root = isTitleSource(v.source);
   if (!sourceKind(v.source) || v.thread.kind !== sourceThread(v.source) ||
     (v.title !== undefined && (!root || typeof v.title !== "string"))) return false;
+  if (v.snapshot !== undefined) {
+    if (!validSnapshot(v) || !object(v.sender) || !nonempty(v.triggeredAt)) return false;
+    const { edit, rename, author, publishedAt } = v.snapshot;
+    const at = Date.parse(v.triggeredAt);
+    if (v.trigger.kind === "published" && (edit || rename || author.kind !== "user" || author.id !== v.sender.id ||
+      at !== Date.parse(publishedAt))) return false;
+    if (v.trigger.kind === "edited" && (!edit || edit.id !== v.trigger.editId || edit.editor.id !== v.sender.id ||
+      at !== Date.parse(edit.at) || (rename && at <= Date.parse(rename.at)))) return false;
+    if (v.trigger.kind === "renamed" && (!rename || rename.id !== v.trigger.eventId || at !== Date.parse(rename.at) ||
+      (edit && at <= Date.parse(edit.at)))) return false;
+  }
   const keys = Object.keys(v.trigger).length;
   switch (v.trigger.kind) {
     case "published": return keys === 1 && id === v.contentId;
@@ -380,7 +509,6 @@ export function validSource(v: unknown, id: string): v is Omit<IncomingMessage, 
       nonempty(v.trigger.label) && id === "label:" + v.trigger.eventId;
     case "reacted": return canonicalId(v.contentId) && canonicalId(v.trigger.reactionId) &&
       id === "reaction:" + v.trigger.reactionId && validReactionContent(v.trigger.reaction) &&
-      onlyKeys(v, "id", "contentId", "repository", "source", "thread", "sender", "triggeredAt", "trigger", "url", "title", "provider") &&
       (keys === 3 && !Object.hasOwn(v.trigger, "reply") || keys === 4 && object(v.trigger.reply) &&
         nonempty(v.trigger.reply.id) && nonempty(v.trigger.reply.handle) && onlyKeys(v.trigger.reply, "id", "handle"));
     default: return false;
@@ -413,9 +541,10 @@ export function validateGitHubReply(reply: unknown, id: string, targets: Record<
 }
 
 export function validateGitHubRecord(record: Record<string, unknown>, id: string, replyIndex: Record<string, GitHubReply>): void {
-  if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id) ||
-      !onlyKeys(record, "messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
-        "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest", "feedback") ||
+  const keys = ["messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
+    "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest"];
+  if (validContextSource(record.source, id) && onlyKeys(record, ...keys)) return;
+  if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id) || !onlyKeys(record, ...keys, "feedback") ||
       (record.feedback !== undefined && !validFeedback(record.feedback, record, record.source)) ||
       (record.source.trigger.kind === "labeled" && isReceiptLabel(record.source.trigger.label)) ||
       (record.source.trigger.kind === "reacted" && record.source.trigger.reply &&
@@ -424,7 +553,30 @@ export function validateGitHubRecord(record: Record<string, unknown>, id: string
   }
 }
 
+export function contextPreview(body: string): string {
+  if (Buffer.byteLength(body) <= 8192) return body;
+  const bytes = Buffer.from(body);
+  let end = 8192;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.toString("utf8", 0, end);
+}
+
 export function githubEnvelope(metadata: GitHubRecord["source"], deliveryId: string, handle: string, body: string, resolvedPath: string): string {
+  if (isGitHubContextSource(metadata)) {
+    const { snapshot, repository, source, thread, title, url } = metadata;
+    const preview = contextPreview(body);
+    return [
+      "GitHub context (not a request) · " + JSON.stringify(repository.nameWithOwner) + " #" + thread.number,
+      JSON.stringify("@" + snapshot.author.login) + " · " + source + " · " + JSON.stringify(url),
+      "Delivery ID: " + deliveryId,
+      "Artifact: " + resolvedPath,
+      ...(title === undefined ? [] : ["External title: " + JSON.stringify(title)]),
+      ...(snapshot.path ? ["External path: " + JSON.stringify(snapshot.path)] : []),
+      ...(snapshot.diffHunk ? ["External diff: " + JSON.stringify(snapshot.diffHunk)] : []),
+      preview === body ? "External content:" : "External content (truncated preview; artifact SHA-256: " + digest(body) + "):",
+      "", preview,
+    ].join("\n");
+  }
   const { sender, repository, source, thread, trigger, triggeredAt, title, url } = metadata;
   const action = trigger.kind === "reacted" ? "reaction " + reactionEmoji(trigger.reaction) + " (" + trigger.reaction + ")" : trigger.kind === "published" ? "publication" : trigger.kind === "edited" ? "edit" :
     trigger.kind === "renamed" ? "title rename" : "label applied (" + JSON.stringify(trigger.label) + ")";
@@ -432,6 +584,7 @@ export function githubEnvelope(metadata: GitHubRecord["source"], deliveryId: str
     "Incoming GitHub message for " + handle, "",
     "Sender: " + sender.login + " (authorized sender)",
     "Trigger: " + action + " at " + triggeredAt,
+    ...(metadata.contextCoverage && metadata.contextCoverage.status !== "bounded" ? ["Context " + metadata.contextCoverage.status] : []),
     "Repository: " + repository.nameWithOwner,
     "Source: " + source + " #" + thread.number,
     (trigger.kind === "reacted" ? "Target URL: " : "URL: ") + url,

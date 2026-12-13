@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { matchesDelivery } from "../github/model.ts";
+import { contextPreview, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
 import { digest, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
 import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles } from "../telegram/model.ts";
@@ -53,7 +53,8 @@ function receiptDigests(entries: Iterable<unknown>, customType: string): Set<str
   return found;
 }
 
-export const isPassiveDelivery = (record: ProviderRecord) => !isGitHubRecord(record) && record.source.senderBot === true;
+const githubContext = (r: ProviderRecord): r is GitHubContextRecord => isGitHubRecord(r) && isGitHubContext(r);
+export const isPassiveDelivery = (r: ProviderRecord) => isGitHubRecord(r) ? isGitHubContext(r) : r.source.senderBot === true;
 
 export async function reconcile(b: SessionRuntime, restoring = false) {
   const s = b.state;
@@ -81,7 +82,7 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   for (const r of outstanding) {
     if (has(native, r) && has(persisted, r)) {
       const delivered = { ...r, status: "delivered" as const, deliveredAt: new Date().toISOString() };
-      messages[r.messageId] = isGitHubRecord(r) && hasGitHub(s) ? await queueGitHubFeedback(b, s, delivered) :
+      messages[r.messageId] = isGitHubRecord(r) && !isGitHubContext(r) && hasGitHub(s) ? await queueGitHubFeedback(b, s, delivered) :
         !isGitHubRecord(r) && hasTelegram(s) ? await queueTelegramFeedback(b, s, delivered) : delivered;
       if (isGitHubRecord(messages[r.messageId]) && messages[r.messageId].feedback) queuedGitHubFeedback = true;
     } else if (r.status === "dispatching" && (restoring || (
@@ -160,8 +161,40 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     if (!b.holds.has(r.messageId)) b.ctx.ui.notify("An inbox artifact cannot be verified; delivery was held.", "error");
     b.holds.set(r.messageId, "artifact unavailable or digest mismatch");
   };
-  for (const r of ordered) {
+  // Context enters the work list only behind a verified, participating request.
+  const requests = new Map<string, string>();
+  const groups = new Map<string, GitHubContextRecord[]>();
+  const pending: ProviderRecord[] = [];
+  for (const r of ordered.reverse()) {
     if (r.status !== "pending") continue;
+    if (!githubContext(r)) pending.push(r);
+    else if (ownStartup && s.github && matchesContext(r.source, s.github)) {
+      const root = r.source.snapshot.rootId;
+      const group = groups.get(root) ?? [];
+      group.push(r);
+      groups.set(root, group);
+    }
+  }
+  const includeContext = (r: ProviderRecord) => {
+    if (!isGitHubRecord(r) || isGitHubContext(r) || !s.github) return;
+    const { snapshot, contextCoverage } = r.source;
+    if (!snapshot || !contextCoverage || contextCoverage.accountId !== s.github.account.id ||
+        contextCoverage.contextSince !== s.github.config.contextSince) return;
+    const group = groups.get(snapshot.rootId);
+    if (!group) return;
+    groups.delete(snapshot.rootId);
+    for (const item of group) if (sameConversation(item.source, r.source)) {
+      requests.set(item.messageId, r.messageId);
+      pending.push(item);
+    }
+  };
+  const trigger = outstanding[0];
+  // Recheck the trigger's current addressing before taking its group, charging
+  // the extra artifact read against the same startup verification budget.
+  if (trigger && isGitHubRecord(trigger) && !isGitHubContext(trigger) &&
+      trigger.source.snapshot && groups.has(trigger.source.snapshot.rootId)) pending.push(trigger);
+  while (pending.length) {
+    const r = pending.pop()!;
     if (startup ? !ownStartup && !isPassiveDelivery(r) : isPassiveDelivery(r) && !persistedSession) continue;
     if (!s[r.source.provider]) {
       b.holds.set(r.messageId, "excluded by current configuration");
@@ -184,7 +217,8 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     }
     if (!b.coordinator.bound(b)) return;
     if (!live(r)) continue;
-    const eligible = isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, s.replies) :
+    const eligible = githubContext(r) ? matchesContext(r.source, s.github!) :
+      isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, s.replies) :
       matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames);
     if (!eligible) {
       b.holds.set(r.messageId, "excluded by current configuration");
@@ -192,6 +226,10 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     }
     if (Buffer.byteLength(body) > inlineLimit) {
       b.holds.set(r.messageId, "over 128 KiB inline limit");
+      continue;
+    }
+    if (r === trigger) {
+      includeContext(r);
       continue;
     }
     const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody,
@@ -226,8 +264,10 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     b.holds.delete(r.messageId);
     bytes += size;
     const attempt: ProviderRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
-    selected.push({ record: r, attempt, text, bodyStart: text.length - body.length });
+    const renderedBody = githubContext(r) ? contextPreview(body) : body;
+    selected.push({ record: r, attempt, text, bodyStart: text.length - renderedBody.length });
     if (!startup) break;
+    includeContext(r);
   }
   // Both pump and startup hold serialization through submission. Consent edits share
   // that queue; local binding edits also invalidate the listener checked by live().
@@ -239,8 +279,10 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   // Pi #11267: a first custom turn does not create a transcript.
   if (!b.coordinator.bound(b)) return;
   const unsent: ProviderRecord[] = [];
+  const participating = new Set([trigger?.messageId]);
   for (const { record: r, text, bodyStart } of ready) {
-    if (!live(r) || !canSubmit() || (!startup && isPassiveDelivery(r) && !hasPersistedTranscript(b.file))) {
+    if (!live(r) || !canSubmit() || (githubContext(r) && (!b.state?.github || !matchesContext(r.source, b.state.github) ||
+        !participating.has(requests.get(r.messageId)!))) || (!startup && isPassiveDelivery(r) && !hasPersistedTranscript(b.file))) {
       unsent.push(r);
       continue;
     }
@@ -253,6 +295,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       } else {
         b.coordinator.pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false });
       }
+      participating.add(r.messageId);
     } catch {
       // Even a throwing submission is ambiguous after the durable attempt.
     }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GithubError } from "./github/github.ts";
-import { DEFAULT_WRITES_ENABLED, SOURCE_KINDS, reactionEmoji, validateHandle, type GlobalSettings } from "./github/model.ts";
+import { DEFAULT_WRITES_ENABLED, SOURCE_KINDS, isGitHubContext, reactionEmoji, validateHandle, type GlobalSettings } from "./github/model.ts";
 import { envelope, readGlobalSettings, saveGlobalSettings, SessionWriterBusy } from "./core/inbox.ts";
 import { isGitHubRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
 import { telegramFiles, telegramReference } from "./telegram/model.ts";
@@ -22,7 +22,7 @@ function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): Sett
     handle: config?.handle, repositories: [...(config?.repositories ?? [])],
     authors: [...(config?.authors ?? [])], sources: [...(config?.sources ?? SOURCE_KINDS)], threads: config?.threads,
     pollIntervalSeconds: String(config?.pollIntervalSeconds ?? 30), writesEnabled: config?.writesEnabled ?? DEFAULT_WRITES_ENABLED,
-    receiptLabelSuffix: config?.receiptLabelSuffix,
+    contextEnabled: config?.contextSince !== undefined, receiptLabelSuffix: config?.receiptLabelSuffix,
   };
 }
 
@@ -40,6 +40,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     const label = (i + 1) + ". " + (r.status === "dispatching" ? "Delivering" : r.status === "uncertain" ? "Delivery unconfirmed" : "Pending");
     const suffix = hold ? " · " + hold : "";
     if (!isGitHubRecord(r)) return label + (r.source.callback ? " · button selection" : r.source.reaction ? " · reaction" : "") + " · " + telegramReference(r.source.target) + suffix;
+    if (isGitHubContext(r)) return oneLine(`${label} · context by @${r.source.snapshot.author.login} · ${r.source.url}${suffix}`);
     const { trigger, sender, url } = r.source;
     const reaction = trigger.kind === "reacted" ? " · " + reactionEmoji(trigger.reaction) + " by " + sender.login : "";
     return label + reaction + " · " + url + suffix;
