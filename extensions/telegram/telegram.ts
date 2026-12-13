@@ -6,7 +6,7 @@ import {
   type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
   type TelegramGroupDetails, type TelegramChat,
 } from "./model.ts";
-import { digest, safeFileName } from "../core/model.ts";
+import { digest, positiveInteger, safeFileName } from "../core/model.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -161,7 +161,8 @@ async function download(response: Response, expected: number | undefined, signal
   return { bytes: bytes.subarray(0, size) };
 }
 
-type Method = "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
+export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
+type Method = "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
   "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
@@ -374,6 +375,13 @@ export class TelegramClient {
     if (!validTelegramDestination(target) || !isMessageTarget(target) || target.botId !== this.#botId) {
       throw new TelegramError("invalid_request", true);
     }
+  }
+
+  async typing({ botId, chatId, messageThreadId }: TelegramTypingRoute, signal: AbortSignal): Promise<void> {
+    if (botId !== this.#botId || typeof chatId !== "string" || !decimal(chatId, true) ||
+      (messageThreadId !== undefined && !positiveInteger(messageThreadId))) throw new TelegramError("invalid_request", true);
+    if (await this.#call("sendChatAction", { chat_id: Number(chatId), message_thread_id: messageThreadId,
+      action: "typing" }, signal, AbortSignal.timeout(3_000)) !== true) invalid();
   }
 
   async react(target: TelegramTarget, signal?: AbortSignal): Promise<void> {

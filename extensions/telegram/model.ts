@@ -1,3 +1,4 @@
+import type { TelegramTypingRoute } from "./telegram.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
   type FileArtifact, validFileArtifact, type RecordBase, type ProviderRecord, samePersistedValue, type ProviderState, type TelegramState, isGitHubRecord, digest,
@@ -131,6 +132,7 @@ export type TelegramConfig = {
   assignmentId: string;
   writesEnabled: boolean;
   uploadsEnabled?: true;
+  activityChatId?: string;
   /** Stable IDs mapped to the cutoff at which they were continuously authorized. */
   senders: Record<string, string>;
   chats: Record<string, string>;
@@ -241,14 +243,20 @@ function validConversationGroups(groups: unknown, chats: object, valid: (entry: 
     Object.entries(groups).every(([id, entry]) => id.startsWith("-") && Object.hasOwn(chats, id) && valid(entry)));
 }
 
+export function eligibleActivityChat(config: { senders: object; chats: object }, id: string): boolean {
+  return telegramId(id) && Number(id) < 2 ** 52 && Object.hasOwn(config.senders, id) && Object.hasOwn(config.chats, id);
+}
+
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
-  if (!object(v) || !onlyKeys(v, "botId", "assignmentId", "writesEnabled", "uploadsEnabled", "senders", "chats", "metadata", "conversationReception", "conversationConsent", "groupEnrollment", "membershipEvents", "peerReception") ||
+  if (!object(v) || !onlyKeys(v, "botId", "assignmentId", "writesEnabled", "uploadsEnabled", "activityChatId", "senders", "chats", "metadata", "conversationReception", "conversationConsent", "groupEnrollment", "membershipEvents", "peerReception") ||
     (Object.hasOwn(v, "uploadsEnabled") && v.uploadsEnabled !== true) ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
   return telegramId(v.botId) && typeof v.assignmentId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.assignmentId) &&
     (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
     Object.entries(v.senders).every(([id, cutoff]) => telegramId(id) && id !== v.botId && timestamp(cutoff)) &&
     Object.entries(v.chats).every(([id, cutoff]) => telegramChatId(id) && timestamp(cutoff)) &&
+    (!Object.hasOwn(v, "activityChatId") || (typeof v.activityChatId === "string" &&
+      eligibleActivityChat({ senders: v.senders, chats: v.chats }, v.activityChatId))) &&
     validConversationGroups(v.conversationReception, v.chats, validReception) &&
     validConversationGroups(v.conversationConsent, v.chats, group => object(group) && Object.keys(group).length > 0 &&
       Object.entries(group).every(([id, decision]) => Object.hasOwn(v.senders as object, id) && object(decision) &&
@@ -358,21 +366,28 @@ export function matchesTelegramReplyThread(target: TelegramTarget, threadId: num
 }
 
 // Follow registered replies to their received message or standalone route, never current chat metadata.
-export function telegramGeneral(target: TelegramTarget,
-  lookup: (target: TelegramTarget) => { source?: TelegramSource; target?: TelegramDestination } | undefined): boolean {
+type TelegramLookup = (target: TelegramTarget) => { source?: TelegramSource; target?: TelegramDestination } | undefined;
+function telegramRoot(target: TelegramTarget, lookup: TelegramLookup): TelegramSource | TelegramDestination | undefined {
   const seen = new Set<number>();
   while (!seen.has(target.messageId)) {
     seen.add(target.messageId);
     const known = lookup(target);
-    if (known?.source) {
-      const { conversationTopic, context } = known.source;
-      return conversationTopic === "1" || (target.topicId === undefined && context?.chat.type === "supergroup" && context.chat.isForum === true);
-    }
-    if (!known?.target) return false;
-    if (!isMessageTarget(known.target)) return known.target.topicId === 1;
+    if (known?.source) return known.source;
+    if (!known?.target || !isMessageTarget(known.target)) return known?.target;
     target = known.target;
   }
-  return false;
+  return undefined;
+}
+
+function logicalTopic(root: TelegramSource | TelegramDestination): number | undefined {
+  if (!("provider" in root)) return root.topicId;
+  if (root.target.topicId === undefined && root.context?.chat.type === "supergroup" && root.context.chat.isForum === true) return 1;
+  return root.conversationTopic === undefined ? undefined : Number(root.conversationTopic);
+}
+
+export function telegramGeneral(target: TelegramTarget, lookup: TelegramLookup): boolean {
+  const root = telegramRoot(target, lookup);
+  return !!root && logicalTopic(root) === 1;
 }
 
 export function matchesTelegramStandaloneRoute(destination: TelegramDestination, result: TelegramTarget): boolean {
@@ -453,6 +468,7 @@ export function disconnectTelegramChat(config: TelegramConfig, chatId: string, a
     conversationConsent: Object.keys(decisions).length ? decisions : undefined,
     peerReception: config.peerReception && { ...config.peerReception, chats: Object.keys(peerChats).length ? peerChats : undefined },
     membershipEvents: chatId.startsWith("-") ? { ...config.membershipEvents, [chatId]: { at: fence, updateId } } : config.membershipEvents };
+  if (next.activityChatId === chatId) delete next.activityChatId;
   next.metadata = pruneTelegramMetadata(next);
   return next;
 }
@@ -693,6 +709,36 @@ export function eligibleTelegramStandalone(config: TelegramConfig, destination: 
   if (chat.type !== "supergroup" || topicId === undefined) return false;
   const topic = chat.topics?.[topicId];
   return (topicId === 1 || topic !== undefined) && topic?.state !== "closed" && topic?.state !== "hidden";
+}
+
+/** Derive native action parameters only from the accepted route and compatible current topology. */
+export function telegramTypingRoute(state: TelegramState, source: TelegramSource, hasTopicsEnabled: boolean): TelegramTypingRoute | undefined {
+  if (source.senderBot || source.addressing.kind === "unaddressed" || !matchesTelegramBinding(source, state.telegram)) return;
+  const { config } = state.telegram;
+  const { botId, chatId, topicId } = source.target;
+  const current = config.metadata?.chats[chatId];
+  const root = source.addressing.kind === "reaction" ? telegramRoot(source.target, target => {
+    const known = knownTelegramMessage(state, target);
+    if (known && telegramReference("source" in known ? known.source.target : known.result) === telegramReference(target)) return known;
+  }) : source;
+  if (!root) return;
+  const received = "provider" in root ? root : undefined;
+  if (!chatId.startsWith("-")) {
+    if (chatId !== source.senderId) return;
+    if (!hasTopicsEnabled) return topicId === undefined && !source.context?.chat.isForum && !received?.context?.chat.isForum &&
+      !current?.isForum && !Object.keys(current?.topics ?? {}).length ? { botId, chatId } : undefined;
+    if (!topicId || received?.target.topicId !== topicId || current?.isForum === false ||
+      source.context?.chat.isForum === false || received.context?.chat.isForum === false) return;
+    const status = current?.topics?.[topicId]?.state;
+    if (status === "closed" || status === "hidden") return;
+    return { botId, chatId, messageThreadId: topicId };
+  }
+  const agrees = (chat?: TelegramChat) => chat && chat.type === current?.type && !!chat.isForum === !!current.isForum;
+  if (!agrees(source.context?.chat) || (received && !agrees(received.context?.chat))) return;
+  const logical = logicalTopic(root);
+  if (!eligibleTelegramStandalone(config, { botId, chatId, topicId: logical })) return;
+  if (logical === undefined || logical === 1) return { botId, chatId };
+  if (logical === topicId) return { botId, chatId, messageThreadId: logical };
 }
 
 export function resolveTelegramDestination(state: ProviderState, reference: string): TelegramDestination | undefined {

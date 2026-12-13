@@ -1,6 +1,6 @@
 import { hasTelegram, type BoundTelegramState, ConfigError } from "../core/model.ts";
 import {
-  conversationSince, disconnectTelegramChat, revokeConversationConsent, telegramPeerSince,
+  conversationSince, disconnectTelegramChat, eligibleActivityChat, revokeConversationConsent, telegramPeerSince,
   updateConversationReception, type TelegramConfig, type TelegramReceptionSelection, pruneTelegramMetadata,
 } from "./model.ts";
 import {
@@ -279,6 +279,25 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       await saveAccess(latest => revokeConversationConsent(latest, id, sender, new Date().toISOString()));
     }
   };
+  const privateActivity = async (config: TelegramConfig) => {
+    const { botId, assignmentId, activityChatId } = config;
+    const chats = Object.keys(config.chats).filter(id => eligibleActivityChat(config, id));
+    const selected = await choose("Private activity", [
+      { id: "off", label: "Off", description: chats.length ? "Typing may still appear for requests in their own chats." : "Pair a private chat first." },
+      ...chats.map(id => ({ id, label: telegramChatLabel(config, id) })),
+    ], activityChatId ?? "off");
+    if (!selected || selected === (activityChatId ?? "off")) return;
+    if (selected !== "off" && !await confirm("Show private activity?", telegramChatLabel(config, selected) +
+      " will see when this Pi session is working, including work started elsewhere.")) return;
+    await saveAccess(latest => {
+      if (latest.botId !== botId || latest.assignmentId !== assignmentId || latest.activityChatId !== activityChatId ||
+          (selected !== "off" && !eligibleActivityChat(latest, selected))) throw new ConfigError("Telegram binding changed; reopen settings.");
+      const next = { ...latest };
+      if (selected === "off") delete next.activityChatId;
+      else next.activityChatId = selected;
+      return next;
+    });
+  };
   const removeAccess = async (config: TelegramConfig, item: string, chats: boolean) => {
     if (!await confirm(chats ? "Disconnect chat?" : "Remove access for this person?", (chats ? telegramChatLabel(config, item) : telegramSenderLabel(config, item)) +
         (chats ? ". Stop receiving from this chat; history stays." : ". Remove their access and group consent; history stays."))) return false;
@@ -286,6 +305,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (chats) return disconnectTelegramChat(latest, item, new Date().toISOString());
       const config = { ...latest, senders: { ...latest.senders } };
       delete config.senders[item];
+      if (config.activityChatId === item) delete config.activityChatId;
       const informed = { ...config.groupEnrollment };
       delete informed[item];
       config.groupEnrollment = Object.keys(informed).length ? informed : undefined;
@@ -374,7 +394,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           rows.push({ id: "link", label: "Private chat link", value: "https://t.me/" + account.username }, ...groupLink(account),
             { id: "chats", label: "Chats", value: String(Object.keys(state.telegram.config.chats).length) },
             { id: "senders", label: "Allowed senders", value: String(Object.keys(state.telegram.config.senders).length) },
-            { id: "writes", label: "Replies & feedback", value: state.telegram.config.writesEnabled ? "Enabled" : "Disabled" },
+            { id: "writes", label: "Replies & feedback", value: state.telegram.config.writesEnabled ? "Enabled" : "Disabled",
+              description: "Includes typing indicators." },
+            { id: "activity", label: "Private activity", value: state.telegram.config.activityChatId ?
+              telegramChatLabel(state.telegram.config, state.telegram.config.activityChatId) : "Off" },
             { id: "uploads", label: "File uploads", value: state.telegram.config.uploadsEnabled === true ? "Allowed" : "Disabled",
               description: "Uploads also require replies & feedback to be enabled." });
           if (state.telegram.active && !b.telegram.run && telegramReady(state)) rows.push({ id: "retry", label: "Retry connection" });
@@ -410,6 +433,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (action === "lifecycle" && state?.telegram.active) await b.coordinator.pauseBinding(b, signal, "telegram");
           else await activateTelegram(b, signal);
         }
+        if (action === "activity" && state) await privateActivity(state.telegram.config);
         if (action === "uploads" && state) {
           const { assignmentId, uploadsEnabled } = state.telegram.config;
           const enable = !uploadsEnabled;

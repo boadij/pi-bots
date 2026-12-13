@@ -894,6 +894,27 @@ test("Telegram preflight, admission and replay preserve only authorized immutabl
   await assert.rejects(inbox.preflightTelegram(binding, request, names), /mismatch/);
 });
 
+test("Telegram v6 private activity requires both private chat and sender authorization", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  const binding = telegramBinding(state);
+  const config = binding.telegram.config;
+  const max = String(2 ** 52 - 1), overflow = String(2 ** 52);
+  for (const id of ["22", max, overflow]) config.chats[id] = config.senders[id] = cutoff;
+  config.chats["23"] = cutoff;
+  config.senders["24"] = cutoff;
+  await inbox.saveState(binding);
+  assert.deepEqual(await inbox.peekState(), binding);
+  config.activityChatId = max;
+  await inbox.saveState(binding);
+  assert.deepEqual(await inbox.peekState(), binding);
+  assert.equal(disconnectTelegramChat(config, "-10022", cutoff).activityChatId, max);
+  assert.equal(disconnectTelegramChat(config, max, cutoff).activityChatId, undefined);
+  for (const activityChatId of [null, "", 22, "022", "-10022", "10", "23", "24", overflow, "9007199254740992"]) {
+    await writeFile(statePath, JSON.stringify({ ...binding, telegram: { ...binding.telegram, config: { ...config, activityChatId } } }));
+    await assert.rejects(inbox.peekState(), /Invalid Telegram/);
+  }
+});
+
 test("legacy v6 scoped upload grants reset without changing attachment history or writing on peek", async t => {
   const { dir, inbox, state, statePath } = await fixture(t);
   const binding = telegramBinding(state);

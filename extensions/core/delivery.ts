@@ -34,7 +34,10 @@ function receiptText(entry: unknown, customType: string): string | undefined {
     return value.customType === customType && typeof value.content === "string" ? value.content : undefined;
   }
   if (value?.type !== "message" || value.message?.role !== "user") return;
-  const { content } = value.message;
+  return userEnvelopeText(value.message.content);
+}
+
+export function userEnvelopeText(content: unknown): string | undefined {
   if (typeof content === "string") return content;
   if (Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && typeof content[0].text === "string") {
     return content[0].text;
