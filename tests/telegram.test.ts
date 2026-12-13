@@ -874,6 +874,34 @@ void test("native context and topic observations do not turn service activity in
   assert.equal(renamed.observation.topic?.name, "Review");
 });
 
+void test("native redundant forwarding fields require canonical provenance for messages and local parents", async () => {
+  const chat = { id: 42, type: "private" };
+  const legacy = { message_id: 30, from: human, chat, date: base.date, document: nativeFile, forward_date: 1, forward_from: bot };
+  const forwarded = { ...legacy, forward_origin: { type: "user", date: 1, sender_user: bot } };
+  const reply = { message_id: 31, from: human, chat, date: base.date, text: "see above" };
+  const malformed = { ...legacy, forward_origin: {} };
+  const channel = { id: -555, type: "channel", title: "News" };
+  const values = await receive([
+    forwarded, { ...reply, reply_to_message: forwarded },
+    { ...reply, forward_origin: { type: "channel", chat: channel, date: 1, message_id: 12, author_signature: "Writer" },
+      forward_date: 1, forward_from_chat: channel, forward_from_message_id: 12, forward_signature: "Writer" },
+    { ...reply, forward_origin: { type: "hidden_user", sender_user_name: "Hidden", date: 1 }, forward_date: 1, forward_sender_name: "Hidden" },
+    { ...forwarded, forward_from: human, forward_date: 2 }, legacy, malformed, { ...forwarded, forward_unknown: true },
+    { ...reply, reply_to_message: legacy }, { ...reply, reply_to_message: malformed },
+  ].map((message, index) => update(index + 1, message)));
+  const sources = values.map(value => value.kind === "message" ? normalizeTelegramMessage(identity, value.message) : undefined);
+  assert.equal(sources[0]?.attachment?.fileUniqueId, "unique");
+  assert.equal(sources[0]?.addressing.kind, "private");
+  assert.equal(sources[0]?.forwardedFrom?.kind, "user");
+  assert.equal(sources[1]?.reference?.author?.id, "42");
+  assert.equal(sources[1]?.reference?.attachment, "unavailable");
+  assert.equal(sources[2]?.forwardedFrom?.kind, "channel");
+  assert.equal(sources[3]?.forwardedFrom?.kind, "hidden_user");
+  assert.deepEqual(sources[4], sources[0]);
+  assert.deepEqual(values.slice(5, 8).map(v => v.kind), ["ignored", "ignored", "unsupported"]);
+  assert.ok(sources.slice(8).every(s => s?.body === reply.text && !s.reference));
+});
+
 void test("forwards preserve native origins and payloads, not inherited controls or addressing", async () => {
   const channel = { id: -555, type: "channel", title: "News" };
   const origins = [

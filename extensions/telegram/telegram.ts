@@ -517,6 +517,11 @@ export type TelegramUpdate =
 const primaryMedia = ["document", "photo", "audio", "voice", "video", "video_note", "animation", "sticker"] as const;
 const otherMedia = ["paid_media", "live_photo", "contact", "dice", "game", "poll", "venue", "location", "story", "checklist", "widget"];
 const mediaFields = [...primaryMedia, "caption", "caption_entities", "media_group_id", "has_media_spoiler", "show_caption_above_media"];
+// Telegram still emits these projections alongside forward_origin. Never use them as provenance.
+const redundantForwardFields = ["forward_date", "forward_from", "forward_from_chat", "forward_from_message_id", "forward_signature", "forward_sender_name"];
+function hasForwardMetadata(message: ObjectValue): boolean {
+  return "forward_origin" in message || redundantForwardFields.some(key => key in message);
+}
 const ordinaryFields = new Set([
   "message_id", "message_thread_id", "date", "from", "chat", "is_topic_message", "sender_boost_count", "sender_tag",
   "reply_to_message", "external_reply", "forward_origin", "quote", "link_preview_options", "has_protected_content", "effect_id",
@@ -666,8 +671,9 @@ function selectedQuote(value: unknown): TelegramQuote | undefined {
   return { text, position, entities, richTexts, isManual: quote.is_manual === undefined ? undefined : boolean(quote.is_manual) };
 }
 
-function unsupportedPayload(m: ObjectValue, chat: ObjectValue, attachment?: TelegramFile): boolean {
-  return Object.keys(m).some(k => !ordinaryFields.has(k) && !(attachment && mediaFields.includes(k))) ||
+function unsupportedPayload(m: ObjectValue, chat: ObjectValue, attachment?: TelegramFile, forwardedFrom?: TelegramOrigin): boolean {
+  return Object.keys(m).some(k => !ordinaryFields.has(k) && !(attachment && mediaFields.includes(k)) &&
+    !(forwardedFrom && redundantForwardFields.includes(k))) ||
     (attachment ? m.text !== undefined || m.rich_message !== undefined ||
       (m.caption_entities !== undefined && m.caption === undefined) ||
       (m.media_group_id !== undefined && !description(m.media_group_id)?.trim()) ||
@@ -718,8 +724,8 @@ function externalReference(value: unknown, quote: unknown): TelegramExternalRefe
 }
 
 function supportedForwardedParent(reply: ObjectValue): boolean {
-  messageOrigin(reply.forward_origin);
-  return !unsupportedPayload(reply, object(reply.chat), primaryFile(reply)) &&
+  const forwardedFrom = messageOrigin(reply.forward_origin);
+  return !unsupportedPayload(reply, object(reply.chat), primaryFile(reply), forwardedFrom) &&
     (reply.rich_message === undefined || referencedContent(reply) !== undefined);
 }
 
@@ -858,7 +864,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   if (m.forum_topic_created !== undefined || m.forum_topic_edited !== undefined ||
       m.forum_topic_closed !== undefined || m.forum_topic_reopened !== undefined ||
       m.general_forum_topic_hidden !== undefined || m.general_forum_topic_unhidden !== undefined) {
-    if ("forward_origin" in m) return ignored;
+    if (hasForwardMetadata(m)) return ignored;
     if (m.general_forum_topic_hidden !== undefined) object(m.general_forum_topic_hidden);
     if (m.general_forum_topic_unhidden !== undefined) object(m.general_forum_topic_unhidden);
     const generalState = m.general_forum_topic_hidden !== undefined ? "hidden" as const :
@@ -872,7 +878,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   const sender = m.from === undefined ? undefined : user(m.from);
   if (!sender || m.sender_chat !== undefined || chat.is_direct_messages === true || (chatType === "private" && (sender.bot || location.chatId !== sender.id))) return ignored;
   const forwardedFrom = optionalContext(() => m.forward_origin === undefined ? undefined : messageOrigin(m.forward_origin));
-  if ("forward_origin" in m && !forwardedFrom) return ignored;
+  if (!forwardedFrom && hasForwardMetadata(m)) return ignored;
   context.sender = sender.peer;
   // Service messages without a request-shaped payload are ordinary activity.
   const media = primaryMedia.some(k => k in m) || otherMedia.some(k => k in m);
@@ -880,7 +886,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   let attachment: TelegramFile | undefined;
   try { attachment = primaryFile(m); }
   catch (error) { if (!(error instanceof TelegramError)) throw error; }
-  let unsupported = unsupportedPayload(m, chat, attachment);
+  let unsupported = unsupportedPayload(m, chat, attachment, forwardedFrom);
   const text = m.text === undefined ? undefined : string(m.text);
   if (m.entities !== undefined && text === undefined) invalid();
   const entities = m.entities === undefined || text === undefined ? [] : array(m.entities).map(v => entity(v, text));
@@ -907,7 +913,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
     if (original.messageId > 0 && original.messageId < location.messageId && original.chatId === location.chatId &&
       original.chatType === chatType && original.topicId === location.topicId &&
       !["business_connection_id", "guest_query_id"].some(k => k in reply) &&
-      (!("forward_origin" in reply) || (author && (chatType !== "private" || author.bot || author.id === location.chatId) &&
+      (!hasForwardMetadata(reply) || (author && (chatType !== "private" || author.bot || author.id === location.chatId) &&
         optionalContext(() => supportedForwardedParent(reply))))) {
       if (author?.bot && !Object.hasOwn(reply, "sender_chat")) replyBotId = author.id;
       topic = topicObservation(reply, original.messageId, original.topicId);
