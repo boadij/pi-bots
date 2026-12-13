@@ -4,9 +4,9 @@ import { Github } from "./github/github.ts";
 import { editSettings, selectSettingsAction } from "./settings.ts";
 import { SessionCoordinator } from "./core/session.ts";
 import { captureWrite, publishGitHub } from "./github/runtime.ts";
-import { telegramWrite, publishTelegram } from "./telegram/runtime.ts";
+import { beginTelegramActivity, observeTelegramActivity, endTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
-import { githubMessageType, telegramMessageType, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
+import { githubMessageType, telegramMessageType, userEnvelopeText, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
 import { registerCommands } from "./commands.ts";
 
@@ -95,13 +95,27 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await coordinator.start(ctx);
   });
   pi.on("session_shutdown", (_event, ctx) => coordinator.shutdown(ctx));
+  pi.on("agent_start", (_event, ctx) => {
+    if (coordinator.current) beginTelegramActivity(coordinator.current, ctx);
+  });
+  pi.on("message_start", ({ message }, ctx) => {
+    const b = coordinator.current;
+    if (!b?.telegram.activity) return;
+    const text = message.role === "user" ? userEnvelopeText(message.content) :
+      message.role === "custom" && message.customType === telegramMessageType && typeof message.content === "string"
+        ? message.content : undefined;
+    if (text !== undefined) observeTelegramActivity(b, ctx, text);
+  });
   pi.on("message_end", (event, ctx) => {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
         !["user", "custom"].includes(event.message.role)) return;
     if (Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" || r.status === "uncertain")) coordinator.schedulePump(b);
   });
-  pi.on("agent_settled", (_event, ctx) => coordinator.settled(ctx));
+  pi.on("agent_settled", (_event, ctx) => {
+    if (coordinator.current) endTelegramActivity(coordinator.current, ctx);
+    coordinator.settled(ctx);
+  });
 }
 
 export default function (pi: ExtensionAPI) {

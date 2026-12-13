@@ -47,9 +47,9 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
   return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
 }
 
-test("Telegram file access requires confirmation, independent of cwd and writes, and can be revoked", async () => {
+function telegramAccess(chats: Record<string, string> = {}, senders: Record<string, string> = {}) {
   const owner = { sessionId: "session", assignmentId: "assignment" };
-  const config = { botId: "710", assignmentId: owner.assignmentId, writesEnabled: false, chats: {}, senders: {} };
+  const config = { botId: "710", assignmentId: owner.assignmentId, writesEnabled: false, chats, senders };
   const registry = {
     list: () => [{ botId: config.botId, username: "Review_bot", role: "agent" }],
     reservations: () => [{ botId: config.botId, reservation: owner }], reservation: () => owner, staleLocks: () => [],
@@ -70,6 +70,28 @@ test("Telegram file access requires confirmation, independent of cwd and writes,
       },
     },
   } as unknown as SessionRuntime;
+  return { b, config, prompts, saved };
+}
+
+test("Private activity requires disclosure, can be cleared and ends with sender access", async () => {
+  const at = new Date().toISOString();
+  const { b, config, prompts, saved } = telegramAccess({ "22": at, "23": at, "-24": at }, { "22": at, "25": at });
+  const actions = [config.botId, "activity", "22", "activity", "22", "activity", "off", "activity", "22", "senders", "22"];
+  await telegramSettings(async (_ctx, _signal, title, rows) => {
+    if (title === "Private activity") assert.deepEqual(rows.map(row => row.id), ["off", "22"]);
+    return actions.shift();
+  }, b, new AbortController().signal);
+  assert.match(prompts[0]!, /22.*including work started elsewhere/);
+  assert.equal(prompts[0], prompts[1]);
+  const selected = { ...config, activityChatId: "22" };
+  assert.deepEqual(saved.slice(0, 3), [selected, config, selected]);
+  assert.equal(saved.length, 4);
+  assert.equal(b.state?.telegram?.config.activityChatId, undefined);
+  assert.deepEqual(b.state?.telegram?.config.senders, { "25": at });
+});
+
+test("Telegram file access requires confirmation, independent of cwd and writes, and can be revoked", async () => {
+  const { b, config, prompts, saved } = telegramAccess();
   const actions = [config.botId, "uploads", "uploads", "uploads"];
   await telegramSettings(async () => actions.shift(), b, new AbortController().signal);
   assert.equal(prompts[0], prompts[1]);

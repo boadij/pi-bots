@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
+import type { TelegramState } from "../extensions/core/model.ts";
+import { telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
 
 const token = "123:synthetic_test_token";
@@ -41,6 +43,70 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot", "message_reaction", "my_chat_member"], limit: 20, timeout: 30 });
   return received;
 }
+
+void test("typing sends only pinned native action parameters and requires true", async () => {
+  const calls: unknown[] = [];
+  const client = fixture((method, body) => { assert.equal(method, "sendChatAction"); calls.push(body); return ok(true); });
+  const signal = AbortSignal.timeout(2000);
+  const route = { botId: "123", chatId: "42" };
+  for (const extra of [{}, { chatId: "-7" }, { chatId: "-1001" }, { chatId: "-1001", messageThreadId: 13 }, { messageThreadId: 1 }]) {
+    await client.typing({ ...route, ...extra }, signal);
+  }
+  for (const invalid of [{ botId: "124" }, { chatId: "@name" }, { chatId: "042" }, { messageThreadId: 0 }, { messageThreadId: 2 ** 53 }]) {
+    await assert.rejects(client.typing({ ...route, ...invalid }, signal), { kind: "invalid_request" });
+  }
+  await assert.rejects(client.typing(route, AbortSignal.abort()), { kind: "cancelled" });
+  assert.deepEqual(calls, [{ chat_id: 42, action: "typing" }, { chat_id: -7, action: "typing" }, { chat_id: -1001, action: "typing" },
+    { chat_id: -1001, action: "typing", message_thread_id: 13 }, { chat_id: 42, action: "typing", message_thread_id: 1 }]);
+  for (const result of [false, "true"]) await assert.rejects(fixture(() => ok(result)).typing(route, signal), { kind: "invalid_response" });
+  await assert.rejects(fixture(() => Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }, { status: 429 }))
+    .typing(route, signal), { kind: "rate_limited", retryAfter: 7 });
+});
+
+void test("typing requires compatible topology and exact positive reaction ancestry", () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const group = { botId: "123", chatId: "-1001" };
+  const personal = { botId: "123", chatId: "42" };
+  const metadata: TelegramMetadata = { senders: {}, chats: { "-1001": { type: "supergroup", isForum: true, observedAt: at,
+    topics: { 13: { messageId: 13 } } } } };
+  const state: TelegramState = { version: 6, sessionId: "s", messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: true, activatedAt: at, config: { botId: "123", assignmentId: "a", writesEnabled: true,
+      chats: { "42": at, "-1001": at }, senders: { "42": at }, metadata } } };
+  const source: TelegramSource = { provider: "telegram", id: telegramEventId(target), target, senderId: "42", triggeredAt: at,
+    format: "text", addressing: { kind: "reply" }, context: { chat: { type: "supergroup", isForum: true } }, conversationTopic: "13" };
+  const named = { ...group, messageThreadId: 13 };
+  assert.deepEqual(telegramTypingRoute(state, source, false), named);
+  assert.deepEqual(telegramTypingRoute(state, { ...source, conversationTopic: "1" }, false), group);
+  const reaction: TelegramSource = { ...source, addressing: { kind: "reaction" }, conversationTopic: undefined };
+  assert.equal(telegramTypingRoute(state, reaction, false), undefined);
+  state.messages[source.id] = { source, messageId: source.id, deliveryId: "d", artifactPath: "p", fileName: "f",
+    contentDigest: "digest", status: "delivered", receivedAt: at };
+  assert.deepEqual(telegramTypingRoute(state, reaction, false), named);
+  assert.equal(telegramTypingRoute(state, { ...reaction, target: { ...target, topicId: 14 } }, false), undefined);
+  const result = { ...target, messageId: 51 };
+  state.replies.r = { provider: "telegram", id: "r", target, result, status: "published", publishedAt: at, startedAt: at, bodyDigest: "digest" };
+  const published = () => telegramTypingRoute(state, { ...reaction, target: result }, false);
+  assert.deepEqual(published(), named);
+  source.conversationTopic = undefined;
+  assert.equal(published(), undefined);
+  source.conversationTopic = "1";
+  assert.deepEqual(published(), group);
+  const forum = metadata.chats[group.chatId];
+  forum.topics = { 1: { messageId: 1, state: "hidden" }, 13: { messageId: 13, state: "closed" } };
+  assert.equal(published(), undefined);
+  source.conversationTopic = "13";
+  assert.equal(published(), undefined);
+  forum.isForum = false;
+  assert.equal(published(), undefined);
+  assert.deepEqual(telegramTypingRoute(state, { ...source, conversationTopic: undefined, context: { chat: { type: "supergroup" } } }, false), group);
+  const direct: TelegramSource = { ...source, target: { ...personal, messageId: 52 }, conversationTopic: undefined,
+    addressing: { kind: "private" }, context: { chat: { type: "private" } } };
+  assert.deepEqual(telegramTypingRoute(state, direct, false), personal);
+  assert.equal(telegramTypingRoute(state, direct, true), undefined);
+  direct.target.topicId = 1;
+  assert.deepEqual(telegramTypingRoute(state, direct, true), { ...personal, messageThreadId: 1 });
+  assert.equal(telegramTypingRoute(state, direct, false), undefined);
+});
 
 void test("private topic capability and targeted group preflight use strict native identity and flags", async () => {
   const me = { ...bot, username: "Review_bot", can_join_groups: true, can_read_all_group_messages: false };

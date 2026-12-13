@@ -604,14 +604,17 @@ deduplication evidence; do not resume from partial state.
    automatically after verification. Managed registration instead confirms
    the exact bot and previously paired creator once in Pi, authorizing that
    person's private dialog and informed group participation without a
-   second pairing. The operator must initiate private communication in
-   Telegram; a private conversation need not be opened before group addition.
+   second pairing. Both initial confirmations disclose that the operator's
+   private chat can show [activity](#activity-indicators) for the entire
+   session, including work started elsewhere. The operator must initiate
+   private communication in Telegram; a private conversation need not be
+   opened before group addition.
    Pairing is single-use, expires in five minutes and does not itself
    deliver a request.
 3. Add the configured bot directly to a Telegram group or forum as an
    authorized human. Native membership transitions enroll and disconnect
    groups while the listener is available. The first private self-pairing
-   and managed setup use a one-sentence confirmation summary. Review the
+   and managed setup summarize group participation in the confirmation. Review the
    full [group-conversation disclosure](#group-conversations) before
    confirming: adding the bot yourself opts in only your own messages for
    that group. Detailed disclosure and withdrawal instructions remain
@@ -1004,6 +1007,37 @@ automatic 👀 feedback when enabled. The agent decides whether to participate.
 These messages remain valid reply destinations; conversational scope limits
 reception, not publication.
 
+#### Activity indicators
+
+Telegram can show the bot typing while Pi is working. This reveals timing,
+not content, progress or a promise to reply. **Replies & feedback** must be
+enabled; file upload permission is irrelevant.
+
+- **Private activity** selects one authorized private chat for session-wide
+  activity, including local, GitHub and Pi Herdsman work. Initial self-pairing
+  or managed setup selects the confirmed operator. Older bindings default to
+  **Off**. To change the recipient, confirm a chat whose user is also an
+  allowed sender. Removing either clears the selection. It survives pause and
+  reload, but a new assignment never inherits it, even with reused access.
+- **Off** still allows typing for an authorized human's own private request.
+  Groups and forum topics qualify only for mentions, native replies to the
+  bot and accepted human reactions, never passive peers or unaddressed talk.
+  The request must actually enter execution, not just wait in the inbox.
+  Pi Bots skips uncertain routes rather than switching chats or topics.
+  In private topic mode there is no session-wide default; a request needs
+  proof of its exact native topic.
+
+After one second, Pi Bots refreshes roughly every four seconds across retries,
+automatic compaction and queued continuations. It considers up to 32 request
+records per execution plus the operator, contacting each distinct destination
+in turn. Large batches, delays and rate limits can leave gaps. Rejected actions
+have no message fallback. Typing is neither recorded nor replayed.
+
+Refresh stops at final settlement (including abort), pause, disconnect,
+session replacement or loss of authority. A replacement listener resumes typing
+only on a new execution. Telegram can clear typing early or show it for up to five
+seconds after the last accepted action, even one still in flight at shutdown.
+
 #### Telegram destinations
 
 [`bot_send`](#publishing-messages) requires the currently bound bot and an
@@ -1122,8 +1156,8 @@ before issuing a new call after an uncertain result. A verified publication
 can still be reported as not registered if saving its local outcome fails.
 
 Telegram writes default to on for a new binding without previous settings.
-The **Telegram writes** toggle controls standalone sends, replies and receipt feedback,
-not reception. Pi Bots can attempt an 👀 reaction after locally confirming
+**Replies & feedback** controls standalone sends, replies, typing and receipt
+feedback, not reception. Pi Bots can attempt an 👀 reaction after locally confirming
 delivery of an addressed message or eligible reaction event. For a reaction,
 the receipt is applied to its verified target message. An existing 👀 may
 reflect an earlier delivery, not the latest reaction specifically. There is

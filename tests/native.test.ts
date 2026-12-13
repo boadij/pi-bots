@@ -63,6 +63,9 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const acknowledgements: number[] = [];
   const reactions: number[] = [];
   const errors: string[] = [];
+  const actions: unknown[] = [];
+  let typingSignal: AbortSignal | undefined;
+  const lifecycle: unknown[] = [];
   const ok = (result: unknown) => Response.json({ ok: true, result });
   const telegramFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -87,6 +90,12 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
       return assert.fail("Blocked publication reached Telegram");
     }
     const body = JSON.parse(String(init?.body));
+    if (method === "sendChatAction") {
+      actions.push(body);
+      typingSignal = init?.signal ?? undefined;
+      await delay(10_000, undefined, { signal: typingSignal });
+      return ok(true);
+    }
     if (method === "getFile") {
       assert.deepEqual(body, { file_id: file.file_id });
       return ok({ ...file, file_path: "documents/fixture.bin" });
@@ -121,6 +130,8 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const modelInputs: string[][] = [];
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  let finish!: () => void;
+  const continuation = new Promise<void>(resolve => { finish = resolve; });
   let releaseStartup!: () => void;
   const startupGate = new Promise<void>(resolve => { releaseStartup = resolve; });
   let firstStartup = true;
@@ -128,16 +139,17 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   t.after(async () => {
     releaseStartup();
     release();
+    finish();
     try { await runtime?.dispose(); }
     finally { await rm(dir, { recursive: true, force: true }); }
   });
-  const response = (hold = false): FauxResponseFactory => async context => {
+  const response = (hold?: Promise<void>): FauxResponseFactory => async context => {
     modelInputs.push(context.messages.flatMap(message => message.role === "user" ?
       (typeof message.content === "string" ? [message.content] : message.content.flatMap(part => part.type === "text" ? [part.text] : [])) : []));
-    if (hold) await gate;
+    if (hold) await hold;
     return fauxAssistantMessage("Fixture response");
   };
-  faux.setResponses([response(true), response()]);
+  faux.setResponses([response(gate), response(continuation), response()]);
   async function open(sessionManager: SessionManager) {
     const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null,
       allowModelNetwork: false, refreshOnCreate: false });
@@ -155,6 +167,20 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
                 await startupGate;
               }
             });
+            pi.on("agent_start", (_event, ctx) => { lifecycle.push(["start", ctx.isIdle()]); });
+            pi.on("message_start", ({ message }) => {
+              if (message.role === "user") lifecycle.push(message.content);
+              if (message.role === "custom" && ["pi-bots-telegram", "fixture"].includes(message.customType)) {
+                lifecycle.push(message.content);
+              }
+            });
+            pi.on("agent_end", () => {
+              lifecycle.push("end");
+              if (faux.state.callCount === 1) {
+                pi.sendMessage({ customType: "fixture", content: "Continue", display: false }, { deliverAs: "followUp" });
+              }
+            });
+            pi.on("agent_settled", (_event, ctx) => { lifecycle.push(["settled", ctx.isIdle()]); });
             pi.on("tool_call", event => {
               if (event.toolName !== "bot_send") return;
               blocked.push(event.input);
@@ -238,7 +264,17 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   await until(() => acknowledgements.includes(4), "busy backlog acknowledged");
   assert.equal(faux.state.callCount, 1);
   assert.deepEqual(await diskReceipts(), expected);
+  const initial = [["start", false], [{ type: "text", text: textA }], textB];
+  assert.deepEqual(lifecycle, initial);
   release();
+  await until(() => modelInputs.length === 2, "queued continuation");
+  const continued = [...initial, "end", ["start", false], "Continue"];
+  assert.deepEqual(lifecycle, continued);
+  await until(() => actions.length, "private request typing during continuation");
+  assert.equal(typingSignal?.aborted, false);
+  finish();
+  await session.waitForIdle();
+  assert.equal(typingSignal?.aborted, true);
   await delivered(3);
   await session.waitForIdle();
   pending.push(d);
@@ -249,7 +285,9 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   expected.push({ kind: "custom", text: textC }, { kind: "custom", text: textD });
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(manager.getEntries()), expected);
-  assert.equal(faux.state.callCount, 1);
+  assert.equal(faux.state.callCount, 2);
+  assert.deepEqual(lifecycle, [...continued, "end", ["settled", true]]);
+  assert.deepEqual(actions, [{ chat_id: 42, action: "typing" }]);
   await runtime!.dispose();
   runtime = undefined;
   const writer = await inbox.claimWriter();
@@ -263,7 +301,7 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const received = await delivered(5);
   await resumed.waitForIdle();
   await until(() => acknowledgements.includes(6), "replayed batch acknowledged");
-  const textE = modelInputs[1].find(text => text.endsWith("\n\n" + caption));
+  const textE = modelInputs[2].find(text => text.endsWith("\n\n" + caption));
   assert.ok(textE);
   assert.equal(received.envelopeDigest, digest(textE));
   assert.equal(received.contentDigest, digest(caption));
@@ -279,9 +317,9 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(reopened.getEntries()), expected);
   for (const [i, value] of confirmed.entries()) assert.deepEqual(await record(i + 1), value);
-  assert.ok(modelInputs[1].includes(textC));
-  assert.ok(modelInputs[1].includes(textD));
-  assert.equal(faux.state.callCount, 2);
+  assert.ok(modelInputs[2].includes(textC));
+  assert.ok(modelInputs[2].includes(textD));
+  assert.equal(faux.state.callCount, 3);
   assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3, 4, 5]);
   const request = { destination: "telegram:710:42:0", attachment: { path: attachment.path } };
   faux.setResponses([fauxAssistantMessage(fauxToolCall("bot_send", request), { stopReason: "toolUse" }), response()]);
