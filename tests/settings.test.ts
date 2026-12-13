@@ -76,7 +76,7 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
 test("Typing indicator scope requires disclosure, can be cleared and ends with sender access", async () => {
   const at = new Date().toISOString();
   const { b, config, prompts, saved } = telegramAccess({ "22": at, "23": at, "-24": at }, { "22": at, "25": at });
-  const actions = [config.botId, "outgoing", "activity", "22", "activity", "22", "activity", "off", "activity", "22", undefined, "senders", "22"];
+  const actions = [config.botId, "outgoing", "activity", "22", "activity", "22", "activity", "off", "activity", "22", undefined, "senders", "22", "remove"];
   await telegramSettings(async (_ctx, _signal, title, rows) => {
     if (title === "Typing indicator scope") {
       assert.deepEqual(rows.map(row => row.id), ["off", "22"]);
@@ -483,29 +483,51 @@ test("Request source selection keeps the cursor and can cancel or apply independ
   assert.equal(saves, 1);
 });
 
-test("Telegram navigation identifies categories, paired access and explicit actions", async () => {
+test("Telegram navigation presents chat and sender objects before actions", async () => {
   const at = new Date().toISOString();
-  const { b, config, saved, notifications } = telegramAccess({ "22": at, "-24": at }, { "22": at });
-  const actions = [config.botId, "chats", "-24", "reception", "addressed", "consent", "22", undefined, undefined, "senders"];
+  const { b, config, saved, prompts, notifications } = telegramAccess({ "22": at, "-24": at }, { "22": at });
+  Object.assign(config, { metadata: { chats: { "22": { name: "Jeff", type: "private" }, "-24": { name: "Pi Bots", type: "supergroup", isForum: true, topics: {} } },
+    senders: { "22": { name: "Jeff" } } } });
+  const actions = [config.botId, "chats", "22", undefined, "connect", undefined, "-24", "reception", "addressed", "consent", "22", undefined, undefined, "senders", "22"];
   await telegramSettings(async (_ctx, _signal, title, rows) => {
     if (title.startsWith("Telegram › @Review_bot") && !title.includes(" › Connected chats") && !title.includes(" › Allowed senders")) {
       assert.equal(rows.find(row => row.id === "outgoing")?.value, "›");
       assert.ok(!rows.some(row => row.id === "link" || row.id === "group-link"));
     } else if (title.endsWith(" › Connected chats")) {
-      assert.match(rows.find(row => row.id === "-24")?.value ?? "", /Group ›/);
-      assert.match(rows.find(row => row.id === "22")?.label ?? "", /^Disconnect:/);
-      assert.equal(rows.find(row => row.id === "private")?.label, "Connect private chat & sender");
-      assert.equal(rows.filter(row => row.id === "link").length, 1);
+      assert.deepEqual(rows.map(({ label, value }) => [label, value]), [["Jeff", "Private chat ›"], ["Pi Bots", "Forum ›"], ["Connect new chat", "›"]]);
+      assert.match(rows[0].description ?? "", /Telegram ID: 22/);
+    } else if (title.endsWith(" › Connected chats › Jeff")) {
+      assert.deepEqual(rows.map(row => row.label), ["Disconnect chat"]);
+    } else if (title.endsWith(" › Connect new chat")) {
+      assert.deepEqual(rows.map(row => row.label), ["Connect private chat & sender", "Reconnect existing group"]);
+      assert.match(rows[0].description ?? "", /https:\/\/t\.me\/Review_bot/);
+    } else if (title.endsWith(" › Connected chats › Pi Bots")) {
+      assert.deepEqual(rows.map(row => row.id), ["reception", "peers", "consent", "remove"]);
     } else if (title.endsWith(" › Allowed senders")) {
-      assert.equal(rows.find(row => row.id === "private")?.label, "Connect private chat & sender");
-      assert.match(rows.find(row => row.id === "22")?.label ?? "", /^Remove sender:/);
+      assert.deepEqual(rows.map(({ label, value }) => [label, value]), [["Jeff", "›"], ["Connect private chat & sender", undefined]]);
+    } else if (title.endsWith(" › Allowed senders › Jeff")) {
+      assert.deepEqual(rows.map(row => row.label), ["Remove sender"]);
     } else if (title.endsWith(" › Consent to ordinary messages")) {
       assert.match(rows.find(row => row.id === "22")?.label ?? "", /^View consent:/);
     }
     return actions.shift();
   }, b, new AbortController().signal);
-  assert.deepEqual(saved, [], "unchanged scope and read-only consent must not save");
+  assert.deepEqual(saved, [], "browsing, unchanged scope and read-only consent must not save");
+  assert.deepEqual(prompts, [], "browsing an object must not initiate removal");
   assert.match(notifications.at(-1) ?? "", /has not opted in.*Only they can opt in/);
+});
+
+test("Chat and sender removal remain separate, explicitly confirmed actions", async () => {
+  for (const chats of [true, false]) {
+    const at = new Date().toISOString();
+    const { b, config, saved, prompts } = telegramAccess({ "22": at }, { "22": at });
+    const actions = [config.botId, chats ? "chats" : "senders", "22", "remove", "remove"];
+    await telegramSettings(async () => actions.shift(), b, new AbortController().signal);
+    assert.equal(prompts.length, 2);
+    assert.equal(saved.length, 1);
+    assert.deepEqual(b.state?.telegram?.config.chats, chats ? {} : { "22": at });
+    assert.deepEqual(b.state?.telegram?.config.senders, chats ? { "22": at } : {});
+  }
 });
 
 test("GitHub writes toggle refreshes the draft; Escape saves directly", async () => {

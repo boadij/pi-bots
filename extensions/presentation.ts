@@ -41,9 +41,9 @@ export function telegramScopeLabel(config: TelegramState["telegram"]["config"], 
       (id.startsWith("-") ? " [" + receptionLabel(config, id, true) + "]" : "")).join(", ");
 }
 
-export function telegramChatLabel(config: TelegramState["telegram"]["config"], id: string) {
+export function telegramChatLabel(config: TelegramState["telegram"]["config"], id: string, withId = true) {
   const chat = config.metadata?.chats[id];
-  return peerLabel(chat, id, id.startsWith("-") ? "Group" : "Private chat");
+  return peerLabel(chat, id, id.startsWith("-") ? "Group" : "Private chat", withId);
 }
 export const sourceLabels: Record<(typeof SOURCE_KINDS)[number], string> = {
   issue: "Issue titles & descriptions", issue_comment: "Issue comments", pull_request: "PR titles & descriptions", pull_request_comment: "PR conversation comments",
@@ -70,8 +70,8 @@ export function peerMessagesLabel(config: TelegramConfig, id: string): string {
     config.conversationReception?.[id] ? "Context only" : "Context only (inactive)";
 }
 
-export function telegramSenderLabel(config: TelegramState["telegram"]["config"], id: string) {
-  return peerLabel(config.metadata?.senders[id], id, "Sender");
+export function telegramSenderLabel(config: TelegramState["telegram"]["config"], id: string, withId = true) {
+  return peerLabel(config.metadata?.senders[id], id, "Sender", withId);
 }
 
 function githubTrigger(source: GithubMessageDetails["source"] | undefined): string | undefined {

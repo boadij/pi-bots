@@ -749,7 +749,7 @@ deduplication evidence; do not resume from partial state.
    in chat settings and this reference. Pi prepares full group
    visibility when starting an informed or previously group-connected listener;
    remove and re-add the bot if needed
-   after BotFather privacy changes. **Connected chats → Reconnect missing group** remains
+   after BotFather privacy changes. **Connected chats → Connect new chat → Reconnect existing group** remains
    a recovery path if an enrollment event was missed. Transport visibility
    is distinct from [group reception](#group-conversations). Both sender and
    chat must be authorized by ID, never by display name.
@@ -765,10 +765,12 @@ paused bot remains paused when browsing its settings. Pairing more chats on a
 previously activated, paused bot with authorized backlog requires an explicit
 resume; if no scope is authorized, pairing can proceed while it remains paused.
 
-**Connect private chat & sender** in either **Connected chats** or **Allowed senders**
-authorizes both the person and their private chat. Disconnecting a chat and
-removing a sender revoke only their respective authorization; removing a sender
-also revokes group consent. Chat links are under **Connected chats**.
+Under **Connected chats → Connect new chat**, connect a private chat and sender,
+add the bot to a group, or reconnect an existing group. **Allowed senders** also
+offers **Connect private chat & sender**; both paths authorize the person and their
+private chat. Select a connected chat or allowed sender to manage it. Disconnecting
+a chat and removing a sender revoke only their respective authorization; removing
+a sender also revokes group consent.
 Continuously authorized IDs retain their reception
 cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause communication** or
 `/bot-stop` to pause receiving and sending without releasing the assignment or clearing history.
@@ -805,7 +807,7 @@ references remain unchanged, and pending old-chat requests may be held.
 All-message reception preferences are retained, but each human must grant
 fresh conversational consent in the successor. Existing independently authorized
 successor settings take precedence. If the migration update is missed or expired,
-use **Reconnect missing group** again and remove the obsolete chat authorization.
+use **Reconnect existing group** again and remove the obsolete chat authorization.
 Enabling topics in an existing supergroup does not require re-pairing.
 
 An informed human who completes self-pairing explicitly accepts that their

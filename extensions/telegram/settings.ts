@@ -67,8 +67,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   const groupLink = (account: TelegramAccount): SettingsRow[] => {
     const state = currentBinding(account.botId);
     if (!state?.telegram.active || !telegramReady(state) || b.telegram.run?.operation?.identity.canJoinGroups === false) return [];
-    return [{ id: "group-link", label: "Show add-to-group link", value: groupUrl(account) ?? "Not ready",
-      description: "Show the Telegram link for adding this bot to a group. Available when the bot is listening." }];
+    return [{ id: "group-link", label: "Add bot to group",
+      description: "Show the link for adding this bot in Telegram. " + (groupUrl(account) ?? "Available when the bot is listening.") }];
   };
   const showGroupLink = (account: TelegramAccount) => {
     const url = groupUrl(account);
@@ -338,53 +338,66 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   };
   const access = async (account: TelegramAccount, chats: boolean) => {
     let selected: string | undefined;
+    const title = "Telegram › @" + account.username + (chats ? " › Connected chats" : " › Allowed senders");
+    const privateRow: SettingsRow = { id: "private", label: "Connect private chat & sender",
+      description: "Verify the person in Telegram and authorize both their private chat and incoming requests. Bot: https://t.me/" + account.username };
+    const label = (config: TelegramConfig, id: string) => chats ? telegramChatLabel(config, id, false) : telegramSenderLabel(config, id, false);
     for (;;) {
       const state = currentBinding(account.botId);
       if (!state) return;
-      const entries = Object.keys(chats ? state.telegram.config.chats : state.telegram.config.senders);
-      const title = "Telegram › @" + account.username + (chats ? " › Connected chats" : " › Allowed senders");
-      let item = await choose(title, [
-        ...entries.map(id => ({ id, label: chats ? (id.startsWith("-") ? "" : "Disconnect: ") + telegramChatLabel(state.telegram.config, id) :
-          "Remove sender: " + telegramSenderLabel(state.telegram.config, id),
-          value: chats && id.startsWith("-") ? (state.telegram.config.metadata?.chats[id]?.isForum ? "Forum" : "Group") + " ›" : undefined,
-          description: chats ? id.startsWith("-") ? "Manage group messages, other bots, consent and access." : "Disconnect this private chat; sender authorization and history remain." : "Revoke incoming requests and group consent; connected chats and history remain." })),
-        { id: "private", label: "Connect private chat & sender", description: "Verify the person in Telegram and authorize both their private chat and incoming requests." },
-        ...(chats ? [{ id: "link", label: "Show private chat link", value: "https://t.me/" + account.username, description: "Show the Telegram link for opening this bot’s private chat." }, ...groupLink(account)] : []),
-        ...(chats && Object.keys(state.telegram.config.senders).length ? [{ id: "group", label: "Reconnect missing group", description: "Reconnect a group if an enrollment event was missed." }] : []),
+      const config = state.telegram.config;
+      const entries = Object.keys(chats ? config.chats : config.senders);
+      const names = entries.map(id => label(config, id));
+      const item = await choose(title, [
+        ...entries.map((id, index) => {
+          const kind = chats ? id.startsWith("-") ? config.metadata?.chats[id]?.isForum ? "Forum" : "Group" : "Private chat" : "";
+          const duplicate = names.filter(name => name === names[index]).length > 1;
+          return { id, label: names[index], value: [kind, duplicate ? id : "", "›"].filter(Boolean).join(" "),
+            description: (chats ? "Manage this chat." : "Manage this sender’s request authorization.") + " Telegram ID: " + id };
+        }),
+        chats ? { id: "connect", label: "Connect new chat", value: "›", description: "Connect a private chat, add the bot to a group or recover a missed group connection." } : privateRow,
       ], selected);
       if (!item) return;
       selected = item;
-      if (item === "link") { ctx.ui.notify("https://t.me/" + account.username, "info"); continue; }
-      if (item === "group-link") { showGroupLink(account); continue; }
-      if (item === "private" || item === "group") { await pair(account, item === "private" ? "private" : "group"); continue; }
-      if (chats && item.startsWith("-")) {
-        let focused: string | undefined;
-        for (;;) {
-          const config = currentBinding(account.botId)?.telegram.config;
-          if (!config || !Object.hasOwn(config.chats, item)) break;
-          const action = await choose(telegramChatLabel(config, item), [
+      if (item === "connect") {
+        const method = await choose(title + " › Connect new chat", [
+          privateRow, ...groupLink(account),
+          ...(Object.keys(config.senders).length ? [{ id: "group", label: "Reconnect existing group", description: "Recover a group connection if a native enrollment event was missed." }] : []),
+        ]);
+        if (method === "group-link") showGroupLink(account);
+        if (method === "private" || method === "group") await pair(account, method === "private" ? "private" : "group");
+        continue;
+      }
+      if (item === "private") { await pair(account, "private"); continue; }
+      if (!entries.includes(item)) continue;
+      const group = chats && item.startsWith("-");
+      let focused: string | undefined;
+      for (;;) {
+        const config = currentBinding(account.botId)?.telegram.config;
+        if (!config || !Object.hasOwn(chats ? config.chats : config.senders, item)) break;
+        const action = await choose(title + " › " + label(config, item), [
+          ...(group ? [
             { id: "reception", label: "Group message scope", value: receptionLabel(config, item), description: "Direct requests always work for allowed senders. Ordinary messages require individual consent." },
             { id: "peers", label: "Messages from other bots", value: peerMessagesLabel(config, item), description: "Include context in covered conversations; other bots never start an AI run on their own." },
             { id: "consent", label: "Consent to ordinary messages", value: consentingSenders(config, item) + " opted in ›", description: "See who has opted in, how to request consent, or withdraw consent." },
-            { id: "remove", label: "Disconnect chat", description: "Stop receiving from and sending to this chat; history stays." },
-          ], focused);
-          if (!action) break;
-          focused = action;
-          if (action === "reception") await reception(config, item);
-          if (action === "consent") await consent(account, config, item);
-          if (action === "peers") {
-            const enable = telegramPeerSince(config, item) === undefined;
-            await saveAccess(latest => {
-              if (!Object.hasOwn(latest.chats, item)) throw new ConfigError("Group changed; reopen settings.");
-              return { ...latest, peerReception: { ...latest.peerReception, chats: { ...latest.peerReception?.chats,
-                [item]: enable ? new Date().toISOString() : false } } };
-            });
-          }
-          if (action === "remove" && await removeAccess(config, item, true)) break;
+          ] : []),
+          { id: "remove", label: chats ? "Disconnect chat" : "Remove sender",
+            description: (chats ? "Stop receiving from and sending to this chat; sender authorization and history remain." : "Revoke incoming requests and group consent; connected chats and history remain.") + " Telegram ID: " + item },
+        ], focused);
+        if (!action) break;
+        focused = action;
+        if (action === "reception") await reception(config, item);
+        if (action === "consent") await consent(account, config, item);
+        if (action === "peers") {
+          const enable = telegramPeerSince(config, item) === undefined;
+          await saveAccess(latest => {
+            if (!Object.hasOwn(latest.chats, item)) throw new ConfigError("Group changed; reopen settings.");
+            return { ...latest, peerReception: { ...latest.peerReception, chats: { ...latest.peerReception?.chats,
+              [item]: enable ? new Date().toISOString() : false } } };
+          });
         }
-        continue;
+        if (action === "remove" && await removeAccess(config, item, chats)) break;
       }
-      if (entries.includes(item)) await removeAccess(state.telegram.config, item, chats);
     }
   };
   const botMenu = async (botId: string) => {

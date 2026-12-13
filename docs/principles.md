@@ -15,7 +15,9 @@ implementation's guarantees and limitations.
   should make behavior predictable without documentation. Use concise descriptions
   for additional context and explicit confirmations for consequential changes.
   Distinguish navigation, collections, settings and actions; a category never
-  displays one child setting’s value as its own state.
+  displays one child setting’s value as its own state. List objects by identity;
+  place object-specific actions in their details and creation actions in a clear
+  entry point.
 
 - **Zero-config by default.** Discover verified identities, destinations and
   sensible defaults where possible. Ask only for information that cannot be

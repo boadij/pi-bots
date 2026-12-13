@@ -3970,7 +3970,7 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   assert.equal(config.activityChatId, "42");
   assert.equal(config.peerReception, undefined, "peer reception needs no opt-in");
   assert.equal(config.conversationConsent?.["-1001"]?.["42"]?.allowed, true);
-  s.selections.push("Telegram", 0, "Connected chats", "Show add-to-group link");
+  s.selections.push("Telegram", 0, "Connected chats", "Connect new chat", "Add bot to group");
   await s.command("bot-config");
   assert.ok(s.notifications.includes("https://t.me/Review_bot?startgroup"));
   await s.command("bot-stop");
@@ -4588,7 +4588,7 @@ for (const fence of ["Send messages & feedback", "Allowed senders", "Connected c
     else if (fence === "replacement") await h.session("replacement").start();
     else {
       s.selections.push("Telegram", 0, ...(fence === "Send messages & feedback" ? ["Outgoing messages & feedback", fence] : [fence]));
-      if (fence === "Allowed senders" || fence === "Connected chats") s.selections.push(0);
+      if (fence === "Allowed senders" || fence === "Connected chats") s.selections.push(0, fence === "Allowed senders" ? "Remove sender" : "Disconnect chat");
       await s.command("bot-config");
     }
     assert.ok(actions[0].aborted);
@@ -5383,7 +5383,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   s.setIdle(false);
   await s.start();
   await waitFor(() => listening);
-  s.selections.push("Telegram", 0, "Connected chats", "Reconnect missing group");
+  s.selections.push("Telegram", 0, "Connected chats", "Connect new chat", "Reconnect existing group");
   await s.command("bot-config");
   assert.ok(ack);
   assert.ok(!s.notifications.some(message => message.startsWith("Unsupported Telegram request")));
@@ -5404,7 +5404,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   assert.equal(added.activityChatId, "42");
   await s.command("bot-stop");
   const settings = async (...choices: (string | number)[]) => {
-    s.selections.push("Telegram", 0, "Connected chats", "Pi Bots (-1001)", ...choices);
+    s.selections.push("Telegram", 0, "Connected chats", "Pi Bots", ...choices);
     await s.command("bot-config");
   };
   await settings("Group message scope", "Direct + ordinary messages in selected topics", "Development (13)"); // cancel draft
@@ -5465,7 +5465,7 @@ test("Telegram peer context is enabled by default and can be muted independently
   await settings("Group -1001", "Messages from other bots", "Messages from other bots");
   const stillMuted = await s.inbox.peekState();
   assert.equal(stillMuted?.telegram?.config.peerReception?.chats?.[group], false);
-  assert.ok(s.selectionTitles.slice(navigationStart).filter(title => title === "Group -1001").length >= 3);
+  assert.ok(s.selectionTitles.slice(navigationStart).filter(title => title.endsWith(" › Connected chats › Group -1001")).length >= 3);
   await settings("Group -1001", "Messages from other bots");
   const unmuted = await s.inbox.peekState();
   assert.equal(typeof unmuted?.telegram?.config.peerReception?.chats?.[group], "string");
@@ -5487,7 +5487,7 @@ test("removing a Telegram sender clears decisions in every group without changin
   config.conversationConsent = { "-10": { "42": grant }, "-11": { "42": grant, "43": { ...grant, messageId: 6 } } };
   await s.inbox.saveState({ ...saved, telegram: { ...saved.telegram, active: false } });
   await s.start();
-  s.selections.push("Telegram", 0, "Allowed senders", "Remove sender: Sender 42");
+  s.selections.push("Telegram", 0, "Allowed senders", "Sender 42", "Remove sender");
   await s.command("bot-config");
   const removed = await s.inbox.peekState();
   assert.ok(hasTelegram(removed) && !removed.telegram.active);
@@ -5524,7 +5524,7 @@ test("Telegram group pairing never restores a sender revoked by the former runti
     await s.inbox.saveState({ ...state, telegram: { ...state.telegram, config: { ...state.telegram.config, senders: { "43": state.telegram.activatedAt! }, chats: { "43": state.telegram.activatedAt! } } } });
   } finally { await lock.close(); }
   await s.start(); // reload the changed scope under the session writer
-  s.selections.push("Telegram", 0, "Connected chats", "Reconnect missing group");
+  s.selections.push("Telegram", 0, "Connected chats", "Connect new chat", "Reconnect existing group");
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(hasTelegram(current));
