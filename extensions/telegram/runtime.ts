@@ -955,7 +955,7 @@ function authorizeTelegramChat(config: TelegramConfig, senderId: string, chatId:
 }
 
 export const telegramDisclosure = "Connecting enables AI processing and stored context from your messages in groups you add the bot to, and other bots’ messages." +
-  "\n\nYour private chat shows when this Pi session is working, including work started elsewhere.";
+  "\n\nYour private chat shows typing when this Pi session is working, including work started elsewhere.";
 
 export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal) {
   const state = b.state;
@@ -988,7 +988,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
         if (!refreshed || !Object.keys(refreshed.telegram.config.senders).length) throw new ConfigError("Pair a private chat before enrolling a group.");
         if (!await b.ctx.ui.confirm("Recover Telegram group connection?",
           "Normally add the bot directly in Telegram. Use this link if an enrollment event was missed. " +
-          "New groups default to All messages; existing reception restrictions are preserved. " +
+          "New groups include ordinary messages from allowed people who opted in; existing reception restrictions are preserved. " +
           "Messages may trigger AI runs and costs, reach your model provider, be stored in session and inbox history and receive public replies and delivery feedback." +
           " If needed, remove and re-add the bot after BotFather privacy changes.", { signal })) return;
         fence();

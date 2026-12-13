@@ -108,7 +108,7 @@ scopes can each receive a matching authorized request. Sessions sharing a
 GitHub account share its visible author identity and account-level reactions;
 registered replies retain their session-specific ownership.
 
-**Disconnect GitHub bot** in GitHub settings stops monitoring and clears the
+**Disconnect from session** in GitHub settings stops monitoring and clears the
 session binding without changing `gh` credentials or the profile default.
 Accepted history stays available in `/bot-inbox`. Reconfiguration starts new
 reception windows for that binding. Removing GitHub does not pause or detach Telegram.
@@ -137,7 +137,7 @@ independent tools or GitHub permissions.
 
 ## GitHub conversation context
 
-In `/bot-config`, choose **GitHub → Advanced → Conversation context**
+In `/bot-config`, choose **GitHub → Incoming requests → Include conversation context**
 (off by default). Confirm on save to include and retain contributions
 from other verified authors, including bots and people who cannot send requests.
 Only enabled sources in the exact issue, pull request or Discussion qualify,
@@ -261,11 +261,13 @@ Escape from GitHub settings validates and saves changes before returning to
 the chooser; a clean exit does not save. A failed save keeps unapplied edits
 and displays the error. **Discard changes** abandons unapplied edits.
 Saving a new bot configuration starts listening; saving an existing paused
-bot keeps it paused. Escape inside a field cancels that edit. Message sources,
-specific threads, polling interval and receipt label are under **Advanced**.
-Select a repository and thread kind to edit its filter, or explicitly listen
-to all threads. **GitHub → Advanced** contains **Default GitHub account** and
-**Default GitHub handle** for new bots. Clear the latter to use the verified login.
+bot keeps it paused. Escape inside a field cancels that edit. **Allowed conversations**
+restricts incoming requests and outgoing messages to specific issues, PRs and
+discussions. **Incoming requests** contains request sources, conversation context
+and the request check interval. **Outgoing messages & feedback**
+contains the outgoing permission and delivery confirmation label. **Defaults for
+new bots** contains the bot handle and GitHub account; clear the handle to use
+the verified login.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -273,7 +275,7 @@ credential lookup, including inherited token variables. Named mode looks up
 the saved login in GitHub CLI storage without inherited token overrides.
 Pi Bots does not save tokens, switch the active CLI account or change the
 environment for ordinary `gh` or Git commands. Polling, reply publication and
-receipt writes all use the bot's selected credential. In the GitHub **Account**
+receipt writes all use the bot's selected credential. In the GitHub **GitHub account**
 row, choose normal CLI credentials or a stored named account. Browsing named
 accounts requires a `gh` version supporting `gh auth status --json hosts`;
 older versions (for example, 2.46.0) must be upgraded. Normal CLI credentials
@@ -293,7 +295,7 @@ A global-only save does not create, validate or restart the current bot;
 a changed named account default is independently verified. A handle-only preference
 save needs no GitHub authentication. Neither preference changes existing bindings;
 an explicit handle overrides the default on initial configuration. Identical handles
-in overlapping scopes can each receive a matching request. Selecting **Use profile default** in the GitHub account editor saves the
+in overlapping scopes can each receive a matching request. Selecting **Use default on save** in the GitHub account editor saves the
 draft's proposed default as a concrete choice, not a live link to the preference.
 When both parts change, validation precedes saving, then the bot is saved
 before the profile preference. If only the latter write fails, the applied
@@ -747,7 +749,7 @@ deduplication evidence; do not resume from partial state.
    in chat settings and this reference. Pi prepares full group
    visibility when starting an informed or previously group-connected listener;
    remove and re-add the bot if needed
-   after BotFather privacy changes. **Chats → Recover missing group** remains
+   after BotFather privacy changes. **Connected chats → Connect new chat → Reconnect existing group** remains
    a recovery path if an enrollment event was missed. Transport visibility
    is distinct from [group reception](#group-conversations). Both sender and
    chat must be authorized by ID, never by display name.
@@ -763,17 +765,21 @@ paused bot remains paused when browsing its settings. Pairing more chats on a
 previously activated, paused bot with authorized backlog requires an explicit
 resume; if no scope is authorized, pairing can proceed while it remains paused.
 
-Use **Allowed senders** to pair another human or remove a sender; use
-**Chats** to remove a chat. Continuously authorized IDs retain their reception
-cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause listening** or
-`/bot-stop` to pause without releasing the assignment or clearing history.
+Under **Connected chats → Connect new chat**, connect a private chat and sender,
+add the bot to a group, or reconnect an existing group. **Allowed senders** also
+offers **Connect private chat & sender**; both paths authorize the person and their
+private chat. Select a connected chat or allowed sender to manage it. Disconnecting
+a chat and removing a sender revoke only their respective authorization; removing
+a sender also revokes group consent.
+Continuously authorized IDs retain their reception
+cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause communication** or
+`/bot-stop` to pause receiving and sending without releasing the assignment or clearing history.
 Use `/bot-status` for diagnostics and `/bot-inbox` to inspect held deliveries.
 
 Telegram operations are durable on confirmation. Browsing providers does not
-change the binding. **Advanced → Disconnect bot** releases the
-assignment without deleting the registered bot. **Remove bot from Pi Bots** is
-under Advanced for a connected bot and directly available for an idle
-registration: confirm once to disconnect the bot and remove its local token. An idle assignment elsewhere may be
+change the binding. **Disconnect from session** releases the assignment without deleting the
+registered bot. **Remove from Pi Bots** is directly available for connected
+and idle bots: confirm once to disconnect the bot and remove its local token. An idle assignment elsewhere may be
 revoked after explicit confirmation; an operation lock must not be broken.
 Removal never deletes the actual Telegram bot. Token replacement is available
 for idle credentials and verifies the same bot ID and role. An interrupted
@@ -782,7 +788,7 @@ checking local ownership. History is preserved.
 
 ### Group conversations
 
-Select a group under **Chats** to manage reception and individual consent.
+Select a group under **Connected chats** to manage reception and individual consent.
 Check `/bot-status` for scope and consenting senders. Authorized humans can
 always address the bot across topics without conversational consent. The
 setting controls what else the bot accepts, including messages directed at
@@ -790,8 +796,8 @@ another bot:
 
 | Reception | Unaddressed messages from authorized, consenting humans |
 | --- | --- |
-| All messages (newly connected groups) | Throughout the group |
-| Selected topics (verified forums) | Only in identified, selected topics |
+| Direct + ordinary messages (newly connected groups) | Throughout the group |
+| Direct + ordinary messages in selected topics (verified forums) | Only in identified, selected topics |
 | Direct requests only | None |
 
 When Telegram reports an authorized basic group migrating to a supergroup,
@@ -801,7 +807,7 @@ references remain unchanged, and pending old-chat requests may be held.
 All-message reception preferences are retained, but each human must grant
 fresh conversational consent in the successor. Existing independently authorized
 successor settings take precedence. If the migration update is missed or expired,
-use **Recover missing group** again and remove the obsolete chat authorization.
+use **Reconnect existing group** again and remove the obsolete chat authorization.
 Enabling topics in an existing supergroup does not require re-pairing.
 
 An informed human who completes self-pairing explicitly accepts that their
@@ -831,7 +837,7 @@ The Bot API provides no general topic list. To surface a missing topic, have
 an authorized sender mention the bot there. Names may be unavailable; use
 numeric IDs. In a verified forum, a topic message needs a native thread ID;
 other messages count as General (1), even with a generic reply thread.
-Unknown topic identity cannot qualify under **Selected topics**. Reception
+Unknown topic identity cannot qualify under selected ordinary-message topics. Reception
 uses the original message evidence, not later names or chat observations.
 It never substitutes the policy ID for native reply routing.
 
@@ -1164,16 +1170,17 @@ reception, not publication.
 #### Activity indicators
 
 Telegram can show the bot typing while Pi is working. This reveals timing,
-not content, progress or a promise to reply. **Replies & feedback** must be
-enabled; file upload permission is irrelevant.
+not content, progress or a promise to reply. **Send messages & feedback** must be
+allowed; file-sending permission is irrelevant. Find **Typing indicator scope**
+under **Outgoing messages & feedback**.
 
-- **Private activity** selects one authorized private chat for session-wide
+- **Entire session** selects one authorized private chat for session-wide
   activity, including local, GitHub and Pi Herdsman work. Initial self-pairing
   or managed setup selects the confirmed operator. Older bindings default to
-  **Off**. To change the recipient, confirm a chat whose user is also an
+  **Request chats only**. To change the recipient, confirm a chat whose user is also an
   allowed sender. Removing either clears the selection. It survives pause and
   reload, but a new assignment never inherits it, even with reused access.
-- **Off** still allows typing for an authorized human's own private request.
+- **Request chats only** allows typing for an authorized human's own private request.
   Groups and forum topics qualify only for mentions, native replies to the
   bot, human reactions and [button selections](#telegram-inline-buttons),
   never passive peers or unaddressed talk.
@@ -1279,7 +1286,7 @@ of UTF-8 text, Pi sees a marked preview with the verified full artifact’s path
 and digest. File references preserve the original upload provenance.
 
 A verified receiver tries to dismiss the spinner even for ignored or duplicate
-presses and with **Replies & feedback** off. This neutral answer is separate
+presses and with **Send messages & feedback** blocked. This neutral answer is separate
 from the polling offset: it confirms neither acceptance, delivery nor task
 completion. A timeout alone does not discard a valid choice. Pi Bots checks
 internal receipts as usual but adds no 👀 reaction for a selection.
@@ -1287,11 +1294,11 @@ internal receipts as usual but adds no 👀 reaction for a selection.
 #### Telegram file uploads
 
 Uploads are **off by default**, independently of reception and Telegram
-writes. In `/bot-config` → Telegram → **File uploads**, enable uploads only
+writes. In `/bot-config` → Telegram → **Outgoing messages & feedback → Send local files**, allow sending only
 if you authorize `bot_send` to send files readable by the process, **including
 files outside the workspace**. Both this permission and write authority are
 required, even for received files. Changing directories or pausing and
-resuming the binding preserves the grant. Disable File uploads to revoke it.
+resuming the binding preserves the grant. Set **Send local files** to not allowed to revoke it.
 Relinking requires fresh confirmation.
 
 **Host requirement:** Leave uploads disabled unless the host explicitly
@@ -1353,7 +1360,7 @@ before issuing a new call after an uncertain result. A verified publication
 can still be reported as not registered if saving its local outcome fails.
 
 Telegram writes default to on for a new binding without previous settings.
-**Replies & feedback** controls standalone sends, replies, typing and receipt
+**Send messages & feedback** controls standalone sends, replies, typing and receipt
 feedback, not reception. Pi Bots can attempt an 👀 reaction after locally confirming
 delivery of an addressed message or eligible reaction event. For a reaction,
 the receipt is applied to its verified target message. An existing 👀 may

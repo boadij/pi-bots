@@ -261,6 +261,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       }
       if (!ctx.hasUI) { ctx.ui.notify("Configuration requires interactive Pi.", "warning"); return; }
       const profile = coordinator.agentDir();
+      let selectedProvider: string | undefined;
       for (;;) {
         guard();
         const github = githubState(b);
@@ -276,10 +277,11 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           } catch { telegramLabel = "Attention required"; }
         }
         const provider = await selectAction(ctx, signal, "Pi Bots settings", [
-          { id: "github", label: "GitHub", value: github ? github.github.config.handle + " · " + settingsStatus(b, "github") : "Not configured" },
-          { id: "telegram", label: "Telegram", value: telegramLabel },
-        ], github ? "github" : telegram ? "telegram" : undefined);
+          { id: "github", label: "GitHub", value: (github ? github.github.config.handle + " · " + settingsStatus(b, "github") : "Not configured") + " ›" },
+          { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
+        ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : undefined));
         guard();
+        selectedProvider = provider;
         if (provider === "telegram") {
           command.provider = "telegram";
           await telegramSettings(selectAction, b, signal);
@@ -295,14 +297,14 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         await openSettings(ctx, draft, {
           signal,
           remove: githubState(b) ? async () => {
-            if (!await ctx.ui.confirm("Remove GitHub bot from Pi Bots?", "Stop listening and remove session settings. History, CLI credentials and the profile default are preserved. Unapplied changes are discarded.", { signal })) return false;
+            if (!await ctx.ui.confirm("Disconnect GitHub bot from this session?", "Stop listening and remove session settings. History, CLI credentials and the profile default are preserved. Unapplied changes are discarded.", { signal })) return false;
             guard();
             if (!await removeGitHub(b, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
             ctx.ui.notify("Removed GitHub bot from Pi Bots.", "info");
             return true;
           } : undefined,
           lifecycle: {
-            label: () => githubState(b)?.github.active ? "Pause listening" : githubState(b) ? "Resume listening" : "Start listening",
+            label: () => githubState(b)?.github.active ? "Pause communication" : githubState(b) ? "Resume communication" : "Start communication",
             status: () => !githubState(b) ? "Not configured" : settingsStatus(b, "github"),
             saveStarts: () => !githubState(b),
             run: async candidate => {
