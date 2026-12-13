@@ -65,9 +65,11 @@ Keep Pi running to receive messages. Both providers can run in the same session 
 | GitHub label | Apply the exact label `@reviewer` to an issue or PR. |
 | GitHub edit | Edit an addressed message to send revised instructions. |
 | Telegram message | Message your bot or mention it in a connected group. |
-| Reaction | Add 👍 to an addressed post or supported bot reply. |
+| Reaction | Add 👍 to an addressed post or supported bot publication. |
 
-Ask your agent to reply in the conversation using `bot_reply`. Reactions are messages, not predefined workflow commands.
+Ask your agent to reply on GitHub or Telegram, or start a conversation in an authorized Telegram chat or topic: “Send the test results to the Release topic.” No prior message there is needed. Reactions are messages, not predefined workflow commands.
+
+**Upgrading?** [`bot_send({destination, body})`](docs/behavior.md#publishing-messages) replaces `bot_reply`. Update explicit tool allowlists and callers. [Do not downgrade](docs/behavior.md#inbox-and-recovery) sessions with standalone sends.
 
 ## Multiple bots
 

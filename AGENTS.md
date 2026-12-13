@@ -66,7 +66,7 @@ history; supersede contradictory active ADRs in the same change.
 - `extensions/core/artifacts.ts`: atomic file operations, artifact naming,
   immutable publication and verified reads.
 - `extensions/core/delivery.ts`: shared pump, Pi submission and receipt reconciliation.
-- `extensions/core/publication.ts`: reply schemas, intent reservation and outcomes.
+- `extensions/core/publication.ts`: publication schemas, intent reservation and outcomes.
 - `extensions/{github,telegram}/model.ts`: native types, addressing, reception
   policy, validation and envelope formatting.
 - `extensions/{github,telegram}/runtime.ts`: independent binding lifecycle,
@@ -74,7 +74,7 @@ history; supersede contradictory active ADRs in the same change.
 - `extensions/github/github.ts`: GitHub CLI transport, credentials, identity checks,
   REST/GraphQL discovery, pagination, rate limits and provenance verification.
 - `extensions/telegram/telegram.ts`: Bot API transport, long polling, update
-  normalization, reply publication and feedback.
+  normalization, message publication and feedback.
 - `extensions/telegram/accounts.ts`: credentials, pairing, management,
   reservations and operation ownership.
 - `extensions/telegram/settings.ts`: Telegram account and conversation settings UI.

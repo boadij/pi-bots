@@ -19,20 +19,21 @@ See [principles](../principles.md) for enduring goals and
 | [0004: Durable inbox and conservative delivery](0004-durable-inbox-and-delivery.md) | Accepted |
 | [0005: Stable, exact-content artifacts](0005-exact-content-artifacts.md) | Accepted |
 | [0006: Independent account, address and authorization](0006-account-address-and-authorization.md) | Accepted |
-| [0007: Native bidirectional communication](0007-native-bidirectional-communication.md) | Accepted |
+| [0007: Native bidirectional communication](0007-native-bidirectional-communication.md) | Accepted; tool contract superseded by 0021 |
 | [0008: Durable outgoing write intents](0008-durable-outgoing-write-intents.md) | Accepted |
 | [0009: Independent reception and write authority](0009-independent-reception-and-write-authority.md) | Accepted |
 | [0010: Fair reception and evidence-based diagnostics](0010-fair-reception-and-diagnostics.md) | Accepted |
 | [0011: Native message presentation with persistence safeguards](0011-native-message-presentation.md) | Accepted |
-| [0012: Native Telegram communication](0012-native-telegram-communication.md) | Accepted |
+| [0012: Native Telegram communication](0012-native-telegram-communication.md) | Accepted; tool contract superseded by 0021 |
 | [0013: Prefix-safe model context](0013-prefix-safe-model-context.md) | Accepted |
-| [0014: Independent provider bindings](0014-independent-provider-bindings.md) | Accepted |
+| [0014: Independent provider bindings](0014-independent-provider-bindings.md) | Accepted; tool contract superseded by 0021 |
 | [0015: Recipient-side fan-in](0015-recipient-side-fan-in.md) | Accepted |
 | [0016: Telegram conversational reception](0016-telegram-conversational-reception.md) | Accepted |
 | [0017: Telegram native enrollment](0017-telegram-native-enrollment.md) | Accepted |
 | [0018: Telegram peer context](0018-telegram-peer-context.md) | Superseded by 0019 |
 | [0019: Passive peer context](0019-passive-peer-context.md) | Accepted |
-| [0020: Modular communication core](0020-modular-communication-core.md) | Accepted |
+| [0020: Modular communication core](0020-modular-communication-core.md) | Accepted; tool contract superseded by 0021 |
+| [0021: Unified conversation publication](0021-unified-conversation-publication.md) | Accepted |
 
 Capture new decisions when a concrete problem and evidence justify them.
 Use the next numeric ID, a descriptive filename, status (Proposed, Accepted,

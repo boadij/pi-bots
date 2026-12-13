@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  isMessageTarget, matchesTelegramStandaloneRoute, validTelegramDestination, type TelegramDestination,
   addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget,
   type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput,
   type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
@@ -14,6 +15,7 @@ export type TelegramIdentity = {
   canJoinGroups: boolean;
   canReadAllGroupMessages: boolean;
   canManageBots: boolean;
+  hasTopicsEnabled: boolean;
 };
 
 type ErrorKind = "invalid_request" | "cancelled" | "credential" | "conflict" | "rate_limited" |
@@ -71,6 +73,13 @@ function peer(v: ObjectValue, title?: unknown): TelegramPeer {
   const name = description(title ?? [description(v.first_name), description(v.last_name)].filter(Boolean).join(" ")) || undefined;
   const username = typeof v.username === "string" && usernamePattern.test(v.username) ? v.username : undefined;
   return { name, username };
+}
+function groupChat(v: ObjectValue, chatId: string): TelegramChat {
+  if (String(integer(v.id, -MAX_ID, -1)) !== chatId || (v.type !== "group" && v.type !== "supergroup") ||
+    (v.is_direct_messages !== undefined && boolean(v.is_direct_messages))) invalid();
+  const isForum = v.is_forum === undefined ? undefined : boolean(v.is_forum);
+  if (isForum && v.type !== "supergroup") invalid();
+  return { ...peer(v, v.title), type: v.type, isForum: v.type === "supergroup" ? isForum : undefined };
 }
 function user(v: unknown) {
   const value = object(v);
@@ -188,7 +197,13 @@ export class TelegramClient {
     const aliases = me.active_usernames === undefined ? [] : array(me.active_usernames).map(username);
     return { botId: actor.id, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
       canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
+      hasTopicsEnabled: me.has_topics_enabled === undefined ? false : boolean(me.has_topics_enabled),
       canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
+  }
+
+  async getGroupChat(chatId: string, signal?: AbortSignal): Promise<TelegramChat> {
+    if (!decimal(chatId, true) || !chatId.startsWith("-")) throw new TelegramError("invalid_request", true);
+    return groupChat(object(await this.#call("getChat", { chat_id: Number(chatId) }, signal)), chatId);
   }
 
   async getGroupDetails(chatId: string, signal?: AbortSignal): Promise<{ chat?: TelegramChat; details: TelegramGroupDetails; retryAfter?: number }> {
@@ -209,8 +224,7 @@ export class TelegramClient {
     const info = await read("getChat");
     if (info !== undefined) {
       const v = object(info);
-      if (String(integer(v.id, -MAX_ID, -1)) !== chatId || (v.type !== "group" && v.type !== "supergroup")) invalid();
-      chat = { ...peer(v, v.title), type: v.type, isForum: v.type === "supergroup" && typeof v.is_forum === "boolean" ? v.is_forum : undefined };
+      chat = groupChat(v, chatId);
       details.description = v.description === undefined ? null : description(v.description);
     }
     const count = await read("getChatMemberCount");
@@ -266,8 +280,7 @@ export class TelegramClient {
   }
 
   #checkTarget(target: TelegramTarget): void {
-    if (target.botId !== this.#botId || !decimal(target.chatId, true) || !Number.isSafeInteger(target.messageId) ||
-      target.messageId <= 0 || (target.topicId !== undefined && (!Number.isSafeInteger(target.topicId) || target.topicId <= 0))) {
+    if (!validTelegramDestination(target) || !isMessageTarget(target) || target.botId !== this.#botId) {
       throw new TelegramError("invalid_request", true);
     }
   }
@@ -278,12 +291,13 @@ export class TelegramClient {
       reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
   }
 
-  async publish(target: TelegramTarget, body: string, mode: TelegramPublication, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
-    this.#checkTarget(target);
-    if (selectTelegramPublication(body) !== mode) throw new TelegramError("invalid_request", true);
-    // General's generic reply thread is identity evidence, not a forum topic to route to.
-    const threadId = general ? undefined : target.topicId;
-    const reply = { message_id: target.messageId, allow_sending_without_reply: false };
+  async publish(target: TelegramDestination, body: string, mode: TelegramPublication, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
+    if (!validTelegramDestination(target) || target.botId !== this.#botId || selectTelegramPublication(body) !== mode ||
+      (general && (!isMessageTarget(target) || !target.chatId.startsWith("-")))) throw new TelegramError("invalid_request", true);
+    const anchored = isMessageTarget(target);
+    // Only standalone destinations encode General as logical topic 1.
+    const threadId = (anchored ? general : target.topicId === 1) ? undefined : target.topicId;
+    const reply = anchored ? { message_id: target.messageId, allow_sending_without_reply: false } : undefined;
     let sent: unknown;
     if (mode === "rich") {
       sent = await this.#call("sendRichMessage", { chat_id: Number(target.chatId), message_thread_id: threadId,
@@ -292,29 +306,49 @@ export class TelegramClient {
       const form = new FormData();
       form.set("chat_id", target.chatId);
       if (threadId !== undefined) form.set("message_thread_id", String(threadId));
-      form.set("reply_parameters", JSON.stringify(reply));
-      form.set("document", new Blob([body], { type: "text/markdown;charset=utf-8" }), "reply.md");
+      if (reply) form.set("reply_parameters", JSON.stringify(reply));
+      form.set("document", new Blob([body], { type: "text/markdown;charset=utf-8" }), anchored ? "reply.md" : "message.md");
       sent = await this.#call("sendDocument", form, signal);
     }
     const message = object(sent);
     const location = locator(message);
-    const anchor = object(message.reply_to_message);
-    const original = locator(anchor, 0);
+    const chat = object(message.chat);
     const sender = message.from === undefined ? undefined : user(message.from);
-    if (location.messageId === 0 || location.messageId === target.messageId || location.chatType === "channel" || location.chatId !== target.chatId ||
-      !matchesTelegramReplyThread(target, location.topicId, general) ||
-      (general && (message.is_topic_message === true || anchor.is_topic_message === true)) ||
-      (message.is_topic_message === true) !== (anchor.is_topic_message === true) ||
-      original.chatId !== target.chatId || original.chatType !== location.chatType ||
-      original.topicId !== target.topicId || original.messageId !== target.messageId || message.sender_chat !== undefined ||
-      (sender && (!sender.bot || sender.id !== target.botId))) invalid();
+    if (!location.messageId || location.messageId === target.messageId || location.chatType === "channel" || location.chatId !== target.chatId ||
+      (sender && (!sender.bot || sender.id !== target.botId)) || (chat.is_direct_messages !== undefined && boolean(chat.is_direct_messages)) ||
+      ["sender_chat", "ephemeral_message_id", "receiver_user", "receiver_chat", "guest_query_id", "guest_bot_caller_user",
+        "guest_bot_caller_chat", "business_connection_id", "sender_business_bot", "direct_messages_topic", "external_reply"].some(k => k in message)) invalid();
+    const result = { botId: target.botId, chatId: location.chatId,
+      ...(location.topicId === undefined ? {} : { topicId: location.topicId }), messageId: location.messageId };
+    if (anchored) {
+      const anchor = object(message.reply_to_message);
+      const original = locator(anchor, 0);
+      if (!matchesTelegramReplyThread(target, location.topicId, general) ||
+        (general && (message.is_topic_message === true || anchor.is_topic_message === true)) ||
+        (message.is_topic_message === true) !== (anchor.is_topic_message === true) ||
+        original.chatId !== target.chatId || original.chatType !== location.chatType ||
+        original.topicId !== target.topicId || original.messageId !== target.messageId) invalid();
+    } else {
+      const forum = chat.is_forum !== undefined && boolean(chat.is_forum);
+      if (!matchesTelegramStandaloneRoute(target, result) || forum !== (target.topicId !== undefined) ||
+        (forum && location.chatType !== "supergroup") || (message.is_topic_message === true) !== (location.topicId !== undefined) ||
+        (threadId !== undefined && result.messageId <= threadId)) invalid();
+      // Telegram can serialize an implicit reply to the named topic's root.
+      if (message.reply_to_message !== undefined) {
+        const root = object(message.reply_to_message);
+        const original = locator(root);
+        if (!threadId || original.messageId !== threadId ||
+          original.chatId !== result.chatId || original.chatType !== location.chatType || object(root.chat).is_forum !== true ||
+          original.topicId !== threadId || root.is_topic_message !== true) invalid();
+      }
+    }
     if (mode === "rich") array(object(message.rich_message).blocks);
     else {
       const document = object(message.document);
       if (!string(document.file_id).trim() || !string(document.file_unique_id).trim() ||
         (document.file_size !== undefined && integer(document.file_size) !== Buffer.byteLength(body))) invalid();
     }
-    return { ...target, ...(location.topicId === undefined ? {} : { topicId: location.topicId }), messageId: location.messageId };
+    return result;
   }
 }
 

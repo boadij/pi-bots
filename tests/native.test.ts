@@ -145,7 +145,7 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
       });
       assert.deepEqual(services.diagnostics, []);
       return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager,
-        sessionStartEvent: options.sessionStartEvent, model: faux.getModel(), tools: [] })), services, diagnostics: services.diagnostics };
+        sessionStartEvent: options.sessionStartEvent, model: faux.getModel(), tools: ["bot_send"] })), services, diagnostics: services.diagnostics };
     }, { cwd: dir, agentDir, sessionManager });
     runtime = created;
     await created.session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.event + ": " + error.error) });
@@ -190,6 +190,10 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   });
   const diskReceipts = async () => receipts((await readFile(sessionFile, "utf8")).split("\n").filter(Boolean).map(line => JSON.parse(line)));
   const session = await open(manager);
+  const publication = session.getAllTools().find(tool => tool.name === "bot_send");
+  assert.equal(publication?.exposure, "direct");
+  assert.deepEqual(session.getActiveToolNames(), ["bot_send"]);
+  assert.deepEqual("required" in publication.parameters && publication.parameters.required, ["destination", "body"]);
   await until(async () => (await record(1))?.status === "pending", "fresh passive backlog");
   await until(() => acknowledgements.includes(2), "fresh backlog admitted");
   assert.equal(faux.state.callCount, 0);

@@ -12,7 +12,7 @@ import {
   type TelegramTopic, type TelegramReactionInput, type TelegramReferenceContext, type TelegramIncoming, type TelegramRecord,
   type TelegramConsentControl, validateTelegramConsent, applyTelegramConsent, telegramReactionEventId, addedTelegramReactions,
   telegramEnvelope, telegramReference, validTelegramSource, validTelegramReply, validateTelegramIncoming, validateTelegramDuplicate,
-  matchesTelegramReception, observeTelegram, knownTelegramMessage, resolveTelegramReplyTarget, validateTelegramBinding,
+  matchesTelegramReception, observeTelegram, knownTelegramMessage, resolveTelegramDestination, validateTelegramBinding,
   telegramHistoryValidation,
 } from "../telegram/model.ts";
 import {
@@ -350,8 +350,8 @@ export class Inbox {
       if (reply.provider !== "telegram" || (stored && Object.hasOwn(stored.replies, id))) continue;
       if (reply.status !== "publishing" || !stored?.telegram || !state.telegram ||
         !stored.telegram.config.writesEnabled || !state.telegram.config.writesEnabled ||
-        !resolveTelegramReplyTarget(stored, telegramReference(reply.target)) ||
-        !resolveTelegramReplyTarget(state, telegramReference(reply.target))) throw new Error("Invalid new Telegram reply intent");
+        !resolveTelegramDestination(stored, telegramReference(reply.target)) ||
+        !resolveTelegramDestination(state, telegramReference(reply.target))) throw new Error("Invalid new Telegram reply intent");
     }
     for (const [id, prior] of Object.entries(stored?.replies ?? {})) {
       const next = Object.hasOwn(state.replies, id) ? state.replies[id] : undefined;

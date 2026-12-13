@@ -1,6 +1,6 @@
 # 0007: Native bidirectional communication
 
-**Status:** Accepted (retrospective)
+**Status:** Accepted (retrospective); public reply tool contract superseded by [0021](0021-unified-conversation-publication.md).
 
 ## Context
 

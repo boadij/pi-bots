@@ -2,10 +2,10 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { sameReplyRequest } from "./inbox.ts";
 import type { GitHubState, ProviderReply } from "./model.ts";
-import { telegramReference, type TelegramTarget } from "../telegram/model.ts";
+import { telegramReference } from "../telegram/model.ts";
 import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
-export const replyParameters = Type.Object({ thread: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
+export const sendParameters = Type.Object({ destination: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
 const replyFailureReason = Type.Union([
   Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),
   Type.Literal("destination_rejected"), Type.Literal("verification_failed"), Type.Literal("rate_limited"),
@@ -20,11 +20,11 @@ const replyFailureMessages: Record<ReplyFailureReason, string> = {
   destination_rejected: "The GitHub conversation is invalid or outside the configured reply scope.",
   verification_failed: "Could not verify the GitHub credential or conversation. Check authentication and repository access.",
   rate_limited: "GitHub rate limited verification before the reply was submitted.",
-  cancelled: "The reply was cancelled before submission.",
-  storage_failed: "Could not save the reply intent. No reply was submitted.",
+  cancelled: "The publication was cancelled before submission.",
+  storage_failed: "Could not save the publication intent. No message was submitted.",
   write_rejected: "GitHub rejected the reply without publishing it.",
   previously_failed: "This tool call previously failed without publishing; it was not resubmitted.",
-  call_id_conflict: "This tool-call ID was already used for a different reply.",
+  call_id_conflict: "This tool-call ID was already used for a different publication.",
 };
 export class WritePreparationError extends Error {
   readonly reason: "authority_changed" | "cancelled" | "destination_rejected";
@@ -34,16 +34,20 @@ export class WritePreparationError extends Error {
   }
 }
 
-export const replyOutput = Type.Union([
-  Type.Object({ status: Type.Literal("published"), url: Type.String(), contentId: Type.String(), registered: Type.Boolean() }),
-  Type.Object({ status: Type.Literal("published"), thread: Type.String(), registered: Type.Boolean() }),
+export const sendOutput = Type.Union([
+  Type.Object({ status: Type.Literal("published"), reference: Type.String(), registered: Type.Boolean() }),
   Type.Object({ status: Type.Literal("failed"), reason: replyFailureReason }),
   Type.Object({ status: Type.Literal("uncertain") }),
 ]);
 
-function replyResult(structuredContent: Static<typeof replyOutput>, text: string) {
+function sendResult(structuredContent: Static<typeof sendOutput>, text: string) {
   return { structuredContent, content: [{ type: "text" as const, text }], details: undefined,
     isError: structuredContent.status !== "published" || !structuredContent.registered };
+}
+
+export function published(reference: string, registered: boolean, diagnostic = "Local registration failed.") {
+  return sendResult({ status: "published", reference, registered }, "Published: " + reference +
+    (registered ? "" : ". " + diagnostic + " Do not repost."));
 }
 
 // Publication completion may outlive authority but may not write to a replacement session
@@ -67,18 +71,16 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
   const telegramProblems: Partial<Record<ReplyFailureReason, string>> = {
     not_authorized: "An active, verified session with Telegram writes enabled is required.",
     authority_changed: "Telegram write authority changed before submission; check the session and account.",
-    invalid_request: "Expected a verified Telegram reply reference, valid call ID and nonblank Markdown body.",
-    destination_rejected: "The Telegram reply reference is invalid or outside the current authorized scope.",
+    invalid_request: "Expected a verified Telegram destination, valid call ID and nonblank Markdown body.",
+    destination_rejected: "The Telegram destination is invalid or outside the current authorized scope.",
     verification_failed: "Could not verify the Telegram binding or destination.",
-    write_rejected: "Telegram definitively rejected the reply.",
+    rate_limited: "Telegram rate limited verification before submission.",
+    write_rejected: "Telegram definitively rejected the message.",
   };
-  const failed = (reason: ReplyFailureReason) => replyResult({ status: "failed", reason },
+  const failed = (reason: ReplyFailureReason) => sendResult({ status: "failed", reason },
     (telegramBinding ? telegramProblems[reason] : undefined) ?? replyFailureMessages[reason]);
-  const uncertain = () => replyResult({ status: "uncertain" },
-    "The reply may have been published. Inspect the external conversation before issuing a new call; this call will not repost.");
-  const published = ({ url, contentId }: { url: string; contentId: string }, registered: boolean) =>
-    replyResult({ status: "published", url, contentId, registered }, registered ? "Published reply: " + url :
-      "Published reply: " + url + ". Local registration failed; reactions may not be routed. Do not repost.");
+  const uncertain = () => sendResult({ status: "uncertain" },
+    "The message may have been published. Inspect the external conversation before issuing a new call; this call will not repost.");
   const candidate = coordinator.current;
   const binding = candidate?.file && coordinator.bound(candidate) && candidate.id === ctx.sessionManager.getSessionId() &&
     candidate.file === ctx.sessionManager.getSessionFile() ? candidate : undefined;
@@ -88,7 +90,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
   };
   const withoutFingerprint = (reason: ReplyFailureReason) => {
     const prior = previous();
-    // Without a verified match, don't disclose a previous publication URL
+    // Without a verified match, don't disclose a previous publication reference
     // or imply that a possibly published operation definitively failed.
     return prior && prior.status !== "failed" ? uncertain() : failed(reason);
   };
@@ -105,7 +107,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       // only after verifying the destination under current write authority.
       const request = prior.provider === "github" && intent.provider === "github" ? { ...intent, accountId: prior.accountId } : intent;
       if (!sameReplyRequest(prior, request)) return withoutFingerprint("call_id_conflict");
-      if (prior.status === "published") return prior.provider === "github" ? published(prior, true) : telegramPublished(prior.result, true);
+      if (prior.status === "published") return published(prior.provider === "github" ? prior.url : telegramReference(prior.result), true);
       if (prior.status === "failed") return failed("previously_failed");
       return uncertain();
     }
@@ -117,14 +119,9 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     }
     if (!await b.coordinator.commit(b, { ...state, replies: { ...state.replies, [intent.id]: intent } })) return failed("storage_failed");
   });
-  const telegramPublished = (result: TelegramTarget, registered: boolean) => {
-    const thread = telegramReference(result);
-    return replyResult({ status: "published", thread, registered }, "Published Telegram reply: " + thread +
-      (registered ? "" : ". Local registration failed. Do not repost."));
-  };
   async function submit<T>(b: SessionRuntime, intent: Exclude<ProviderReply, { status: "published" }>, sameSession: () => boolean,
     check: () => void | Promise<void>, send: () => Promise<T>, classify: (error: unknown, submitting: boolean) => ReplyFailureReason | undefined | Promise<ReplyFailureReason | undefined>,
-    complete: (result: T) => ProviderReply, present: (result: T, registered: boolean) => ReturnType<typeof replyResult>,
+    complete: (result: T) => ProviderReply, present: (result: T, registered: boolean) => ReturnType<typeof sendResult>,
     reactionTarget?: (result: T) => GitHubState["reactionTargets"][string]) {
     let submitting = false;
     let result: T;
@@ -140,5 +137,5 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     const registered = await registerReplyOutcome(b, sameSession, intent, complete(result), reactionTarget?.(result));
     return present(result, registered);
   }
-  return { reject, reserve, submit, published, telegramPublished };
+  return { reject, reserve, submit };
 }

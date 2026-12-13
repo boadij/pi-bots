@@ -131,7 +131,7 @@ partial handle match becomes ineligible under qualified address matching. In con
 choose explicitly whether to keep, replace, or clear existing thread filters.
 
 GitHub write settings do not reset reception windows. Writes default to on;
-turn them off in `/bot-config` to disable receipt feedback and `bot_reply`
+turn them off in `/bot-config` to disable receipt feedback and `bot_send`
 without disabling reaction reception. This does not change the agent's
 independent tools or GitHub permissions.
 
@@ -268,8 +268,16 @@ session unless a previous notice needs to be superseded.
 The notice describes the configured provider, identity, scope, reception and
 publishing settings, not live readiness. GitHub lists the handle, account,
 repositories and thread restrictions; Telegram lists the stable bot ID and
-authorized chat and sender IDs, group reception modes and selected topic IDs. Credentials, transient verification state,
-polling health and pending counts are not included. Live diagnostics remain
+authorized sender IDs, group reception modes and selected topic IDs. Its
+`destinations` cover all connected Telegram chats, even when paused or writes
+are disabled. Names are labels only. Unknown routes and known unavailable
+topics have no usable reference. Forum listings include General separately
+and up to 64 recently observed named topics per chat, selected by native
+message ID. This is partial discovery, not a topic inventory or a limit on
+[eligible destinations](#telegram-destinations).
+
+Credentials, transient verification state, polling health and pending counts
+are not included. Live diagnostics remain
 available through /bot-status and the footer. The configuration notice renders
 as a concise provider summary; expanding it reveals the unchanged model-facing
 payload.
@@ -289,7 +297,7 @@ Notices follow normal Pi history, resume and compaction behavior and are
 separate from incoming-message receipts. A notice lost from the active
 projection is restored on the next run when necessary; no remote message is
 redelivered for that reason. No independent turn is triggered by configuration.
-The reply tool remains registered while inactive, paused or read-only, subject
+`bot_send` remains registered while inactive, paused or read-only, subject
 to Pi's permissions. Execution still verifies current authority and destination;
 historical configuration never grants authority. An ongoing run may have older
 configuration context; stopping or reconfiguring still fences writes immediately.
@@ -299,14 +307,73 @@ tool declarations. Cache hits remain provider-dependent; Pi compaction,
 history navigation, provider changes and other extensions may change the
 prefix independently.
 
-## Publishing replies
+## Publishing messages
 
-This section describes GitHub destinations and write authority. For Telegram,
-see [Delivery, replies and feedback](#delivery-replies-and-feedback).
+Use `bot_send({destination, body})` for an intentional external publication.
+Only these two nonempty string fields are accepted. Copy an exact GitHub URL or
+[Telegram reference](#telegram-destinations) from the current configuration
+notice, an accepted envelope or a registered result. Never infer authority
+from a name or disclose unrelated private context. Ordinary assistant output
+is not forwarded. Publishing requires an active, saved Pi session, verified
+authority, enabled writes for that provider and Pi tool permission.
 
-Publishing requires an active, saved Pi session with verified write authority,
-GitHub writes enabled and permission to call the tool. `bot_reply` takes an
-object with only `thread` and `body`. Use an HTTPS `github.com` issue,
+**Breaking change:** Replace `bot_reply` with `bot_send` in callers and explicit
+tool allowlists (including external Code Mode or Herdsman policies). Replace
+`thread` with `destination` and read `reference` instead of `url` or `contentId`.
+There is no alias. See [inbox compatibility](#inbox-and-recovery) before upgrading.
+
+Pi 1.7+ exposes this as an ordinary tool (`direct` exposure) and makes it
+callable through native Code Mode when active and permitted. Both paths use the
+same execution and authorization, including Pi’s tool selection and permission
+hooks. Herdsman is optional; a restricted role must explicitly allow the tool
+under its existing policy. Code Mode does not grant Bash or bypass that policy.
+The tool is an append-only external write, not a read or an idempotent API.
+
+Scripts can use the tool’s structured result without parsing text:
+
+| Status | Meaning |
+| --- | --- |
+| `published` | `reference` is the verified GitHub publication URL or exact five-component Telegram message reference. `registered` says whether the publication and reaction target were saved locally. If false, publication still happened; do not repost to fix local registration. |
+| `failed` | This call is known not to have published. The `reason` field explains why (see below). |
+| `uncertain` | Publication could not be verified and may already have happened. Inspect the external conversation before explicitly making another call. |
+
+The `failed` result includes one of these reasons in both ordinary tool use and
+Code Mode. Reasons diagnose a known unsuccessful call; they are not instructions
+to automatically retry or repost.
+
+| Reason | Meaning |
+| --- | --- |
+| `not_authorized` | No matching active, saved session with verified authority and writes enabled. |
+| `authority_changed` | Captured authority is no longer current, or a credential change or authentication rejection was detected. |
+| `invalid_request` | The parameters, body or tool-call ID are invalid. |
+| `destination_rejected` | The locator is invalid, the destination is outside the configured scope, or the destination identity does not match. |
+| `verification_failed` | A required credential, account or destination check could not be completed. |
+| `rate_limited` | A provider rate limit was confirmed before submission. |
+| `cancelled` | The caller cancelled before submission. |
+| `storage_failed` | The required local intent could not be saved before submission. |
+| `write_rejected` | The mutation was definitively rejected without publication. |
+| `previously_failed` | A saved intent with the same ID and fingerprint previously failed. |
+| `call_id_conflict` | The same ID was used for a different request and prior publication is ruled out. |
+
+The tool returns sanitized human-readable content alongside structured
+outcomes. Pi’s `isError` is set for `failed`, `uncertain` and even `published`
+with `registered: false`. A session-scoped intent
+is saved before submission under the exact native tool-call ID, including
+nested IDs such as
+`<parent id>/<n>`. A repeated ID with the same destination and body does not
+submit again; reusing the ID with a different fingerprint is rejected. This
+is not remote idempotency. An account switch does not change the intent's
+original author or permit reposting. A previous outcome is disclosed only
+when the saved fingerprint and current scope allow it. An interrupted or
+ambiguous submission is never reposted automatically; a persisted in-flight
+intent becomes uncertain on reload. A standalone send and an exact
+reply are distinct requests even with identical text. A failure to verify a
+previous call that might have published yields uncertainty, not permission to
+retry. Only registered publications establish local ownership.
+
+### GitHub destinations
+
+Use an HTTPS `github.com` issue,
 PR or Discussion URL, or a supported, verifiable comment or review permalink.
 Unknown or mismatched anchors are rejected. Issue and PR permalinks post an
 ordinary conversation comment on the containing thread, not an inline comment
@@ -320,52 +387,6 @@ The Markdown body is sent unchanged, with no hidden markers. Blank bodies,
 invalid Unicode, bodies over 262,144 UTF-8 bytes and literal token-bounded
 mentions of the sending listener’s own handle (including in quotes or code)
 are rejected. Other handles can be addressed intentionally.
-
-Pi 1.7+ exposes this as an ordinary tool (`direct` exposure) and makes it
-callable through native Code Mode when active and permitted. Both paths use the
-same execution and authorization, including Pi’s tool selection and permission
-hooks. Herdsman is optional; a restricted role must explicitly allow the tool
-under its existing policy. Code Mode does not grant Bash or bypass that policy.
-The tool is an append-only external write, not a read or an idempotent API.
-
-Scripts can use the tool’s structured result without parsing text:
-
-| Status | Meaning |
-| --- | --- |
-| `published` | `url` and `contentId` identify the verified comment. `registered` says whether the reply and reaction target were saved locally. If false, publication still happened; do not repost to fix local registration. |
-| `failed` | This call is known not to have published. The `reason` field explains why (see below). |
-| `uncertain` | Publication could not be verified and may already have happened. Inspect GitHub before explicitly making another call. |
-
-The `failed` result includes one of these reasons in both ordinary tool use and
-Code Mode. Reasons diagnose a known unsuccessful call; they are not instructions
-to automatically retry or repost.
-
-| Reason | Meaning |
-| --- | --- |
-| `not_authorized` | No matching active, saved session with verified authority and writes enabled. |
-| `authority_changed` | Captured authority is no longer current, or a credential change or authentication rejection was detected. |
-| `invalid_request` | The parameters, body or tool-call ID are invalid. |
-| `destination_rejected` | The locator is invalid, the repository or thread is outside the configured scope, or the destination identity does not match. |
-| `verification_failed` | A required credential, account or destination check could not be completed. |
-| `rate_limited` | A GitHub rate limit was confirmed before submission. |
-| `cancelled` | The caller cancelled before submission. |
-| `storage_failed` | The required local intent could not be saved before submission. |
-| `write_rejected` | The mutation was definitively rejected without publication. |
-| `previously_failed` | A saved intent with the same ID and fingerprint previously failed. |
-| `call_id_conflict` | The same ID was used for a different request and prior publication is ruled out. |
-
-The tool returns sanitized human-readable content alongside structured
-outcomes, with Pi’s `isError` flag on error results. A session-scoped intent
-is saved before submission under the exact native tool-call ID, including
-nested IDs such as
-`<parent id>/<n>`. A repeated ID with the same destination and body does not
-submit again; reusing the ID with a different fingerprint is rejected. This
-is not remote idempotency. An account switch does not change the intent's
-original author or permit reposting. A previous outcome is disclosed only
-when the saved fingerprint and current scope allow it. An interrupted or
-ambiguous submission is never reposted automatically; a persisted in-flight
-intent becomes uncertain on reload. An uncertain reply may exist without being
-registered for reactions.
 
 Initial verification and recovery start unverified: writes and incoming
 dispatch wait for verification to succeed. During routine polling revalidation
@@ -411,12 +432,20 @@ registry separately before reimporting its accounts. GitHub does not depend
 on successful Telegram cleanup.
 
 Each v6 inbox has optional independent GitHub and Telegram bindings and shared
-message history, reaction targets and reply intents. Removing either binding
+message history, reaction targets and publication intents. Removing either binding
 retains its accepted v6 history without granting authority over old sources.
-Reply intent IDs are session-wide, not provider-specific: changing or removing
+Publication intent IDs are session-wide, not provider-specific: changing or removing
 a binding does not free an ID for reuse. Startup recovery changes saved in-flight
-reply intents to uncertain, not to pending publication. Provider reconnection
+publication intents to uncertain, not to pending publication. Provider reconnection
 does not run session recovery.
+
+Standalone Telegram intents extend v6 without a migration or reset. Existing
+message targets, artifacts, transcript entries (including historical tool
+names) and receipt envelopes are unchanged. **Do not reopen a session with
+an older binary once it contains standalone intents**: older readers cannot
+validate them. History retains the requested destination separately from any
+verified result. Removing a chat, migrating it or changing topic metadata
+does not invalidate earlier records or authorize new sends.
 
 A profile-local exclusive session writer lock protects the shared inbox across
 runtime instances, independently of the Telegram account operation lock.
@@ -824,7 +853,7 @@ the chat for those updates; ordinary messaging does not. Private-chat
 reaction availability has not been verified. Reactions from identifiable,
 currently authorized humans at or after the usual reception cutoffs are
 accepted only on previously accepted **addressed** messages or locally registered
-successful bot replies in this session. Anonymous, bot, paid, unknown-target
+bot publications (standalone or replies) in this session. Anonymous, bot, paid, unknown-target
 and removal-only updates are ignored. One event includes the previous and
 new supported reaction sets when at least one standard or custom emoji was
 added. No emoji has a predefined action; removing a reaction does not cancel
@@ -834,7 +863,7 @@ A reaction's artifact contains the verified original target content when
 available, not a new publication. The envelope identifies the reacting user,
 reaction sets, target and content provenance. Previously registered bot
 replies without retained bodies can still be referenced but their content
-is explicitly unavailable. For new replies, exact submitted Markdown is
+is explicitly unavailable. For new publications, exact submitted Markdown is
 stored before publication; it is not claimed to be a snapshot of Telegram's
 rendering. Neither feature creates additional reply destinations or changes
 session/account ownership. No additional polling or history retrieval.
@@ -886,34 +915,69 @@ automatic 👀 feedback when enabled. The agent decides whether to participate.
 These messages remain valid reply destinations; conversational scope limits
 reception, not publication.
 
-Use `bot_reply({thread, body})` with the exact reference from an accepted
-Telegram envelope or a registered publication result, not a chat ID,
-username or URL. The reference binds the bot, chat, topic (if any) and
-message. Publication requires a saved Pi session with an active verified
-binding, a currently authorized chat, enabled writes and Pi tool permission. The tool sends a native reply to the
-referenced message in the same chat and topic, with no fallback if the
-original cannot be replied to. For verified General messages and their
-registered replies, the send request omits `message_thread_id` and anchors
-the reply to the exact message. A reply to a threadless General root may
-acquire that root's message ID as a generic thread ID. Its registered
-reference retains the returned thread, while the original reference stays
-unchanged. Named topics require the same native topic ID throughout.
-Descriptive sender, chat and topic metadata
-updates do not invalidate captured write authority; real authorization,
-credential, assignment and lifecycle changes still fence stale operations.
-It does not publish ordinary assistant output.
+#### Telegram destinations
+
+[`bot_send`](#publishing-messages) requires the currently bound bot and an
+authorized chat. Use canonical decimal IDs exactly as supplied, not a raw ID,
+username or URL. These examples use synthetic identities:
+
+| Destination | Action |
+| --- | --- |
+| `telegram:710:42:0` | Send a new private message. |
+| `telegram:710:-73:0` | Send to an ordinary group or nonforum supergroup. |
+| `telegram:710:-1001234567890:1` | Send to forum General. |
+| `telegram:710:-1001234567890:25` | Send to observed named topic 25. |
+| `telegram:710:-1001234567890:25:183` | Reply to message 183 in native thread 25. |
+| `telegram:710:-1001234567890:0:184` | Reply to threadless message 184, possibly in General. |
+
+**Four components** identify a conversation. No previous request there is
+needed: the agent can send from a local or GitHub turn. Chat authorization
+and write policy govern these sends, not sender consent or selected reception
+topics. Private topic mode is unsupported for standalone sends; Pi Bots checks
+the verified bot identity and observed evidence. A group needs observed native
+type information. If missing, wait for a native observation or metadata refresh.
+A forum needs a logical topic: General (1) or an observed named topic. Known
+closed topics and hidden General are excluded. Unknown status is not proof
+of availability. Pi Bots never redirects to General or a migrated chat.
+
+Before reserving a standalone group send, Pi Bots checks that chat’s identity,
+type and forum mode with one targeted `getChat` read. This cannot grant new
+authority or verify every topic. The destination and authority are rechecked
+before submission. Renames alone do not revoke access; assignment, credential,
+route and authorization changes can block a pending send. Telegram has the
+final say, and remote changes after the last check may go undetected.
+
+Standalone sends omit reply parameters. Only named topics supply
+`message_thread_id`; Telegram may include the corresponding topic root in its
+response. Ordinary and General results must be threadless. An unverifiable
+result after submission leaves publication uncertain.
+
+**Five components** identify an exact accepted message or registered result.
+Copy the envelope’s “Reply reference:” or the result intact. The fourth field
+is native thread evidence (0 if absent), not a logical topic selector. Never
+strip the message ID to derive a conversation. Quoted or forwarded context
+alone does not establish a target. Peer messages must still qualify for
+delivery. Native replies require the exact anchor with no fallback, including
+for supported private threads. For General, Pi Bots omits `message_thread_id`
+throughout a reply chain, tracing registered results back to an accepted
+General message or standalone General intent. A reply can acquire a generic
+thread ID equal to the root message ID; its reference retains that thread
+without changing the original. Named topic replies retain the native topic ID.
+
+#### Telegram publication and feedback
 
 The body must be nonblank, valid Unicode and at most 256 KiB in UTF-8. At up
 to 32,768 Unicode code points the extension selects native rich Markdown;
 Telegram's own rich-content limits still apply. Above that threshold it
-selects a single `reply.md` document containing the exact UTF-8 Markdown.
+selects one exact UTF-8 Markdown document: `message.md` for a standalone
+send or `reply.md` for a reply.
 It selects the method before sending. A rejected or ambiguous send does not
 trigger another method or automatic repost. Inspect the Telegram conversation
 before issuing a new call after an uncertain result. A verified publication
 can still be reported as not registered if saving its local outcome fails.
 
 Telegram writes default to on for a new binding without previous settings.
-The **Telegram writes** toggle controls both replies and receipt feedback,
+The **Telegram writes** toggle controls standalone sends, replies and receipt feedback,
 not reception. Pi Bots can attempt an 👀 reaction after locally confirming
 delivery of an addressed message or eligible reaction event. For a reaction,
 the receipt is applied to its verified target message. An existing 👀 may
@@ -923,7 +987,7 @@ receipt reaction can retry the same desired reaction on the same target under
 current write authority (at most three attempts in ten minutes, honoring
 Telegram's retry-after deadline). Attempts and deadlines survive restart.
 Permanent rejections and legacy attempts without a recovery deadline remain
-unresolved. Applied reactions are not replayed. Ordinary reply publication
+unresolved. Applied reactions are not replayed. Message publication
 does not participate in this recovery; check `/bot-status` for diagnostics. An active webhook or reported receiver
 conflict prevents normal polling. Stop the competing receiver or resolve the
 webhook outside Pi Bots before resuming; Pi Bots does not drop pending updates.
@@ -1020,8 +1084,10 @@ reply parameters and unbind waiting for an in-flight write. Fake API responses
 are not observed Telegram behavior. See [PR #55](https://github.com/boadij/pi-bots/pull/55) for exact-revision live Telegram and native Pi evidence and its limits.
 Later changes do not inherit claims of rerun verification. Conversational
 reception still needs live verification of group updates, General and named
-topic payloads, and reply routing, especially within General. The fixture tests
-are not an integrated native Pi smoke test; report native smoke separately.
+topic payloads, and reply routing, especially within General. Standalone
+rich and document sends also need live verification of native result shapes.
+The fixture tests are not an integrated native Pi smoke test; report native
+smoke separately.
 
 ## Distribution policy
 
