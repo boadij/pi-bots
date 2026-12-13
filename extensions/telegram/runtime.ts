@@ -13,6 +13,7 @@ import {
   telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
+  resolveTelegramCallback, telegramKeyboardMarkup, type TelegramCallbackInput,
   resolveTelegramDestination, isMessageTarget, telegramEventId, telegramGeneral, telegramReference, type TelegramReply,
   type TelegramDestination, type TelegramSource,
 } from "./model.ts";
@@ -58,7 +59,7 @@ type TelegramRun = {
   peerVisibility?: string;
   peerObservation?: Map<string, string>;
   uploading?: { id: string; reserved: Promise<void> };
-  writes: Set<Promise<unknown>>;
+  writes: Map<Promise<unknown>, string | undefined>;
 };
 
 export const telegramOwner = (b: SessionRuntime): TelegramOwner => {
@@ -262,11 +263,11 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
     const resolved = resolveTelegramDestination(state, destination);
     if (!resolved || telegramReference(resolved) !== telegramReference(target)) throw new WritePreparationError("destination_rejected");
   };
-  return { b, run, operation, signal, sameSession, assertLive, ctx, uploadsEnabled: config.uploadsEnabled };
+  return { b, run, operation, signal, sameSession, assertLive, ctx, assignmentId: config.assignmentId, uploadsEnabled: config.uploadsEnabled };
 }
 
-function trackTelegram<T>(run: TelegramRun, work: Promise<T>): Promise<T> {
-  run.writes.add(work);
+function trackTelegram<T>(run: TelegramRun, work: Promise<T>, publicationId?: string): Promise<T> {
+  run.writes.set(work, publicationId);
   const done = () => { run.writes.delete(work); };
   void work.then(done, done);
   return work;
@@ -340,6 +341,25 @@ export function refreshTelegramGroup(b: SessionRuntime, chatId: string) {
 async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, update: TelegramUpdate, fence: () => void, signal: AbortSignal,
   authorizationSaved?: (config: TelegramConfig) => void) {
   if (update.kind === "ignored" || update.kind === "managed_bot" || isTelegramPairingControl(update)) return;
+  let callback: TelegramCallbackInput | undefined;
+  if (update.kind === "callback") {
+    if (!update.candidate) return;
+    const { candidate, queryId, updateId, observedAt } = update;
+    callback = { ...candidate, queryId, updateId, observedAt,
+      context: { ...candidate.context, botUsername: operation.identity.username } };
+    const { state, telegram: { run } } = b;
+    // Only wait for the matching in-flight publication, never feedback or typing.
+    // Admission resolves the registered origin again under serialization.
+    if (run?.operation === operation && hasTelegram(state) && resolveTelegramCallback(state, callback) === "pending") {
+      const writes = [];
+      for (const [work, id] of run.writes) {
+        const reply = id && state.replies[id];
+        if (reply && reply.provider === "telegram" && reply.status === "publishing" && reply.keyboard &&
+            samePersistedValue(telegramKeyboardMarkup(reply)!, candidate.markup)) writes.push(work);
+      }
+      await Promise.allSettled(writes);
+    }
+  }
   if (update.kind === "reaction" && b.state?.telegram && b.telegram.run) {
     const locator = { botId: operation.identity.botId, chatId: update.chatId, messageId: update.messageId };
     // A reaction may arrive before the send result is registered. Wait outside
@@ -348,7 +368,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
       addressing: { kind: "reaction" } }, b.state.telegram, operation.identity.usernames) &&
       !knownTelegramMessage(b.state, locator) && Object.values(b.state.replies).some(reply =>
         reply.provider === "telegram" && reply.status === "publishing" && reply.target.botId === locator.botId &&
-        reply.target.chatId === locator.chatId)) await Promise.allSettled(b.telegram.run.writes);
+        reply.target.chatId === locator.chatId)) await Promise.allSettled(b.telegram.run.writes.keys());
   }
   const admit = (outcome?: TelegramAcquisition) => b.coordinator.serialized(async () => {
     fence();
@@ -431,6 +451,12 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
       catch (error) { fenced = true; throw error; }
     };
     try {
+      if (update.kind === "callback") {
+        if (await b.inbox.acceptTelegramCallback(state, callback!, operation.identity.usernames, current) === "accepted") {
+          b.coordinator.schedulePump(b);
+        }
+        return;
+      }
       if (update.kind === "reaction") {
         if (await b.inbox.acceptTelegramReaction(state, operation.identity.botId, {
           ...update, context: { ...update.context, botUsername: operation.identity.username },
@@ -501,7 +527,7 @@ export function startTelegram(b: SessionRuntime) {
   const state = b.state;
   const botId = state?.telegram?.active ? state.telegram.config.botId : undefined;
   if (!botId || b.telegram.run || !b.coordinator.bound(b) || b.blocked) return;
-  const run: TelegramRun = { controller: new AbortController(), writes: new Set() };
+  const run: TelegramRun = { controller: new AbortController(), writes: new Map() };
   b.telegram.run = run;
   const signal = run.controller.signal;
   b.telegram.verificationPending = true;
@@ -541,8 +567,11 @@ export function startTelegram(b: SessionRuntime) {
         }
       }
       run.operation = operation;
-      const fence = () => { if (!telegramOwns(b, run)) throw new TelegramError("conflict"); };
       const config = b.state?.telegram?.config;
+      const fence = () => {
+        if (!telegramOwns(b, run) || !b.state?.telegram?.active || b.state.telegram.config.botId !== botId ||
+            b.state.telegram.config.assignmentId !== state?.telegram?.config.assignmentId) throw new TelegramError("conflict");
+      };
       run.groupVisibility = operation.identity.canReadAllGroupMessages ? "account setting verified" : "not verified";
       const groupContext = !!config?.groupEnrollment || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
       if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages && groupContext) {
@@ -577,7 +606,7 @@ export function startTelegram(b: SessionRuntime) {
       b.coordinator.schedulePump(b);
       maybeStartTyping(b);
       await pollTelegram(operation.client, {
-        signal, fence, allowedUpdates: ["message", "message_reaction", "my_chat_member"], handle: update => admitTelegram(b, operation, update, fence, signal),
+        signal, fence, allowedUpdates: ["message", "message_reaction", "my_chat_member", "callback_query"], handle: update => admitTelegram(b, operation, update, fence, signal),
         onContact: () => {
           b.telegram.contact = new Date().toISOString();
           if (b.telegram.problem) { b.telegram.problem = undefined; b.coordinator.status(b); }
@@ -589,7 +618,7 @@ export function startTelegram(b: SessionRuntime) {
       if (!signal.aborted && b.coordinator.bound(b)) telegramError(b, error);
     } finally {
       run.controller.abort();
-      await Promise.allSettled([...run.writes, run.typingTask]);
+      await Promise.allSettled([...run.writes.keys(), run.typingTask]);
       await run.metadataRefresh;
       try { await run.operation?.close(); }
       catch (error) {
@@ -637,9 +666,9 @@ async function prepareUpload({ b, ctx }: TelegramWrite, cwd: string, { path: inp
 }
 
 export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
-  params: { destination: string; body: string }, { reject, reserve, submit }: ReplyTransaction, attachment?: AttachmentInput) {
+  params: { destination: string; body: string; buttons?: string[][] }, { reject, reserve, submit }: ReplyTransaction, attachment?: AttachmentInput) {
   const { b, run, operation, signal, sameSession, assertLive } = telegram;
-  const { destination, body } = params;
+  const { destination, body, buttons } = params;
   const target = b.state && resolveTelegramDestination(b.state, destination);
   if (!target) return reject("destination_rejected");
   const { uploadsEnabled, ctx } = telegram;
@@ -691,6 +720,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
       }
     }
     const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
+      ...(buttons && { keyboard: { assignmentId: telegram.assignmentId, rows: buttons } }),
       startedAt: new Date().toISOString(), status: "publishing" };
     let upload: TelegramUpload | undefined;
     if (attachment) {
@@ -717,7 +747,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
     }, () => {
       check();
       const general = isMessageTarget(target) && telegramGeneral(target, locator => knownTelegramMessage(b.state!, locator));
-      return operation.client.publish(target, body, upload ?? mode!, signal, general);
+      return operation.client.publish(target, body, upload ?? mode!, signal, general, telegramKeyboardMarkup(intent));
     }, (error, submitting) => {
       if (error instanceof WritePreparationError || !submitting) return prepFailure(error);
       if (error instanceof TelegramError) {
@@ -730,11 +760,11 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
   return trackTelegram(run, attachment ? work.finally(() => {
     reserved?.();
     run.uploading = undefined;
-  }) : work);
+  }) : work, toolCallId);
 }
 
 export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-  if (isGitHubRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+  if (isGitHubRecord(r) || r.source.callback || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
       !matchesTelegramBinding(r.source, state.telegram)) return r;
   // Receipt reconciliation can precede Telegram verification at session startup.
   // Queue only the durable receipt intent; actual feedback still requires live
@@ -938,7 +968,10 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
     const operation = await accounts.open(account.botId, manager ? undefined : telegramOwner(b), signal);
     try {
       const fence = () => {
-        if (!b.coordinator.bound(b) || signal.aborted || !operation.fence() || (!manager && (!hasTelegram(b.state) || b.state.telegram.config.botId !== account.botId))) {
+        if (!b.coordinator.bound(b) || signal.aborted || !operation.fence() || (!manager &&
+            (b.blocked || !hasTelegram(b.state) || b.state.telegram.config.botId !== account.botId ||
+              b.state.telegram.config.assignmentId !== state?.telegram?.config.assignmentId ||
+              (state?.telegram?.active && !b.state.telegram.active)))) {
           throw new TelegramError("conflict");
         }
       };
@@ -968,7 +1001,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
       const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram pairing\n" + pair.url +
         (kind === "private" ? "\nOpen in Telegram and press Start." : "\nOpen in Telegram and select the group."), async (signal, cancel) => {
         const check = () => { signal.throwIfAborted(); fence(); };
-        await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: manager ? ["message"] : ["message", "message_reaction", "my_chat_member"],
+        await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: manager ? ["message"] : ["message", "message_reaction", "my_chat_member", "callback_query"],
           shouldStop: () => saved, onError: error => telegramError(b, error),
           handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
             const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";

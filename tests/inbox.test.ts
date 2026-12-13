@@ -14,7 +14,7 @@ import { envelope, Inbox, SessionWriterBusy, sameReplyRequest, readGlobalSetting
 import {
   matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception,
   revokeConversationConsent, observeTelegram, pruneTelegramMetadata, parseTelegramDestination, telegramGeneral, knownTelegramMessage, resolveTelegramDestination, telegramEventId,
-  telegramReactionEventId, telegramReference,
+  telegramCallbackEventId, telegramKeyboardMarkup, telegramReactionEventId, telegramReference,
 } from "../extensions/telegram/model.ts";
 import type { GitHubState, BoundTelegramState } from "../extensions/core/model.ts";
 import type { GitHubRecord, GitHubReply, IncomingMessage, GitHubBinding } from "../extensions/github/model.ts";
@@ -1726,6 +1726,105 @@ test("Telegram native reply context is immutable, separate from the exact artifa
   await writeFile(path, "corruption");
   await assert.rejects(inbox.readTelegramReference(record), /digest mismatch/);
   await assert.rejects(inbox.acceptTelegram(binding, request, ["review_bot"]), /digest mismatch/);
+});
+
+test("Telegram selections retain verified context, deduplicate native queries and expire with authorization", async t => {
+  const { inbox, state, statePath } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  const context = { chat: { type: "supergroup" as const, isForum: true } };
+  await inbox.acceptTelegram(binding, { ...telegramMessage, context, conversationTopic: "7" }, ["review_bot"], { id: 7, messageId: 7, name: "Topic" });
+  const prefix = "Q".repeat(16 * 1024 - 1);
+  const question = prefix + "🚀 remainder";
+  await inbox.storeTelegramContent(question);
+  const assignmentId = binding.telegram.config.assignmentId;
+  const keyboard = { assignmentId, rows: [["Yes", "No"]] };
+  const intent: TelegramReply = { provider: "telegram", id: "question", target: telegramTarget, status: "publishing",
+    keyboard, bodyDigest: digest(question), bodyStored: true, startedAt: cutoff };
+  const moved = { ...intent, keyboard: { ...keyboard, assignmentId: "b72b6448-c78d-453d-9fe5-d2cb423b2494" } };
+  assert.equal(sameReplyRequest(intent, moved), false);
+  binding.replies[intent.id] = moved;
+  await assert.rejects(inbox.saveState(binding), /Invalid new Telegram reply intent/);
+  binding.replies[intent.id] = intent;
+  await inbox.saveState(binding);
+  const changed = { ...intent, keyboard: { assignmentId, rows: [["No", "Yes"]] } };
+  await assert.rejects(inbox.saveState({ ...binding, replies: { [intent.id]: changed } }), /Cannot replace reply intent/);
+  const markup = telegramKeyboardMarkup(intent)!;
+  const target = { ...telegramTarget, messageId: 90 };
+  const input = { queryId: "opaque", updateId: 101, observedAt: cutoff, senderId: "22", target, isTopicMessage: true,
+    context, markup, data: markup.inline_keyboard[0][1].callback_data };
+  assert.equal(await inbox.acceptTelegramCallback(binding, input, []), "irrelevant");
+  binding.replies[intent.id] = { ...intent, status: "published", result: target, publishedAt: cutoff };
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegramCallback(binding, { ...input, senderId: "23" }, []), "irrelevant");
+  assert.equal(await inbox.acceptTelegramCallback(binding, { ...input, data: "forged" }, []), "irrelevant");
+  await assert.rejects(inbox.acceptTelegramCallback(binding, input, [], () => false), /operation changed/);
+  assert.equal(await inbox.acceptTelegramCallback(binding, input, []), "accepted");
+  const id = telegramCallbackEventId("10", input.queryId);
+  const record = binding.messages[id];
+  assert.ok(!isGitHubRecord(record));
+  assert.equal(await inbox.readArtifact(record), "No");
+  assert.equal(await inbox.readTelegramReference(record), question);
+  const path = inbox.telegramReferencePath(record)!;
+  assert.equal(await readFile(path, "utf8"), question);
+  const text = envelope(record, "", "No", inbox.exposedPath(record), question, undefined, path);
+  assert.ok(text.includes(JSON.stringify(path)) && text.includes(intent.bodyDigest) && text.endsWith("No"));
+  assert.ok(text.includes(prefix) && !text.includes("remainder") && !text.includes("�"));
+  assert.deepEqual(knownTelegramMessage(binding, target), binding.replies[intent.id]);
+  const restored = await inbox.loadState();
+  assert.ok(hasTelegram(restored));
+  const later = "2030-01-01T00:00:00.000Z";
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, observedAt: later, updateId: 102 }, []), "duplicate");
+  assert.deepEqual(restored.messages[id], record);
+  await assert.rejects(inbox.acceptTelegramCallback(restored, { ...input, data: markup.inline_keyboard[0][0].callback_data }, []), /duplicate conflict/);
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, queryId: "again", updateId: 103 }, []), "accepted");
+  assert.equal(matchesTelegramDelivery(record, restored.telegram, []), true);
+  assert.equal(matchesTelegramDelivery(record, { ...restored.telegram, config: {
+    ...restored.telegram.config, assignmentId: moved.keyboard.assignmentId,
+  } }, []), false);
+  restored.telegram.config.senders["22"] = later;
+  await inbox.saveState(restored);
+  assert.equal(matchesTelegramDelivery(record, restored.telegram, []), false);
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, queryId: "late", observedAt: later }, []), "irrelevant");
+  await writeFile(path, "replaced");
+  await assert.rejects(inbox.readTelegramReference(record), /digest mismatch/);
+  for (const patch of [{ col: 0 }, { replyId: "foreign" }, { assignmentId: moved.keyboard.assignmentId }]) {
+    const forged = structuredClone(restored);
+    const selection = forged.messages[id];
+    assert.ok(!isGitHubRecord(selection));
+    Object.assign(selection.source.callback!, patch);
+    await writeFile(statePath, JSON.stringify(forged));
+    await assert.rejects(inbox.peekState(), /Invalid Telegram/);
+  }
+});
+
+test("Telegram selections reference the submitted file even without a caption", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const config = binding.telegram.config;
+  config.chats["22"] = cutoff;
+  config.uploadsEnabled = true;
+  await inbox.saveState(binding);
+  const artifact = await inbox.storeFile(Buffer.from("original"), "image.jpg");
+  await inbox.storeTelegramContent("");
+  const intent: TelegramReply = { provider: "telegram", id: "photo", target: { botId: "10", chatId: "22" },
+    attachment: { presentation: "photo", artifact }, keyboard: { assignmentId: config.assignmentId, rows: [["Keep"]] },
+    status: "publishing", bodyDigest: digest(""), bodyStored: true, startedAt: cutoff };
+  binding.replies[intent.id] = intent;
+  await inbox.saveState(binding);
+  const target = { ...intent.target, messageId: 90 };
+  binding.replies[intent.id] = { ...intent, status: "published", result: target, publishedAt: cutoff };
+  await inbox.saveState(binding);
+  const markup = telegramKeyboardMarkup(intent)!;
+  assert.equal(await inbox.acceptTelegramCallback(binding, { target, queryId: "photo", updateId: 1, observedAt: cutoff,
+    senderId: "22", context: { chat: { type: "private" } }, isTopicMessage: false, markup,
+    data: markup.inline_keyboard[0][0].callback_data }, []), "accepted");
+  const record = binding.messages[telegramCallbackEventId("10", "photo")];
+  assert.ok(!isGitHubRecord(record));
+  assert.deepEqual(record.source.reference?.attachment, intent.attachment);
+  const text = envelope(record, "", "Keep", inbox.exposedPath(record), await inbox.readTelegramReference(record), ref => inbox.exposedFilePath(ref));
+  assert.match(text, /no caption/);
+  assert.ok(text.includes(artifact.fileName));
 });
 
 test("Telegram reactions use distinct event identities, known targets and exact retained content", async t => {

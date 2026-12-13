@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
-import { telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
+import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
 
 const token = "123:synthetic_test_token";
@@ -13,6 +13,11 @@ const identity: TelegramIdentity = { botId: "123", username: "Review_bot", usern
 const chat = { id: -1001, type: "supergroup" };
 const base = { message_id: 50, date: 1_800_000_000, from: human, chat, message_thread_id: 13, is_topic_message: true };
 const target = { botId: "123", chatId: "-1001", topicId: 13, messageId: 50 };
+const keyboard = { assignmentId: "c368a8ba-0c71-42cc-97f6-282f104805ed", rows: [["Yes", "No"], ["Other"]] };
+const markup = telegramKeyboardMarkup({ id: "send", target, keyboard })!;
+const choice = markup.inline_keyboard[0][0];
+const origin = { ...base, from: bot, chat: { ...chat, is_forum: true }, rich_message: { blocks: [] }, reply_markup: markup };
+const query = { id: "opaque", from: human, chat_instance: "chat", message: origin, data: choice.callback_data };
 const ok = (result: unknown) => Response.json({ ok: true, result });
 const update = (id: number, message: object) => ({ update_id: id, message });
 const entity = (type: string, offset: number, length: number) => ({ type, offset, length });
@@ -43,6 +48,126 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot", "message_reaction", "my_chat_member"], limit: 20, timeout: 30 });
   return received;
 }
+
+void test("button labels are exact bounded Unicode and tokens bind publication, assignment and position", () => {
+  const rows = Array.from({ length: 8 }, (_, i) => [String(i), String(i + 8)]);
+  assert.ok(validTelegramButtons(rows));
+  assert.ok(validTelegramButtons([["🌕".repeat(64), "é", "e\u0301"]]));
+  for (const invalid of [null, [], [[]], [...rows, ["extra"]], [[...rows.flat(), "extra"]], [["a"], ["a"]],
+    ...[1, "", " ", " a", "a ", "a\nb", "a\x00b", "a\x85b", "a\u2028b", "a\u2029b", "\ud800", "🌕".repeat(65)].map(v => [[v]])]) {
+    assert.equal(validTelegramButtons(invalid), false);
+  }
+  assert.deepEqual(markup.inline_keyboard.map(row => row.map(b => b.text)), keyboard.rows);
+  assert.equal(new Set(markup.inline_keyboard.flat().map(b => b.callback_data)).size, 3);
+  assert.match(choice.callback_data, /^pb1:[A-Za-z0-9_-]{43}$/);
+  const intent = { id: "send", target, keyboard };
+  assert.deepEqual(telegramKeyboardMarkup(intent), markup);
+  for (const changed of [{ id: "other" }, { target: { ...target, botId: "124" } },
+    { keyboard: { ...keyboard, assignmentId: "c368a8ba-0c71-42cc-97f6-282f104805ee" } }]) {
+    assert.notEqual(telegramKeyboardMarkup({ ...intent, ...changed })!.inline_keyboard[0][0].callback_data, choice.callback_data);
+  }
+});
+
+void test("requested keyboards require the pinned bot sender; ordinary sends can omit it", async () => {
+  const sent = { ...origin, message_id: 51, reply_to_message: base };
+  for (const from of [undefined, { ...bot, is_bot: false }, { ...bot, id: 124 }]) {
+    await assert.rejects(fixture(() => ok({ ...sent, from })).publish(target, "?", "rich", undefined, false, markup),
+      { kind: "invalid_response", definitive: false });
+  }
+  const ordinary = fixture(() => ok({ ...sent, from: undefined, reply_markup: undefined }));
+  assert.equal((await ordinary.publish(target, "?", "rich")).messageId, 51);
+});
+
+void test("anchored publish verifies exact native keyboard or remains uncertain without retry", async () => {
+  const sent = { ...origin, message_id: 51, reply_to_message: base };
+  const calls: unknown[] = [];
+  const client = fixture((method, body) => { calls.push({ method, body }); return ok(sent); });
+  await assert.rejects(client.publish(target, "?", "rich", undefined, false, { inline_keyboard: [[]] }), { kind: "invalid_request" });
+  assert.equal((await client.publish(target, "?", "rich", undefined, false, markup)).messageId, 51);
+  assert.deepEqual(calls, [{ method: "sendRichMessage", body: { chat_id: chat.id, message_thread_id: 13,
+    reply_parameters: { message_id: 50, allow_sending_without_reply: false }, rich_message: { markdown: "?" }, reply_markup: markup } }]);
+  for (const reply_markup of [undefined, { inline_keyboard: [markup.inline_keyboard.flat()] },
+    ...[{ url: "https://example.org" }, { text: "changed" }, { callback_data: markup.inline_keyboard[0][1].callback_data }]
+      .map(change => ({ inline_keyboard: [[{ ...choice, ...change }, markup.inline_keyboard[0][1]], markup.inline_keyboard[1]] }))]) {
+    let attempts = 0;
+    await assert.rejects(fixture(() => { attempts++; return ok({ ...sent, reply_markup }); }).publish(target, "?", "rich", undefined, false, markup),
+      { kind: "invalid_response", definitive: false });
+    assert.equal(attempts, 1);
+  }
+});
+
+void test("callback spinner answers precede handling even for unsupported actors, origins and data", async () => {
+  const queries = [query, { ...query, from: bot }, { ...query, inline_message_id: "inline" }, { ...query, game_short_name: "game" },
+    ...["", "🌕".repeat(17), "\ud800", null].map(data => ({ ...query, data })),
+    ...[{ date: 0 }, { message_id: 0 }, { from: human }, { sender_chat: chat }, { forward_origin: {} }, { ephemeral_message_id: 1 },
+      { business_connection_id: "x" }, { guest_query_id: "x" }, { widget: {} }, { reply_markup: undefined }, { message_thread_id: -1 },
+      { chat: { ...chat, type: "channel" } }, { chat: { ...chat, is_direct_messages: true } },
+      { chat: { type: "private", id: 43 } }].map(fields => ({ ...query, message: { ...origin, ...fields } }))];
+  const answers: unknown[] = [];
+  const received: TelegramUpdate[] = [];
+  const polls: unknown[] = [];
+  await pollTelegram(fixture((method, body) => {
+    if (method === "getUpdates") {
+      const start = polls.length * 20;
+      polls.push(body);
+      return ok(queries.slice(start, start + 20).map((q, i) => ({ update_id: start + i + 1, callback_query: { ...q, id: String(start + i) } })));
+    }
+    answers.push({ method, body, handled: received.length });
+    return answers.length === 1 ? Response.json({ ok: false, error_code: 400 }) : ok(true);
+  }), { signal: AbortSignal.timeout(2000), fence() {}, allowedUpdates: ["callback_query"], onError(error) { throw error; },
+    handle(value) { received.push(value); }, shouldStop: () => received.length === queries.length });
+  assert.deepEqual(answers, queries.map((_, i) => ({ method: "answerCallbackQuery", body: { callback_query_id: String(i), cache_time: 0 }, handled: i })));
+  assert.deepEqual(polls.at(-1), { allowed_updates: ["callback_query"], limit: 20, timeout: 0, offset: queries.length + 1 });
+  for (const [i, value] of received.entries()) {
+    assert.equal(value.kind, "callback");
+    assert.equal(value.queryId, String(i));
+    assert.equal(new Date(value.observedAt).toISOString(), value.observedAt);
+    if (i) assert.equal(value.candidate, undefined);
+    else {
+      assert.deepEqual(value.candidate?.target, target);
+      assert.equal(value.candidate?.senderId, "42");
+      assert.equal(value.candidate?.data, query.data);
+      assert.deepEqual(value.candidate?.markup, markup);
+      assert.equal(value.candidate?.isTopicMessage, true);
+      assert.equal(value.candidate?.context.chat.isForum, true);
+    }
+  }
+});
+
+void test("unsafe callback IDs hold the offset; cancelled or invalid answers never imply success", async () => {
+  const calls: string[] = [];
+  const client = fixture(method => { calls.push(method); return ok(false); });
+  for (const id of ["", "🌕".repeat(65), "\ud800"]) await assert.rejects(client.answerCallbackQuery(id), { kind: "invalid_request" });
+  await assert.rejects(client.answerCallbackQuery(query.id, AbortSignal.abort()), { kind: "cancelled" });
+  await assert.rejects(client.answerCallbackQuery(query.id), { kind: "invalid_response" });
+  await assert.rejects(pollTelegram(fixture(method => { calls.push(method); return ok([{ update_id: 1, callback_query: { id: "" } }]); }),
+    { signal: AbortSignal.timeout(2000), fence() {}, allowedUpdates: ["callback_query"], handle() { assert.fail(); }, onError(error) { throw error; } }),
+    { kind: "invalid_response" });
+  assert.deepEqual(calls, ["answerCallbackQuery", "getUpdates"]);
+});
+
+void test("callback answer credential and conflict errors stop admission; rate limits defer the next answer", async () => {
+  for (const status of [401, 409, 429]) {
+    const events: string[] = [];
+    const start = performance.now();
+    const run = pollTelegram(fixture(method => {
+      events.push(method);
+      if (method === "getUpdates") return ok(events.length === 1 ? [1, 2].map(update_id => ({ update_id, callback_query: query })) : []);
+      if (events.length === 2) return Response.json({ ok: false, error_code: status, parameters: { retry_after: 1 } });
+      return ok(true);
+    }), { signal: AbortSignal.timeout(3000), allowedUpdates: ["callback_query"], fence() {}, onError(error) { events.push(error.kind); },
+      handle(value) { events.push(String(value.updateId)); }, shouldStop: () => events.includes("2") });
+    if (status !== 429) {
+      const kind = status === 401 ? "credential" : "conflict";
+      await assert.rejects(run, { kind });
+      assert.deepEqual(events, ["getUpdates", "answerCallbackQuery", kind]);
+    } else {
+      await run;
+      assert.ok(performance.now() - start >= 950);
+      assert.deepEqual(events, ["getUpdates", "answerCallbackQuery", "rate_limited", "1", "answerCallbackQuery", "2", "getUpdates"]);
+    }
+  }
+});
 
 void test("typing sends only pinned native action parameters and requires true", async () => {
   const calls: unknown[] = [];
@@ -424,12 +549,13 @@ for (const mode of ["rich", "document"] as const) void test("standalone " + mode
   for (const [conversation, topicId] of [[{ id: 42, type: "private" }], [{ id: -73, type: "group" }], [chat], [forum, 1], [forum, 13]] as const) {
     const destination = { botId: "123", chatId: String(conversation.id), topicId };
     const named = topicId === 13;
-    const sent = { chat: conversation, date: base.date, from: bot, message_id: 51,
+    const reply_markup = named ? markup : undefined;
+    const sent = { chat: conversation, date: base.date, from: bot, message_id: 51, reply_markup,
       ...(named ? { message_thread_id: 13, is_topic_message: true } : {}) };
     const client = fixture(async (method, body) => {
       if (mode === "rich") {
         assert.equal(method, "sendRichMessage");
-        assert.deepEqual(body, { chat_id: conversation.id, ...(named ? { message_thread_id: 13 } : {}), rich_message: { markdown } });
+        assert.deepEqual(body, { chat_id: conversation.id, ...(named ? { message_thread_id: 13, reply_markup } : {}), rich_message: { markdown } });
         return ok({ ...sent, rich_message: { blocks: [] },
           ...(named ? { reply_to_message: { ...base, chat: forum, message_id: 13 } } : {}) });
       }
@@ -438,13 +564,14 @@ for (const mode of ["rich", "document"] as const) void test("standalone " + mode
       assert.equal(body.get("chat_id"), destination.chatId);
       assert.equal(body.get("message_thread_id"), named ? "13" : null);
       assert.equal(body.has("reply_parameters"), false);
+      assert.equal(body.get("reply_markup"), named ? JSON.stringify(markup) : null);
       const file = body.get("document");
       assert.ok(file instanceof File);
       assert.equal(file.name, "message.md");
       assert.equal(await file.text(), markdown);
       return ok({ ...sent, document: { file_id: "file", file_unique_id: "unique", file_size: Buffer.byteLength(markdown) } });
     });
-    assert.deepEqual(await client.publish(destination, markdown, mode), {
+    assert.deepEqual(await client.publish(destination, markdown, mode, undefined, false, reply_markup), {
       botId: "123", chatId: destination.chatId, ...(named ? { topicId: 13 } : {}), messageId: 51,
     });
   }
@@ -674,6 +801,7 @@ for (const presentation of ["document", "photo"] as const) void test("multipart 
     const named = topicId === 13;
     const general = !!anchored && !named;
     const destination = { botId: "123", chatId: String(conversation.id), topicId, ...(anchored ? { messageId: 50 } : {}) };
+    const reply_markup = anchored ? markup : undefined;
     const caption = anchored ? "**literal** 🌕" : "";
     const client = fixture(async (method, form) => {
       assert.equal(method, presentation === "document" ? "sendDocument" : "sendPhoto");
@@ -682,6 +810,7 @@ for (const presentation of ["document", "photo"] as const) void test("multipart 
       assert.equal(form.get("message_thread_id"), named ? "13" : null);
       assert.equal(form.get("reply_parameters"), anchored ? '{"message_id":50,"allow_sending_without_reply":false}' : null);
       assert.equal(form.get("caption"), caption || null);
+      assert.equal(form.get("reply_markup"), anchored ? JSON.stringify(markup) : null);
       assert.equal(form.has("parse_mode"), false);
       assert.equal(form.get("disable_content_type_detection"), presentation === "document" ? "true" : null);
       const file = form.get(presentation);
@@ -690,11 +819,11 @@ for (const presentation of ["document", "photo"] as const) void test("multipart 
       assert.equal(file.type, presentation === "document" ? "application/octet-stream" : "image/jpeg");
       assert.deepEqual(Buffer.from(await file.arrayBuffer()), upload.bytes);
       const original = { chat: conversation, date: base.date, message_id: 50, ...(named ? { message_thread_id: 13, is_topic_message: true } : {}) };
-      return ok({ ...original, from: bot, message_id: 51, caption: caption || undefined,
+      return ok({ ...original, from: bot, message_id: 51, reply_markup, caption: caption || undefined,
         ...(anchored ? { reply_to_message: original } : {}), ...(general ? { message_thread_id: 50 } : {}),
         [presentation]: presentation === "photo" ? [{ ...photo, file_size: 200 }] : { ...nativeFile, file_size: 4 } });
     });
-    assert.equal((await client.publish(destination, caption, upload, undefined, general)).messageId, 51);
+    assert.equal((await client.publish(destination, caption, upload, undefined, general, reply_markup)).messageId, 51);
   }
 });
 
