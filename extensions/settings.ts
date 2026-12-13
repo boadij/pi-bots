@@ -1,14 +1,14 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Spacer, Text, decodePrintableKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
-import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type ThreadFilter } from "./github/model.ts";
+import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type ThreadFilter, type GlobalSettings } from "./github/model.ts";
 
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
 type ThreadGroup = { repository: string; kind: ThreadFilter["kind"]; numbers: string };
 export type SettingsDraft = {
   botDirty: boolean;
   globalDirty: boolean;
-  defaultAccount?: string;
+  defaults: GlobalSettings;
   account: Account;
   accountEdited: boolean;
   handle?: string;
@@ -32,7 +32,7 @@ type Options = {
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
-type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount";
+type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount" | "defaultHandle";
 type Action = { kind: "close" | "save" | "discard" | "refresh" | "advanced" | "lifecycle" | "remove" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
@@ -45,7 +45,7 @@ const sourceLabels: Record<(typeof SOURCE_KINDS)[number], string> = {
 function accountLabel(account: Account, defaultAccount?: string): string {
   return account.kind === "global" ? "Default: " + (defaultAccount ?? cli) : account.kind === "named" ? account.login : cli;
 }
-function botValues({ botDirty: _bot, globalDirty: _global, defaultAccount: _default, defaultSenderPending: _pending, ...values }: SettingsDraft) {
+function botValues({ botDirty: _bot, globalDirty: _global, defaults: _defaults, defaultSenderPending: _pending, ...values }: SettingsDraft) {
   return structuredClone(values);
 }
 
@@ -198,12 +198,12 @@ export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, t
 
 export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, lifecycle, remove }: Options): Promise<void> {
   let baseline = botValues(draft);
-  let defaultBaseline = draft.defaultAccount;
+  let defaultBaseline = { ...draft.defaults };
   let diagnostic: string | undefined;
   let selected: Field | "writes" | "advanced" | "lifecycle" | "save" | "discard" | "remove" | undefined;
   const updateDirty = () => {
     draft.botDirty = !isDeepStrictEqual(baseline, botValues(draft));
-    draft.globalDirty = draft.defaultAccount !== defaultBaseline;
+    draft.globalDirty = !isDeepStrictEqual(defaultBaseline, draft.defaults);
   };
   const repoNames = () => draft.repositoryNames ?? draft.repositories.map(repo => repo.nameWithOwner).join(", ");
   const authorLogins = () => draft.authorLogins ?? draft.authors.map(author => author.login).join(", ");
@@ -234,7 +234,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     }
     signal.throwIfAborted();
     const current: Account = global
-      ? draft.defaultAccount ? { kind: "named", login: draft.defaultAccount } : { kind: "cli" }
+      ? draft.defaults.defaultAccount ? { kind: "named", login: draft.defaults.defaultAccount } : { kind: "cli" }
       : draft.account;
     const choices: Account[] = [{ kind: "cli" }];
     if (!global) choices.push({ kind: "global" });
@@ -243,17 +243,20 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     const chosen = await view<Account>(ctx, signal, title, (theme, finish, rows) => {
       const list = new SelectList(choices.map((account, index) => ({
         value: String(index),
-        label: display(account.kind === "global" ? "Use profile default (" + (draft.defaultAccount ?? cli) + ")" : accountLabel(account)),
+        label: display(account.kind === "global" ? "Use profile default (" + (draft.defaults.defaultAccount ?? cli) + ")" : accountLabel(account)),
         description: account.kind === "global" ? "Use this default now; later default changes do not affect this bot." : undefined,
       })), rows, getSelectListTheme());
       list.setSelectedIndex(Math.max(0, choices.findIndex(choice => isDeepStrictEqual(choice, current))));
       list.onSelect = item => finish(choices[Number(item.value)]);
       list.onCancel = () => finish();
-      return panel(theme, title + " · Current: " + display(accountLabel(current, draft.defaultAccount)), list,
+      return panel(theme, title + " · Current: " + display(accountLabel(current, draft.defaults.defaultAccount)), list,
         "Enter Select · Esc Cancel", warning);
     });
     if (!chosen) return;
-    if (global) draft.defaultAccount = chosen.kind === "named" ? chosen.login : undefined;
+    if (global) {
+      if (chosen.kind === "named") draft.defaults.defaultAccount = chosen.login;
+      else delete draft.defaults.defaultAccount;
+    }
     else {
       draft.account = chosen;
       draft.accountEdited = true;
@@ -263,6 +266,14 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     switch (field) {
       case "account": return accountField(false);
       case "defaultAccount": return accountField(true);
+      case "defaultHandle": {
+        const value = await input("Default GitHub handle (empty for automatic)", draft.defaults.defaultHandle ?? "");
+        if (value !== undefined) {
+          if (value) draft.defaults.defaultHandle = value;
+          else delete draft.defaults.defaultHandle;
+        }
+        break;
+      }
       case "handle": {
         const value = await input("Bot handle (e.g. @reviewer)", draft.handle ?? "");
         if (value !== undefined) draft.handle = value;
@@ -352,8 +363,8 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
       const items: SettingItem[] = [
-        field("handle", "Bot handle", draft.handle === undefined ? "Automatic (GitHub login)" : draft.handle, "Address used in GitHub messages."),
-        field("account", "GitHub account", accountLabel(draft.account, draft.defaultAccount), "Account used by this bot, separate from allowed senders."),
+        field("handle", "Bot handle", draft.handle ?? (draft.defaults.defaultHandle === undefined ? "Automatic (GitHub login)" : "Default: " + draft.defaults.defaultHandle), "Address used in GitHub messages."),
+        field("account", "GitHub account", accountLabel(draft.account, draft.defaults.defaultAccount), "Account used by this bot, separate from allowed senders."),
         field("repositories", "Repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories the bot listens to."),
         field("authors", "Allowed senders", senderPending ? "Current CLI user, if verified" : summary(csv(authorLogins()), "None"),
           senderPending ? "Defaults to your verified CLI user."
@@ -422,7 +433,9 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
             { id: "threads", label: "Specific threads", value: threads === undefined ? "All threads" : threads + " selected" },
             { id: "interval", label: "Polling interval", value: draft.pollIntervalSeconds + "s" },
             { id: "label", label: "Receipt label", value: draft.receiptLabelSuffix ? RECEIPT_PREFIX + draft.receiptLabelSuffix : "Disabled" },
-            { id: "defaultAccount", label: "Default GitHub account", value: draft.defaultAccount ?? cli,
+            { id: "defaultHandle", label: "Default GitHub handle", value: draft.defaults.defaultHandle ?? "Automatic (GitHub login)",
+              description: "Used for new GitHub bots; does not change existing bindings." },
+            { id: "defaultAccount", label: "Default GitHub account", value: draft.defaults.defaultAccount ?? cli,
               description: "Used for new GitHub bots; does not change existing bindings." },
           ];
           const choice = await selectSettingsAction(ctx, signal, "Pi Bots settings › GitHub › Advanced", fields);
@@ -436,7 +449,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       } else if (action.kind === "lifecycle" && lifecycle) {
         diagnostic = await lifecycle.run(draft);
         baseline = botValues(draft);
-        defaultBaseline = draft.defaultAccount;
+        defaultBaseline = { ...draft.defaults };
       } else if (draft.botDirty || draft.globalDirty) {
         diagnostic = await save(draft);
         signal.throwIfAborted();
@@ -448,7 +461,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     } finally {
       if (action.kind === "save" && !signal.aborted) {
         if (!draft.botDirty) baseline = botValues(draft);
-        if (!draft.globalDirty) defaultBaseline = draft.defaultAccount;
+        if (!draft.globalDirty) defaultBaseline = { ...draft.defaults };
       }
     }
   }

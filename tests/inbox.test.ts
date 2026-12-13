@@ -713,9 +713,12 @@ test("global settings are profile-local and reject unsafe or unreadable preferen
   const { dir } = await fixture(t);
   const directory = join(dir, "pi-bots");
   const path = join(directory, "settings.json");
-  const settings = { defaultAccount: "My-Bot1" };
+  const settings = { defaultAccount: "My-Bot1", defaultHandle: "@My-Bot1:manager" };
   assert.deepEqual(await readGlobalSettings(dir), {});
   await assert.rejects(saveGlobalSettings(dir, { defaultAccount: "--user" }), /Invalid Pi Bots global settings/);
+  for (const defaultHandle of ["", " ", "bad\nhandle", "Pi-Bots:Received:seen"]) {
+    await assert.rejects(saveGlobalSettings(dir, { defaultHandle }), /Invalid Pi Bots global settings/);
+  }
   assert.deepEqual(await readdir(dir), []);
   await saveGlobalSettings(dir, settings);
   assert.deepEqual(await readGlobalSettings(dir), settings);
@@ -725,7 +728,7 @@ test("global settings are profile-local and reject unsafe or unreadable preferen
   }
   await saveGlobalSettings(dir, {});
   assert.deepEqual(await readGlobalSettings(dir), {});
-  for (const raw of ["{", "[]", '{"defaultAccount":null}', '{"defaultAccount":""}', '{"defaultAccount":"a b"}', '{"extra":true}']) {
+  for (const raw of ["{", "[]", '{"defaultAccount":null}', '{"defaultAccount":""}', '{"defaultAccount":"a b"}', '{"defaultHandle":null}', '{"defaultHandle":42}', '{"extra":true}']) {
     await writeFile(path, raw);
     await assert.rejects(readGlobalSettings(dir), /Pi Bots global settings/);
     await assert.rejects(saveGlobalSettings(dir, settings), /Pi Bots global settings/);
