@@ -1,5 +1,7 @@
 <h1 align="center">Pi Bots 🤖</h1>
 
+<img width="1254" height="1254" alt="image" src="https://github.com/user-attachments/assets/14b83c84-438d-4152-a25e-9e1c465ec6b4" />
+
 <p align="center"><strong>Talk to your Pi agents from GitHub or Telegram.</strong></p>
 <p align="center">Turn any <a href="https://github.com/earendil-works/pi">Pi</a> session into an addressable bot. No additional infrastructure required.</p>
 <p align="center"><a href="#quick-start">Quick start</a> · <a href="#multiple-bots">Multiple bots</a> · <a href="docs/behavior.md">Documentation</a></p>
