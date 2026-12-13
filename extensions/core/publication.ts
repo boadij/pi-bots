@@ -19,7 +19,7 @@ const replyFailureReason = Type.Union([
   Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),
   Type.Literal("destination_rejected"), Type.Literal("verification_failed"), Type.Literal("rate_limited"),
   Type.Literal("cancelled"), Type.Literal("storage_failed"), Type.Literal("write_rejected"),
-  Type.Literal("previously_failed"), Type.Literal("call_id_conflict"),
+  Type.Literal("attachment_rejected"), Type.Literal("previously_failed"), Type.Literal("call_id_conflict"),
 ]);
 export type ReplyFailureReason = Static<typeof replyFailureReason>;
 const replyFailureMessages: Record<ReplyFailureReason, string> = {
@@ -27,6 +27,7 @@ const replyFailureMessages: Record<ReplyFailureReason, string> = {
   authority_changed: "GitHub write authorization changed before submission. Check the session and GitHub authentication.",
   invalid_request: "Expected a GitHub conversation URL, a valid tool-call ID, and a valid Markdown body without a self-mention.",
   destination_rejected: "The GitHub conversation is invalid or outside the configured reply scope.",
+  attachment_rejected: "Attachment is unavailable or not a permitted regular file within the size limit. No message was sent. Use a readable local file outside Pi profile/session storage or an exact verified attachment received in this session.",
   verification_failed: "Could not verify the GitHub credential or conversation. Check authentication and repository access.",
   rate_limited: "GitHub rate limited verification before the reply was submitted.",
   cancelled: "The publication was cancelled before submission.",
@@ -36,7 +37,7 @@ const replyFailureMessages: Record<ReplyFailureReason, string> = {
   call_id_conflict: "This tool-call ID was already used for a different publication.",
 };
 export class WritePreparationError extends Error {
-  readonly reason: "authority_changed" | "cancelled" | "destination_rejected";
+  readonly reason: "authority_changed" | "cancelled" | "destination_rejected" | "attachment_rejected";
   constructor(reason: WritePreparationError["reason"]) {
     super(replyFailureMessages[reason]);
     this.reason = reason;

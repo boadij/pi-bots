@@ -1,6 +1,6 @@
 # 0022: Telegram attachments and binary artifacts
 
-**Status:** Accepted
+**Status:** Accepted; workspace scope superseded by [0023](0023-local-file-upload-authorization.md).
 
 ## Context
 

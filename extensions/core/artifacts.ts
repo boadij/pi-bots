@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { link, lstat, mkdir, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -89,47 +90,52 @@ export async function readRegular(path: string, expected?: BigIntStats, maxBytes
   }
 }
 
-// Trusted local workspaces only. Portable path checks cannot sandbox a hostile directory writer.
-export async function readWorkspaceFile(root: string, cwd: string, path: string, excluded: readonly string[], maxBytes: number): Promise<Buffer> {
-  const unsafe = new Error("Unverified workspace file");
-  try {
-    if (!isAbsolute(root) || !isAbsolute(cwd) || !path || /\p{Cs}/u.test(path) || path.includes("\0") ||
-      /^[\\/]{2}/.test(path) || path.split(/[\\/]/).includes("..") ||
-      (process.platform !== "win32" && (path.includes("\\") || /^[a-z]:/i.test(path)))) throw unsafe;
-    const target = resolve(root, path);
-    const local = relative(root, target);
-    if (!local || resolve(root, local) !== target || isAbsolute(local) || local === ".." || local.startsWith(".." + sep)) throw unsafe;
-    const volume = parse(target).root;
-    const parts = target.slice(volume.length).split(sep);
-    if (process.platform === "win32" && (!/^[a-z]:\\$/i.test(volume) ||
-      (parse(path).root && !/^[a-z]:[\\/]$/i.test(parse(path).root)) ||
-      parts.some(part => /[:. ]$|:|^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(part)))) throw unsafe;
+function checkUploadPath(path: string): void {
+  if (!path || /\p{Cs}/u.test(path) || path.includes("\0")) throw new Error("Invalid upload path");
+  if (process.platform !== "win32") return;
+  const { root } = parse(path);
+  if ((root && !/^[a-z]:[\\/]$/i.test(root)) || path.slice(root.length).split(/[\\/]/).some(part =>
+    part !== "." && part !== ".." && /[. ]$|[:<>"|?*]|\p{Cc}|^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/iu.test(part))) {
+    throw new Error("Invalid upload path");
+  }
+}
 
+export function resolveUploadPath(path: string, cwd: string): string {
+  if (path.startsWith("~/")) path = homedir() + path.slice(1);
+  checkUploadPath(path);
+  if (!isAbsolute(path)) {
+    checkUploadPath(cwd);
+    if (!isAbsolute(cwd)) throw new Error("Invalid upload base");
+  }
+  return resolve(cwd, path);
+}
+
+// Portable path checks cannot sandbox a hostile directory writer.
+export async function readLocalUpload(path: string, excluded: readonly string[], maxBytes: number): Promise<Buffer> {
+  const unsafe = new Error("Unverified local file");
+  try {
+    checkUploadPath(path);
+    if (!isAbsolute(path)) throw unsafe;
+    const target = await realpath(path);
+    checkUploadPath(target);
     async function verify() {
-      if (await realpath(cwd) !== root || await realpath(root) !== root) throw unsafe;
       // Compare identities too: exclusions may have different casing or use a profile symlink.
       const blocked: BigIntStats[] = [];
       for (const store of excluded) {
-        if (!isAbsolute(store) || resolve(store) === volume) throw unsafe;
+        if (!isAbsolute(store)) throw unsafe;
         try { blocked.push(await stat(store, { bigint: true })); }
         catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
       }
-      let component = volume;
-      for (const part of parts) {
-        component = join(component, part);
-        const entry = await lstat(component, { bigint: true });
-        if (entry.isSymbolicLink() || blocked.some(item => item.dev === entry.dev && item.ino === entry.ino) ||
-          await realpath(component) !== component) throw unsafe;
-        if (component === target) {
-          if (!entry.isFile() || entry.nlink !== 1n) throw unsafe;
-          return entry;
-        }
-        if (!entry.isDirectory()) throw unsafe;
+      const file = await lstat(target, { bigint: true });
+      if (!file.isFile() || file.nlink !== 1n) throw unsafe;
+      for (let component = target; ; component = dirname(component)) {
+        const entry = component === target ? file : await lstat(component, { bigint: true });
+        if ((component !== target && !entry.isDirectory()) || blocked.some(item => item.dev === entry.dev && item.ino === entry.ino)) throw unsafe;
+        if (dirname(component) === component) return file;
       }
-      throw unsafe;
     }
     const source = await readRegular(target, await verify(), maxBytes);
-    if (source.stat.nlink !== 1n || !sameFile(source.stat, await verify())) throw unsafe;
+    if (source.stat.nlink !== 1n || await realpath(path) !== target || !sameFile(source.stat, await verify())) throw unsafe;
     return source.bytes;
   } catch { throw unsafe; }
 }

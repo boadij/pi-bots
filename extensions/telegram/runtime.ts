@@ -1,8 +1,7 @@
-import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readWorkspaceFile } from "../core/artifacts.ts";
+import { readLocalUpload, resolveUploadPath } from "../core/artifacts.ts";
 import { Inbox, envelope } from "../core/inbox.ts";
 import {
   digest, fileArtifact, hash, safeFileName, isGitHubRecord, samePersistedValue, hasTelegram, type BoundTelegramState, type ProviderRecord,
@@ -89,7 +88,7 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
     const resolved = resolveTelegramDestination(state, destination);
     if (!resolved || telegramReference(resolved) !== telegramReference(target)) throw new WritePreparationError("destination_rejected");
   };
-  return { b, run, operation, signal, sameSession, assertLive, ctx, uploadRoot: config.uploadRoot };
+  return { b, run, operation, signal, sameSession, assertLive, ctx, uploadsEnabled: config.uploadsEnabled };
 }
 
 function trackTelegram<T>(run: TelegramRun, work: Promise<T>): Promise<T> {
@@ -431,11 +430,11 @@ export function startTelegram(b: SessionRuntime) {
 
 type TelegramWrite = NonNullable<ReturnType<typeof telegramWrite>>;
 
-async function prepareUpload({ b, ctx }: TelegramWrite, root: string, { path, presentation = "document" }: AttachmentInput,
-  check: () => void): Promise<TelegramUpload> {
+async function prepareUpload({ b, ctx }: TelegramWrite, cwd: string, { path: input, presentation = "document" }: AttachmentInput): Promise<TelegramUpload> {
   const max = presentation === "photo" ? photoLimit : documentLimit;
-  if (await realpath(ctx.cwd) !== root || await realpath(root) !== root) throw new WritePreparationError("authority_changed");
-  check();
+  let path: string;
+  try { path = resolveUploadPath(input, cwd); }
+  catch { throw new WritePreparationError("attachment_rejected"); }
   for (const record of Object.values(b.state!.messages)) {
     if (isGitHubRecord(record) || record.source.attachment?.status !== "available") continue;
     const ref = record.source.attachment.artifact;
@@ -457,7 +456,7 @@ async function prepareUpload({ b, ctx }: TelegramWrite, root: string, { path, pr
     if (directory) excluded.push(resolve(directory));
     if (parent) excluded.push(resolve(parent), dirname(resolve(parent)));
   }
-  const bytes = await readWorkspaceFile(root, ctx.cwd, path, excluded, max);
+  const bytes = await readLocalUpload(path, excluded, max).catch(() => { throw new WritePreparationError("attachment_rejected"); });
   return { bytes, presentation, fileName: safeFileName(path) };
 }
 
@@ -467,9 +466,9 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
   const { destination, body } = params;
   const target = b.state && resolveTelegramDestination(b.state, destination);
   if (!target) return reject("destination_rejected");
-  const { uploadRoot, ctx } = telegram;
+  const { uploadsEnabled, ctx } = telegram;
   const cwd = ctx.cwd;
-  if (attachment && !uploadRoot) return reject("not_authorized");
+  if (attachment && uploadsEnabled !== true) return reject("not_authorized");
   if (attachment && run.uploading) {
     // Let a duplicate see the earlier reservation without allocating a second buffer.
     if (run.uploading.id === toolCallId) return run.uploading.reserved.then(() => reject("verification_failed"));
@@ -493,7 +492,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
     const intendedType = group && groupType();
     const check = () => {
       assertLive(destination, target);
-      if (attachment && (ctx.cwd !== cwd || ctx.sessionManager.getSessionId() !== b.id || ctx.sessionManager.getSessionFile() !== b.file)) {
+      if (attachment && (ctx.sessionManager.getSessionId() !== b.id || ctx.sessionManager.getSessionFile() !== b.file)) {
         throw new WritePreparationError("authority_changed");
       }
       // Resolution pins forum mode via the logical topic, but ordinary groups can change type.
@@ -517,10 +516,10 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
     const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
       startedAt: new Date().toISOString(), status: "publishing" };
     let upload: TelegramUpload | undefined;
-    if (attachment && uploadRoot) {
+    if (attachment) {
       try {
         check();
-        upload = await prepareUpload(telegram, uploadRoot, attachment, check);
+        upload = await prepareUpload(telegram, cwd, attachment);
         check();
         validateTelegramUpload(body, upload);
         intent.attachment = { artifact: fileArtifact(upload.bytes, upload.fileName), presentation: upload.presentation };
@@ -536,7 +535,6 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
     return submit(b, intent, sameSession, async () => {
       if (!upload) return;
       check();
-      if (await realpath(ctx.cwd) !== uploadRoot) throw new WritePreparationError("authority_changed");
       const ref = intent.attachment!.artifact;
       if (upload.bytes.length !== ref.size || hash(upload.bytes) !== ref.digest) throw new Error("Snapshot mismatch");
     }, () => {

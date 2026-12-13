@@ -3978,7 +3978,7 @@ test("Telegram acknowledges an accepted command replay without granting consent 
   assert.equal(saved.telegram.config.conversationConsent, undefined);
 });
 
-async function standaloneSession(t: TestContext, fakeFetch: typeof fetch, writesEnabled = true, uploadRoot?: string) {
+async function standaloneSession(t: TestContext, fakeFetch: typeof fetch, writesEnabled = true, uploadsEnabled = false) {
   let polls = 0;
   const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, (input, init) => {
     if (String(input).endsWith("/getUpdates")) polls++;
@@ -3990,10 +3990,7 @@ async function standaloneSession(t: TestContext, fakeFetch: typeof fetch, writes
   const observedAt = saved.telegram.activatedAt!;
   const config = saved.telegram.config;
   config.writesEnabled = writesEnabled;
-  if (uploadRoot) {
-    config.uploadRoot = uploadRoot;
-    s.setCwd(uploadRoot);
-  }
+  if (uploadsEnabled) config.uploadsEnabled = true;
   config.chats = { ...config.chats, "-1001": observedAt, "-22": observedAt, "-33": observedAt };
   config.metadata = { senders: {}, chats: {
     "-22": { type: "group", name: "Team", observedAt },
@@ -4087,7 +4084,7 @@ test("Telegram acquires eligible files once per message, preserves failed outcom
       message_id: 90, document: telegramDocument });
     reactions.push(body.message_id);
     return telegramOk(true);
-  }), true, await uploadWorkspace(t));
+  }), true, true);
   await readyAgain();
   assert.deepEqual(files, ["broken", "temporary", "temporary"]);
   const saved = (await s.observeState())!;
@@ -4113,7 +4110,7 @@ test("Telegram acquires eligible files once per message, preserves failed outcom
     { status: "published", registered: true, reference: "telegram:710:42:0:90" });
   const orphan = await s.inbox.storeFile(Buffer.from("bytes"), "orphan.bin");
   assert.deepEqual((await s.upload("orphan", { path: s.inbox.exposedFilePath(orphan) })).structuredContent,
-    { status: "failed", reason: "verification_failed" });
+    { status: "failed", reason: "attachment_rejected" });
 });
 
 for (const failure of ["pause", "storage"]) test("Telegram holds an attachment update on " + failure, async t => {
@@ -4142,8 +4139,8 @@ for (const failure of ["pause", "storage"]) test("Telegram holds an attachment u
   assert.deepEqual((await s.observeState())?.messages, {});
 });
 
-async function uploadWorkspace(t: TestContext) {
-  const root = await fs.realpath(await mkdtemp(join(tmpdir(), "pi-bots-upload-")));
+async function uploadDirectory(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "pi-bots-upload-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
@@ -4158,8 +4155,9 @@ test("Telegram file publication requires an explicit grant even when writes are 
   assert.deepEqual((await s.observeState())?.replies, {});
 });
 
-test("Telegram binds a file intent to the authorized snapshot, not the mutable workspace path", async t => {
-  const root = await uploadWorkspace(t);
+test("Telegram binds a file intent to the authorized snapshot, not the mutable local path", async t => {
+  const root = await uploadDirectory(t);
+  const other = await uploadDirectory(t);
   const path = join(root, "report.png");
   const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 255]);
   await writeFile(path, bytes);
@@ -4171,27 +4169,36 @@ test("Telegram binds a file intent to the authorized snapshot, not the mutable w
     assert.ok(body.document instanceof File);
     uploads.push(body.document);
     await Promise.race([complete.promise, untilAborted(AbortSignal.timeout(5000))]);
-    return telegramOk({ chat: privateChat, date: 1_800_000_000, from: telegramBot, message_id: 81,
+    return telegramOk({ chat: privateChat, date: 1_800_000_000, from: telegramBot, message_id: 80 + uploads.length,
       caption: body.caption, document: telegramDocument });
-  }), true, root);
+  }), true, true);
+  s.setCwd(root);
+  const notice = String((await s.promptContext()).message?.content);
+  assert.match(notice, /"uploadGrantConfigured":true/);
+  assert.doesNotMatch(notice, /uploadRoot|pi-bots-upload-/);
   const attachment = { path: "report.png" };
   for (const invalid of [{ ...attachment, extra: true }, { ...attachment, presentation: "audio" }]) {
     assert.deepEqual((await s.upload("invalid", invalid)).structuredContent, { status: "failed", reason: "invalid_request" });
   }
   assert.deepEqual((await s.upload("long", attachment, "a".repeat(1025))).structuredContent, { status: "failed", reason: "invalid_request" });
-  s.setCwd(await uploadWorkspace(t));
-  assert.partialDeepStrictEqual((await s.upload("other-root", { path })).structuredContent, { status: "failed" });
-  s.setCwd(root);
   await writeFile(s.file, "private");
   await fs.link(path, join(root, "alias"));
   for (const unsafe of [s.file, root, "missing", "alias"]) {
-    assert.deepEqual((await s.upload("unsafe", { path: unsafe })).structuredContent, { status: "failed", reason: "verification_failed" });
+    const rejected = await s.upload("unsafe", { path: unsafe });
+    assert.deepEqual(rejected.structuredContent, { status: "failed", reason: "attachment_rejected" });
+    assert.equal(rejected.content[0].type, "text");
+    assert.match(rejected.content[0].text, /Use a readable local file outside Pi profile/);
   }
+  assert.deepEqual((await s.observeState())?.replies, {});
+  assert.equal(uploads.length, 0);
   await fs.unlink(join(root, "alias"));
   const save = Inbox.prototype.saveState;
   t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState) {
     await save.call(this, next);
-    if (next.replies.snapshot?.status === "publishing") await writeFile(path, "changed");
+    if (next.replies.snapshot?.status === "publishing") {
+      s.setCwd(other);
+      await writeFile(path, "changed");
+    }
   });
   const publish = async (file = attachment, caption = "literal") => (await s.upload("snapshot", file, caption)).structuredContent;
   const first = publish();
@@ -4203,6 +4210,7 @@ test("Telegram binds a file intent to the authorized snapshot, not the mutable w
   const result = await first;
   assert.deepEqual(result, { status: "published", registered: true, reference: "telegram:710:42:0:81" });
   assert.deepEqual(Buffer.from(await uploads[0].arrayBuffer()), bytes);
+  s.setCwd(root);
   assert.deepEqual(await publish(), { status: "uncertain" });
   await writeFile(path, bytes);
   assert.deepEqual(await publish(), result);
@@ -4211,6 +4219,17 @@ test("Telegram binds a file intent to the authorized snapshot, not the mutable w
   assert.deepEqual(await publish(attachment, "different"), { status: "uncertain" });
   assert.deepEqual((await s.upload("snapshot", { ...attachment, presentation: "photo" }, "literal")).structuredContent, { status: "uncertain" });
   assert.equal(uploads.length, 1);
+  s.setCwd(other);
+  assert.deepEqual(await publish(), { status: "uncertain" });
+  assert.deepEqual((await s.upload("external", { path })).structuredContent,
+    { status: "published", registered: true, reference: "telegram:710:42:0:82" });
+  assert.deepEqual(Buffer.from(await uploads[1].arrayBuffer()), bytes);
+  s.selections.push("Telegram", 0, "File uploads");
+  await s.command("bot-config");
+  assert.match(String((await s.promptContext()).message?.content), /"uploadGrantConfigured":false/);
+  assert.deepEqual((await s.upload("revoked", { path })).structuredContent, { status: "failed", reason: "not_authorized" });
+  assert.deepEqual(await publish({ path }), { status: "uncertain" });
+  assert.equal(uploads.length, 2);
 });
 
 test("bot_send discovers authorized conversations and publishes from a local turn without incoming history", async t => {
@@ -4827,6 +4846,7 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   const original = await seedTelegram(a.inbox, "move-a", a.file, accounts);
   const at = original.telegram.activatedAt!;
+  original.telegram.config.uploadsEnabled = true;
   original.telegram.config.chats["-1001"] = at;
   original.telegram.config.conversationReception = { "-1001": { topics: { "13": at } } };
   original.telegram.config.conversationConsent = { "-1001": { "42": { allowed: true, decidedAt: at, messageId: 5 } } };
@@ -4849,6 +4869,7 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.deepEqual(Object.keys(moved.telegram.config.chats), ["42", "-1001"]);
   assert.deepEqual(moved.telegram.config.conversationReception, { "-1001": { topics: { "13": moved.telegram.activatedAt } } });
   assert.equal(moved.telegram.config.conversationConsent, undefined);
+  assert.equal(moved.telegram.config.uploadsEnabled, undefined);
   assert.match(b.confirmationMessages.at(-1) ?? "", /Selected topics: 13/);
   assert.deepEqual(Object.keys(moved.telegram.config.senders), ["42"]);
   assert.match(b.confirmationMessages.at(-1) ?? "", /Authorized chats: Private chat 42/);
@@ -4867,6 +4888,7 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   const restored = await a.inbox.peekState();
   assert.ok(hasTelegram(restored) && restored.telegram.active && restored.telegram.config.assignmentId);
   assert.notEqual(restored.telegram.config.assignmentId, moved.telegram.config.assignmentId);
+  assert.equal(restored.telegram.config.uploadsEnabled, undefined);
   assert.equal(accounts.reservation("710")?.sessionId, "move-a");
   assert.deepEqual(await b.inbox.peekState(), moved);
 });

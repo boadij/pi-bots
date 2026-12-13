@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { realpath } from "node:fs/promises";
 import test from "node:test";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
@@ -48,7 +47,7 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
   return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
 }
 
-test("Telegram file access requires confirmation, binds the canonical workspace and can be revoked independently", async () => {
+test("Telegram file access requires confirmation, independent of cwd and writes, and can be revoked", async () => {
   const owner = { sessionId: "session", assignmentId: "assignment" };
   const config = { botId: "710", assignmentId: owner.assignmentId, writesEnabled: false, chats: {}, senders: {} };
   const registry = {
@@ -58,10 +57,9 @@ test("Telegram file access requires confirmation, binds the canonical workspace 
   };
   const prompts: string[] = [];
   const saved: unknown[] = [];
-  const cwd = import.meta.dirname;
   const b = {
     id: owner.sessionId, telegram: {}, github: {}, state: { telegram: { active: false, activatedAt: new Date().toISOString(), config } },
-    ctx: { cwd, ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; } } },
+    ctx: { ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; } } },
     inbox: { peekState: () => b.state },
     coordinator: {
       registry: () => registry, bound: () => true, serialized: (work: () => Promise<boolean>) => work(), reconcile() {}, schedulePump() {},
@@ -74,10 +72,11 @@ test("Telegram file access requires confirmation, binds the canonical workspace 
   } as unknown as SessionRuntime;
   const actions = [config.botId, "uploads", "uploads", "uploads"];
   await telegramSettings(async () => actions.shift(), b, new AbortController().signal);
-  const uploadRoot = await realpath(cwd);
-  assert.ok(prompts[0]?.includes(uploadRoot));
+  assert.equal(prompts[0], prompts[1]);
+  assert.match(prompts[0]!, /process permissions.*outside the workspace/);
+  assert.match(prompts[0]!, /read tool do not apply.*host policy/);
   assert.match(prompts[0]!, /raw bytes.*Telegram/);
-  assert.deepEqual(saved, [{ ...config, uploadRoot }, config]);
+  assert.deepEqual(saved, [{ ...config, uploadsEnabled: true }, config]);
 });
 
 test("native Telegram waiting dialog cancels work and closes when work finishes", async () => {

@@ -22,7 +22,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     promptSnippet: "Send a Telegram message or reply, or post a GitHub comment.",
     promptGuidelines: [
       "For Telegram, use a conversation reference for a new message or an exact message reference for a native reply.",
-      "Send files only when explicitly authorized, from the granted workspace or a verified file received in this session. Default: document up to 50 MB. Explicit photos must be JPEG/PNG up to 10 MB and may be transformed.",
+      "Send files only when explicitly authorized. Use a readable local path (relative to the current working directory or absolute), or an exact verified received attachment. Do not create outgoing files in Pi profile/session storage. Default: document up to 50 MB. Explicit photos must be JPEG/PNG up to 10 MB and may be transformed.",
       "Do not include your own literal bot handle in outgoing messages.",
       "Verify uncertain publications before retrying; never automatically resend or fall back to another format. A published message must not be reposted to fix local registration.",
     ],

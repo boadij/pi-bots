@@ -57,7 +57,7 @@ Open `/bot-config` → **Telegram**. Create, select or import a bot and follow t
 
 As an authorized operator, you can also add your bot to groups, where it can follow the conversation and reply when useful. Before adding it, review and share the [group disclosure and consent instructions](docs/behavior.md#group-conversations). Ordinary human messages require both sender authorization and individual consent.
 
-Send a document or photo with or without a caption. Pi gets a [verified local path or an unavailable reason](docs/behavior.md#receiving-telegram-files). [File uploads](docs/behavior.md#telegram-file-uploads) are off by default. Enable them only if your host allows raw file access and disclosure. Then try: “Send ./report.pdf to the Release topic as a document.”
+Send a document or photo with or without a caption. Pi gets a [verified local path or an unavailable reason](docs/behavior.md#receiving-telegram-files). [File uploads](docs/behavior.md#telegram-file-uploads) are off by default. Enable them only if your host permits raw file access and disclosure beyond the workspace. Former workspace grants require fresh confirmation. Then try: “Send ./report.pdf to the Release topic as a document.”
 
 Keep Pi running to receive messages. Both providers can run in the same session and share the agent's context, not separate privacy boundaries. Replies are not forwarded automatically.
 
