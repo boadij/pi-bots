@@ -19,7 +19,8 @@ paused or unavailable provider. Keep the existing single-outstanding-dispatch
 and exact-receipt rules; fan-in is a separate change.
 
 The single-outstanding-dispatch restriction is superseded by
-[ADR 0015](0015-recipient-side-fan-in.md). The other decisions remain in force.
+[ADR 0015](0015-recipient-side-fan-in.md). The public tool interface below is superseded by
+[ADR 0021](0021-unified-conversation-publication.md). The other decisions remain in force.
 
 Use an exclusive profile-local session writer lock for startup recovery
 and inbox mutations. Retain the independent Telegram account

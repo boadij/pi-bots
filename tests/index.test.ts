@@ -75,7 +75,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
       assert.equal(commandHandlers.has(name), false, "command names must be unique");
       commandHandlers.set(name, options.handler);
     },
-    registerTool: (tool: ToolDefinition) => { assert.equal(tool.name, "bot_reply"); reply = tool; },
+    registerTool: (tool: ToolDefinition) => { assert.equal(reply, undefined); assert.equal(tool.name, "bot_send"); reply = tool; },
     registerMessageRenderer: (name: string, render: MessageRenderer) => {
       assert.ok(name === "pi-bots-github" || name === "pi-bots-telegram" || name === "pi-bots-config");
       assert.ok(!renderers.has(name));
@@ -143,7 +143,7 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
     let idle = true;
     const ctx = {
       cwd: dir, mode, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
-      tools: [], executeTool: async () => assert.fail("bot_reply must not invoke another tool"),
+      tools: [], executeTool: async () => assert.fail("bot_send must not invoke another tool"),
       sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [],
         buildSessionProjection: () => ({ messages: projectedMessages.map(message => ({ ...message, role: "custom" })) }) },
       ui: {
@@ -213,8 +213,9 @@ async function harness(t: TestContext, scan: Scan, identity: (login?: string) =>
         edits.push(script);
         return commandHandlers.get("bot-config")!("", ctx);
       },
-      reply: (id: string, body = "Plain reply", signal?: AbortSignal, thread = "https://github.com/owner/repo/issues/1") =>
-        reply.execute(id, { thread, body }, signal, undefined, ctx),
+      execute: (params: Record<string, string>) => reply.execute("validation", params, undefined, undefined, ctx),
+      reply: (id: string, body = "Plain reply", signal?: AbortSignal, destination = "https://github.com/owner/repo/issues/1") =>
+        reply.execute(id, { destination, body }, signal, undefined, ctx),
     };
   };
   return { session, sent, github, dir, reply, renderer, configRenderer, failNextSubmission: () => { failSubmission = true; }, pinCalls: () => pinCalls, repositoryCalls: () => repositoryCalls };
@@ -2274,7 +2275,7 @@ const publishedFixture = (n: number) => ({
   url: "https://github.com/owner/repo/issues/1#issuecomment-" + n,
 });
 
-test("bot_reply publishes during routine same-credential poll revalidation", async t => {
+test("bot_send publishes during routine same-credential poll revalidation", async t => {
   const clock = pollClock(t);
   const resolving = gate<void>(), resumeResolution = gate<void>(), resumeAccount = gate<void>();
   let holdAccount = false, accountPending = false, mutations = 0;
@@ -2317,8 +2318,8 @@ test("bot_reply publishes during routine same-credential poll revalidation", asy
     await waitFor(() => accountPending);
     assert.deepEqual(await s.promptContext(), { sections: before.sections, message: undefined });
     resumeResolution.release();
-    const { url, contentId } = publishedFixture(1);
-    assert.deepEqual((await reply).structuredContent, { status: "published", url, contentId, registered: true });
+    const { url } = publishedFixture(1);
+    assert.deepEqual((await reply).structuredContent, { status: "published", reference: url, registered: true });
     assert.equal(mutations, 1);
     assert.equal((await s.state())!.replies["parent/0"].status, "published");
   } finally {
@@ -2328,7 +2329,7 @@ test("bot_reply publishes during routine same-credential poll revalidation", asy
 });
 
 for (const overlap of ["new capture", "durable intent", "failed poll account check"] as const) {
-  test("bot_reply overlaps routine poll verification: " + overlap, async t => {
+  test("bot_send overlaps routine poll verification: " + overlap, async t => {
     const clock = pollClock(t);
     const accountEntered = gate<void>(), resumeAccount = gate<void>();
     const intentEntered = gate<void>(), resumeIntent = gate<void>();
@@ -2392,8 +2393,8 @@ for (const overlap of ["new capture", "durable intent", "failed poll account che
         resumeIntent.release();
         reply ??= s.reply("parent/0");
       }
-      const { url, contentId } = publishedFixture(1);
-      assert.deepEqual((await reply).structuredContent, { status: "published", url, contentId, registered: true });
+      const { url } = publishedFixture(1);
+      assert.deepEqual((await reply).structuredContent, { status: "published", reference: url, registered: true });
       assert.equal(mutations, 1);
       assert.equal((await s.state())!.replies[overlap === "failed poll account check" ? "parent/1" : "parent/0"].status, "published");
     } finally {
@@ -2485,8 +2486,8 @@ for (const scenario of ["destination", "superseded destination", "cancelled dest
         const liveSession = replacement ?? s;
         if (!replacement) await clock.scheduled();
         assert.equal((await liveSession.state())!.github.active, true);
-        const { url, contentId } = publishedFixture(1);
-        assert.deepEqual((await liveSession.reply("parent/1")).structuredContent, { status: "published", url, contentId, registered: true });
+        const { url } = publishedFixture(1);
+        assert.deepEqual((await liveSession.reply("parent/1")).structuredContent, { status: "published", reference: url, registered: true });
       }
     } finally {
       rejectApi.release();
@@ -2597,8 +2598,8 @@ test("initial pin failure does not authorize replies before polling recovery", a
   assert.deepEqual((await s.state())!.replies, {});
   await clock.tick();
   await clock.scheduled();
-  const { url, contentId } = publishedFixture(1);
-  assert.deepEqual((await s.reply("after-recovery")).structuredContent, { status: "published", url, contentId, registered: true });
+  const { url } = publishedFixture(1);
+  assert.deepEqual((await s.reply("after-recovery")).structuredContent, { status: "published", reference: url, registered: true });
   assert.equal(mutations, 1);
 });
 
@@ -2648,8 +2649,8 @@ test("a delayed reply credential rejection cannot pause a recovered listener", a
   }
   assert.deepEqual((await oldReply).structuredContent, { status: "failed", reason: "authority_changed" });
   assert.equal(mutations, 0);
-  const { url, contentId } = publishedFixture(1);
-  assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "published", url, contentId, registered: true });
+  const { url } = publishedFixture(1);
+  assert.deepEqual((await s.reply("parent/1")).structuredContent, { status: "published", reference: url, registered: true });
   assert.equal(mutations, 1);
   assert.equal((await s.state())!.github.active, true);
 });
@@ -2699,7 +2700,7 @@ test("ordinary scan stops admitting messages after a concurrent reply fences its
   assert.deepEqual(saved.replies, {});
 });
 
-test("bot_reply uses exact direct and nested keys, saves intent before mutation, and deduplicates concurrent and replayed calls", async t => {
+test("bot_send uses exact direct and nested keys, saves intent before mutation, and deduplicates concurrent and replayed calls", async t => {
   const inFlight = gate<void>();
   const entered = gate<void>();
   let calls = 0;
@@ -2732,11 +2733,17 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   assert.equal(h.reply.exposure, "direct");
   assert.deepEqual(h.reply.annotations, { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true });
   assert.ok(h.reply.outputSchema);
+  const valid = { destination: "https://github.com/owner/repo/issues/1", body: "Message" };
+  assert.ok(Check(h.reply.parameters, valid));
+  const legacy = { thread: valid.destination, body: valid.body };
+  assert.ok(!Check(h.reply.parameters, legacy));
+  assert.ok(!Check(h.reply.parameters, { ...valid, thread: valid.destination }));
   const id = "reply-dedup";
   const s = h.session(id);
   await s.start();
   await s.command("bot", "@bot");
   await waitFor(async () => Object.keys((await s.state())!.github.checkpoints).length);
+  assert.deepEqual((await s.execute(legacy)).structuredContent, { status: "failed", reason: "invalid_request" });
   const first = s.reply("parent/0");
   try {
     await Promise.race([entered.promise, first.then(result => assert.fail(JSON.stringify(result)))]);
@@ -2749,7 +2756,8 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   } finally { inFlight.release(); }
   const result = await first;
   const { url, contentId } = publishedFixture(1);
-  assert.deepEqual(result.structuredContent, { status: "published", url, contentId, registered: true });
+  assert.deepEqual(result.structuredContent, { status: "published", reference: url, registered: true });
+  assert.ok(Check(h.reply.outputSchema, result.structuredContent));
   assert.equal(result.isError, false);
   assert.deepEqual((await s.reply("parent/0")).structuredContent, result.structuredContent);
   assert.deepEqual((await s.reply("parent/0", "Changed body")).structuredContent, { status: "uncertain" });
@@ -2780,7 +2788,7 @@ test("bot_reply uses exact direct and nested keys, saves intent before mutation,
   assert.equal(calls, 3);
 });
 
-test("bot_reply distinguishes rejected and uncertain nested outcomes, never reposts, and surfaces uncertainty in status", async t => {
+test("bot_send distinguishes rejected and uncertain nested outcomes, never reposts, and surfaces uncertainty in status", async t => {
   let calls = 0;
   const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
     resolveReply: async () => replyDestination,
@@ -2815,7 +2823,7 @@ test("bot_reply distinguishes rejected and uncertain nested outcomes, never repo
   assert.equal(calls, 2);
 });
 
-test("bot_reply failure reasons are schema-valid and omit remote and storage details", async t => {
+test("bot_send failure reasons are schema-valid and omit remote and storage details", async t => {
   const clock = pollClock(t);
   const secret = "secret sentinel";
   let failure: GithubError | undefined;
@@ -2863,7 +2871,7 @@ test("bot_reply failure reasons are schema-valid and omit remote and storage det
   assert.deepEqual((await s.state())!.replies, {});
 });
 
-test("bot_reply reports an authentication rejection from pin acquisition, not cancellation from its own pause", async t => {
+test("bot_send reports an authentication rejection from pin acquisition, not cancellation from its own pause", async t => {
   const clock = pollClock(t);
   const h = await harness(t, async () => noMessages, undefined, undefined, undefined, undefined, {
     resolveReply: async () => assert.fail("A rejected credential cannot resolve a destination"),
@@ -2881,7 +2889,7 @@ test("bot_reply reports an authentication rejection from pin acquisition, not ca
   assert.deepEqual((await s.state())!.replies, {});
 });
 
-test("bot_reply reports a verified URL if the atomic outcome write fails, without enabling a repost", async t => {
+test("bot_send reports a verified URL if the atomic outcome write fails, without enabling a repost", async t => {
   const save = Inbox.prototype.saveState;
   t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
     if (next.replies["parent/0"]?.status === "published") {
@@ -2899,8 +2907,8 @@ test("bot_reply reports a verified URL if the atomic outcome write fails, withou
   await s.command("bot", "@bot");
   await waitFor(async () => Object.keys((await s.state())!.github.checkpoints).length);
   const result = await s.reply("parent/0");
-  const { url, contentId } = publishedFixture(1);
-  assert.deepEqual(result.structuredContent, { status: "published", url, contentId, registered: false });
+  const { url } = publishedFixture(1);
+  assert.deepEqual(result.structuredContent, { status: "published", reference: url, registered: false });
   assert.equal(result.isError, true);
   assert.match(JSON.stringify(result.content), /Local registration failed/);
   await s.start();
@@ -2911,7 +2919,7 @@ test("bot_reply reports a verified URL if the atomic outcome write fails, withou
   assert.deepEqual((await s.state())?.reactionTargets, {});
 });
 
-test("bot_reply fences nested calls by repository, thread, session, and cancellation after writing the intent", async t => {
+test("bot_send fences nested calls by repository, thread, session, and cancellation after writing the intent", async t => {
   const abort = new AbortController();
   const save = Inbox.prototype.saveState;
   t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: GitHubState) {
@@ -3030,7 +3038,7 @@ test("named candidate failure leaves live authority intact; switching carries qu
   assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "applied", accountId: account.id });
 });
 
-test("bot_reply recognizes a historical publication or uncertainty after a deliberate account switch", async t => {
+test("bot_send recognizes a historical publication or uncertainty after a deliberate account switch", async t => {
   const named = { id: "named-id", login: "named" };
   let calls = 0;
   const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account,
@@ -3678,7 +3686,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   const configuration = await s.promptContext("custom");
   assert.ok(configuration.message);
   assert.match(String(configuration.message.content), /"platform":"Telegram","botId":"710"/);
-  assert.doesNotMatch(String(configuration.message.content), /synthetic_telegram_token/);
+  assert.doesNotMatch(String(configuration.message.content), /synthetic_telegram_token|telegram:710:-22:/);
   assert.doesNotMatch(configuration.sections.pi_bots, /"platform"|"botId"|synthetic_telegram_token/);
   s.projectedMessages.push(configuration.message);
   assert.deepEqual(await s.promptContext(), { sections: configuration.sections, message: undefined });
@@ -3729,9 +3737,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.doesNotMatch(s.notifications.at(-1) ?? "", /Delivery reaction unavailable or uncertain/);
   s.setIdle(true);
   assert.deepEqual((await s.reply("bad", undefined, undefined, "telegram:710:-1001:12:9")).structuredContent, { status: "failed", reason: "destination_rejected" });
+  assert.deepEqual((await s.reply("migrated", undefined, undefined, "telegram:710:-22:0")).structuredContent,
+    { status: "failed", reason: "destination_rejected" });
   const reference = "telegram:710:-1001:13:9";
   const result = await s.reply("native", undefined, undefined, reference);
-  assert.deepEqual(result.structuredContent, { status: "published", thread: "telegram:710:-1001:13:90", registered: true });
+  assert.deepEqual(result.structuredContent, { status: "published", reference: "telegram:710:-1001:13:90", registered: true });
   assert.deepEqual((await s.reply("native", undefined, undefined, reference)).structuredContent, result.structuredContent);
   assert.equal(sends, 1);
   const pendingWrite = s.reply("settling", undefined, undefined, reference);
@@ -3743,7 +3753,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
     assert.equal(accounts.reservation("710")?.sessionId, "telegram-native");
     assert.equal((await s.inbox.peekState())?.telegram?.active, true);
   } finally { mutationSettled.release(); }
-  assert.deepEqual((await pendingWrite).structuredContent, { status: "published", thread: "telegram:710:-1001:13:91", registered: true });
+  assert.deepEqual((await pendingWrite).structuredContent, { status: "published", reference: "telegram:710:-1001:13:91", registered: true });
   await unbinding;
   assert.equal(activePolls, 0);
   assert.equal(accounts.reservation("710"), undefined);
@@ -3958,6 +3968,210 @@ test("Telegram acknowledges an accepted command replay without granting consent 
   assert.equal(saved.telegram.config.conversationConsent, undefined);
 });
 
+async function standaloneSession(t: TestContext, fakeFetch: typeof fetch, writesEnabled = true) {
+  let polls = 0;
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, (input, init) => {
+    if (String(input).endsWith("/getUpdates")) polls++;
+    return fakeFetch(input, init);
+  });
+  const id = "telegram-standalone";
+  const s = h.session(id);
+  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const observedAt = saved.telegram.activatedAt!;
+  const config = saved.telegram.config;
+  config.writesEnabled = writesEnabled;
+  config.chats = { ...config.chats, "-1001": observedAt, "-22": observedAt, "-33": observedAt };
+  config.metadata = { senders: {}, chats: {
+    "-22": { type: "group", name: "Team", observedAt },
+    "-1001": { type: "supergroup", isForum: true, name: forum.title, observedAt,
+      topics: Object.fromEntries(Array.from({ length: 65 }, (_, i) => [i + 10, { messageId: i + 10 }])) },
+  } };
+  await s.inbox.saveState(saved);
+  await s.start();
+  await waitFor(() => polls > 0);
+  return { h, s, readyAgain: () => waitFor(() => polls > 1) };
+}
+
+test("bot_send discovers authorized conversations and publishes from a local turn without incoming history", async t => {
+  const group = { id: -22, type: "group", title: "Team" };
+  const reads: unknown[] = [];
+  let sends = 0;
+  const { h, s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") return untilAborted(signal);
+    const chat = body.chat_id === -22 ? group : body.chat_id === 42 ? privateChat : forum;
+    if (method === "getChat") {
+      reads.push(body.chat_id);
+      return telegramOk(chat);
+    }
+    assert.equal(method, "sendRichMessage");
+    const sent = { chat, date: 1_800_000_000, from: telegramBot, message_id: ++sends + 100, rich_message: { blocks: [] } };
+    if (sends === 5) {
+      assert.deepEqual(body.reply_parameters, { message_id: 103, allow_sending_without_reply: false });
+      assert.equal(Object.hasOwn(body, "message_thread_id"), false);
+      return telegramOk({ ...sent, message_thread_id: 103, reply_to_message: { ...sent, message_id: 103 } });
+    }
+    assert.equal(Object.hasOwn(body, "reply_parameters"), false);
+    return telegramOk(body.message_thread_id ? { ...sent, message_thread_id: body.message_thread_id, is_topic_message: true } : sent);
+  }));
+  const { message } = await s.promptContext();
+  assert.ok(message);
+  s.projectedMessages.push(message);
+  assert.equal((await s.promptContext()).message, undefined);
+  const content = String(message.content);
+  const { destinations } = JSON.parse(content.slice(content.indexOf("{"))).bindings[0];
+  const [topics, team, unknown, operator] = destinations;
+  assert.equal(destinations.length, 4);
+  assert.equal(topics.topics.length, 65);
+  assert.match(topics.coverage, /truncated/);
+  assert.deepEqual(topics.topics[0], { name: "General", reference: "telegram:710:-1001:1" });
+  assert.deepEqual(topics.topics[1], { name: "11", reference: "telegram:710:-1001:11" });
+  assert.equal(team.reference, "telegram:710:-22:0");
+  assert.equal(operator.reference, "telegram:710:42:0");
+  assert.equal(unknown.reference, undefined);
+  assert.equal(unknown.status, "route unknown");
+  assert.deepEqual((await s.observeState())?.messages, {});
+  const send = async (id: string, destination: string, reference: string) => {
+    const result = await s.reply(id, undefined, undefined, destination);
+    assert.deepEqual(result.structuredContent, { status: "published", reference, registered: true });
+    assert.ok(h.reply.outputSchema && Check(h.reply.outputSchema, result.structuredContent));
+  };
+  await send("private", operator.reference, "telegram:710:42:0:101");
+  await send("team", team.reference, "telegram:710:-22:0:102");
+  await send("general", topics.topics[0].reference, "telegram:710:-1001:0:103");
+  // Truncation affects only discovery, not the authorized observed topic set.
+  await send("topic", "telegram:710:-1001:10", "telegram:710:-1001:10:104");
+  await send("anchor", "telegram:710:-1001:0:103", "telegram:710:-1001:103:105");
+  assert.deepEqual(reads, [-22, -1001, -1001]);
+  await send("team", team.reference, "telegram:710:-22:0:102");
+  assert.deepEqual((await s.reply("team", undefined, undefined, operator.reference)).structuredContent, { status: "uncertain" });
+  assert.equal(sends, 5);
+  await s.command("bot-stop");
+  assert.deepEqual((await s.reply("paused", undefined, undefined, "telegram:710:-22:0")).structuredContent,
+    { status: "failed", reason: "not_authorized" });
+});
+
+for (const change of ["rename", "close", "remove"] as const) test("Telegram rechecks the observed route after getChat: " + change, async t => {
+  let started = false;
+  let acknowledged = false;
+  const date = 1_800_000_000;
+  let polls = 0;
+  let sends = 0;
+  const { s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      if (++polls === 1) {
+        await waitFor(() => started || signal.aborted);
+        return telegramOk([{ update_id: 1, ...(change === "remove" ? { my_chat_member: { chat: forum, date, from: telegramHuman,
+          old_chat_member: { user: telegramBot, status: "member" }, new_chat_member: { user: telegramBot, status: "left" } } } :
+          { message: { chat: forum, date, from: telegramHuman, message_id: 100, message_thread_id: 13, is_topic_message: true,
+            ...(change === "close" ? { forum_topic_closed: {} } : { forum_topic_edited: { name: 'New "title"' } }) } }) }]);
+      }
+      if (body.offset === 2) acknowledged = true;
+      return untilAborted(signal);
+    }
+    if (method === "getChat") {
+      started = true;
+      await waitFor(() => acknowledged);
+      return telegramOk(forum);
+    }
+    sends++;
+    return telegramOk({ chat: forum, date, from: telegramBot, message_id: 101, message_thread_id: 13,
+      is_topic_message: true, rich_message: { blocks: [] } });
+  }));
+  const before = (await s.promptContext()).message;
+  assert.ok(before);
+  s.projectedMessages.push(before);
+  const result = await s.reply("preflight", undefined, undefined, "telegram:710:-1001:13");
+  assert.ok(acknowledged);
+  const updated = (await s.promptContext()).message;
+  assert.ok(updated);
+  const after = String(updated.content);
+  if (change === "rename") {
+    assert.ok(after.includes(JSON.stringify('New "title"')));
+    assert.deepEqual(result.structuredContent, { status: "published", reference: "telegram:710:-1001:13:101", registered: true });
+    assert.equal(sends, 1);
+  } else {
+    assert.doesNotMatch(after, /"telegram:710:-1001:13"/);
+    if (change === "remove") assert.doesNotMatch(after, /telegram:710:-1001:/);
+    else assert.match(after, /closed/);
+    assert.equal(result.isError, true);
+    assert.deepEqual((await s.observeState())?.replies, {});
+    assert.equal(sends, 0);
+  }
+});
+
+for (const fence of ["disabled", "cancelled", "assignment", "session", "topology", "rate limit", "private topics"] as const)
+  test("Telegram standalone preparation fails before reservation: " + fence, async t => {
+    const abort = new AbortController();
+    let reads = 0;
+    let sends = 0;
+    const fakeFetch = telegramFixture(async (method, _body, signal) => {
+      if (method === "getUpdates") return untilAborted(signal);
+      if (method !== "getChat") { sends++; return telegramOk({}); }
+      reads++;
+      if (fence === "cancelled") abort.abort();
+      if (fence === "assignment") t.mock.method(TelegramAccounts.prototype, "reservation", () => undefined);
+      if (fence === "topology") return telegramOk({ ...forum, is_forum: false });
+      if (fence === "rate limit") return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 30 } }, { status: 429 });
+      return telegramOk(forum);
+    });
+    const { h, s } = await standaloneSession(t, (input, init) => fence === "private topics" && String(input).endsWith("/getMe") ?
+      Promise.resolve(telegramOk({ ...telegramBot, has_topics_enabled: true })) : fakeFetch(input, init), fence !== "disabled");
+    if (fence === "session") await h.session("replacement").start();
+    const result = await s.reply("blocked", undefined, abort.signal, fence === "private topics" ? "telegram:710:42:0" : "telegram:710:-1001:1");
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, { status: "failed", reason: fence === "disabled" || fence === "session" ? "not_authorized" :
+      fence === "rate limit" ? "rate_limited" : fence === "assignment" ? "authority_changed" : fence === "cancelled" ? "cancelled" : "destination_rejected" });
+    assert.equal(reads, ["disabled", "session", "private topics"].includes(fence) ? 0 : 1);
+    assert.equal(sends, 0);
+    assert.deepEqual((await s.observeState())?.replies, {});
+  });
+
+test("Telegram standalone sends never replay ambiguous or verified but unregistered publications", async t => {
+  let sends = 0;
+  const { s, readyAgain } = await standaloneSession(t, telegramFixture(async (method, _body, signal) => {
+    if (method === "getUpdates") return untilAborted(signal);
+    assert.equal(method, "sendRichMessage");
+    if (++sends === 1) return telegramOk({});
+    return telegramOk({ chat: privateChat, date: 1_800_000_000, from: telegramBot, message_id: 90, rich_message: { blocks: [] } });
+  }));
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState) {
+    if (next.replies.unregistered?.status === "published") throw new Error("controlled storage failure");
+    await save.call(this, next);
+  });
+  const send = (id: string) => s.reply(id, undefined, undefined, "telegram:710:42:0");
+  assert.deepEqual((await send("ambiguous")).structuredContent, { status: "uncertain" });
+  const confirmed = await send("unregistered");
+  assert.equal(confirmed.isError, true);
+  assert.deepEqual(confirmed.structuredContent, { status: "published", reference: "telegram:710:42:0:90", registered: false });
+  await s.start();
+  await readyAgain();
+  for (const id of ["ambiguous", "unregistered"]) assert.deepEqual((await send(id)).structuredContent, { status: "uncertain" });
+  assert.deepEqual((await s.reply("not-owned", undefined, undefined, "telegram:710:42:0:90")).structuredContent,
+    { status: "failed", reason: "destination_rejected" });
+  assert.equal(sends, 2);
+});
+
+test("Telegram standalone cancellation after durable reservation fences submission", async t => {
+  let sends = 0;
+  const { s } = await standaloneSession(t, telegramFixture(async (method, _body, signal) => {
+    if (method === "getUpdates") return untilAborted(signal);
+    if (method === "getChat") return telegramOk(forum);
+    sends++;
+    return telegramOk({});
+  }));
+  const abort = new AbortController();
+  const save = Inbox.prototype.saveState;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState) {
+    await save.call(this, next);
+    if (next.replies.reserved?.status === "publishing") abort.abort();
+  });
+  const result = await s.reply("reserved", undefined, abort.signal, "telegram:710:-1001:13");
+  assert.deepEqual(result.structuredContent, { status: "failed", reason: "cancelled" });
+  assert.equal((await s.observeState())?.replies.reserved.status, "failed");
+  assert.equal(sends, 0);
+});
+
 test("Telegram replies to General roots and registered results preserve generic threads without routing to them", async t => {
   const id = "telegram-general";
   const target = { botId: "710", chatId: "-1001", messageId: 50 };
@@ -3998,9 +4212,9 @@ test("Telegram replies to General roots and registered results preserve generic 
   await waitFor(() => acknowledged);
   assert.ok((await s.observeState())?.messages[telegramEventId(target)]);
   const reply = await s.reply("general", "Reply", undefined, "telegram:710:-1001:0:50");
-  assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:50:51", registered: true });
+  assert.deepEqual(reply.structuredContent, { status: "published", reference: "telegram:710:-1001:50:51", registered: true });
   const followup = await s.reply("followup", "More", undefined, "telegram:710:-1001:50:51");
-  assert.deepEqual(followup.structuredContent, { status: "published", thread: "telegram:710:-1001:50:52", registered: true });
+  assert.deepEqual(followup.structuredContent, { status: "published", reference: "telegram:710:-1001:50:52", registered: true });
 });
 
 test("Telegram reply authority survives metadata admission while awaiting intent reservation", async t => {
@@ -4045,14 +4259,14 @@ test("Telegram reply authority survives metadata admission while awaiting intent
     await waitFor(() => Promise.race([entered.promise.then(() => true), delay(10, false)]));
     const reply = s.reply("metadata-overlap", undefined, undefined, "telegram:710:42:0:7");
     resume.release();
-    assert.deepEqual((await reply).structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    assert.deepEqual((await reply).structuredContent, { status: "published", reference: "telegram:710:42:0:90", registered: true });
     const after = await s.inbox.peekState();
     assert.ok(hasTelegram(after));
     assert.equal(after.telegram.config.metadata?.senders["42"]?.name, "Renamed");
     assert.equal(after.replies["metadata-overlap"].status, "published");
     assert.equal(sends, 1);
     assert.deepEqual((await s.reply("metadata-overlap", undefined, undefined, "telegram:710:42:0:7")).structuredContent,
-      { status: "published", thread: "telegram:710:42:0:90", registered: true });
+      { status: "published", reference: "telegram:710:42:0:90", registered: true });
     assert.equal(sends, 1);
     const uncertain = await s.reply("ambiguous", undefined, undefined, "telegram:710:42:0:7");
     assert.deepEqual(uncertain.structuredContent, { status: "uncertain" });
@@ -4204,7 +4418,7 @@ test("Telegram re-pairing preserves scope through consent updates; paused withdr
   assert.equal(h.sent.length, 0);
   assert.equal((await s.inbox.peekState())?.messages["telegram:710:-1001:3"].status, "pending");
   const reply = await s.reply("observed", undefined, undefined, "telegram:710:-1001:13:3");
-  assert.deepEqual(reply.structuredContent, { status: "published", thread: "telegram:710:-1001:13:90", registered: true });
+  assert.deepEqual(reply.structuredContent, { status: "published", reference: "telegram:710:-1001:13:90", registered: true });
   await settings("Disconnect chat");
   const removed = await s.inbox.peekState();
   assert.ok(hasTelegram(removed));
@@ -4575,7 +4789,7 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     assert.equal(((await ghReply).structuredContent as { status: string }).status, "published");
 
     const tgReply = await s.reply("telegram-reply", "Reply", undefined, "telegram:710:42:0:7");
-    assert.deepEqual(tgReply.structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    assert.deepEqual(tgReply.structuredContent, { status: "published", reference: "telegram:710:42:0:90", registered: true });
     assert.deepEqual((await s.reply("telegram-reply", "Reply")).structuredContent, { status: "uncertain" });
     assert.equal(githubSends, 1);
     assert.equal(telegramSends, 1);
@@ -4803,7 +5017,8 @@ test("start fresh archives only the incompatible inbox and keeps the existing Pi
   assert.equal(h.sent.length, 0);
 });
 
-test("Telegram native context and reactions share durable admission, including publication registration races", async t => {
+for (const standalone of [false, true]) test("Telegram native context and reactions share durable admission during registration: " +
+  (standalone ? "standalone" : "reply"), async t => {
   const polling = gate<void>();
   const publishing = gate<void>();
   const finish = gate<void>();
@@ -4849,10 +5064,11 @@ test("Telegram native context and reactions share durable admission, including p
       return telegramOk(true);
     }
     assert.equal(method, "sendRichMessage");
+    assert.equal(Object.hasOwn(body, "reply_parameters"), !standalone);
     publishing.release();
     await finish.promise;
     return telegramOk({ chat: privateChat, date: at, message_id: 90, from: telegramBot,
-      rich_message: { blocks: [] }, reply_to_message: { chat: privateChat, date: at, message_id: 7 } });
+      rich_message: { blocks: [] }, ...(standalone ? {} : { reply_to_message: { chat: privateChat, date: at, message_id: 7 } }) });
   });
   const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
   const id = "telegram-contextual-input";
@@ -4870,12 +5086,15 @@ test("Telegram native context and reactions share durable admission, including p
   try {
     await s.start();
     await polling.promise;
-    const pending = s.reply("contextual-reply", "Exact outgoing Markdown", undefined, "telegram:710:42:0:7");
+    const send = () => s.reply("contextual-reply", "Exact outgoing Markdown", undefined,
+      standalone ? "telegram:710:42:0" : "telegram:710:42:0:7");
+    const pending = send();
     await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:8"]);
     assert.equal((await s.observeState())?.replies["contextual-reply"].status, "publishing");
+    if (standalone) assert.deepEqual((await send()).structuredContent, { status: "uncertain" });
     await nextTurn();
     finish.release();
-    assert.deepEqual((await pending).structuredContent, { status: "published", thread: "telegram:710:42:0:90", registered: true });
+    assert.deepEqual((await pending).structuredContent, { status: "published", reference: "telegram:710:42:0:90", registered: true });
     await waitFor(() => Promise.race([ack.promise.then(() => true), delay(10, false)]));
     const current = await s.inbox.peekState();
     assert.ok(current);

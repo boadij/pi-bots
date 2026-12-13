@@ -4,7 +4,13 @@ import {
   object, nonempty, positiveInteger, timestamp, onlyKeys, sha256,
 } from "../core/model.ts";
 
-export type TelegramTarget = { botId: string; chatId: string; topicId?: number; messageId: number };
+export type TelegramDestination = { botId: string; chatId: string; topicId?: number; messageId?: number };
+export type TelegramTarget = TelegramDestination & { messageId: number };
+
+export function isMessageTarget(target: TelegramDestination): target is TelegramTarget {
+  return target.messageId !== undefined;
+}
+
 export type TelegramPeer = { name?: string; username?: string };
 export type TelegramChat = TelegramPeer & { type: "private" | "group" | "supergroup"; isForum?: boolean };
 export type TelegramContext = { botUsername?: string; sender?: TelegramPeer; chat: TelegramChat; topicName?: string };
@@ -87,7 +93,7 @@ export type TelegramRecord = RecordBase & {
 export type TelegramReply = {
   provider: "telegram";
   id: string;
-  target: TelegramTarget;
+  target: TelegramDestination;
   bodyDigest: string;
   bodyStored?: true;
   startedAt: string;
@@ -141,9 +147,15 @@ const telegramId = (v: unknown): v is string => typeof v === "string" && /^[1-9]
 const telegramChatId = (v: unknown): v is string => typeof v === "string" && telegramId(v.startsWith("-") ? v.slice(1) : v);
 const telegramUsername = (v: unknown): v is string => typeof v === "string" && /^[A-Za-z0-9_]{1,32}(?![\s\S])/.test(v);
 
+export function validTelegramDestination(v: unknown): v is TelegramDestination {
+  return object(v) && onlyKeys(v, "botId", "chatId", "topicId", "messageId") &&
+    telegramId(v.botId) && Number(v.botId) < 2 ** 52 && telegramChatId(v.chatId) && Math.abs(Number(v.chatId)) < 2 ** 52 &&
+    (v.topicId === undefined || positiveInteger(v.topicId)) &&
+    (v.messageId === undefined ? v.topicId === undefined || v.chatId.startsWith("-") : positiveInteger(v.messageId));
+}
+
 function validTelegramTarget(v: unknown): v is TelegramTarget {
-  return object(v) && onlyKeys(v, "botId", "chatId", "topicId", "messageId") && telegramId(v.botId) &&
-    telegramChatId(v.chatId) && positiveInteger(v.messageId) && (v.topicId === undefined || positiveInteger(v.topicId));
+  return validTelegramDestination(v) && isMessageTarget(v);
 }
 
 // One original publication per bot/chat/message. Topic is routing evidence, not event identity.
@@ -159,8 +171,9 @@ export function addedTelegramReactions(old: readonly TelegramEmoji[], next: read
   return next.filter(reaction => !old.some(prior => isDeepStrictEqual(prior, reaction)));
 }
 
-export function telegramReference(target: TelegramTarget): string {
-  return "telegram:" + target.botId + ":" + target.chatId + ":" + (target.topicId ?? 0) + ":" + target.messageId;
+export function telegramReference(target: TelegramDestination): string {
+  const base = "telegram:" + target.botId + ":" + target.chatId + ":" + (target.topicId ?? 0);
+  return isMessageTarget(target) ? base + ":" + target.messageId : base;
 }
 
 function telegramName(value: unknown): boolean {
@@ -299,9 +312,9 @@ export function matchesTelegramReplyThread(target: TelegramTarget, threadId: num
   return threadId === target.topicId || (general && target.topicId === undefined && threadId === target.messageId);
 }
 
-// Registered publications inherit the original message's verified forum evidence, not current chat metadata.
+// Follow registered replies to their received message or standalone route, never current chat metadata.
 export function telegramGeneral(target: TelegramTarget,
-  lookup: (target: TelegramTarget) => { source?: TelegramSource; target?: TelegramTarget } | undefined): boolean {
+  lookup: (target: TelegramTarget) => { source?: TelegramSource; target?: TelegramDestination } | undefined): boolean {
   const seen = new Set<number>();
   while (!seen.has(target.messageId)) {
     seen.add(target.messageId);
@@ -311,18 +324,25 @@ export function telegramGeneral(target: TelegramTarget,
       return conversationTopic === "1" || (target.topicId === undefined && context?.chat.type === "supergroup" && context.chat.isForum === true);
     }
     if (!known?.target) return false;
+    if (!isMessageTarget(known.target)) return known.target.topicId === 1;
     target = known.target;
   }
   return false;
 }
 
+export function matchesTelegramStandaloneRoute(destination: TelegramDestination, result: TelegramTarget): boolean {
+  return !isMessageTarget(destination) && destination.botId === result.botId && destination.chatId === result.chatId &&
+    result.topicId === (destination.topicId === 1 ? undefined : destination.topicId);
+}
+
 export function validTelegramReply(v: unknown, id: string): v is TelegramReply {
-  if (!object(v) || v.provider !== "telegram" || !id || v.id !== id || !validTelegramTarget(v.target) ||
+  if (!object(v) || v.provider !== "telegram" || !id || v.id !== id || !validTelegramDestination(v.target) ||
     !sha256(v.bodyDigest) || !timestamp(v.startedAt) || (v.bodyStored !== undefined && v.bodyStored !== true)) return false;
   const base = ["provider", "id", "target", "bodyDigest", "bodyStored", "startedAt", "status"];
   if (v.status === "published") return onlyKeys(v, ...base, "result", "publishedAt") && timestamp(v.publishedAt) &&
-    validTelegramTarget(v.result) && v.result.botId === v.target.botId && v.result.chatId === v.target.chatId &&
-    v.result.messageId !== v.target.messageId;
+    validTelegramTarget(v.result) && (isMessageTarget(v.target)
+      ? v.result.botId === v.target.botId && v.result.chatId === v.target.chatId && v.result.messageId !== v.target.messageId
+      : matchesTelegramStandaloneRoute(v.target, v.result));
   return onlyKeys(v, ...base) && (v.status === "publishing" || v.status === "failed" || v.status === "uncertain");
 }
 
@@ -606,15 +626,36 @@ export function knownTelegramMessage(state: ProviderState, target: Omit<Telegram
     reply.provider === "telegram" && reply.status === "published" && telegramEventId(reply.result) === id);
 }
 
-export function resolveTelegramReplyTarget(state: ProviderState, reference: string): TelegramTarget | undefined {
-  const telegram = state.telegram;
-  if (!telegram?.active) return undefined;
-  const match = /^telegram:([0-9]+):(-?[0-9]+):([0-9]+):([0-9]+)(?![\s\S])/.exec(reference);
+export function parseTelegramDestination(reference: string): TelegramDestination | undefined {
+  const match = /^telegram:([0-9]+):(-?[0-9]+):([0-9]+)(?::([0-9]+))?(?![\s\S])/.exec(reference);
   if (!match) return undefined;
   const [, botId, chatId, topic, message] = match;
-  const target = { botId, chatId, ...(topic === "0" ? {} : { topicId: Number(topic) }), messageId: Number(message) };
-  if (!validTelegramTarget(target) || telegramReference(target) !== reference ||
-    botId !== telegram.config.botId || !Object.hasOwn(telegram.config.chats, chatId)) return undefined;
+  const target = { botId, chatId, ...(topic === "0" ? {} : { topicId: Number(topic) }),
+    ...(message === undefined ? {} : { messageId: Number(message) }) };
+  return validTelegramDestination(target) && telegramReference(target) === reference ? target : undefined;
+}
+
+/** Configured standalone routes, independent of activation, write policy and live native checks. */
+export function eligibleTelegramStandalone(config: TelegramConfig, destination: TelegramDestination): boolean {
+  const { botId, chatId, topicId } = destination;
+  if (!validTelegramDestination(destination) || isMessageTarget(destination) ||
+    botId !== config.botId || !Object.hasOwn(config.chats, chatId)) return false;
+  const chat = config.metadata?.chats[chatId];
+  if (!chatId.startsWith("-")) return !chat?.isForum && !Object.keys(chat?.topics ?? {}).length;
+  if (chat?.type !== "group" && chat?.type !== "supergroup") return false;
+  if (!chat.isForum) return topicId === undefined;
+  if (chat.type !== "supergroup" || topicId === undefined) return false;
+  const topic = chat.topics?.[topicId];
+  return (topicId === 1 || topic !== undefined) && topic?.state !== "closed" && topic?.state !== "hidden";
+}
+
+export function resolveTelegramDestination(state: ProviderState, reference: string): TelegramDestination | undefined {
+  const telegram = state.telegram;
+  if (!telegram?.active) return undefined;
+  const target = parseTelegramDestination(reference);
+  if (!target) return undefined;
+  if (!isMessageTarget(target)) return eligibleTelegramStandalone(telegram.config, target) ? target : undefined;
+  if (target.botId !== telegram.config.botId || !Object.hasOwn(telegram.config.chats, target.chatId)) return undefined;
   const known = knownTelegramMessage(state, target);
   if (known && "source" in known && known.source.senderBot && !matchesTelegramDelivery(known, telegram, [])) return;
   return known && telegramReference("source" in known ? known.source.target : known.result) === reference ? target : undefined;
@@ -685,7 +726,7 @@ export function validateTelegramBinding(tg: unknown): void {
 export function telegramHistoryValidation(ownedContent: Set<string>) {
   const telegramReplies: TelegramReply[] = [];
   const telegramTargets = new Map<string, { origin: "received" | "published"; digest: string;
-    source?: TelegramSource; target?: TelegramTarget; available: boolean; authorId: string; format: "text" | "rich" }>();
+    source?: TelegramSource; target?: TelegramDestination; available: boolean; authorId: string; format: "text" | "rich" }>();
   const telegramReactions: { source: TelegramSource; contentDigest: string }[] = [];
 
   function addReply(reply: TelegramReply): void {
@@ -728,6 +769,8 @@ export function telegramHistoryValidation(ownedContent: Set<string>) {
     }
     const lookup = (target: TelegramTarget) => telegramTargets.get(telegramReference(target));
     for (const reply of telegramReplies) {
+      // Standalone routes are checked against the result in validTelegramReply, not current metadata.
+      if (!isMessageTarget(reply.target)) continue;
       if (!lookup(reply.target)) throw new Error("Invalid Telegram reply destination");
       if (reply.status === "published" && reply.result.topicId !== reply.target.topicId &&
         !matchesTelegramReplyThread(reply.target, reply.result.topicId, telegramGeneral(reply.target, lookup))) {

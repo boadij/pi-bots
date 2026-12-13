@@ -7,7 +7,7 @@ const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };
 const human = { id: 42, is_bot: false, first_name: "Human" };
 const identity: TelegramIdentity = { botId: "123", username: "Review_bot", usernames: ["review_bot", "alias"],
-  canJoinGroups: true, canReadAllGroupMessages: false, canManageBots: true };
+  canJoinGroups: true, canReadAllGroupMessages: false, canManageBots: true, hasTopicsEnabled: false };
 const chat = { id: -1001, type: "supergroup" };
 const base = { message_id: 50, date: 1_800_000_000, from: human, chat, message_thread_id: 13, is_topic_message: true };
 const target = { botId: "123", chatId: "-1001", topicId: 13, messageId: 50 };
@@ -41,6 +41,26 @@ async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   assert.deepEqual(requests[0], { allowed_updates: ["message", "managed_bot", "message_reaction", "my_chat_member"], limit: 20, timeout: 30 });
   return received;
 }
+
+void test("private topic capability and targeted group preflight use strict native identity and flags", async () => {
+  const me = { ...bot, username: "Review_bot", can_join_groups: true, can_read_all_group_messages: false };
+  assert.equal((await fixture(() => ok({ ...me, has_topics_enabled: true })).getMe()).hasTopicsEnabled, true);
+  await assert.rejects(fixture(() => ok({ ...me, has_topics_enabled: 1 })).getMe(), TelegramError);
+  const calls: unknown[] = [];
+  for (const info of [chat, { ...chat, is_forum: true }, { ...chat, type: "group" }]) {
+    const client = fixture((method, body) => { calls.push([method, body]); return ok(info); });
+    const group = await client.getGroupChat("-1001");
+    assert.equal(group.type, info.type);
+    assert.equal(group.isForum, "is_forum" in info ? true : undefined);
+  }
+  assert.deepEqual(calls, Array(3).fill(["getChat", { chat_id: -1001 }]));
+  for (const info of [{ ...chat, id: -1 }, { ...chat, type: "channel" }, { ...chat, is_forum: 1 },
+    { ...chat, is_direct_messages: true }, { ...chat, type: "group", is_forum: true }]) {
+    await assert.rejects(fixture(() => ok(info)).getGroupChat("-1001"), { kind: "invalid_response" });
+  }
+  await assert.rejects(fixture(() => Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }))
+    .getGroupChat("-1001"), { kind: "rate_limited", retryAfter: 7 });
+});
 
 void test("group details verify native chat, count, self membership and administrators", async () => {
   const client = fixture((method, body) => {
@@ -330,6 +350,79 @@ void test("auth, conflict, rate-limit and cancellation never leak the token or r
   });
   await assert.rejects(broken.getMe(controller.signal), error => error instanceof TelegramError &&
     error.kind === "cancelled" && !error.definitive && !error.message.includes(token));
+});
+
+for (const mode of ["rich", "document"] as const) void test("standalone " + mode + " uses exact conversation routing without a reply", async () => {
+  const markdown = mode === "rich" ? " **hello**\n" : "🪿".repeat(32_769);
+  const forum = { ...chat, is_forum: true };
+  for (const [conversation, topicId] of [[{ id: 42, type: "private" }], [{ id: -73, type: "group" }], [chat], [forum, 1], [forum, 13]] as const) {
+    const destination = { botId: "123", chatId: String(conversation.id), topicId };
+    const named = topicId === 13;
+    const sent = { chat: conversation, date: base.date, from: bot, message_id: 51,
+      ...(named ? { message_thread_id: 13, is_topic_message: true } : {}) };
+    const client = fixture(async (method, body) => {
+      if (mode === "rich") {
+        assert.equal(method, "sendRichMessage");
+        assert.deepEqual(body, { chat_id: conversation.id, ...(named ? { message_thread_id: 13 } : {}), rich_message: { markdown } });
+        return ok({ ...sent, rich_message: { blocks: [] },
+          ...(named ? { reply_to_message: { ...base, chat: forum, message_id: 13 } } : {}) });
+      }
+      assert.equal(method, "sendDocument");
+      assert.ok(body instanceof FormData);
+      assert.equal(body.get("chat_id"), destination.chatId);
+      assert.equal(body.get("message_thread_id"), named ? "13" : null);
+      assert.equal(body.has("reply_parameters"), false);
+      const file = body.get("document");
+      assert.ok(file instanceof File);
+      assert.equal(file.name, "message.md");
+      assert.equal(await file.text(), markdown);
+      return ok({ ...sent, document: { file_id: "file", file_unique_id: "unique", file_size: Buffer.byteLength(markdown) } });
+    });
+    assert.deepEqual(await client.publish(destination, markdown, mode), {
+      botId: "123", chatId: destination.chatId, ...(named ? { topicId: 13 } : {}), messageId: 51,
+    });
+  }
+});
+
+void test("standalone publications reject invalid requests and never retry ambiguous results", async () => {
+  const destination = { botId: "123", chatId: "-1001", topicId: 13 };
+  const forum = { ...chat, is_forum: true };
+  const sent = { ...base, chat: forum, from: bot, rich_message: { blocks: [] } };
+  let sends = 0;
+  const client = fixture(() => { sends++; return Response.json({ ok: false, error_code: 400 }); });
+  for (const invalid of [{ ...destination, botId: "456" }, { ...destination, chatId: "42" }, { ...destination, messageId: 0 }]) {
+    await assert.rejects(client.publish(invalid, "test", "rich"), { kind: "invalid_request", definitive: true });
+  }
+  assert.equal(sends, 0);
+  await assert.rejects(client.publish(destination, "test", "rich"), { kind: "rejected", definitive: true });
+  assert.equal(sends, 1);
+  const ambiguous = { kind: "invalid_response", definitive: false };
+  for (const result of [undefined, { ...sent, message_id: 0 }, { ...sent, message_id: 13 }, { ...sent, chat }, { ...sent, chat: { ...forum, id: -12 } },
+    { ...sent, chat: { ...forum, type: "channel" } }, { ...sent, message_thread_id: 14 }, { ...sent, is_topic_message: false },
+    { ...sent, reply_to_message: { ...base, chat: forum, message_id: 12 } }, { ...sent, rich_message: {} },
+    { ...sent, from: human }, { ...sent, sender_chat: chat }, { ...sent, ephemeral_message_id: 2 },
+    { ...sent, business_connection_id: "b" }, { ...sent, guest_query_id: "g" }, { ...sent, direct_messages_topic: {} }]) {
+    let attempts = 0;
+    await assert.rejects(fixture(() => { attempts++; return ok(result); }).publish(destination, "test", "rich"), ambiguous);
+    assert.equal(attempts, 1);
+  }
+  const root = { ...sent, message_thread_id: undefined, is_topic_message: undefined };
+  for (const result of [sent, { ...root, chat }, { ...root, reply_to_message: base }]) {
+    await assert.rejects(fixture(() => ok(result)).publish({ ...destination, topicId: 1 }, "test", "rich"), ambiguous);
+  }
+  await assert.rejects(fixture(() => ok(root)).publish({ ...destination, topicId: undefined }, "test", "rich"), ambiguous);
+  const document = { file_id: "file", file_unique_id: "unique", file_size: 1 };
+  await assert.rejects(fixture(() => ok({ ...sent, document })).publish(destination, "a".repeat(32_769), "document"), ambiguous);
+});
+
+void test("anchored thread 1 remains native thread evidence, not logical General", async () => {
+  const original = { ...base, message_thread_id: 1 };
+  const client = fixture((_method, body) => {
+    assert.deepEqual(body, { chat_id: -1001, message_thread_id: 1, rich_message: { markdown: "test" },
+      reply_parameters: { message_id: 50, allow_sending_without_reply: false } });
+    return ok({ ...original, message_id: 51, from: bot, reply_to_message: original, rich_message: { blocks: [] } });
+  });
+  assert.deepEqual(await client.publish({ ...target, topicId: 1 }, "test", "rich"), { ...target, topicId: 1, messageId: 51 });
 });
 
 void test("strict rich reply verifies topic and original message or leaves publication uncertain", async () => {

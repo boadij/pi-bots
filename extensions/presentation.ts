@@ -4,7 +4,7 @@ import { REACTION_CONTENTS, SOURCE_KINDS, matchesScope, receiptLabelName, reacti
 import { isGitHubRecord, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
 import {
   telegramFeedbackRetryAt, type TelegramRecord, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
-  type TelegramSource, type TelegramPeer,
+  type TelegramSource, type TelegramPeer, eligibleTelegramStandalone, telegramReference,
 } from "./telegram/model.ts";
 import type { SessionRuntime } from "./core/session.ts";
 
@@ -127,6 +127,7 @@ function configurationSummary(content: string): string[] | undefined {
     if (!item || typeof item !== "object") return;
     const binding = item as Record<string, unknown>;
     if (typeof binding.receptionConfigured !== "boolean" || typeof binding.publishingConfigured !== "boolean") return;
+    const destinations = binding.destinations ?? binding.chats; // Older saved notices list chat IDs.
     const capabilities = "Reception: " + (binding.receptionConfigured ? "enabled" : "paused") +
       " · Publishing: " + (binding.publishingConfigured ? "enabled" : "disabled");
     if (lines.length) lines.push("");
@@ -137,9 +138,9 @@ function configurationSummary(content: string): string[] | undefined {
       lines.push("GitHub · " + binding.handle + " · Account: " + binding.account,
         binding.repositories.join(", ") + " · " + threads, capabilities);
     } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
-        Array.isArray(binding.chats) && Array.isArray(binding.authorizedSenders)) {
+        Array.isArray(destinations) && Array.isArray(binding.authorizedSenders)) {
       lines.push("Telegram · Bot " + binding.botId,
-        "Authorized chats: " + binding.chats.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
+        "Authorized chats: " + destinations.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
     } else return;
   }
   if (data.telegramConversation && typeof data.telegramConversation.chatId === "string") lines.push("Conversation: " +
@@ -365,6 +366,37 @@ export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Te
       source.reference ? " · reply" : "")), title: "" };
 });
 
+function telegramDestinations(config: TelegramConfig) {
+  return Object.keys(config.chats).sort().map(chatId => {
+    const chat = config.metadata?.chats[chatId];
+    const name = chat?.name ?? chatId;
+    const destination = { botId: config.botId, chatId };
+    if (chat?.type !== "supergroup" || !chat.isForum) {
+      const type = chat?.type ?? (chatId.startsWith("-") ? "unknown" : "private");
+      return eligibleTelegramStandalone(config, destination)
+        ? { name, type, reference: telegramReference(destination) }
+        : { name, type, chatId, status: type === "unknown" ? "route unknown" : "standalone unavailable" };
+    }
+
+    const observed = chat.topics ?? {};
+    const named = Object.keys(observed).filter(id => id !== "1");
+    const latest = (id: string) => Math.max(observed[id].messageId, observed[id].stateMessageId ?? 0);
+    // Recency selects the bounded set, not its display order.
+    const selected = named.sort((a, b) => latest(b) - latest(a) || Number(a) - Number(b))
+      .slice(0, 64).sort((a, b) => Number(a) - Number(b));
+    const topics = ["1", ...selected].map(id => {
+      const topic = observed[id];
+      const label = topic?.name ?? (id === "1" ? "General" : id);
+      const target = { ...destination, topicId: Number(id) };
+      return eligibleTelegramStandalone(config, target)
+        ? { name: label, reference: telegramReference(target) }
+        : { name: label, topicId: target.topicId, status: topic?.state ?? "unavailable" };
+    });
+    return { name, type: "forum", topics, coverage: named.length > selected.length
+      ? "Partial observations, truncated to 64 named topics" : "Partial observations" };
+  });
+}
+
 export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, matchesTrigger?: (r: ProviderRecord) => boolean) {
   const gh = b.state?.github;
   const tg = b.state?.telegram;
@@ -380,7 +412,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
     }] : []),
     ...(tg ? [{
       platform: "Telegram", botId: tg.config.botId,
-      chats: Object.keys(tg.config.chats).sort(), authorizedSenders: Object.keys(tg.config.senders).sort(),
+      destinations: telegramDestinations(tg.config), authorizedSenders: Object.keys(tg.config.senders).sort(),
       groupReception: Object.keys(tg.config.chats).filter(id => id.startsWith("-")).sort().map(chatId => ({
         chatId, mode: receptionLabel(tg.config, chatId, true), hasConsent: consentingSenders(tg.config, chatId) > 0,
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
@@ -392,7 +424,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
   const previous = ctx.sessionManager.buildSessionProjection().messages.slice().reverse()
     .find(message => message.role === "custom" && message.customType === configMessageType);
   if (!config.length && !previous) return;
-  // Only the latest relevant configured group is described; topic routing remains in the exact envelopes.
+  // Only the latest relevant configured group gets a participant snapshot.
   const groupRecords = Object.values(b.state?.messages ?? {}).filter(r => !isGitHubRecord(r) &&
     r.status !== "discarded" && r.source.target.chatId.startsWith("-") &&
     tg && r.source.target.botId === tg.config.botId && Object.hasOwn(tg.config.chats, r.source.target.chatId));

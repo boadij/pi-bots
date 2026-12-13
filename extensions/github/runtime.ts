@@ -14,7 +14,7 @@ import { envelope } from "../core/inbox.ts";
 import { digest, isGitHubRecord, type GitHubState, hasGitHub, type ProviderRecord, ConfigError } from "../core/model.ts";
 import type { SettingsDraft } from "../settings.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
-import { type ReplyFailureReason, WritePreparationError, type ReplyTransaction } from "../core/publication.ts";
+import { published, type ReplyFailureReason, WritePreparationError, type ReplyTransaction } from "../core/publication.ts";
 
 const isQuotaError = (error: unknown) => error instanceof GithubError &&
   (error.status === 429 || error.retryAt !== undefined);
@@ -246,8 +246,8 @@ export function stopPoll(b: SessionRuntime) {
 }
 
 export async function publishGitHub(authority: NonNullable<ReturnType<typeof captureWrite>>, toolCallId: string,
-  params: { thread: string; body: string }, cancellation: AbortSignal | undefined,
-  { reject, reserve, submit, published }: ReplyTransaction) {
+  params: { destination: string; body: string }, cancellation: AbortSignal | undefined,
+  { reject, reserve, submit }: ReplyTransaction) {
   const { binding: b, config, account, signal } = authority;
   const preparationFailure = (error: unknown): ReplyFailureReason => {
     if (error instanceof WritePreparationError) return error.reason;
@@ -257,7 +257,7 @@ export async function publishGitHub(authority: NonNullable<ReturnType<typeof cap
     if (cancellation?.aborted) return "cancelled";
     return signal.aborted ? "authority_changed" : "verification_failed";
   };
-  const { thread, body } = params;
+  const { destination: url, body } = params;
   try { validateReplyBody(body, config.handle); }
   catch { return reject("invalid_request"); }
   const bodyDigest = digest(body);
@@ -266,7 +266,7 @@ export async function publishGitHub(authority: NonNullable<ReturnType<typeof cap
   try {
     gh = await authority.pin();
     const state = githubState(b)!;
-    destination = await gh.resolveReply(thread, config.repositories, knownReplyTargets(state, thread), signal);
+    destination = await gh.resolveReply(url, config.repositories, knownReplyTargets(state, url), signal);
     authority.assertLive(destination);
   } catch (error) {
     // Pin/account errors already went through the credential checks; fence a pinned lookup 401 here.
@@ -285,7 +285,8 @@ export async function publishGitHub(authority: NonNullable<ReturnType<typeof cap
     if (error instanceof WritePreparationError || !submitting) return preparationFailure(error);
     await authority.rejectAuthentication(error);
     return error instanceof GithubWriteRejected ? "write_rejected" : undefined;
-  }, ({ contentId, url, publishedAt }: PublishedReply) => ({ ...intent, status: "published", contentId, url, publishedAt }), published,
+  }, ({ contentId, url, publishedAt }: PublishedReply) => ({ ...intent, status: "published", contentId, url, publishedAt }),
+  (result, registered) => published(result.url, registered, "Local registration failed; reactions may not be routed."),
   release => ({ contentId: release.contentId, source: release.source, repository: intent.repository, thread: intent.thread }));
 }
 

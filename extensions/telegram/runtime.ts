@@ -9,8 +9,8 @@ import {
   telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
-  resolveTelegramReplyTarget, telegramEventId, telegramGeneral, telegramReference, type TelegramReply,
-  type TelegramTarget, type TelegramSource,
+  resolveTelegramDestination, isMessageTarget, telegramEventId, telegramGeneral, telegramReference, type TelegramReply,
+  type TelegramDestination, type TelegramSource,
 } from "./model.ts";
 import {
   TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing,
@@ -23,7 +23,7 @@ import {
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
-import { WritePreparationError, type ReplyTransaction } from "../core/publication.ts";
+import { published, WritePreparationError, type ReplyTransaction } from "../core/publication.ts";
 import { peerLabel, consentingSenders, telegramChatLabel } from "../presentation.ts";
 
 export type TelegramRuntime = {
@@ -74,13 +74,13 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
   const config = b.state.telegram.config;
   const signal = cancellation ? AbortSignal.any([run.controller.signal, cancellation]) : run.controller.signal;
   const sameSession = () => b.coordinator.bound(b) && !b.blocked;
-  const assertLive = (thread: string, target: TelegramTarget) => {
+  const assertLive = (destination: string, target: TelegramDestination) => {
     if (cancellation?.aborted) throw new WritePreparationError("cancelled");
     const state = b.state;
     if (!telegramLive(b, run) || !state?.telegram?.active || !sameTelegramAuthorization(state.telegram.config, config)) {
       throw new WritePreparationError("authority_changed");
     }
-    const resolved = resolveTelegramReplyTarget(state, thread);
+    const resolved = resolveTelegramDestination(state, destination);
     if (!resolved || telegramReference(resolved) !== telegramReference(target)) throw new WritePreparationError("destination_rejected");
   };
   return { b, run, operation, signal, sameSession, assertLive };
@@ -398,35 +398,61 @@ export function startTelegram(b: SessionRuntime) {
 }
 
 export function publishTelegram(telegram: NonNullable<ReturnType<typeof telegramWrite>>, toolCallId: string,
-  params: { thread: string; body: string }, { reject, reserve, submit, telegramPublished }: ReplyTransaction) {
+  params: { destination: string; body: string }, { reject, reserve, submit }: ReplyTransaction) {
   const { b, run, operation, signal, sameSession, assertLive } = telegram;
-  const { thread, body } = params;
-  const target = b.state && resolveTelegramReplyTarget(b.state, thread);
+  const { destination, body } = params;
+  const target = b.state && resolveTelegramDestination(b.state, destination);
   if (!target) return reject("destination_rejected");
   let mode;
   try { mode = selectTelegramPublication(body); }
   catch { return reject("invalid_request"); }
   const prepFailure = (error: unknown) => error instanceof WritePreparationError ? error.reason : "verification_failed";
-  const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
-    startedAt: new Date().toISOString(), status: "publishing" };
+  const fenceCredential = (error: TelegramError) => {
+    if ((error.kind === "credential" || error.kind === "conflict") && telegramLive(b, run)) {
+      telegramError(b, error);
+      run.controller.abort();
+    }
+  };
   return trackTelegram(run, (async () => {
-    const check = () => assertLive(thread, target);
+    const group = !isMessageTarget(target) && target.chatId.startsWith("-");
+    const groupType = () => b.state?.telegram?.config.metadata?.chats[target.chatId]?.type;
+    const intendedType = group && groupType();
+    const check = () => {
+      assertLive(destination, target);
+      // Resolution pins forum mode via the logical topic, but ordinary groups can change type.
+      if (group && groupType() !== intendedType) throw new WritePreparationError("destination_rejected");
+    };
+    if (!isMessageTarget(target)) {
+      try {
+        check();
+        if (group) {
+          const chat = await operation.client.getGroupChat(target.chatId, signal);
+          check();
+          if (chat.type !== intendedType || !!chat.isForum !== (target.topicId !== undefined)) return reject("destination_rejected");
+        } else if (operation.identity.hasTopicsEnabled) return reject("destination_rejected");
+      } catch (error) {
+        if (error instanceof TelegramError) fenceCredential(error);
+        try { check(); }
+        catch (changed) { return reject(prepFailure(changed)); }
+        return reject(error instanceof TelegramError && error.kind === "rate_limited" ? "rate_limited" : prepFailure(error));
+      }
+    }
+    const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
+      startedAt: new Date().toISOString(), status: "publishing" };
     const existing = await reserve(b, intent, check, prepFailure, body);
     if (existing) return existing;
     return submit(b, intent, sameSession, () => {}, () => {
       check();
-      const general = telegramGeneral(target, locator => knownTelegramMessage(b.state!, locator));
+      const general = isMessageTarget(target) && telegramGeneral(target, locator => knownTelegramMessage(b.state!, locator));
       return operation.client.publish(target, body, mode, signal, general);
     }, (error, submitting) => {
       if (error instanceof WritePreparationError || !submitting) return prepFailure(error);
       if (error instanceof TelegramError) {
-        if ((error.kind === "credential" || error.kind === "conflict") && telegramLive(b, run)) {
-          telegramError(b, error);
-          run.controller.abort();
-        }
+        fenceCredential(error);
         if (error.definitive) return "write_rejected";
       }
-    }, result => ({ ...intent, status: "published", result, publishedAt: new Date().toISOString() }), telegramPublished);
+    }, result => ({ ...intent, status: "published", result, publishedAt: new Date().toISOString() }),
+    (result, registered) => published(telegramReference(result), registered));
   })());
 }
 

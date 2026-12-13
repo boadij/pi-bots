@@ -1,6 +1,6 @@
 # 0020: Modular communication core
 
-**Status:** Accepted
+**Status:** Accepted; public reply tool contract superseded by [0021](0021-unified-conversation-publication.md).
 
 ## Context
 

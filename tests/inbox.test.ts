@@ -12,7 +12,7 @@ import { digest, hasGitHub, hasTelegram, isGitHubRecord } from "../extensions/co
 import { envelope, Inbox, SessionWriterBusy, sameReplyRequest, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import {
   matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception,
-  revokeConversationConsent, observeTelegram, pruneTelegramMetadata, resolveTelegramReplyTarget, telegramEventId,
+  revokeConversationConsent, observeTelegram, pruneTelegramMetadata, parseTelegramDestination, telegramGeneral, knownTelegramMessage, resolveTelegramDestination, telegramEventId,
   telegramReactionEventId, telegramReference,
 } from "../extensions/telegram/model.ts";
 import type { GitHubState, BoundTelegramState } from "../extensions/core/model.ts";
@@ -770,7 +770,7 @@ test("conversation snapshot derives scoped participants and independent topic st
   binding.telegram.config = observeTelegram(binding.telegram.config, { chatId, triggeredAt: cutoff, context, topic: { id: 7, state: "open", messageId: 2 } });
   await inbox.saveState(binding);
   const addressed = normalizeTelegramMessage({ botId: "10", username: "Review_bot", usernames: ["review_bot"],
-    canJoinGroups: true, canReadAllGroupMessages: true, canManageBots: false }, {
+    canJoinGroups: true, canReadAllGroupMessages: true, canManageBots: false, hasTopicsEnabled: false }, {
     chatId, chatType: "supergroup", topicId: 7, conversationTopic: "7", messageId: 42, senderId: "22", triggeredAt: cutoff,
     text: "@Review_bot check", entities: [{ type: "mention", offset: 0, length: 11 }], context,
   })!;
@@ -976,7 +976,7 @@ test("Telegram migration retires only authorized predecessor scope and preserves
   assert.equal(migrateTelegramChat(binding.telegram, migration), migrated);
   assert.ok(!isGitHubRecord(history));
   assert.equal(matchesTelegramDelivery(history, binding.telegram, ["review_bot"]), false);
-  assert.equal(resolveTelegramReplyTarget(binding, telegramReference(target)), undefined);
+  assert.equal(resolveTelegramDestination(binding, telegramReference(target)), undefined);
   assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["review_bot"]), "irrelevant");
   assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, triggeredAt: later }, ["review_bot"]), "accepted");
   assert.deepEqual((await inbox.peekState())?.messages[prior.id], history);
@@ -1064,7 +1064,7 @@ test("Telegram ordinary messages require current consent, historical admission w
   assert.deepEqual(record.source.reference, { origin: "telegram", messageId: 12 });
   await assert.rejects(inbox.readTelegramContent(digest("private parent")));
   assert.equal(await inbox.readArtifact(record), ordinary.body);
-  assert.deepEqual(resolveTelegramReplyTarget(binding, telegramReference(telegramTarget)), telegramTarget);
+  assert.deepEqual(resolveTelegramDestination(binding, telegramReference(telegramTarget)), telegramTarget);
   assert.equal(await inbox.acceptTelegramReaction(binding, "10", { updateId: 1, chatId, messageId: 42, senderId: "22",
     triggeredAt: cutoff, old: [], next: [{ type: "emoji", emoji: "👍" }], context: { chat: { type: "supergroup" } } }, []), "irrelevant");
   const revoke = { ...control, allowed: false, target: { ...telegramTarget, messageId: 43 } };
@@ -1096,7 +1096,7 @@ test("Telegram alias changes do not replace accepted addressing or grant deliver
   binding.telegram.config.conversationConsent = { [chatId]: { "22": { allowed: true, decidedAt: cutoff, messageId: 41 } } };
   await inbox.saveState(binding);
   const normalize = (messageId: number, username: string) => normalizeTelegramMessage({ botId: "10", username,
-    usernames: [username], canJoinGroups: true, canReadAllGroupMessages: true, canManageBots: false }, {
+    usernames: [username], canJoinGroups: true, canReadAllGroupMessages: true, canManageBots: false, hasTopicsEnabled: false }, {
     chatId, chatType: "supergroup", topicId: 7, conversationTopic: "7", messageId, senderId: "22", triggeredAt: cutoff,
     text: "@review_bot check", entities: [{ type: "mention", offset: 0, length: 11 }],
     reference: { origin: "telegram", messageId: 40, author: { id: "33", bot: false } },
@@ -1182,6 +1182,98 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   await assert.rejects(inbox.acceptTelegram(binding, telegramMessage, []), /digest mismatch/);
 });
 
+test("Telegram destinations distinguish canonical native messages from configured standalone routes", async t => {
+  const binding = telegramBinding((await fixture(t)).state);
+  const config = binding.telegram.config;
+  const { botId, chatId } = telegramTarget;
+  const resolve = (reference: string) => resolveTelegramDestination(binding, reference);
+  for (const reference of ["telegram:10:22:0", "telegram:10:22:7:2", "telegram:10:-10022:1", "telegram:10:-10022:0:42"]) {
+    const parsed = parseTelegramDestination(reference);
+    assert.ok(parsed);
+    assert.equal(telegramReference(parsed), reference);
+  }
+  for (const suffix of ["0:22:0", "010:22:0", "10:-0:1", "10:22", "10:22:7", "10:22:0:0", "10:22:0:02",
+    "10:-22:01", "10:-22:-1", "10:22:0:", "10:22:0:1:2", "10:22:0\n", "10:22:0:1 ", "10:@name:0",
+    "4503599627370496:22:0", "10:-4503599627370496:0", "10:-22:9007199254740993", "10:22:0:9007199254740993"]) {
+    assert.equal(parseTelegramDestination("telegram:" + suffix), undefined, suffix);
+  }
+  config.chats["22"] = cutoff;
+  assert.deepEqual(resolve("telegram:10:22:0"), { botId, chatId: "22" });
+  for (const ref of ["telegram:11:22:0", "telegram:10:23:0", "telegram:10:-10022:0"]) assert.equal(resolve(ref), undefined);
+  config.metadata = { senders: {}, chats: {
+    "22": { type: "private", observedAt: cutoff, isForum: true },
+    [chatId]: { type: "supergroup", observedAt: cutoff },
+  } };
+  assert.equal(resolve("telegram:10:22:0"), undefined);
+  assert.deepEqual(resolve("telegram:10:-10022:0"), { botId, chatId });
+  assert.equal(resolve("telegram:10:-10022:1"), undefined);
+  const forum = config.metadata.chats[chatId];
+  forum.isForum = true;
+  forum.topics = { 7: { messageId: 7 } };
+  assert.equal(resolve("telegram:10:-10022:0"), undefined);
+  assert.equal(resolve("telegram:10:-10022:8"), undefined);
+  assert.deepEqual(resolve("telegram:10:-10022:1"), { botId, chatId, topicId: 1 });
+  assert.deepEqual(resolve("telegram:10:-10022:7"), { botId, chatId, topicId: 7 });
+  forum.topics[1] = { messageId: 9, state: "hidden", stateMessageId: 9 };
+  forum.topics[7] = { messageId: 7, state: "closed", stateMessageId: 10 };
+  assert.equal(resolve("telegram:10:-10022:1"), undefined);
+  assert.equal(resolve("telegram:10:-10022:7"), undefined);
+});
+
+test("standalone Telegram intents require current authority but General ancestry survives detachment", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const { botId, chatId } = telegramTarget;
+  const config = binding.telegram.config;
+  const target = { botId, chatId, topicId: 1 };
+  const root = { botId, chatId, messageId: 100 };
+  const intent: TelegramReply = { provider: "telegram", status: "publishing", id: "root", target, startedAt: cutoff, bodyDigest: digest("body") };
+  const published: TelegramReply = { ...intent, status: "published", result: root, publishedAt: cutoff };
+  const save = (reply: TelegramReply) => inbox.saveState({ ...binding, replies: { ...binding.replies, [reply.id]: reply } });
+  await inbox.saveState(binding);
+  config.metadata = { senders: {}, chats: { [chatId]: { type: "supergroup", isForum: true, observedAt: cutoff,
+    topics: { 7: { messageId: 7 } } } } };
+  await assert.rejects(save(intent), /Invalid new Telegram reply intent/);
+  config.writesEnabled = false;
+  await inbox.saveState(binding);
+  config.writesEnabled = true;
+  await assert.rejects(save(intent), /Invalid new Telegram reply intent/);
+  await inbox.saveState(binding);
+  config.writesEnabled = false;
+  await assert.rejects(save(intent), /Invalid new Telegram reply intent/);
+  config.writesEnabled = true;
+  config.metadata.chats[chatId].isForum = false;
+  await assert.rejects(save(intent), /Invalid new Telegram reply intent/);
+  config.metadata.chats[chatId].isForum = true;
+  await assert.rejects(save(published), /Invalid new Telegram reply intent/);
+  await save(intent);
+  assert.equal(sameReplyRequest(intent, { ...intent, target: { ...target, messageId: 1 } }), false);
+  await assert.rejects(save({ ...intent, bodyDigest: digest("changed") }), /replace reply intent/);
+  await assert.rejects(save({ ...intent, target: { ...target, topicId: 7 } }), /replace reply intent/);
+  await assert.rejects(save({ ...published, result: { ...root, topicId: 1 } }), /Invalid inbox reply/);
+  await save(published);
+  binding.replies.root = published;
+  const generic = { ...root, topicId: 100, messageId: 101 };
+  const named = { ...root, topicId: 7, messageId: 103 };
+  for (const [anchor, result] of [[root, generic], [generic, { ...generic, messageId: 102 }], [{ botId, chatId, topicId: 7 }, named]] as const) {
+    const next = { ...intent, id: String(result.messageId), target: anchor };
+    await save(next);
+    const outcome = { ...published, id: next.id, target: anchor, result };
+    await save(outcome);
+    binding.replies[next.id] = outcome;
+  }
+  await save({ ...intent, id: "interrupted" });
+  const recovered = await inbox.loadState();
+  assert.ok(hasTelegram(recovered));
+  assert.equal(recovered.replies.interrupted.status, "uncertain");
+  const { telegram: _removed, ...detached } = recovered;
+  await inbox.saveState(detached);
+  const history = await inbox.loadState();
+  assert.deepEqual(history, detached);
+  assert.equal(telegramGeneral(generic, locator => knownTelegramMessage(history, locator)), true);
+  assert.equal(telegramGeneral(named, locator => knownTelegramMessage(history, locator)), false);
+});
+
 test("independent provider bindings preserve mixed history and session-global intent ownership", async t => {
   const { inbox, state, statePath } = await fixture(t);
   assert.equal(await inbox.peekState(), undefined);
@@ -1192,8 +1284,8 @@ test("independent provider bindings preserve mixed history and session-global in
   await inbox.saveState(telegram);
   assert.equal(await inbox.acceptTelegram(telegram, telegramMessage, ["review_bot"]), "accepted");
   const reference = telegramReference(telegramTarget);
-  assert.deepEqual(resolveTelegramReplyTarget(telegram, reference), telegramTarget);
-  assert.equal(resolveTelegramReplyTarget(telegram, reference.replace(":7:", ":8:")), undefined);
+  assert.deepEqual(resolveTelegramDestination(telegram, reference), telegramTarget);
+  assert.equal(resolveTelegramDestination(telegram, reference.replace(":7:", ":8:")), undefined);
   const intent: TelegramReply = { provider: "telegram", status: "publishing", id: "call/1", target: telegramTarget, startedAt: cutoff, bodyDigest: digest("reply") };
   await inbox.saveState({ ...telegram, replies: { [intent.id]: intent } });
   const raw = await readFile(statePath, "utf8");
@@ -1223,13 +1315,13 @@ test("independent provider bindings preserve mixed history and session-global in
   }
   const published = { ...publishing, replies: { ...publishing.replies, [outcome.id]: outcome } };
   await inbox.saveState(published);
-  assert.deepEqual(resolveTelegramReplyTarget(published, telegramReference(result)), result);
+  assert.deepEqual(resolveTelegramDestination(published, telegramReference(result)), result);
 
   const { telegram: _removed, ...neutral } = published;
   await inbox.saveState(neutral);
   assert.deepEqual(await inbox.peekState(), neutral);
   assert.deepEqual(await inbox.loadState(), neutral);
-  assert.equal(resolveTelegramReplyTarget(neutral, reference), undefined);
+  assert.equal(resolveTelegramDestination(neutral, reference), undefined);
   await assert.rejects(inbox.acceptTelegram(published, telegramMessage, ["review_bot"]), /Reload inbox/);
 });
 
@@ -1376,7 +1468,7 @@ test("Telegram native reply context is immutable, separate from the exact artifa
   assert.match(text, /Selected quote .*"First"/);
   assert.match(text, /First proposal 🚀/);
   assert.ok(text.endsWith(telegramMessage.body));
-  assert.equal(resolveTelegramReplyTarget(binding, telegramReference({ ...telegramTarget, messageId: 41 })), undefined);
+  assert.equal(resolveTelegramDestination(binding, telegramReference({ ...telegramTarget, messageId: 41 })), undefined);
   const modified = "Edited later";
   assert.equal(await inbox.acceptTelegram(binding, { ...request, referenceBody: modified, reference: {
     ...request.reference!, content: { format: "text", digest: digest(modified) },
@@ -1430,7 +1522,7 @@ test("Telegram reactions use distinct event identities, known targets and exact 
   assert.deepEqual((await inbox.peekState())?.messages[first.messageId], delivered);
   assert.equal(await accept(input), "duplicate");
   assert.deepEqual((await inbox.peekState())?.messages[first.messageId], delivered);
-  assert.equal(resolveTelegramReplyTarget(binding, telegramReference(telegramTarget))?.messageId, telegramTarget.messageId);
+  assert.equal(resolveTelegramDestination(binding, telegramReference(telegramTarget))?.messageId, telegramTarget.messageId);
   assert.equal(await accept({ ...input, updateId: 100, old: input.next, next: [{ type: "custom_emoji", custom_emoji_id: "9876543210123456789" }] }), "accepted");
   assert.equal(await accept({ ...input, updateId: 101 }), "accepted");
   assert.equal(await accept({ ...input, triggeredAt: "2030-01-01T00:00:00.000Z" }), "accepted");
