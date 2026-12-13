@@ -5,6 +5,7 @@ import { lstatSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
   type RecordBase, type ProviderRecord, type ProviderReply, type ProviderState, type GitHubState, type TelegramState,
+  type FileArtifact, fileArtifact, validFileArtifact, safeFileName,
   isGitHubRecord, digest, hash, object, nonempty, timestamp, onlyKeys, sha256, samePersistedValue,
 } from "./model.ts";
 import { validFileName, semanticStem, errorCode, readRegular, sameFile, atomicWrite, directoriesReady, publishImmutable, readVerified, allocateName, readArtifact } from "./artifacts.ts";
@@ -13,8 +14,9 @@ import {
   type TelegramConsentControl, validateTelegramConsent, applyTelegramConsent, telegramReactionEventId, addedTelegramReactions,
   telegramEnvelope, telegramReference, validTelegramSource, validTelegramReply, validateTelegramIncoming, validateTelegramDuplicate,
   matchesTelegramReception, observeTelegram, knownTelegramMessage, resolveTelegramDestination, validateTelegramBinding,
-  telegramHistoryValidation,
+  telegramHistoryValidation, telegramFiles, validTelegramFile, resolveTelegramReferenceAttachment, type TelegramSource,
 } from "../telegram/model.ts";
+import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.ts";
 import {
   githubEnvelope, type GlobalSettings, type IncomingMessage, type GitHubRecord, type GitHubReply, sameThread, reactionReply,
   matchesReception, validAccountLogin, validTarget, validSource, validateGitHubBinding, validateGitHubReply,
@@ -23,7 +25,8 @@ import {
 
 export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
   if (a.id !== b.id || a.bodyDigest !== b.bodyDigest) return false;
-  if (a.provider === "telegram") return b.provider === "telegram" && telegramReference(a.target) === telegramReference(b.target);
+  if (a.provider === "telegram") return b.provider === "telegram" && telegramReference(a.target) === telegramReference(b.target) &&
+    isDeepStrictEqual(a.attachment, b.attachment);
   return b.provider === "github" && a.accountId === b.accountId && a.handle === b.handle &&
     a.repository.id === b.repository.id && sameThread(a.thread, b.thread) && a.destinationId === b.destinationId;
 }
@@ -83,6 +86,7 @@ export class Inbox {
   private readonly directories: string[];
   private readonly statePath: string;
   private readonly artifacts: string;
+  private readonly attachments: string;
   private readonly files: string;
   private readonly reservations: string;
   private readonly sessionId: string;
@@ -101,6 +105,7 @@ export class Inbox {
     this.directories = [bot, sessions, session];
     this.statePath = join(session, "state.json");
     this.artifacts = join(session, "artifacts");
+    this.attachments = join(session, "attachments");
     this.files = join(bot, "files");
     this.reservations = join(bot, "file-reservations");
   }
@@ -180,6 +185,31 @@ export class Inbox {
 
   private artifactPath(messageId: string): string {
     return join(this.artifacts, digest(messageId) + ".md");
+  }
+
+  exposedFilePath(ref: FileArtifact): string {
+    if (!validFileArtifact(ref)) throw new Error("Invalid file artifact");
+    return join(this.attachments, ref.digest, ref.fileName);
+  }
+
+  private fileDirectories(ref: FileArtifact): string[] {
+    return [...this.directories, this.attachments, join(this.attachments, ref.digest)];
+  }
+
+  async storeFile(bytes: Buffer, fileName: string): Promise<FileArtifact> {
+    const ref = fileArtifact(bytes, fileName);
+    await this.directoriesReady(true, this.fileDirectories(ref));
+    await publishImmutable(this.exposedFilePath(ref), bytes);
+    await this.readFileArtifact(ref, ref.size);
+    return ref;
+  }
+
+  async readFileArtifact(ref: FileArtifact, maxBytes: number): Promise<Buffer> {
+    const path = this.exposedFilePath(ref);
+    if (!Number.isSafeInteger(maxBytes) || ref.size > maxBytes || !await this.directoriesReady(false, this.fileDirectories(ref))) {
+      throw new Error("File artifact unavailable or too large");
+    }
+    return (await readVerified(path, ref.digest, "File artifact mismatch", ref.size, ref.size)).bytes;
   }
 
   // Context and outgoing bodies share immutable, content-addressed files. They
@@ -350,6 +380,8 @@ export class Inbox {
       if (reply.provider !== "telegram" || (stored && Object.hasOwn(stored.replies, id))) continue;
       if (reply.status !== "publishing" || !stored?.telegram || !state.telegram ||
         !stored.telegram.config.writesEnabled || !state.telegram.config.writesEnabled ||
+        (reply.attachment && (!stored.telegram.config.uploadRoot || stored.telegram.config.uploadRoot !== state.telegram.config.uploadRoot ||
+          stored.telegram.config.assignmentId !== state.telegram.config.assignmentId)) ||
         !resolveTelegramDestination(stored, telegramReference(reply.target)) ||
         !resolveTelegramDestination(state, telegramReference(reply.target))) throw new Error("Invalid new Telegram reply intent");
     }
@@ -369,10 +401,13 @@ export class Inbox {
     if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
   }
 
-  private async writeState(state: ProviderState, sessionFile = state.sessionFile): Promise<void> {
+  private async writeState(state: ProviderState, sessionFile = state.sessionFile, fence?: () => void): Promise<void> {
     this.validate(state);
     await this.directoriesReady(true);
-    await atomicWrite(this.statePath, JSON.stringify({ ...state, sessionFile }), rename);
+    await atomicWrite(this.statePath, JSON.stringify({ ...state, sessionFile }), (temp, path) => {
+      fence?.();
+      return rename(temp, path);
+    });
   }
 
   async acceptGitHub(state: GitHubState, message: IncomingMessage): Promise<boolean> {
@@ -426,6 +461,8 @@ export class Inbox {
     const reference: TelegramReferenceContext = "source" in known ?
       { messageId, origin: "received", author: { ...known.source.context?.sender, id: known.source.senderId, bot: false } } :
       { messageId, origin: "published", author: { id: botId, bot: true } };
+    const attachment = "source" in known ? known.source.attachment : known.attachment;
+    if (attachment) reference.attachment = structuredClone(attachment);
     return this.acceptTelegram(state, {
       provider: "telegram", id: telegramReactionEventId(botId, updateId, triggeredAt), target, senderId, triggeredAt,
       addressing, context, reference, reaction: { updateId, old, next, contentAvailable },
@@ -433,15 +470,28 @@ export class Inbox {
     }, usernames);
   }
 
-  /** A thrown error holds the Telegram update; all three outcomes permit prefix acknowledgement. */
-  async acceptTelegram(state: TelegramState, message: TelegramIncoming, usernames: readonly string[], topic?: TelegramTopic): Promise<"accepted" | "duplicate" | "irrelevant"> {
-    const { body, referenceBody, ...source } = message;
-    validateTelegramIncoming(source, body, referenceBody);
+  async preflightTelegram(state: TelegramState, message: TelegramRequest, usernames: readonly string[]): Promise<"eligible" | "duplicate" | "irrelevant"> {
+    const result = await this.checkTelegram(state, message, usernames);
+    return typeof result === "string" ? result : "eligible";
+  }
+
+  private async checkTelegram(state: TelegramState, message: TelegramRequest | TelegramIncoming, usernames: readonly string[]) {
+    const { body, referenceBody, attachment: file, protectedContent, ...source }: TelegramRequest | (TelegramIncoming & { protectedContent?: never }) = message;
+    if ((file !== undefined && !validTelegramFile(file)) || (protectedContent !== undefined && (!file || protectedContent !== true)) ||
+      (!source.reaction && source.reference?.attachment !== undefined && source.reference.attachment !== "unavailable")) {
+      throw new Error("Invalid Telegram attachment");
+    }
+    // Empty media captions need a durable outcome before full incoming validation.
+    if (!file || body !== "") validateTelegramIncoming(source, body, referenceBody);
+    if (file && (source.reaction || source.format !== "text" || (!body && (!validTelegramSource(source, source.id) || source.entities?.length)))) {
+      throw new Error("Invalid Telegram media message");
+    }
     this.validate(state);
     const stored = await this.peekState();
     const telegram = state.telegram;
     if (!stored?.telegram || !samePersistedValue(stored.telegram, telegram) ||
-      !samePersistedValue(stored.github ?? {}, state.github ?? {}) || !samePersistedValue(stored.messages, state.messages)) {
+      !samePersistedValue(stored.github ?? {}, state.github ?? {}) || !samePersistedValue(stored.messages, state.messages) ||
+      !samePersistedValue(stored.replies, state.replies)) {
       throw new Error("Reload inbox before writing state");
     }
     if (!telegram.active || telegram.activatedAt === undefined || source.target.botId !== telegram.config.botId) {
@@ -449,15 +499,48 @@ export class Inbox {
     }
     if (Object.hasOwn(stored.messages, source.id)) {
       const prior = stored.messages[source.id];
-      validateTelegramDuplicate(source, prior);
+      validateTelegramDuplicate(source, prior, file);
       if (await this.readArtifact(prior) !== body) {
         throw new Error("Telegram inbox duplicate conflict");
       }
       await this.readTelegramReference(prior);
-      return "duplicate";
+      for (const ref of telegramFiles(prior.source)) await this.readFileArtifact(ref, ref.size);
+      return "duplicate" as const;
     }
+    if (!matchesTelegramReception(source, telegram, usernames)) return "irrelevant" as const;
+    return { stored, source, file, protectedContent };
+  }
+
+  /** A thrown error holds the Telegram update; all three outcomes permit prefix acknowledgement. */
+  async acceptTelegram(state: TelegramState, message: TelegramRequest | TelegramIncoming, usernames: readonly string[], topic?: TelegramTopic,
+    outcome?: TelegramAcquisition, current?: () => boolean): Promise<"accepted" | "duplicate" | "irrelevant"> {
+    const fence = () => { if (current && !current()) throw new Error("Telegram operation changed"); };
+    const checked = await this.checkTelegram(state, message, usernames);
+    fence();
+    if (typeof checked === "string") return checked;
+    const { stored, file, protectedContent } = checked;
+    const source: TelegramSource = checked.source;
+    const { body, referenceBody } = message;
+    if (!!file !== !!outcome) throw new Error("Missing or unexpected Telegram acquisition");
+    if (file && outcome) {
+      const { fileId: _fileId, ...metadata } = file;
+      const reason = protectedContent ? "protected" : (file.declaredSize ?? 0) > 20_000_000 ? "too_large" : undefined;
+      if ((reason && (!("reason" in outcome) || reason !== outcome.reason)) || ("reason" in outcome && "bytes" in outcome)) {
+        throw new Error("Invalid Telegram acquisition");
+      }
+      if ("bytes" in outcome) {
+        if (!Buffer.isBuffer(outcome.bytes) || outcome.bytes.length > 20_000_000 ||
+          (file.declaredSize !== undefined && file.declaredSize !== outcome.bytes.length)) throw new Error("Invalid Telegram file size");
+        const extension = { photo: "jpg", video: "mp4", video_note: "mp4", voice: "ogg",
+          document: "bin", sticker: "bin", audio: "bin", animation: "bin" }[file.kind];
+        const artifact = await this.storeFile(outcome.bytes, safeFileName(file.originalName, file.kind + "." + extension));
+        fence();
+        source.attachment = { ...metadata, status: "available", artifact };
+      } else source.attachment = { ...metadata, status: "unavailable", reason: outcome.reason };
+      validateTelegramIncoming(source, body, referenceBody);
+    }
+    const telegram = state.telegram;
     const { target, senderId, addressing } = source;
-    if (!matchesTelegramReception(source, telegram, usernames)) return "irrelevant";
     const next = source.context ? { ...state, telegram: { ...telegram, config: observeTelegram(telegram.config, {
       chatId: target.chatId, senderId, triggeredAt: source.triggeredAt, context: source.context,
       topic: topic?.id === target.topicId ? topic : undefined,
@@ -469,15 +552,19 @@ export class Inbox {
     // Peer authorization and conversational consent do not cover the embedded parent or quote.
     if ((source.senderBot || addressing.kind === "unaddressed") && source.reference) {
       source.reference = { origin: source.reference.origin, messageId: source.reference.messageId };
-    } else if (referenceBody !== undefined) await this.storeTelegramContent(referenceBody);
+    } else {
+      resolveTelegramReferenceAttachment(state, source, usernames);
+      if (referenceBody !== undefined) await this.storeTelegramContent(referenceBody);
+      fence();
+    }
     const stem = "telegram-" + (source.reaction ? "reaction-" : source.format === "rich" ? "rich-" : "") + target.messageId;
     await this.admit(next, source, body, source.format === "rich" ? stem :
-      semanticStem(body, stem, addressing.kind === "username" ? "@" + addressing.username : undefined), stored);
+      semanticStem(body, stem, addressing.kind === "username" ? "@" + addressing.username : undefined), stored, fence);
     Object.assign(state, next);
     return "accepted";
   }
 
-  private async admit(state: ProviderState, source: ProviderRecord["source"], body: string, stem: string, stored: ProviderState | undefined): Promise<void> {
+  private async admit(state: ProviderState, source: ProviderRecord["source"], body: string, stem: string, stored: ProviderState | undefined, fence?: () => void): Promise<void> {
     this.validate(state);
     await this.directoriesReady(true, [...this.directories, this.artifacts, this.files, this.reservations]);
     const artifactPath = this.artifactPath(source.id);
@@ -495,7 +582,7 @@ export class Inbox {
     const record: ProviderRecord = source.provider === "github" ? { ...base, source } : { ...base, source };
     const next = { ...state, messages: { ...state.messages, [source.id]: record } };
     this.checkHistory(next, stored);
-    await this.writeState(next, this.sessionFile);
+    await this.writeState(next, this.sessionFile, fence);
     if (this.sessionFile !== undefined) next.sessionFile = this.sessionFile;
     Object.assign(state, next);
   }
@@ -505,9 +592,10 @@ export class Inbox {
   }
 }
 
-export function envelope(record: GitHubRecord | TelegramRecord, handle: string, body: string, resolvedPath = record.artifactPath, referenceBody?: string): string {
+export function envelope(record: GitHubRecord | TelegramRecord, handle: string, body: string, resolvedPath = record.artifactPath, referenceBody?: string,
+  filePath?: (ref: FileArtifact) => string): string {
   const metadata = record.source;
   return "repository" in metadata
     ? githubEnvelope(metadata, record.deliveryId, handle, body, resolvedPath)
-    : telegramEnvelope(metadata, record.deliveryId, body, resolvedPath, referenceBody);
+    : telegramEnvelope(metadata, record.deliveryId, body, resolvedPath, referenceBody, filePath);
 }

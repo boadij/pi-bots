@@ -160,16 +160,21 @@ test('pairing requires native command, account fence, expected chat and authoriz
     approvals++;
   };
   const admit = () => { normal++; };
+  const caption: TelegramUpdate = { ...message, message: { ...message.message, protectedContent: true,
+    attachment: { kind: 'document', fileId: 'temporary', fileUniqueId: 'stable' } } };
+  assert.equal(isTelegramPairingControl(caption), false);
+  await pairing.handle(caption, save, admit);
+  assert.equal(normal, 1);
   await pairing.handle({ ...message, message: { ...message.message, text: 'eligible backlog' } }, save, admit);
   await pairing.handle({ ...message, message: { ...message.message, senderId: '22' } }, save, admit);
   await pairing.handle({ ...message, message: { ...message.message, entities: [] } }, save, admit);
-  assert.equal(normal, 1);
+  assert.equal(normal, 2);
   assert.equal(approvals, 0);
   await assert.rejects(pairing.handle(message, () => { throw new Error('failed local save'); }, admit), /failed local save/);
   await pairing.handle(message, save, admit);
   await pairing.handle(message, save, admit);
   assert.equal(isTelegramPairingControl(message), true);
-  assert.equal(normal, 1);
+  assert.equal(normal, 2);
   assert.equal(approvals, 1);
   assert.equal((await f.accounts.setGroupReception(operation)).canReadAllGroupMessages, true);
   await f.accounts.enablePeerReception(operation);

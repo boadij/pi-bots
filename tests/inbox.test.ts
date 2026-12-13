@@ -8,7 +8,8 @@ import {
   containsHandle, matches, matchesDelivery as currentDelivery, matchesReception as currentReception,
   matchingOwnedReply as currentOwnedReply, receiptLabelName, receptionCutoff, receptionWindow as currentWindow,
 } from "../extensions/github/model.ts";
-import { digest, hasGitHub, hasTelegram, isGitHubRecord } from "../extensions/core/model.ts";
+import { publishImmutable, readRegular, readVerified, readWorkspaceFile } from "../extensions/core/artifacts.ts";
+import { fileArtifact, validFileArtifact, safeFileName, digest, hasGitHub, hasTelegram, isGitHubRecord } from "../extensions/core/model.ts";
 import { envelope, Inbox, SessionWriterBusy, sameReplyRequest, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import {
   matchesTelegramDelivery, matchesTelegramReception, migrateTelegramChat, updateConversationReception,
@@ -77,6 +78,73 @@ async function fixture(t: TestContext) {
   };
   return { dir, sessionId, sessionDir, statePath, artifactPath, sessionFile, state, inbox: new Inbox(dir, sessionId, sessionFile) };
 }
+
+test("binary references require safe names, exact bytes and bounded sizes", async t => {
+  const { dir } = await fixture(t);
+  const bytes = Buffer.from([255, 0, 254]);
+  const ref = fileArtifact(bytes, safeFileName("../foo\\my report.pdf"));
+  assert.equal(ref.fileName, "my_report.pdf");
+  assert.ok(validFileArtifact(ref));
+  assert.equal(safeFileName("a".repeat(120) + ".png"), "a".repeat(92) + ".png");
+  for (const fileName of ["", ".", "..", "NUL.log", "Com1.txt.zip", "LPT9", "bad\nname", "../a", "x\\y", ".hidden", "end.", "x".repeat(97)]) {
+    assert.ok(!validFileArtifact({ ...ref, fileName }));
+    assert.throws(() => fileArtifact(bytes, fileName));
+  }
+  assert.equal(safeFileName("CON.pdf", "document.bin"), "document.bin");
+  for (const change of [{ size: -1 }, { size: 0.1 }, { size: 50_000_001 }, { path: dir }, { digest: ref.digest.toUpperCase() }]) {
+    assert.ok(!validFileArtifact({ ...ref, ...change }));
+  }
+  const path = join(dir, ref.fileName);
+  await publishImmutable(path, bytes);
+  await publishImmutable(path, Buffer.from("bad"));
+  assert.deepEqual((await readVerified(path, ref.digest, "mismatch", 3, 3)).bytes, bytes);
+  await assert.rejects(readVerified(path, ref.digest, "mismatch", 3, 2), /mismatch/);
+  await assert.rejects(readVerified(path, digest("bad"), "mismatch", 3, 3), /mismatch/);
+  await assert.rejects(readRegular(path, undefined, 2), /size/);
+});
+
+test("bounded reads detect growth after fstat", async t => {
+  const { dir } = await fixture(t);
+  const path = join(dir, "growing");
+  await writeFile(path, "a");
+  const original = fs.open;
+  const mock = t.mock.method(fs, "open", async (...args: Parameters<typeof original>) => {
+    const handle = await original(...args);
+    const read = handle.read.bind(handle);
+    t.mock.method(handle, "read", async (...params: Parameters<typeof read>) => {
+      await fs.appendFile(path, "b");
+      return read(...params);
+    }, { times: 1 });
+    return handle;
+  });
+  syncBuiltinESMExports();
+  try { await assert.rejects(readRegular(path, undefined, 1), /changed/); }
+  finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test("workspace reads require a matching grant, regular unlinked source and no profile or transcript", async t => {
+  const { dir } = await fixture(t);
+  const root = await fs.realpath(dir);
+  const profile = join(root, "profile");
+  const transcript = join(root, "session.jsonl");
+  const source = join(root, "source");
+  await mkdir(profile);
+  for (const file of [source, transcript, join(profile, "credentials")]) await writeFile(file, "abc");
+  const read = (path: string, cwd = root) => readWorkspaceFile(root, cwd, path, [profile, transcript], 3);
+  assert.deepEqual(await read("./source"), Buffer.from("abc"));
+  assert.deepEqual(await read(source), Buffer.from("abc"));
+  await assert.rejects(read(source, profile));
+  for (const path of [profile, transcript, join(profile, "credentials"), "profile/../source", dirname(root), "\\\\?\\source", "source\0"]) {
+    await assert.rejects(read(path), /^Error: Unverified workspace file$/);
+  }
+  await mkdir(join(root, "nested"));
+  await writeFile(join(root, "nested", "file"), "abc");
+  await symlink(join(root, "nested"), join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(read("alias/file"));
+  await assert.rejects(read("nested"));
+  await link(source, join(root, "copy"));
+  await assert.rejects(read(source));
+});
 
 test("handle matching is literal, case-sensitive, and Unicode token bounded", () => {
   for (const body of ["@bot hi", "Ask @bot.", "\u0060@bot\u0060"]) assert.equal(containsHandle(body, "@bot"), true);
@@ -757,6 +825,116 @@ const telegramMessage: TelegramIncoming = {
   provider: "telegram", id: telegramEventId(telegramTarget), target: telegramTarget, senderId: "22", triggeredAt: cutoff,
   addressing: { kind: "username", username: "Review_bot" }, format: "text", body: "@Review_bot café 🚀\r\n ",
 };
+
+test("binary snapshots are session-local, bounded and immutable across reuse", async t => {
+  const { dir, inbox, sessionDir } = await fixture(t);
+  const bytes = Buffer.from([255, 0, 254]);
+  const ref = await inbox.storeFile(bytes, "data.bin");
+  const path = inbox.exposedFilePath(ref);
+  assert.equal(path, join(sessionDir, "attachments", ref.digest, ref.fileName));
+  assert.deepEqual(await inbox.readFileArtifact(ref, bytes.length), bytes);
+  assert.deepEqual(await inbox.storeFile(bytes, ref.fileName), ref);
+  assert.notEqual(inbox.exposedFilePath(await inbox.storeFile(bytes, "other.bin")), path);
+  await assert.rejects(new Inbox(dir, "other", undefined).readFileArtifact(ref, 10));
+  await assert.rejects(inbox.readFileArtifact(ref, 2));
+  await assert.rejects(inbox.readFileArtifact({ ...ref, size: 4 }, 10));
+  assert.throws(() => inbox.exposedFilePath({ ...ref, fileName: "../data.bin" }));
+  await writeFile(path, "bad");
+  await assert.rejects(inbox.storeFile(bytes, ref.fileName), /mismatch/);
+  assert.equal(await readFile(path, "utf8"), "bad");
+});
+
+test("Telegram preflight, admission and replay preserve only authorized immutable media", async t => {
+  const { inbox, state, sessionDir, statePath } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  const names = ["review_bot"];
+  const file = { kind: "document" as const, fileId: "temporary-id", fileUniqueId: "unique", originalName: "../note.log", declaredSize: 2 };
+  const request = { ...telegramMessage, body: "", attachment: file };
+  const bytes = Buffer.from([255, 0]);
+  assert.equal(await inbox.preflightTelegram(binding, request, names), "eligible");
+  delete binding.telegram.config.senders["22"];
+  await inbox.saveState(binding);
+  assert.equal(await inbox.acceptTelegram(binding, request, names, undefined, { bytes }), "irrelevant");
+  binding.telegram.config.senders["22"] = cutoff;
+  await inbox.saveState(binding);
+  await assert.rejects(inbox.acceptTelegram(binding, request, names, undefined, { bytes }, () => false), /operation changed/);
+  await assert.rejects(inbox.acceptTelegram(binding, { ...request, protectedContent: true }, names, undefined, { bytes }));
+  assert.ok(!(await readdir(sessionDir)).includes("attachments"));
+  assert.equal(await inbox.acceptTelegram(binding, request, names, undefined, { bytes }), "accepted");
+  assert.ok(!(await readFile(statePath, "utf8")).includes(file.fileId));
+  const record = binding.messages[request.id];
+  assert.ok(!isGitHubRecord(record) && record.source.attachment?.status === "available");
+  const ref = record.source.attachment.artifact;
+  assert.equal(ref.fileName, "note.log");
+  assert.equal(await inbox.readArtifact(record), "");
+  const path = inbox.exposedFilePath(ref);
+  assert.ok(envelope(record, "", "", undefined, undefined, r => inbox.exposedFilePath(r)).includes(JSON.stringify(path)));
+  assert.equal(await inbox.preflightTelegram(binding, { ...request, attachment: { ...file, fileId: "rotated" } }, names), "duplicate");
+  await assert.rejects(inbox.preflightTelegram(binding, { ...request, attachment: { ...file, fileUniqueId: "other" } }, names), /duplicate conflict/);
+  const target = { ...telegramTarget, messageId: 43 };
+  const second = { ...request, target, id: telegramEventId(target) };
+  assert.equal(await inbox.acceptTelegram(binding, second, names, undefined, { bytes }), "accepted");
+  const next = { ...target, messageId: 44 };
+  const failed = { ...request, target: next, id: telegramEventId(next) };
+  assert.equal(await inbox.acceptTelegram(binding, failed, names, undefined, { reason: "transfer_failed" }), "accepted");
+  assert.equal(await inbox.acceptTelegram(binding, failed, names, undefined, { bytes }), "duplicate");
+  assert.match(envelope(binding.messages[failed.id], "", ""), /transfer_failed/);
+  await writeFile(path, "xx");
+  await assert.rejects(inbox.preflightTelegram(binding, request, names), /mismatch/);
+});
+
+test("Telegram attachment context requires exact historical ownership and publishing grants", async t => {
+  const { dir, inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  const names = ["review_bot"];
+  const bytes = Buffer.from("received");
+  const attachment = { kind: "photo" as const, fileId: "temporary", fileUniqueId: "unique" };
+  await inbox.acceptTelegram(binding, { ...telegramMessage, attachment }, names, undefined, { bytes });
+  const parent = binding.messages[telegramMessage.id];
+  assert.ok(!isGitHubRecord(parent) && parent.source.attachment);
+  for (const [messageId, author] of [[43, "22"], [44, "23"]] as const) {
+    const target = { ...telegramTarget, messageId };
+    const id = telegramEventId(target);
+    await inbox.acceptTelegram(binding, { ...telegramMessage, target, id, reference: { origin: "telegram", messageId: 42,
+      author: { id: author, bot: false }, attachment: "unavailable" } }, names);
+    const record = binding.messages[id];
+    assert.ok(!isGitHubRecord(record));
+    assert.deepEqual(record.source.reference?.attachment, author === "22" ? parent.source.attachment : "unavailable");
+  }
+  await inbox.storeTelegramContent("");
+  const intent: TelegramReply = { provider: "telegram", id: "photo", target: telegramTarget, status: "publishing",
+    bodyDigest: digest(""), bodyStored: true, startedAt: cutoff,
+    attachment: { presentation: "photo", artifact: await inbox.storeFile(Buffer.from("submitted"), "photo.jpg") } };
+  const reserve = () => inbox.saveState({ ...binding, replies: { photo: intent } });
+  await assert.rejects(reserve(), /Invalid new Telegram reply intent/);
+  binding.telegram.config.uploadRoot = dir;
+  await assert.rejects(reserve(), /Invalid new Telegram reply intent/);
+  await inbox.saveState(binding);
+  await reserve();
+  binding.replies.photo = { ...intent, status: "published", result: { ...telegramTarget, messageId: 90 }, publishedAt: cutoff };
+  await assert.rejects(inbox.saveState({ ...binding, replies: { photo: { ...binding.replies.photo,
+    attachment: { ...intent.attachment!, presentation: "document" } } } }), /replace reply intent/);
+  delete binding.telegram.config.uploadRoot;
+  await inbox.saveState(binding);
+  for (const messageId of [42, 90]) {
+    const input: TelegramReactionInput = { updateId: messageId, chatId: telegramTarget.chatId, messageId,
+      senderId: "22", triggeredAt: cutoff, old: [], next: [{ type: "emoji", emoji: "🦄" }],
+      context: { chat: { type: "supergroup", isForum: true }, sender: { name: "Human" } } };
+    assert.equal(await inbox.acceptTelegramReaction(binding, "10", input, names), "accepted");
+    const reaction = binding.messages[telegramReactionEventId("10", messageId, cutoff)];
+    assert.ok(!isGitHubRecord(reaction));
+    assert.deepEqual(reaction.source.reference?.attachment, messageId === 42 ? parent.source.attachment : intent.attachment);
+    if (messageId === 90) {
+      assert.equal(await inbox.readArtifact(reaction), "");
+      assert.match(envelope(reaction, "", "", undefined, undefined, ref => inbox.exposedFilePath(ref)), /original submitted bytes/);
+      delete reaction.source.reference!.attachment;
+      await assert.rejects(inbox.saveState(binding), /Invalid Telegram reaction target/);
+    }
+  }
+  assert.ok(await inbox.loadState());
+});
 
 test("conversation snapshot derives scoped participants and independent topic state", async t => {
   const { inbox, state } = await fixture(t);

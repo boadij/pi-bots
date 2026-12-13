@@ -600,7 +600,7 @@ export function createTelegramPairing(
       confirmAndSave: (candidate: TelegramPairingCandidate, fence: () => boolean) => void | Promise<void>,
       normal: (update: TelegramUpdate) => void | Promise<void>,
     ) {
-      if (update.kind !== 'message') return normal(update);
+      if (update.kind !== 'message' || update.message.attachment) return normal(update);
       const { chatType, chatId, senderId, text, entities } = update.message;
       if (!text?.includes(challenge)) {
         if (!isTelegramPairingControl(update)) await normal(update);
@@ -628,6 +628,6 @@ export function createTelegramPairing(
 
 /** Suppress replayed setup control messages even outside a live pairing window. */
 export function isTelegramPairingControl(update: TelegramUpdate): boolean {
-  const text = update.kind === 'message' ? update.message.text : undefined;
+  const text = update.kind === 'message' && !update.message.attachment ? update.message.text : undefined;
   return !!text && /^\/start(?:@[A-Za-z0-9_]+)? [A-Za-z0-9_-]{32}$/.exec(text)?.[0] === text;
 }

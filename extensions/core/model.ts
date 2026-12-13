@@ -6,6 +6,7 @@ import type { ReactionTarget, GitHubRecord, GitHubBinding, GitHubReply } from ".
 export class ConfigError extends Error {}
 
 export type DeliveryStatus = "pending" | "dispatching" | "delivered" | "uncertain" | "discarded";
+export type FileArtifact = { digest: string; size: number; fileName: string };
 export type RecordBase = {
   messageId: string;
   deliveryId: string;
@@ -56,6 +57,35 @@ export const timestamp = (v: unknown): boolean => nonempty(v) &&
   Number.isFinite(Date.parse(v));
 export const onlyKeys = (v: Record<string, unknown>, ...keys: string[]): boolean => Object.keys(v).every(key => keys.includes(key));
 export const sha256 = (v: unknown): boolean => nonempty(v) && /^[a-f0-9]{64}$/.test(v);
+
+function safeName(name: unknown): name is string {
+  return typeof name === "string" && name.length <= 96 && /^[A-Za-z0-9_-](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$/.test(name) &&
+    !/^(?:con|prn|aux|nul|com\d|lpt\d)(?:\.|$)/i.test(name);
+}
+
+export function safeFileName(name: string | undefined, fallback = "file.bin"): string {
+  const base = (name ?? "").split(/[\\/]/).at(-1)!.replace(/^[. ]+|[. ]+$/g, "");
+  if (!/[A-Za-z0-9_-]/.test(base) || /\p{Cc}/u.test(base)) return safeName(fallback) ? fallback : "file.bin";
+  let clean = base.replace(/[^A-Za-z0-9_.-]+/g, "_");
+  if (clean.length > 96) {
+    const extension = /\.[A-Za-z0-9]{1,16}$/.exec(clean)?.[0] ?? "";
+    clean = clean.slice(0, 96 - extension.length).replace(/\.+$/, "") + extension;
+  }
+  return safeName(clean) ? clean : safeName(fallback) ? fallback : "file.bin";
+}
+
+export function validFileArtifact(value: unknown): value is FileArtifact {
+  return object(value) && onlyKeys(value, "digest", "size", "fileName") && sha256(value.digest) &&
+    typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size >= 0 && value.size <= 50_000_000 &&
+    safeName(value.fileName);
+}
+
+export function fileArtifact(bytes: Buffer, safeName: string): FileArtifact {
+  const ref = { digest: hash(bytes), size: bytes.length, fileName: safeName };
+  if (!validFileArtifact(ref)) throw new Error("Invalid file artifact");
+  return ref;
+}
+
 // Optional fields set to undefined are absent after the JSON round trip.
 export function samePersistedValue(a: object, b: object): boolean {
   return isDeepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));

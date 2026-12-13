@@ -1,12 +1,16 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
+import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readWorkspaceFile } from "../core/artifacts.ts";
 import { Inbox, envelope } from "../core/inbox.ts";
 import {
-  digest, isGitHubRecord, samePersistedValue, hasTelegram, type BoundTelegramState, type ProviderRecord,
+  digest, fileArtifact, hash, safeFileName, isGitHubRecord, samePersistedValue, hasTelegram, type BoundTelegramState, type ProviderRecord,
   type ProviderState, type TelegramState, ConfigError,
 } from "../core/model.ts";
 import {
   applyTelegramMembership, migrateTelegramChat, setupTelegramConversation, grantTelegramGroupEnrollment,
-  telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
+  telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
   resolveTelegramDestination, isMessageTarget, telegramEventId, telegramGeneral, telegramReference, type TelegramReply,
@@ -19,11 +23,12 @@ import {
 } from "./accounts.ts";
 import {
   TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource,
+  documentLimit, photoLimit, validateTelegramUpload, type TelegramUpload, type TelegramAcquisition,
   pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
-import { published, WritePreparationError, type ReplyTransaction } from "../core/publication.ts";
+import { published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
 import { peerLabel, consentingSenders, telegramChatLabel } from "../presentation.ts";
 
 export type TelegramRuntime = {
@@ -49,6 +54,7 @@ type TelegramRun = {
   groupVisibility?: string;
   peerVisibility?: string;
   peerObservation?: Map<string, string>;
+  uploading?: { id: string; reserved: Promise<void> };
   writes: Set<Promise<unknown>>;
 };
 
@@ -83,7 +89,7 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
     const resolved = resolveTelegramDestination(state, destination);
     if (!resolved || telegramReference(resolved) !== telegramReference(target)) throw new WritePreparationError("destination_rejected");
   };
-  return { b, run, operation, signal, sameSession, assertLive };
+  return { b, run, operation, signal, sameSession, assertLive, ctx, uploadRoot: config.uploadRoot };
 }
 
 function trackTelegram<T>(run: TelegramRun, work: Promise<T>): Promise<T> {
@@ -125,7 +131,7 @@ export function refreshTelegramGroup(b: SessionRuntime, chatId: string) {
   const work = (async () => {
     try {
       const { chat, details, retryAfter } = await operation.client.getGroupDetails(chatId, run.controller.signal);
-      if (retryAfter !== undefined) run.metadataCooldown = Date.now() + retryAfter * 1000;
+      if (retryAfter !== undefined) run.metadataCooldown = Math.max(run.metadataCooldown ?? 0, Date.now() + retryAfter * 1000);
       await b.coordinator.serialized(async () => {
         const latest = b.state;
         if (!telegramLive(b, run) || !hasTelegram(latest) || latest.telegram.config.chats[chatId] !== cutoff) return;
@@ -157,7 +163,7 @@ export function refreshTelegramGroup(b: SessionRuntime, chatId: string) {
   void work.then(() => { if (run.metadataRefresh === work) run.metadataRefresh = undefined; });
 }
 
-async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, update: TelegramUpdate, fence: () => void,
+async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, update: TelegramUpdate, fence: () => void, signal: AbortSignal,
   authorizationSaved?: (config: TelegramConfig) => void) {
   if (update.kind === "ignored" || update.kind === "managed_bot" || isTelegramPairingControl(update)) return;
   if (update.kind === "reaction" && b.state?.telegram && b.telegram.run) {
@@ -170,7 +176,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         reply.provider === "telegram" && reply.status === "publishing" && reply.target.botId === locator.botId &&
         reply.target.chatId === locator.chatId)) await Promise.allSettled(b.telegram.run.writes);
   }
-  await b.coordinator.serialized(async () => {
+  const admit = (outcome?: TelegramAcquisition) => b.coordinator.serialized(async () => {
     fence();
     const state = b.state;
     if (!hasTelegram(state) || state.telegram.config.botId !== operation.identity.botId) throw new TelegramError("conflict");
@@ -238,11 +244,18 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         if ((problems.get(chat) ?? 0) < source.target.messageId) {
           problems.set(chat, source.target.messageId);
           b.ctx.ui.notify("Unsupported Telegram request in " + telegramChatLabel(state.telegram.config, chat) +
-            ". Only complete text and supported rich messages are accepted.", "warning");
+            ". Only complete text, supported rich messages and supported attachments are accepted.", "warning");
         }
       }
       return;
     }
+    // A lifecycle fence can throw inside Inbox between local writes. Only
+    // actual storage failures should stop the independent GitHub binding.
+    let fenced = false;
+    const current = () => {
+      try { fence(); return true; }
+      catch (error) { fenced = true; throw error; }
+    };
     try {
       if (update.kind === "reaction") {
         if (await b.inbox.acceptTelegramReaction(state, operation.identity.botId, {
@@ -265,7 +278,10 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
       }
       const message = normalizeTelegramMessage(operation.identity, update.message);
       if (message) {
-        const result = await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic);
+        const result = message.attachment && !outcome
+          ? await b.inbox.preflightTelegram(state, message, operation.identity.usernames)
+          : await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic, outcome, current);
+        if (result === "eligible") return message;
         observePeer(message, result === "irrelevant" ?
           telegramReceptionExclusion(message, state.telegram, operation.identity.usernames) ?? result : result);
         if (result === "accepted") {
@@ -274,10 +290,26 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         }
       }
     } catch (error) {
-      if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
+      if (!fenced && b.coordinator.bound(b)) b.coordinator.failStorage(b);
       throw error;
     }
   });
+  const request = await admit();
+  if (!request?.attachment) return;
+  fence();
+  const outcome = await operation.client.acquire(request.attachment, !!request.protectedContent, signal);
+  fence();
+  const retry = "reason" in outcome ? outcome.retryAfter : undefined;
+  const run = b.telegram.run;
+  if (retry && run?.operation === operation) run.metadataCooldown = Math.max(run.metadataCooldown ?? 0, Date.now() + retry * 1000);
+  await admit(outcome);
+  fence();
+  if (retry) {
+    const error = new TelegramError("rate_limited", false, retry);
+    telegramError(b, error);
+    await waitTelegramRetry(signal, 0, error);
+    fence();
+  }
 }
 
 async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => void) {
@@ -370,7 +402,7 @@ export function startTelegram(b: SessionRuntime) {
       b.coordinator.status(b);
       b.coordinator.schedulePump(b);
       await pollTelegram(operation.client, {
-        signal, fence, allowedUpdates: ["message", "message_reaction", "my_chat_member"], handle: update => admitTelegram(b, operation, update, fence),
+        signal, fence, allowedUpdates: ["message", "message_reaction", "my_chat_member"], handle: update => admitTelegram(b, operation, update, fence, signal),
         onContact: () => {
           b.telegram.contact = new Date().toISOString();
           if (b.telegram.problem) { b.telegram.problem = undefined; b.coordinator.status(b); }
@@ -397,14 +429,54 @@ export function startTelegram(b: SessionRuntime) {
   })();
 }
 
-export function publishTelegram(telegram: NonNullable<ReturnType<typeof telegramWrite>>, toolCallId: string,
-  params: { destination: string; body: string }, { reject, reserve, submit }: ReplyTransaction) {
+type TelegramWrite = NonNullable<ReturnType<typeof telegramWrite>>;
+
+async function prepareUpload({ b, ctx }: TelegramWrite, root: string, { path, presentation = "document" }: AttachmentInput,
+  check: () => void): Promise<TelegramUpload> {
+  const max = presentation === "photo" ? photoLimit : documentLimit;
+  if (await realpath(ctx.cwd) !== root || await realpath(root) !== root) throw new WritePreparationError("authority_changed");
+  check();
+  for (const record of Object.values(b.state!.messages)) {
+    if (isGitHubRecord(record) || record.source.attachment?.status !== "available") continue;
+    const ref = record.source.attachment.artifact;
+    if (b.inbox.exposedFilePath(ref) !== path) continue;
+    if (ref.size > max) throw new TelegramError("invalid_request");
+    try {
+      return { bytes: await b.inbox.readFileArtifact(ref, max), fileName: ref.fileName, presentation };
+    } catch (error) {
+      if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
+      throw error;
+    }
+  }
+  // An opened transcript may be outside the manager's directory for new sessions.
+  const excluded = [resolve(b.coordinator.agentDir()), resolve(getAgentDir()), resolve(homedir(), CONFIG_DIR_NAME, "agent"),
+    dirname(resolve(b.file!)), resolve(b.file!)];
+  for (const manager of new Set([ctx.sessionManager, b.ctx.sessionManager])) {
+    const directory = manager.getSessionDir?.();
+    const parent = manager.getHeader?.()?.parentSession;
+    if (directory) excluded.push(resolve(directory));
+    if (parent) excluded.push(resolve(parent), dirname(resolve(parent)));
+  }
+  const bytes = await readWorkspaceFile(root, ctx.cwd, path, excluded, max);
+  return { bytes, presentation, fileName: safeFileName(path) };
+}
+
+export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
+  params: { destination: string; body: string }, { reject, reserve, submit }: ReplyTransaction, attachment?: AttachmentInput) {
   const { b, run, operation, signal, sameSession, assertLive } = telegram;
   const { destination, body } = params;
   const target = b.state && resolveTelegramDestination(b.state, destination);
   if (!target) return reject("destination_rejected");
-  let mode;
-  try { mode = selectTelegramPublication(body); }
+  const { uploadRoot, ctx } = telegram;
+  const cwd = ctx.cwd;
+  if (attachment && !uploadRoot) return reject("not_authorized");
+  if (attachment && run.uploading) {
+    // Let a duplicate see the earlier reservation without allocating a second buffer.
+    if (run.uploading.id === toolCallId) return run.uploading.reserved.then(() => reject("verification_failed"));
+    return reject("verification_failed");
+  }
+  let mode: ReturnType<typeof selectTelegramPublication> | undefined;
+  try { if (!attachment) mode = selectTelegramPublication(body); }
   catch { return reject("invalid_request"); }
   const prepFailure = (error: unknown) => error instanceof WritePreparationError ? error.reason : "verification_failed";
   const fenceCredential = (error: TelegramError) => {
@@ -413,12 +485,17 @@ export function publishTelegram(telegram: NonNullable<ReturnType<typeof telegram
       run.controller.abort();
     }
   };
-  return trackTelegram(run, (async () => {
+  let reserved: (() => void) | undefined;
+  if (attachment) run.uploading = { id: toolCallId, reserved: new Promise<void>(resolve => { reserved = resolve; }) };
+  const work = (async () => {
     const group = !isMessageTarget(target) && target.chatId.startsWith("-");
     const groupType = () => b.state?.telegram?.config.metadata?.chats[target.chatId]?.type;
     const intendedType = group && groupType();
     const check = () => {
       assertLive(destination, target);
+      if (attachment && (ctx.cwd !== cwd || ctx.sessionManager.getSessionId() !== b.id || ctx.sessionManager.getSessionFile() !== b.file)) {
+        throw new WritePreparationError("authority_changed");
+      }
       // Resolution pins forum mode via the logical topic, but ordinary groups can change type.
       if (group && groupType() !== intendedType) throw new WritePreparationError("destination_rejected");
     };
@@ -439,12 +516,33 @@ export function publishTelegram(telegram: NonNullable<ReturnType<typeof telegram
     }
     const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
       startedAt: new Date().toISOString(), status: "publishing" };
-    const existing = await reserve(b, intent, check, prepFailure, body);
+    let upload: TelegramUpload | undefined;
+    if (attachment && uploadRoot) {
+      try {
+        check();
+        upload = await prepareUpload(telegram, uploadRoot, attachment, check);
+        check();
+        validateTelegramUpload(body, upload);
+        intent.attachment = { artifact: fileArtifact(upload.bytes, upload.fileName), presentation: upload.presentation };
+      } catch (error) {
+        if (b.blocked) return reject("storage_failed");
+        try { check(); } catch (changed) { return reject(prepFailure(changed)); }
+        return reject(error instanceof TelegramError ? "invalid_request" : prepFailure(error));
+      }
+    }
+    const existing = await reserve(b, intent, check, prepFailure, body, upload?.bytes);
+    reserved?.();
     if (existing) return existing;
-    return submit(b, intent, sameSession, () => {}, () => {
+    return submit(b, intent, sameSession, async () => {
+      if (!upload) return;
+      check();
+      if (await realpath(ctx.cwd) !== uploadRoot) throw new WritePreparationError("authority_changed");
+      const ref = intent.attachment!.artifact;
+      if (upload.bytes.length !== ref.size || hash(upload.bytes) !== ref.digest) throw new Error("Snapshot mismatch");
+    }, () => {
       check();
       const general = isMessageTarget(target) && telegramGeneral(target, locator => knownTelegramMessage(b.state!, locator));
-      return operation.client.publish(target, body, mode, signal, general);
+      return operation.client.publish(target, body, upload ?? mode!, signal, general);
     }, (error, submitting) => {
       if (error instanceof WritePreparationError || !submitting) return prepFailure(error);
       if (error instanceof TelegramError) {
@@ -453,18 +551,24 @@ export function publishTelegram(telegram: NonNullable<ReturnType<typeof telegram
       }
     }, result => ({ ...intent, status: "published", result, publishedAt: new Date().toISOString() }),
     (result, registered) => published(telegramReference(result), registered));
-  })());
+  })();
+  return trackTelegram(run, attachment ? work.finally(() => {
+    reserved?.();
+    run.uploading = undefined;
+  }) : work);
 }
 
 export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-  if (isGitHubRecord(r) || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+  if (isGitHubRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
       !matchesTelegramBinding(r.source, state.telegram)) return r;
   // Receipt reconciliation can precede Telegram verification at session startup.
   // Queue only the durable receipt intent; actual feedback still requires live
   // account ownership and full current addressing/username validation.
   try {
     const body = await b.inbox.readArtifact(r);
-    if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r), await b.inbox.readTelegramReference(r)))) {
+    for (const ref of telegramFiles(r.source)) await b.inbox.readFileArtifact(ref, ref.size);
+    if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r), await b.inbox.readTelegramReference(r),
+      ref => b.inbox.exposedFilePath(ref)))) {
       return { ...r, feedback: { status: "queued" } };
     }
   } catch { /* Receipt proof does not depend on continued artifact availability. */ }
@@ -481,7 +585,7 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
     r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined);
   const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
     ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);
-  const eligibleRecords = records.filter(r => matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));
+  const eligibleRecords = records.filter(r => r.source.attachment?.status !== "unavailable" && matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));
   const due = (r: TelegramRecord) => r.feedback?.status === "queued" ? now : telegramFeedbackRetryAt(r.feedback, now) ?? Infinity;
   const earliest = eligibleRecords.reduce((at, r) => Math.min(at, due(r)), Infinity);
   if (!Number.isFinite(earliest)) return;
@@ -506,7 +610,9 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
           matchesTelegramDelivery(candidate, telegram, operation.identity.usernames);
       };
       const saved = await b.coordinator.serialized(async () => eligible() && b.state?.messages[candidate.messageId] === candidate && b.coordinator.patchRecord(b, attempt));
-      if (!saved || !eligible() || Date.now() >= Date.parse(firstAttemptAt) + telegramFeedbackWindow) return;
+      if (!saved) return;
+      for (const ref of telegramFiles(candidate.source)) await b.inbox.readFileArtifact(ref, ref.size);
+      if (!sameAttempt() || !eligible() || Date.now() >= Date.parse(firstAttemptAt) + telegramFeedbackWindow) return;
       await operation.client.react(candidate.source.target, run!.controller.signal);
       await b.coordinator.serialized(async () => {
         if (sameAttempt() && await b.coordinator.patchRecord(b, { ...attempt, feedback: { status: "applied" } }) &&
@@ -723,7 +829,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
               }
               saved = true;
             });
-          }, update => manager ? undefined : admitTelegram(b, operation, update, check, config => {
+          }, update => manager ? undefined : admitTelegram(b, operation, update, check, signal, config => {
             if (expected) expected = config;
           })),
         });
