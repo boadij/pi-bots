@@ -3,7 +3,7 @@ import test from "node:test";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { stripVTControlCharacters } from "node:util";
-import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { getSettingsListTheme, initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, isFocusable, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
 
@@ -418,7 +418,8 @@ test("GitHub writes toggle refreshes the draft; Escape saves directly", async ()
       assert.match(screen, /Outgoing messages & feedback.*Blocked/);
       const lines = component.render(90).map(stripVTControlCharacters);
       assert.equal(lines[3].trim(), "");
-      assert.match(lines.find(line => line.includes("Outgoing messages & feedback")) ?? "", /^>/);
+      assert.ok(lines.find(line => line.includes("Outgoing messages & feedback"))?.startsWith(stripVTControlCharacters(getSettingsListTheme().cursor)),
+        "The outgoing category remains selected after editing");
       assert.match(screen, /Esc Save & back/);
       assert.doesNotMatch(screen, /Save changes/);
       assert.match(screen, /Discard changes/);
