@@ -1,7 +1,7 @@
 {
   "name": "pi-bots",
   "version": "0.10.0",
-  "description": "Turn any Pi session into an addressable bot.",
+  "description": "Connect your Pi coding agents to GitHub and Telegram. Send requests, receive replies, exchange files and interact remotely without additional infrastructure.",
   "type": "module",
   "license": "Apache-2.0",
   "author": "boadij",
@@ -9,13 +9,26 @@
     "type": "git",
     "url": "git+https://github.com/boadij/pi-bots.git"
   },
+  "homepage": "https://github.com/boadij/pi-bots#readme",
+  "bugs": {
+    "url": "https://github.com/boadij/pi-bots/issues"
+  },
   "keywords": [
     "pi-package",
     "pi",
     "pi-extension",
     "pi-coding-agent",
+    "coding-agent",
+    "ai-agent",
+    "agent-communication",
     "github",
-    "bot"
+    "github-bot",
+    "telegram",
+    "telegram-bot",
+    "bot",
+    "remote-agent",
+    "remote-control",
+    "multi-agent"
   ],
   "files": [
     "extensions/",
