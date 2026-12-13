@@ -26,4 +26,4 @@ there is no activity history to recover or replay alongside durable writes.
 ## References
 
 - [Issue #112](https://github.com/boadij/pi-bots/issues/112)
-- [Activity indicators](../behavior.md#activity-indicators)
+- [Activity indicators](../telegram.md#activity-indicators)

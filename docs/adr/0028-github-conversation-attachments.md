@@ -42,7 +42,7 @@ records with attachment outcomes.
 ## References
 
 - [Issue #114](https://github.com/boadij/pi-bots/issues/114)
-- [Receiving GitHub attachments](../behavior.md#receiving-github-attachments)
+- [Receiving GitHub attachments](../github.md#receiving-github-attachments)
 - [Binary artifacts](0022-telegram-attachments.md) and [GitHub context](0026-github-conversation-context.md)
 - [GitHub attachment visibility](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/attaching-files)
 - [CLI attachment support](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli) and [v2.107.0 comment operation](https://github.com/cli/cli/blob/v2.107.0/pkg/cmd/pr/shared/commentable.go#L249-L267)

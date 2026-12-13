@@ -1,83 +1,17 @@
 # Release notes style guide
 
-Write concise, visually appealing, easily scannable, user-facing release notes
-that are understandable by beginners and experienced users alike. This guide
-applies to curated GitHub release notes, not the automated changelog.
+For curated GitHub releases, not the generated changelog. Explain what users gain with concise, accessible, practical examples.
 
-## Structure and language
+- Title: `## Pi Bots 🤖 vX.Y.Z`.
+- One `###` heading with an emoji and benefit-oriented title per meaningful change. Keep paragraphs short; omit implementation detail and unnecessary sections.
+- Use plain GitHub `@username` and `#123` references, never manual links or inline code around them. Format bot addresses, commands and configuration values as inline code.
+- Use bold and [GitHub alerts](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#alerts) sparingly: NOTE for useful context, TIP for advice, IMPORTANT for essential actions, WARNING for breaking changes/migration and CAUTION for potential harm.
+- Separate attributions with a horizontal divider. Credit `**Author:** @boadij`; add `### ❤️ Thanks` only for external contributors, with their handles and contributions. Do not repeat the maintainer there.
+- End with a single **Full changelog** link comparing the previous and current tags.
+- Verify changes, examples, compatibility, migration requirements and attribution against actual release history. Never invent them.
+- In chat, return only the finished release notes in a raw Markdown code block.
 
-- Use `## Pi Bots 🤖 vX.Y.Z` as the title.
-- Give each meaningful change a `###` heading with one relevant emoji and a
-  short, benefit-oriented title.
-- Explain what users gain, not how it was implemented.
-- Use simple, clear and accessible language.
-- Prefer short, practical examples over lengthy explanations.
-- Keep paragraphs to one or two sentences.
-- Use inline code for commands, bot addresses and configuration values.
-- Omit internal implementation details, technical jargon and redundant
-  information unless directly relevant to users.
-- Avoid unnecessary sections, introductions and summaries.
-
-## GitHub formatting
-
-- Use plain `@username` mentions for GitHub users and plain `#123` references
-  for issues and pull requests. Never wrap them in Markdown links or inline
-  code; let GitHub resolve them natively.
-- Format bot addressing examples as inline code to distinguish them from
-  actual GitHub mentions.
-- Use bold text sparingly to emphasize meaningful information.
-- Separate release content from attributions with a horizontal divider.
-
-### GitHub alerts
-
-Use native GitHub Markdown alerts where they add meaningful value:
-
-| Alert | Purpose |
-| --- | --- |
-| `NOTE` | Useful additional information |
-| `TIP` | Practical advice or shortcuts |
-| `IMPORTANT` | Essential information or required actions |
-| `WARNING` | Breaking changes or migration requirements |
-| `CAUTION` | Potentially harmful consequences |
-
-Use native syntax, for example:
-
-```markdown
-> [!NOTE]
-> No additional configuration required.
-```
-
-Use alerts sparingly and never purely for decoration.
-
-## Attribution
-
-- Credit the main maintainer as `**Author:** @boadij`.
-- Acknowledge external contributors in a dedicated `### ❤️ Thanks` section.
-- Mention their GitHub handles and briefly describe their contributions.
-- Do not include the main maintainer in the Thanks section.
-- Omit the Thanks section when there are no external contributors.
-- Verify all attributions against the actual release history.
-
-## Footer
-
-End with a single Markdown link labeled "Full changelog", pointing to the
-GitHub comparison between the previous and current release tags.
-
-## Verification and output
-
-- Inspect the actual release changes and relevant PRs before drafting.
-- Verify features, examples, compatibility requirements, breaking changes
-  and contributor attributions.
-- Never invent capabilities, contributions or requirements.
-- When drafting in chat, return only the finished release notes inside a
-  raw Markdown code block, ready to copy and paste into GitHub.
-
-## Guiding principle
-
-Show what users gain, demonstrate it with practical examples, and remove
-everything that does not help them understand the release.
-
-## Reference example
+## Example
 
 ```markdown
 ## Pi Bots 🤖 v0.7.0

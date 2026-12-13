@@ -36,6 +36,6 @@ platform or legal compliance.
 
 ## References
 
-- [Issue #92](https://github.com/boadij/pi-bots/issues/92) · [Group conversations](../behavior.md#group-conversations).
+- [Issue #92](https://github.com/boadij/pi-bots/issues/92) · [Group conversations](../telegram.md#group-conversations).
 - [Bot API message fields](https://core.telegram.org/bots/api#message) · [General and reply threads](https://github.com/tdlib/telegram-bot-api/issues/356).
 - [Telegram Bot Developer Terms](https://telegram.org/tos/bot-developers#4-3-data-scraping).

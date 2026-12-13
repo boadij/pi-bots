@@ -54,7 +54,7 @@ confirmation rather than time-based takeover. Telegram retention bounds remote
 catch-up, but does not expire accepted local artifacts. Older extensions cannot
 read the new inbox format. The architecture is accepted and implemented; this
 record does not establish native Pi or live Telegram verification. See the
-[behavioral reference](../behavior.md#telegram) for current scope and limits.
+[behavioral reference](../telegram.md) for current scope and limits.
 
 ## References
 

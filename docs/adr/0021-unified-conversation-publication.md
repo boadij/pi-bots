@@ -36,5 +36,5 @@ race submission. Ambiguous writes are not repeated automatically.
 ## References
 
 - [Issue #109](https://github.com/boadij/pi-bots/issues/109)
-- [Publication contract](../behavior.md#publishing-messages) and [Telegram destinations](../behavior.md#telegram-destinations)
+- [Publication contract](../behavior.md#publishing-messages) and [Telegram destinations](../telegram.md#telegram-destinations)
 - [Telegram reply parameters](https://core.telegram.org/bots/api#replyparameters) and [General threads](https://github.com/tdlib/telegram-bot-api/issues/356)

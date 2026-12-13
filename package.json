@@ -19,7 +19,9 @@
   ],
   "files": [
     "extensions/",
-    "docs/behavior.md"
+    "docs/behavior.md",
+    "docs/github.md",
+    "docs/telegram.md"
   ],
   "scripts": {
     "test": "node --experimental-strip-types --test",

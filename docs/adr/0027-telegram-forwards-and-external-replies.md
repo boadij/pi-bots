@@ -28,5 +28,5 @@ forward it directly. No new reception grant or history access is needed.
 
 ## References
 
-- [Issue #113](https://github.com/boadij/pi-bots/issues/113) and [behavior](../behavior.md#forwards-and-external-replies)
+- [Issue #113](https://github.com/boadij/pi-bots/issues/113) and [behavior](../telegram.md#forwards-and-external-replies)
 - Telegram [MessageOrigin](https://core.telegram.org/bots/api#messageorigin), [ExternalReplyInfo](https://core.telegram.org/bots/api#externalreplyinfo) and [privacy terms](https://telegram.org/tos/bot-developers#4-privacy)

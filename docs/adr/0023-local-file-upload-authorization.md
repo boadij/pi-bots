@@ -25,4 +25,4 @@ reads and operators must opt in again rather than inherit a workspace grant.
 ## References
 
 - [Issue #110](https://github.com/boadij/pi-bots/issues/110)
-- [Telegram file uploads](../behavior.md#telegram-file-uploads)
+- [Telegram file uploads](../telegram.md#telegram-file-uploads)

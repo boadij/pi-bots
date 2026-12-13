@@ -44,4 +44,4 @@ accepted history and do not retroactively apply feedback.
 - [Privacy mode](https://core.telegram.org/bots/features#privacy-mode)
 - [Bot Developer Terms](https://telegram.org/tos/bot-developers#4-3-data-scraping)
 - [Content licensing terms](https://telegram.org/tos/content-licensing)
-- [Behavioral contract](../behavior.md#group-conversations).
+- [Behavioral contract](../telegram.md#group-conversations).
