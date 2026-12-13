@@ -680,6 +680,42 @@ test("verified edits, observed title reversions and ownership use snapshot ident
   assert.equal(Object.keys((await readGitHub(inbox)).messages).length, 10);
 });
 
+test("enabling context does not replay a delivered review comment when relationship and diff evidence becomes available", async t => {
+  const { inbox, state } = await fixture(t);
+  state.github.config.sources = ["review_comment"];
+  const inline = (id: string) => ({ ...request(id), source: "review_comment" as const,
+    thread: { ...message.thread, kind: "pull_request" as const }, url: "https://github.com/owner/repo/pull/123#discussion_r456" });
+  const original = inline("original");
+  assert.ok(await inbox.acceptGitHub(state, original));
+  const record = state.messages.original;
+  Object.assign(record, { status: "delivered", deliveredAt: cutoff, dispatchedAt: cutoff,
+    envelopeDigest: digest(envelope(record, "@bot", original.body, inbox.exposedPath(record))) });
+  state.github.config.contextSince = contextSince;
+  await inbox.saveState(state);
+  const enriched = { ...original, snapshot: { ...original.snapshot, parentId: "parent", reviewId: "review", path: "a.ts", diffHunk: "A" } };
+  const followUp = async (id: string, diffHunk: string, count: number) => {
+    const loaded = await readGitHub(inbox);
+    const action = inline(id);
+    const candidate = { ...enriched, snapshot: { ...enriched.snapshot, diffHunk } };
+    assert.deepEqual(await inbox.acceptGitHubBatch(loaded, [action], [{ coverage, candidates: [candidate] }]), [action]);
+    const passive = Object.values(loaded.messages).filter(isGitHubRecord).filter(isGitHubContext);
+    assert.equal(passive.length, count);
+    return loaded;
+  };
+  const loaded = await followUp("first", "A", 0);
+  const index = new GitHubContextIndex(loaded);
+  assert.equal(index.classify(enriched), "known");
+  const edit = { id: "native-edit", editor: message.sender, at: cutoff };
+  assert.equal(index.classify({ ...enriched, snapshot: { ...enriched.snapshot, edit } }), "new");
+  // An independent action can retain richer evidence, followed by another without the optional fields.
+  assert.ok(await inbox.acceptGitHub(loaded, reacted("rich", enriched)));
+  assert.ok(await inbox.acceptGitHub(loaded, reacted("sparse", original)));
+  await followUp("unchanged", "A", 0);
+  await followUp("changed", "B", 1);
+  await followUp("same", "B", 1);
+  await followUp("reverted", "A", 2);
+});
+
 test("GitHub context caps rendered UTF-8 bytes, raw bytes and count without advancing incomplete coverage", async t => {
   for (const body of ["small", "雪".repeat(9000)]) {
     const { inbox, state } = await fixture(t);

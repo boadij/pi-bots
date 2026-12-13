@@ -1787,6 +1787,51 @@ test("later inline actions acquire newly relevant parents without repeating the 
   assert.deepEqual(records.map(r => r.source.contentId), [rootId, "review_comments", "parent", "reviews"]);
 });
 
+test("new review relationships share four context calls per PR across admissions in one poll", async t => {
+  const clock = pollClock(t);
+  const roots = [1, 2].map(number => ({ __typename: "PullRequest", id: "pr-" + number, number,
+    repository: { id: repository.id }, reviews: { nodes: [], pageInfo: { hasPreviousPage: false } } }));
+  const h = await harness(t, async (_repo, group) => ({ ...noMessages, messages: roots.map(({ id, number }): IncomingMessage => {
+    const thread = { ...target(id).thread, kind: "pull_request" as const, number };
+    const snapshot = { rootId: id, author: { ...account, kind: "user" as const }, publishedAt: reactionAt };
+    return group === "issues" ? { ...original(id, undefined, reactionAt), thread, source: "pull_request", title: "PR", snapshot } :
+      { ...original(id + group, undefined, reactionAt), thread, source: "review_comment",
+        snapshot: { ...snapshot, reviewId: id + "-" + group } };
+  }) }));
+  const responses = Object.fromEntries(roots.flatMap(node => [
+    ["id=" + node.id, { node }],
+    ...["review_comments", "reviews"].map(group => {
+      const id = node.id + "-" + group;
+      return ["review[]=" + id, { review: [{ id, __typename: "PullRequestReview", pullRequest: node,
+        repository: node.repository, state: "COMMENTED", createdAt: reactionAt, submittedAt: reactionAt, body: "Earlier review", url: original(id).url,
+        lastEditedAt: null, editor: null, author: { __typename: "User", ...account } }] }];
+    }),
+  ]));
+  const gh = new Github(h.dir, [process.execPath, "-e",
+    'const key = process.argv.at(-1); require("node:fs").appendFileSync("queries", key + "\\n");' +
+    'const data = ' + JSON.stringify(responses) + '[key]; console.log("HTTP/2 200 OK\\r\\n\\r\\n" + JSON.stringify({data}));', "--"]);
+  h.github.acquireContext = gh.acquireContext.bind(gh);
+  const s = h.session("context-review-budget");
+  s.setIdle(false);
+  const saved = state("context-review-budget", s.file, true);
+  saved.github.config.contextSince = saved.github.activatedAt;
+  saved.github.config.sources = ["pull_request", "review_comment", "review"];
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  const calls = (await readFile(join(h.dir, "queries"), "utf8")).trim().split("\n");
+  const { messages } = (await s.state())!;
+  for (const { id } of roots) {
+    // One baseline, two calls for the first relationship, only one left for the next.
+    assert.deepEqual(calls.filter(call => call.includes(id)), ["id=" + id, "id=" + id, "review[]=" + id + "-review_comments", "id=" + id]);
+    assert.ok(messages[id] && messages[id + "review_comments"]);
+    const last = messages[id + "reviews"].source;
+    assert.ok("contextCoverage" in last && last.contextCoverage?.status === "unavailable");
+    assert.ok(Object.values(messages).some(r => r.source.contentId === id + "-review_comments"));
+  }
+  assert.equal(calls.length, 8);
+});
+
 for (const outcome of ["deadline", "quota", "turn budget", "stop", "401"] as const) {
   test("context preparation respects the batch fence: " + outcome, async t => {
     const clock = pollClock(t);

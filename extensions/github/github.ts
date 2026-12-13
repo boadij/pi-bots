@@ -9,7 +9,7 @@ const childProcessDebug = debuglog("child_process");
 
 export type ScanGroup = "issues" | "issue_comments" | "review_comments" | "reviews" | "discussions";
 type Candidate = GitHubSnapshot & { body: string };
-export type ContextBudget = { calls: number; retryAt?: number };
+export type ContextBudget = { calls: number; byConversation: Map<string, number>; retryAt?: number };
 type ContextHints = Map<string, { candidates?: Candidate[]; delta?: { since: string; start: string; ids: string[] } }>;
 export interface ScanOptions {
   wantsContext?: (action: IncomingMessage) => boolean;
@@ -990,11 +990,13 @@ export class Github {
       if (snapshot?.parentId && sources.includes(source)) parents.set(snapshot.parentId, source);
       if (snapshot?.reviewId && sources.includes("review")) parents.set(snapshot.reviewId, "review");
     }
-    let calls = 0;
+    // Later admissions may hydrate new relationships in this same poll turn.
+    const key = JSON.stringify([repository.id, thread.kind, thread.number, rootId]);
+    const calls = () => budget.byConversation.get(key) ?? 0;
     const charge = () => {
       signal.throwIfAborted();
-      if (calls >= 4 || budget.calls >= 8 || budget.retryAt !== undefined || this.#tightQuota) throw new GithubError("GitHub context budget exhausted");
-      calls++;
+      if (calls() >= 4 || budget.calls >= 8 || budget.retryAt !== undefined || this.#tightQuota) throw new GithubError("GitHub context budget exhausted");
+      budget.byConversation.set(key, calls() + 1);
       budget.calls++;
     };
     let partial = false, historical = false;
@@ -1093,7 +1095,7 @@ export class Github {
             for (const row of value) add(required(row).node_id);
             const next = nextRestPage(headers, page, cursors);
             if (!next) break;
-            if (hydrate.size >= 30 || calls >= 3 || budget.calls >= 7) { partial = true; break; }
+            if (hydrate.size >= 30 || calls() >= 3 || budget.calls >= 7) { partial = true; break; }
             after = next.after;
           }
         }

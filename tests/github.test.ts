@@ -823,7 +823,7 @@ const issueAction = (id: string, triggeredAt = date): IncomingMessage => ({
   body, url: platform, triggeredAt, trigger: { kind: "published" },
   snapshot: { rootId: issueRoot.id, publishedAt: triggeredAt, author: { id: reactionActor.id, login: reactionActor.login, kind: "user" } },
 });
-const contextOptions = (...sources: SourceKind[]) => ({ sources, budget: { calls: 0 } as ContextBudget, signal: new AbortController().signal });
+const contextOptions = (...sources: SourceKind[]) => ({ sources, budget: { calls: 0, byConversation: new Map() } as ContextBudget, signal: new AbortController().signal });
 
 test("context: complete Discussion discovery reuses exact root and bot comment, never promotes them", async t => {
   const topic = content(discussionRoot.id, { number: 2, title: "@bot title only", body: "root", comments: conn([
@@ -973,13 +973,22 @@ test("context: stale roots, unknown authors and oversize bodies cannot establish
 });
 
 test("context: caps, cancellation and rate limits do not advance delta coverage or retry", async t => {
-  const pages = [1, 2, 3].map(i => ({ ...rest("issues/2/comments", i, ["a"], true), headers: ['Link: <https://api.github.com/resource?page=' + (i + 1) + '>; rel="next"'] }));
-  const responses = [...pages, gql({ issue_comment: [issueComment("a")] })];
-  const gh = await fixture(t, [...responses, ...responses, { ...gql({}), status: 429 }, { ...gql({}), status: 401 }]);
+  const responses = (number: number) => {
+    const issue = { ...issueRoot, number, id: "root-" + number };
+    const id = "comment-" + number;
+    const pages = [1, 2, 3].map(i => ({ ...rest("issues/" + number + "/comments", i, [id], true),
+      headers: ['Link: <https://api.github.com/resource?page=' + (i + 1) + '>; rel="next"'] }));
+    return [...pages, gql({ issue_comment: [issueComment(id, { issue })] })];
+  };
+  const gh = await fixture(t, [...responses(2), ...responses(3), { ...gql({}), status: 429 }, { ...gql({}), status: 401 }]);
   const options = contextOptions("issue_comment");
-  const acquire = () => gh.acquireContext([issueAction("b")], { ...options, through: floor });
-  for (const calls of [4, 8, 8]) {
-    const group = await acquire();
+  for (const [number, calls] of [[2, 4], [2, 4], [3, 8], [4, 8]]) {
+    const action = issueAction("active-" + number);
+    action.thread = { ...issueThread, number };
+    action.snapshot = { ...action.snapshot!, rootId: "root-" + number };
+    const before = options.budget.calls;
+    const group = await gh.acquireContext([action], { ...options, through: floor });
+    assert.equal(group.coverage.status, calls === before ? "unavailable" : "partial");
     assert.equal(group.coverage.commentsThrough, undefined);
     assert.equal(options.budget.calls, calls);
   }
@@ -989,7 +998,7 @@ test("context: caps, cancellation and rate limits do not advance delta coverage 
   assert.ok(fresh.budget.retryAt);
   await read();
   assert.equal(fresh.budget.calls, 1);
-  await gh.acquireContext([issueAction("b")], { ...fresh, signal: AbortSignal.abort(), budget: { calls: 0 } });
+  await gh.acquireContext([issueAction("b")], { ...contextOptions("issue_comment"), signal: AbortSignal.abort() });
   await assert.rejects(gh.acquireContext([issueAction("b")], contextOptions("issue_comment")), (e: GithubError) => e.status === 401);
 });
 

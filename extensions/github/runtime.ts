@@ -735,7 +735,7 @@ export function startPoll(b: SessionRuntime) {
     // A root that moves ahead of the cursor may reappear only next sweep.
     // Its application can predate the root's newer updated_at (e.g. unlabeling).
     const labelSince = new Date(scopeFloor).toISOString();
-    const context: TurnContext = { calls: 0, seen: new Map() };
+    const context: TurnContext = { calls: 0, byConversation: new Map(), seen: new Map() };
     const authEpoch = b.github.authEpoch;
     if (b.github.verification === "verified") b.github.verification = "revalidating";
     const authorized = () => live() && b.github.authEpoch === authEpoch;

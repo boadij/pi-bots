@@ -158,6 +158,10 @@ For example, with issue bodies and comments enabled:
 3. With nothing new or pending, another request adds no context message or
    repeated body. Independent addressing actions still count as requests.
 
+Learning a previously unknown parent, review, file path or diff does not by
+itself make a contribution new. Pi Bots does not repeat an unchanged body
+just because more metadata became available after context was enabled.
+
 The grant is independent of writes and does not reset reception windows.
 Changing the account, handle, repositories, thread filters or sources requires
 fresh confirmation to keep context enabled. Disabling it preserves history;
@@ -171,10 +175,12 @@ Discussion parent. Later issue and PR comment checks can use a five-minute
 overlap with the last covered interval. This does not cover nested replies or
 reviews. Older history and busy threads can have gaps even on success.
 
-Optional lookups share a five-second deadline per batch, with at most four
-extra API calls per conversation per batch and eight per poll turn. Each lookup
-can add up to 16 snapshots and 64 KiB of rendered context. Bodies over 128 KiB
-are skipped. Missing evidence, limits or lookup failures can yield **Context
+Optional lookups share a five-second deadline per batch. Each poll turn allows
+at most four extra API calls per exact conversation and eight in total across
+all batches, including follow-up calls for newly identified parents or reviews.
+Each lookup can add up to 16 snapshots and 64 KiB of rendered context. Bodies
+over 128 KiB are skipped. Missing evidence, limits or lookup failures can yield
+**Context
 partial** or **Context unavailable** on the request. There is no background
 retry. The request can still proceed if its own authority is verified.
 

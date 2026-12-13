@@ -13,12 +13,14 @@ repeat model input, consume GitHub quota and silently expand retention.
 Require a separate binding grant to retain passive contributions. Check the
 current account, grant and exact conversation and source scope at admission
 and delivery. A snapshot identifies a native contribution and its material
-revision, not an addressing action. Preserve each independently authorized
-action even when several refer to the same snapshot.
+revision, not an addressing action. Distinguish changes to previously observed
+material from newly available metadata, which alone proves no revision. Preserve
+each independently authorized action even when several refer to the same snapshot.
 
 Share bounded acquisition across new requests in the same conversation and
 batch. Reuse verified discovery evidence first, then native comment deltas,
-recent windows and batched parent lookups. Keep coverage with the request,
+recent windows and batched parent lookups. Share conversation and overall API
+budgets across all batches in a poll turn. Keep coverage with the request,
 not in a subscription or a separate synchronization database.
 
 Use the session inbox and verified publication history to avoid duplicate

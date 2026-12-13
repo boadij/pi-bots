@@ -8,7 +8,20 @@ import {
 type Candidate = GitHubSnapshot & { body: string };
 export type GitHubContextGroup = { coverage: GitHubContextCoverage; candidates: readonly Candidate[] };
 type Revision = { material: string; key: string };
-type Observation = Revision & { source: GitHubSnapshot; record: GitHubRecord };
+const optionalFields = ["title", "parentId", "reviewId", "path", "diffHunk"] as const;
+type Metadata = Partial<Record<typeof optionalFields[number], string>>;
+type Observation = Revision & { source: GitHubSnapshot; record: GitHubRecord; observed: Metadata };
+
+// A narrower active query neither establishes nor erases optional context evidence.
+// Keep the last value per field for comparison only, not for rendering or revision-chain hashing.
+function metadata(source: GitHubSnapshot, previous?: Metadata): Metadata {
+  const values = { ...previous };
+  for (const field of optionalFields) {
+    const value = field === "title" ? source.title ?? source.snapshot.title : source.snapshot[field];
+    if (value !== undefined) values[field] = value;
+  }
+  return values;
+}
 
 // Native IDs are global; keep the exact locator in the key even for pre-snapshot v6 records.
 function locator(s: Pick<IncomingMessage, "repository" | "thread" | "contentId" | "source">): string {
@@ -78,7 +91,8 @@ export class GitHubContextIndex {
       }
       const source = snapshotFields({ ...s, snapshot: s.snapshot });
       const id = identity(source);
-      this.latest.set(id, { ...revision(source, record.contentDigest, this.latest.get(id)), source, record });
+      const previous = this.latest.get(id);
+      this.latest.set(id, { ...revision(source, record.contentDigest, previous), source, record, observed: metadata(source, previous?.observed) });
       if (s.contentId === s.snapshot.rootId) this.roots.set(s.contentId, source);
     }
     for (const message of active) this.current.set(locator(message), message);
@@ -171,6 +185,10 @@ export class GitHubContextIndex {
       const before = prior[kind], after = s[kind];
       if (before && (!after || (before.id !== after.id && Date.parse(after.at) <= Date.parse(before.at)))) return "partial";
     }
-    return "new";
+    if (prior.edit?.id !== s.edit?.id || prior.rename?.id !== s.rename?.id) return "new";
+    const current = metadata(candidate);
+    const changed = optionalFields.some(field => current[field] !== undefined && previous.observed[field] !== undefined &&
+      current[field] !== previous.observed[field]);
+    return changed ? "new" : this.represented(previous.record, candidate.body);
   }
 }
