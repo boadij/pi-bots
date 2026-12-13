@@ -23,6 +23,9 @@ import {
   matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubReply,
   validateGitHubRecord,
 } from "../github/model.ts";
+import { githubContextHistory, GitHubContextIndex, type GitHubContextGroup } from "../github/context.ts";
+
+type Admission = { source: ProviderRecord["source"]; body: string; stem: string };
 
 export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
   if (a.id !== b.id || a.bodyDigest !== b.bodyDigest) return false;
@@ -294,6 +297,7 @@ export class Inbox {
     }
     this.validateSession(state);
     const replyIndex = Object.fromEntries(replies);
+    const validateContext = githubContextHistory();
     const deliveryIds = new Set<string>();
     const fileNames = new Set<string>();
     for (const [id, record] of Object.entries(state.messages)) {
@@ -314,6 +318,7 @@ export class Inbox {
         telegram.addRecord(record, record.source, record.contentDigest);
       } else {
         validateGitHubRecord(record, id, replyIndex);
+        validateContext(record as GitHubRecord);
       }
     }
     telegram.validateReferences();
@@ -431,26 +436,56 @@ export class Inbox {
   }
 
   async acceptGitHub(state: GitHubState, message: IncomingMessage): Promise<boolean> {
+    return (await this.acceptGitHubBatch(state, [message])).length > 0;
+  }
+
+  async acceptGitHubBatch(state: GitHubState, messages: readonly IncomingMessage[], groups: readonly GitHubContextGroup[] = [],
+    fence?: () => void): Promise<IncomingMessage[]> {
     this.validateSession(state);
     const stored = await this.peekState();
-    const { body, ...source } = message;
     const github = state.github;
-    if (!github.active || typeof body !== "string" || Object.hasOwn(state.messages, message.id) || !nonempty(message.id) ||
-      !validSource(source, message.id) || !matchesReception(message, github, state.replies)) return false;
-    if (stored && (!stored.github || stored.github.activatedAt !== github.activatedAt ||
-        !samePersistedValue(stored.telegram ?? {}, state.telegram ?? {}))) {
-      throw new Error("Reload inbox before writing state");
+    const ids = new Set<string>();
+    const accepted = messages.filter(message => {
+      const { body, ...source } = message;
+      if (!github.active || typeof body !== "string" || ids.has(message.id) || Object.hasOwn(state.messages, message.id) ||
+        !nonempty(message.id) || source.contextCoverage !== undefined || !validSource(source, message.id) ||
+        !matchesReception(message, github, state.replies)) return false;
+      if (stored && (!stored.github || stored.github.activatedAt !== github.activatedAt ||
+          !samePersistedValue(stored.telegram ?? {}, state.telegram ?? {}))) throw new Error("Reload inbox before writing state");
+      if (stored && Object.hasOwn(stored.messages, message.id)) return false;
+      if (source.trigger.kind === "reacted" && source.trigger.reply) {
+        if (!stored?.github || stored.github.account.id !== github.account.id || stored.github.config.handle !== github.config.handle) return false;
+        const bodyDigest = digest(body);
+        const reply = reactionReply(source, bodyDigest, stored.replies);
+        if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, state.replies))) return false;
+      }
+      ids.add(message.id);
+      return true;
+    });
+    if (!accepted.length) return [];
+    const byRoot = new Map(groups.map(group => [group.coverage.rootId, group]));
+    const index = groups.length && github.config.contextSince && (!stored ||
+      (stored.github?.account.id === github.account.id && stored.github.active && samePersistedValue(stored.github.config, github.config)))
+      ? new GitHubContextIndex(state, accepted) : undefined;
+    const batch: Admission[] = [];
+    const stage = (source: GitHubRecord["source"], body: string) => {
+      const stem = semanticStem(body, source.source.replace(/_/g, "-") + "-" + source.thread.number, github.config.handle, source.title);
+      batch.push({ source, body, stem });
+    };
+    for (const message of accepted) {
+      const { body, ...source } = message;
+      const group = message.snapshot && byRoot.get(message.snapshot.rootId);
+      const plan = group && group.coverage.accountId === github.account.id && group.coverage.contextSince === github.config.contextSince
+        ? index?.select(message, group, join(this.files, "x".repeat(68))) : undefined;
+      if (plan) {
+        byRoot.delete(plan.coverage.rootId);
+        source.contextCoverage = plan.coverage;
+      }
+      stage({ ...source, provider: "github" }, body);
+      for (const item of plan?.selected ?? []) stage(item.source, item.body);
     }
-    if (stored && Object.hasOwn(stored.messages, message.id)) return false;
-    if (source.trigger.kind === "reacted" && source.trigger.reply) {
-      if (!stored?.github || stored.github.account.id !== github.account.id || stored.github.config.handle !== github.config.handle) return false;
-      const bodyDigest = digest(body);
-      const reply = reactionReply(source, bodyDigest, stored.replies);
-      if (!reply || !isDeepStrictEqual(reply, reactionReply(source, bodyDigest, state.replies))) return false;
-    }
-    await this.admit(state, { ...source, provider: "github" }, body,
-      semanticStem(body, message.source.replace(/_/g, "-") + "-" + message.thread.number, github.config.handle, message.title), stored);
-    return true;
+    await this.admitBatch(state, batch, stored, fence);
+    return accepted;
   }
 
   async acceptTelegramConsent(state: TelegramState, control: TelegramConsentControl): Promise<"accepted" | "irrelevant"> {
@@ -587,29 +622,35 @@ export class Inbox {
       fence();
     }
     const stem = "telegram-" + (source.reaction ? "reaction-" : source.format === "rich" ? "rich-" : "") + target.messageId;
-    await this.admit(next, source, body, source.format === "rich" ? stem :
-      semanticStem(body, stem, addressing.kind === "username" ? "@" + addressing.username : undefined), stored, fence);
+    const name = source.format === "rich" ? stem :
+      semanticStem(body, stem, addressing.kind === "username" ? "@" + addressing.username : undefined);
+    await this.admitBatch(next, [{ source, body, stem: name }], stored, fence);
     Object.assign(state, next);
     return "accepted";
   }
 
-  private async admit(state: ProviderState, source: ProviderRecord["source"], body: string, stem: string, stored: ProviderState | undefined, fence?: () => void): Promise<void> {
+  private async admitBatch(state: ProviderState, batch: Admission[], stored: ProviderState | undefined, fence?: () => void) {
     this.validate(state);
     await this.directoriesReady(true, [...this.directories, this.artifacts, this.files, this.reservations]);
-    const artifactPath = this.artifactPath(source.id);
-    const bytes = Buffer.from(body, "utf8");
-    const contentDigest = hash(bytes);
-    await publishImmutable(artifactPath, bytes);
-    const canonical = await readVerified(artifactPath, contentDigest, "Inbox artifact conflict");
     const assigned = new Set([...Object.values(state.messages), ...Object.values(stored?.messages ?? {})]
       .map(record => record.fileName));
-    const fileName = await allocateName(this.files, this.reservations, artifactPath, canonical.stat, stem, assigned);
-    const base: RecordBase = {
-      messageId: source.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
-      status: "pending", receivedAt: new Date().toISOString(),
-    };
-    const record: ProviderRecord = source.provider === "github" ? { ...base, source } : { ...base, source };
-    const next = { ...state, messages: { ...state.messages, [source.id]: record } };
+    const staged = new Map<string, ProviderRecord>();
+    for (const { source, body, stem } of batch) {
+      const artifactPath = this.artifactPath(source.id);
+      const bytes = Buffer.from(body, "utf8");
+      const contentDigest = hash(bytes);
+      await publishImmutable(artifactPath, bytes);
+      const canonical = await readVerified(artifactPath, contentDigest, "Inbox artifact conflict");
+      const fileName = await allocateName(this.files, this.reservations, artifactPath, canonical.stat, stem, assigned);
+      assigned.add(fileName);
+      const base: RecordBase = {
+        messageId: source.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
+        status: "pending", receivedAt: new Date().toISOString(),
+      };
+      // All provider variants start with the same base and no feedback. writeState validates the complete union.
+      staged.set(source.id, { ...base, source } as ProviderRecord);
+    }
+    const next = { ...state, messages: { ...state.messages, ...Object.fromEntries(staged) } };
     this.checkHistory(next, stored);
     await this.writeState(next, this.sessionFile, fence);
     if (this.sessionFile !== undefined) next.sessionFile = this.sessionFile;

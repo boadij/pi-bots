@@ -7,7 +7,12 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github/github.ts";
 
-import type { ReactionTarget } from "../extensions/github/model.ts";
+import { Inbox } from "../extensions/core/inbox.ts";
+import { isGitHubRecord, type GitHubState } from "../extensions/core/model.ts";
+import { GitHubContextIndex } from "../extensions/github/context.ts";
+import { isGitHubContext } from "../extensions/github/model.ts";
+import type { ContextBudget } from "../extensions/github/github.ts";
+import type { IncomingMessage, SourceKind, ReactionTarget } from "../extensions/github/model.ts";
 
 interface Response {
   stdinVariables?: Record<string, string>;
@@ -20,6 +25,7 @@ interface Response {
   plain?: boolean;
   exit?: number;
   queryParts?: string[];
+  excludes?: string[];
   queryDocument?: string;
   refreshType?: string;
   overflow?: boolean;
@@ -50,6 +56,7 @@ async function fixtureDirectory(t: TestContext, responses: Response[]) {
     '}',
     'if (response.token !== undefined && ((process.env.GH_TOKEN ?? "") !== response.token || process.argv.includes(response.token))) process.exit(93);',
     'if (!response.stdinVariables && response.queryParts && !response.queryParts.every(part => process.argv.some(arg => arg.startsWith("query=") && arg.includes(part)))) process.exit(91);',
+    'if (response.excludes?.some(part => args.some(arg => arg.includes(part)))) process.exit(98);',
     'if (response.refreshType) {',
     '  const query = process.argv.find(arg => arg.startsWith("query=")) ?? "";',
     '  const types = query.split("... on ").slice(1).map(fragment => fragment.split(" ")[0]).filter(type => type !== "User");',
@@ -805,6 +812,186 @@ const reaction = (id: string, backref: string, createdAt = later, overrides: Rec
   ({ id, reactable: { id: backref }, createdAt, content: "THUMBS_UP", user: reactionActor, ...overrides });
 const pullReaction = (id: string, backref = pullRoot.id, createdAt = later) =>
   reaction(id, backref, createdAt, { reactable: { __typename: "PullRequest", id: backref } });
+
+const floor = "2020-11-30T12:00:00Z";
+const recent = (nodes: unknown[], hasPreviousPage = false) => ({ nodes, pageInfo: { hasPreviousPage } });
+const issueComment = (id: string, extra: Record<string, unknown> = {}) => content(id, {
+  __typename: "IssueComment", issue: issueRoot, pullRequest: null, ...extra,
+});
+const issueAction = (id: string, triggeredAt = date): IncomingMessage => ({
+  id, contentId: id, repository: repo, source: "issue_comment", thread: issueThread, sender: reactionActor,
+  body, url: platform, triggeredAt, trigger: { kind: "published" },
+  snapshot: { rootId: issueRoot.id, publishedAt: triggeredAt, author: { id: reactionActor.id, login: reactionActor.login, kind: "user" } },
+});
+const contextOptions = (...sources: SourceKind[]) => ({ sources, budget: { calls: 0 } as ContextBudget, signal: new AbortController().signal });
+
+test("context: complete Discussion discovery reuses exact root and bot comment, never promotes them", async t => {
+  const topic = content(discussionRoot.id, { number: 2, title: "@bot title only", body: "root", comments: conn([
+    content("a", { body: "context", author: { __typename: "Bot", login: "peer", id: "B" }, replies: conn([]) }),
+    content("b", { replies: conn([]) }),
+  ]) });
+  const page = gql({ node: { id: repo.id, discussions: conn([topic]) } });
+  const gh = await fixture(t, [verified(), page, verified(), page]);
+  const options = contextOptions("discussion", "discussion_comment");
+  const scan = (wanted: boolean) => gh.scan(repo, "discussions", { handle: "@bot", sources: options.sources, wantsContext: () => wanted });
+  assert.equal((await scan(false)).contextHints, undefined);
+  const { messages, contextHints } = await scan(true);
+  assert.deepEqual(messages.map(x => x.id), ["b"]);
+  const group = await gh.acquireContext(messages, { ...options, hints: contextHints });
+  assert.deepEqual(group.candidates.map(c => [c.contentId, c.title, c.snapshot.author.kind]), [
+    [discussionRoot.id, "@bot title only", "user"], ["a", undefined, "bot"],
+  ]);
+  assert.equal(options.budget.calls, 0);
+  assert.deepEqual(group.coverage, { status: "bounded", rootId: discussionRoot.id });
+});
+
+test("context: one shared issue baseline, then metadata and exclusive delta with a single batched hydration", async t => {
+  const issue = content(issueRoot.id, { ...issueRoot, body: "root", title: "Issue", issueRenames: conn([]) });
+  const baseline = gql({ node: { ...issue, comments: recent([issueComment("a"), issueComment("b"), issueComment("c")], true) } }, "id=" + issueRoot.id);
+  const gh = await fixture(t, [
+    { ...baseline, queryParts: ["comments(last:16)", "hasPreviousPage", "issueRenames:", "userContentEdits(first:1)", "... on Bot"] },
+    { ...gql({ node: { ...issue, body: undefined } }), excludes: [" body ", "comments("] },
+    { ...rest("issues/2/comments", 1, ["d", "e", "f"], false, "since=2020-11-30T11:55:00.000Z", "per_page=30"), excludes: ["sort=", "direction="] },
+    { ...gql({ issue_comment: [issueComment("d"), issueComment("e")] }, "issue_comment[]=d", "issue_comment[]=e"), excludes: ["issue_comment[]=f"] },
+  ]);
+  const options = contextOptions("issue", "issue_comment");
+  const initial = await gh.acquireContext([issueAction("b"), issueAction("c")], options);
+  assert.deepEqual(initial.candidates.map(c => c.contentId), [issueRoot.id, "a"]);
+  assert.equal(initial.coverage.historicalPartial, true);
+  assert.equal(Buffer.byteLength(JSON.stringify(baseline.value)), 1719);
+  assert.equal(initial.candidates.reduce((n, c) => n + Buffer.byteLength(c.body), 0), 27);
+  assert.ok(initial.coverage.commentsThrough);
+  assert.equal(options.budget.calls, 1);
+  const followup = await gh.acquireContext([issueAction("f")], { ...options, through: floor, knownRoot: initial.candidates[0] });
+  assert.deepEqual(followup.candidates.map(c => c.contentId), ["d", "e"]);
+  assert.equal(followup.coverage.commentsFrom, floor);
+  assert.equal(options.budget.calls, 4);
+});
+
+test("context: the ledger caps new records after ordering a root and full comment window", async t => {
+  const comments = Array.from({ length: 15 }, (_, i) => issueComment("before-" + i, {
+    createdAt: new Date(Date.parse(date) + i * 1000).toISOString(), ...(i === 14 && edited("revision", newest)),
+  }));
+  const issue = { ...root(2), id: issueRoot.id, comments: recent([...comments, issueComment("after", { createdAt: newest })]) };
+  const gh = await fixture(t, [gql({ node: issue })]);
+  const options = contextOptions("issue", "issue_comment");
+  const action = issueAction("request", later);
+  const { candidates, coverage } = await gh.acquireContext([action], options);
+  assert.equal(options.budget.calls, 1);
+  assert.equal(candidates.length, 17);
+  assert.deepEqual(candidates.map(c => c.contentId), [issueRoot.id, ...comments.map(c => c.id).reverse(), "after"]);
+  assert.equal(candidates[1].snapshot.edit?.id, "revision");
+  assert.ok(coverage.commentsThrough);
+
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-window-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const contextSince = new Date(floor).toISOString();
+  const account = { id: "A", login: "account" };
+  const group = { candidates, coverage: { ...coverage, accountId: account.id, contextSince } };
+  const state: GitHubState = { version: 6, sessionId: "window", sessionFile: join(dir, "session.jsonl"), messages: {}, replies: {}, reactionTargets: {},
+    github: { active: true, activatedAt: contextSince, account, checkpoints: {}, config: {
+      handle: "@bot", contextSince, sources: options.sources, repositories: [repo], authors: [action.sender], pollIntervalSeconds: 30, writesEnabled: false,
+    } } };
+  const inbox = new Inbox(dir, state.sessionId, state.sessionFile);
+  await inbox.acceptGitHubBatch(state, [action], [group]);
+  const contexts = () => Object.values(state.messages).filter(isGitHubRecord).filter(isGitHubContext);
+  assert.deepEqual(contexts().map(c => c.source.contentId), candidates.slice(0, 16).map(c => c.contentId));
+  assert.equal(new GitHubContextIndex(state).commentsThrough(issueRoot.id), undefined);
+  // With the first 16 reserved, the last candidate must still be available.
+  await inbox.acceptGitHubBatch(state, [issueAction("followup", newest)], [group]);
+  assert.equal(contexts().length, 17);
+  assert.equal(contexts().at(-1)?.source.contentId, "after");
+  assert.equal(new GitHubContextIndex(state).commentsThrough(issueRoot.id), coverage.commentsThrough);
+});
+
+test("context: complete REST discovery delta reuses the active snapshot, hydrates only same-thread hints", async t => {
+  const rows = ["a", "b", "other"].map(node_id => ({ node_id, body: node_id === "b" ? body : "unaddressed",
+    issue_url: "https://api.github.com/repos/example/project/issues/" + (node_id === "other" ? 3 : 2) }));
+  const gh = await fixture(t, [verified(), { ...rest("issues/comments", 1, []), value: rows }, gql({ nodes: [issueComment("b")] }), verified(),
+    { ...gql({ issue_comment: [issueComment("a")] }, "issue_comment[]=a"), excludes: ["issue_comment[]=b", "issue_comment[]=other"] },
+  ]);
+  const options = contextOptions("issue_comment");
+  const { messages, contextHints } = await gh.scan(repo, "issue_comments", {
+    since: "2020-11-30T11:55:00Z", sources: options.sources, handle: "@bot", wantsContext: () => true,
+  });
+  const group = await gh.acquireContext(messages, { ...options, hints: contextHints, through: floor });
+  assert.deepEqual(group.candidates.map(c => c.contentId), ["a"]);
+  assert.ok(group.coverage.commentsThrough);
+  assert.equal(options.budget.calls, 1);
+});
+
+test("context: PR review and exact inline parent use separate typed batches, with submitted code evidence", async t => {
+  const submission = { state: "COMMENTED", submittedAt: date };
+  const review = content("summary", { ...submission, __typename: "PullRequestReview", pullRequest: pullRoot });
+  const inline = content("line", { __typename: "PullRequestReviewComment", pullRequest: pullRoot, state: "SUBMITTED",
+    pullRequestReview: { ...submission, id: review.id }, path: "test.ts", diffHunk: "@@ -1 +1 @@", replyTo: null });
+  const gh = await fixture(t, [
+    { ...gql({ node: { ...pullRoot, reviews: recent([{ ...review, id: "draft", state: "PENDING" }]) } }), queryParts: ["reviews(last:4)"], excludes: ["comments(", "pullRenames"] },
+    { ...gql({ review: [review], review_comment: [inline] }), queryParts: ["review:nodes", "review_comment:nodes", "replyTo { id } path diffHunk"] },
+  ]);
+  const options = contextOptions("review_comment", "review");
+  const action = issueAction("reply");
+  const result = await gh.acquireContext([{ ...action, source: "review_comment", thread: pullThread,
+    snapshot: { ...action.snapshot!, rootId: pullRoot.id, reviewId: review.id, parentId: inline.id } }], options);
+  assert.deepEqual(result.candidates.map(c => c.contentId), [inline.id, review.id]);
+  assert.equal(result.candidates[0].snapshot.diffHunk, "@@ -1 +1 @@");
+  assert.equal(result.candidates[0].snapshot.reviewId, review.id);
+  assert.equal(options.budget.calls, 2);
+});
+
+test("context: Discussion replies use only the verified parent window and retain exact authors", async t => {
+  const comment = (id: string, parent?: string) => content(id, { __typename: "DiscussionComment", discussion: discussionRoot,
+    replyTo: parent ? { id: parent } : null });
+  const root = { ...discussionRoot, comments: recent([]) };
+  const parent = { ...comment("parent"), replies: recent([comment("other", "parent"), comment("active", "parent")]) };
+  const gh = await fixture(t, [
+    { ...gql({ node: root }), queryParts: ["comments(last:16)"], excludes: [" title", "replies("] },
+    { ...gql({ discussion_comment: [parent] }, "discussion_comment[]=parent"), queryParts: ["replies(last:8)", "replyTo { id }"] },
+  ]);
+  const action = issueAction("active");
+  const options = contextOptions("discussion_comment");
+  const group = await gh.acquireContext([{ ...action, thread: discussionThread, source: "discussion_comment",
+    snapshot: { ...action.snapshot!, rootId: discussionRoot.id, parentId: "parent" } }], options);
+  assert.deepEqual(group.candidates.map(c => [c.contentId, c.snapshot.parentId, c.snapshot.author.id]), [
+    ["parent", undefined, "U_sender"], ["other", "parent", "U_sender"],
+  ]);
+  assert.equal(options.budget.calls, 2);
+});
+
+test("context: stale roots, unknown authors and oversize bodies cannot establish a delta baseline", async t => {
+  const responses = [issueComment("wrong", { issue: { ...issueRoot, id: "other" } }), issueComment("gone", { author: null }),
+    issueComment("huge", { body: "x".repeat(128 * 1024 + 1) })];
+  const gh = await fixture(t, [...responses.map(row => gql({ node: { ...issueRoot, comments: recent([row]) } })),
+    gql({ node: { ...issueRoot, repository: { id: "changed" } } }),
+  ]);
+  const options = contextOptions("issue_comment");
+  for (const _row of responses) {
+    const group = await gh.acquireContext([issueAction("active")], options);
+    assert.deepEqual(group, { candidates: [], coverage: { rootId: issueRoot.id, status: "unavailable" } });
+  }
+  await assert.rejects(gh.acquireContext([issueAction("active")], options), /repository identity changed/);
+});
+
+test("context: caps, cancellation and rate limits do not advance delta coverage or retry", async t => {
+  const pages = [1, 2, 3].map(i => ({ ...rest("issues/2/comments", i, ["a"], true), headers: ['Link: <https://api.github.com/resource?page=' + (i + 1) + '>; rel="next"'] }));
+  const responses = [...pages, gql({ issue_comment: [issueComment("a")] })];
+  const gh = await fixture(t, [...responses, ...responses, { ...gql({}), status: 429 }, { ...gql({}), status: 401 }]);
+  const options = contextOptions("issue_comment");
+  const acquire = () => gh.acquireContext([issueAction("b")], { ...options, through: floor });
+  for (const calls of [4, 8, 8]) {
+    const group = await acquire();
+    assert.equal(group.coverage.commentsThrough, undefined);
+    assert.equal(options.budget.calls, calls);
+  }
+  const fresh = contextOptions("issue_comment");
+  const read = () => gh.acquireContext([issueAction("b")], fresh);
+  await read();
+  assert.ok(fresh.budget.retryAt);
+  await read();
+  assert.equal(fresh.budget.calls, 1);
+  await gh.acquireContext([issueAction("b")], { ...fresh, signal: AbortSignal.abort(), budget: { calls: 0 } });
+  await assert.rejects(gh.acquireContext([issueAction("b")], contextOptions("issue_comment")), (e: GithubError) => e.status === 401);
+});
 
 const reactionCases: { target: ReactionTarget; fields: Record<string, unknown>; backref?: string }[] = [
   { target: { contentId: issueRoot.id, repository: repo, source: "issue", thread: issueThread }, fields: { ...issueRoot, title: "Issue", issueRenames: conn([]) } },

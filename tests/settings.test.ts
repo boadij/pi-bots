@@ -18,7 +18,7 @@ const keys = (...data: string[]) => (component: Component) => data.forEach(key =
 function fixture(views: ((component: Component) => void)[], answers: boolean[] = []) {
   const draft: SettingsDraft = {
     botDirty: false, globalDirty: false, defaults: {}, account: { kind: "cli" }, accountEdited: false,
-    handle: "@bot", sources: ["issue"], pollIntervalSeconds: "30", writesEnabled: true,
+    handle: "@bot", sources: ["issue"], pollIntervalSeconds: "30", writesEnabled: true, contextEnabled: false,
     repositories: [{ id: "R_1", nameWithOwner: "owner/repo" }], authors: [{ id: "42", login: "sender" }],
   };
   const controller = new AbortController();
@@ -332,6 +332,26 @@ test("native immediate settings rows return stable IDs and Escape cancels", asyn
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), undefined);
 });
 
+
+test("Conversation context is a per-bot draft choice independent of GitHub writes", async () => {
+  for (const enabled of [false, true]) {
+    const { ctx, draft, controller } = fixture([
+      keys(up, enter), keys(down, down, enter), keys(esc), keys(esc),
+    ]);
+    draft.contextEnabled = enabled;
+    await editSettings(ctx, draft, {
+      signal: controller.signal, listAccounts: async () => [],
+      save: async candidate => {
+        assert.equal(candidate.botDirty, true);
+        assert.equal(candidate.globalDirty, false);
+        assert.equal(candidate.writesEnabled, true);
+        candidate.botDirty = false;
+        return undefined;
+      },
+    });
+    assert.equal(draft.contextEnabled, !enabled);
+  }
+});
 
 test("editing one GitHub thread filter preserves the other configured filters", async () => {
   const { ctx, draft, controller } = fixture([

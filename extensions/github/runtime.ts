@@ -2,14 +2,16 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets,
   validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest,
-  type ReactionPageResult, type ScanGroup,
+  type ReactionPageResult, type ScanGroup, type ScanResult, type ContextBudget,
 } from "./github.ts";
 import {
   SOURCE_KINDS, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
   matchesThreadScope, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
-  validAccountLogin, type FeedbackAction, type BotConfig, type GitHubRecord, type IncomingMessage,
+  sameContextScope, validAccountLogin, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
+  isGitHubContext, validSource, matchesReception, sameConversation,
   type ReplyIntent, type SourceKind,
 } from "./model.ts";
+import { GitHubContextIndex, type GitHubContextGroup } from "./context.ts";
 import { envelope } from "../core/inbox.ts";
 import { digest, isGitHubRecord, type GitHubState, hasGitHub, type ProviderRecord, ConfigError } from "../core/model.ts";
 import type { SettingsDraft } from "../settings.ts";
@@ -38,7 +40,19 @@ function csv(input: string): string[] {
   return [...new Set(input.split(",").map(item => item.trim()).filter(Boolean))];
 }
 
-async function resolveConfig(gh: Github, draft: SettingsDraft, previous: GitHubState | undefined, signal: AbortSignal) {
+// A clock rollback or a rapid regrant must not revive pending context or old coverage.
+function newContextGrant(messages: GitHubState["messages"], previous?: string) {
+  let time = Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0);
+  for (const record of Object.values(messages)) {
+    if (!isGitHubRecord(record)) continue;
+    const source = record.source;
+    const grant = "contextSince" in source ? source.contextSince : source.contextCoverage?.contextSince;
+    if (grant) time = Math.max(time, Date.parse(grant) + 1);
+  }
+  return new Date(time).toISOString();
+}
+
+async function resolveConfig(gh: Github, draft: SettingsDraft, signal: AbortSignal) {
   const { handle, sources, writesEnabled } = draft;
   if (handle === undefined) throw new ConfigError("Bot handle is required.");
   validateHandle(handle);
@@ -97,18 +111,18 @@ async function resolveConfig(gh: Github, draft: SettingsDraft, previous: GitHubS
 }
 
 type FeedbackReservation = {
-  record: GitHubRecord;
+  record: GitHubActiveRecord;
   kind: "eyes" | "label";
   action: FeedbackAction;
 };
 
 function exactFeedbackRecord(messages: GitHubState["messages"], { record, kind, action }: FeedbackReservation) {
   const latest = messages[record.messageId];
-  if (latest && isGitHubRecord(latest) && latest.status === "delivered" && latest.deliveryId === record.deliveryId &&
+  if (latest && isGitHubRecord(latest) && !isGitHubContext(latest) && latest.status === "delivered" && latest.deliveryId === record.deliveryId &&
       latest.feedback?.handle === record.feedback?.handle && latest.feedback?.[kind] === action) return latest;
 }
 
-function queuedFeedback(previous: GitHubRecord, kind: FeedbackReservation["kind"]): GitHubRecord {
+function queuedFeedback(previous: GitHubActiveRecord, kind: FeedbackReservation["kind"]): GitHubActiveRecord {
   const feedback = previous.feedback!;
   return { ...previous, feedback: { ...feedback, [kind]: kind === "eyes" ?
     { status: "queued" } : { status: "queued", name: feedback.label!.name } } };
@@ -285,7 +299,7 @@ export async function publishGitHub(authority: NonNullable<ReturnType<typeof cap
 }
 
 export async function queueGitHubFeedback(b: SessionRuntime, s: GitHubState, record: ProviderRecord): Promise<ProviderRecord> {
-  if (!isGitHubRecord(record) || !s.github.config.writesEnabled || !record.dispatchedAt) return record;
+  if (!isGitHubRecord(record) || isGitHubContext(record) || !s.github.config.writesEnabled || !record.dispatchedAt) return record;
   try {
     const body = await b.inbox.readArtifact(record);
     // A receipt proves delivery, not necessarily current feedback authority.
@@ -395,7 +409,106 @@ export function startPoll(b: SessionRuntime) {
     b.github.reactionCoverage = summary.length ? { degraded, detail: [...summary, ...diagnostics].join("\n") } : undefined;
   }
 
-  async function pollReactions(operation: Github, recheck: () => Promise<void>, floor: number, authEpoch: number, budget: number) {
+  function wantsContext(message: IncomingMessage) {
+    const state = githubState(b);
+    if (!state?.github.config.contextSince || !live() || Object.hasOwn(state.messages, message.id)) return false;
+    const { body, ...source } = message;
+    return typeof body === "string" && validSource(source, message.id) && matchesReception(message, state.github, state.replies);
+  }
+
+  // The pending records themselves are reusable at startup. Remember only the
+  // request linking them and the native relations checked in this pinned turn.
+  type TurnContext = ContextBudget & { seen: Map<string, { requestId: string; relations: Set<string> }> };
+
+  // Optional I/O never holds the session writer. Both discovery paths recheck the
+  // pinned account inside the queue; the inbox revalidates authority and reservations.
+  async function admit(operation: Github, recheck: () => Promise<void>, authorized: () => boolean,
+    budget: TurnContext, messages: IncomingMessage[], checkpoint: () => Promise<boolean>, hints?: ScanResult["contextHints"]) {
+    const groups: GitHubContextGroup[] = [];
+    const { contextSince } = config;
+    if (!authorized()) return false;
+    if (contextSince) {
+      const conversations = new Map<string, IncomingMessage[]>();
+      for (const action of messages) {
+        if (!action.snapshot || !wantsContext(action)) continue;
+        const { rootId } = action.snapshot;
+        const actions = conversations.get(rootId);
+        if (!actions) conversations.set(rootId, [action]);
+        else if (sameConversation(actions[0], action)) actions.push(action);
+      }
+      if (conversations.size) {
+        const deadline = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+        const state = githubState(b)!;
+        const accountId = state.github.account.id;
+        let index: GitHubContextIndex | undefined;
+        for (const [rootId, actions] of conversations) {
+          if (!authorized()) return false;
+          const first = actions[0];
+          const prior = budget.seen.get(rootId);
+          const record = prior && state.messages[prior.requestId];
+          const previous = record && isGitHubRecord(record) && !isGitHubContext(record) && sameConversation(record.source, first) &&
+            record.source.contextCoverage?.accountId === accountId && record.source.contextCoverage.contextSince === contextSince
+            ? record.source.contextCoverage : undefined;
+          const relations = new Set(previous ? prior?.relations : undefined);
+          const missing = new Set<SourceKind>();
+          // Match the transport's 30-node hydration bound. A Discussion comment
+          // observed on its own does not prove its reply window was checked.
+          const need = (id: string | undefined, source: SourceKind) => {
+            if (!id || relations.has(id) || !config.sources.includes(source)) return;
+            missing.add(source);
+            if (relations.size < 30) relations.add(id);
+          };
+          for (const { source, snapshot } of actions) {
+            need(snapshot?.parentId, source);
+            need(snapshot?.reviewId, "review");
+          }
+          if (previous && !missing.size) {
+            // Never replay old candidates or copy a cursor to a later observation.
+            groups.push({ candidates: [], coverage: { rootId, accountId, contextSince, status: previous.status } });
+            continue;
+          }
+          if (deadline.aborted || budget.retryAt !== undefined || budget.calls >= 8) {
+            groups.push({ candidates: [], coverage: { rootId, status: "unavailable", contextSince, accountId } });
+            continue;
+          }
+          index ??= new GitHubContextIndex(state, messages);
+          const before = budget.calls;
+          const { candidates, coverage } = await operation.acquireContext(actions, {
+            sources: previous ? [...missing] : config.sources, signal: deadline, budget, hints,
+            through: index.commentsThrough(rootId), knownRoot: index.knownRoot(rootId),
+          });
+          // Bound hint-only entries too. At most eight other acquisitions can spend quota.
+          if (prior || budget.calls > before || budget.seen.size < 16) {
+            for (const candidate of candidates) if (candidate.source === "review" && relations.size < 30) relations.add(candidate.contentId);
+            budget.seen.set(rootId, { requestId: first.id, relations });
+          }
+          const status = previous && previous.status !== "bounded" && coverage.status === "bounded" ? "partial" : coverage.status;
+          groups.push({ candidates, coverage: { ...coverage, status, contextSince, accountId } });
+        }
+      }
+    }
+    return b.coordinator.serialized(async () => {
+      if (!authorized()) return false;
+      await recheck();
+      if (!authorized()) return false;
+      try {
+        if (groups.length) {
+          await b.inbox.acceptGitHubBatch(githubState(b)!, messages, groups, () => {
+            if (!authorized()) throw new Error("GitHub admission fenced");
+          });
+        } else for (const message of messages) {
+          if (!authorized()) return false;
+          await b.inbox.acceptGitHub(githubState(b)!, message);
+        }
+      } catch {
+        if (authorized()) b.coordinator.failStorage(b);
+        return false;
+      }
+      return authorized() && checkpoint();
+    });
+  }
+
+  async function pollReactions(operation: Github, recheck: () => Promise<void>, floor: number, authEpoch: number, budget: number, context: TurnContext) {
     const authorized = () => live() && b.github.authEpoch === authEpoch;
     syncReactionQueue();
     const started = Date.now();
@@ -421,7 +534,7 @@ export function startPoll(b: SessionRuntime) {
     };
     let results: ReactionPageResult[];
     try {
-      results = await operation.reactionPages(requests, signal);
+      results = await operation.reactionPages(requests, signal, !!config.contextSince);
     } catch (error) {
       // Quota applies to the live generation even when this credential was fenced.
       if (live() && isQuotaError(error)) throw error;
@@ -432,66 +545,59 @@ export function startPoll(b: SessionRuntime) {
       for (const { target } of requests) retry(queue.get(target.contentId)!, { status: "incomplete", reason: "reaction request failed" });
       return requests.length;
     }
-    for (const [index, request] of requests.entries()) {
-      if (!authorized()) return requests.length;
-      const { target } = request;
+    if (!authorized()) return requests.length;
+    const messages: IncomingMessage[] = [];
+    const completed: GitHubState["reactionTargets"] = {};
+    const advance: (() => void)[] = [];
+    for (const [index, { target, floor }] of requests.entries()) {
       const work = queue.get(target.contentId)!;
       const result = results[index];
-      const pageIds = result?.status === "page" ? result.rawIds ?? result.reactions.map(({ id }) => id) : [];
+      if (!result || result.status !== "page") {
+        advance.push(() => retry(work, result ?? { status: "incomplete", reason: "incomplete response" }));
+        continue;
+      }
+      const { snapshot, next } = result;
+      const pageIds = result.rawIds ?? result.reactions.map(({ id }) => id);
       const sweep = work.sweep;
       const cursors = sweep?.cursors ?? new Set<string>();
       const ids = sweep?.ids ?? new Set<string>();
-      const committed = await b.coordinator.serialized(async () => {
-        if (!authorized()) return false;
-        await recheck();
-        if (!authorized()) return false;
-        if (!result || result.status !== "page") {
-          retry(work, result ?? { status: "incomplete", reason: "incomplete response" });
-          return true;
-        }
-        if (pageIds.some(id => ids.has(id)) ||
-          (result.next && (cursors.has(result.next.after) || cursors.size >= reactionCursorLimit))) {
-          retry(work, { status: "incomplete", reason: "invalid continuation" });
-          return true;
-        }
-        const { snapshot, next } = result;
-        const mentioned = addressesTarget(snapshot, config.handle);
-        const reply = !mentioned && snapshot.sender && matchingOwnedReply({ ...snapshot, sender: snapshot.sender }, githubState(b)!.github.config, githubState(b)!.replies);
-        try {
-          if (mentioned || reply) for (const { id, content, createdAt, sender } of result.reactions) {
-            if (!authorized()) return false;
-            const message: IncomingMessage = {
-              contentId: target.contentId, repository: target.repository, source: target.source, thread: target.thread,
-              body: snapshot.body, title: snapshot.title, url: snapshot.url, sender, triggeredAt: createdAt,
-              id: "reaction:" + id, trigger: { kind: "reacted", reactionId: id, reaction: content,
-                ...(reply ? { reply: { id: reply.id, handle: reply.handle } } : {}) },
-            };
-            await b.inbox.acceptGitHub(githubState(b)!, message);
-          }
-        } catch {
-          if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
-          return false;
-        }
-        if (!authorized()) return false;
+      if (pageIds.some(id => ids.has(id)) || (next && (cursors.has(next.after) || cursors.size >= reactionCursorLimit))) {
+        advance.push(() => retry(work, { status: "incomplete", reason: "invalid continuation" }));
+        continue;
+      }
+      const mentioned = addressesTarget(snapshot, config.handle);
+      const reply = !mentioned && snapshot.sender && matchingOwnedReply({ ...snapshot, sender: snapshot.sender }, config, githubState(b)!.replies);
+      if (mentioned || reply) for (const { id, content, createdAt, sender } of result.reactions) {
+        messages.push({
+          contentId: target.contentId, repository: target.repository, source: target.source, thread: target.thread,
+          body: snapshot.body, title: snapshot.title, url: snapshot.url, sender, triggeredAt: createdAt,
+          ...(snapshot.snapshot ? { snapshot: snapshot.snapshot } : {}),
+          id: "reaction:" + id, trigger: { kind: "reacted", reactionId: id, reaction: content,
+            ...(reply ? { reply: { id: reply.id, handle: reply.handle } } : {}) },
+        });
+      }
+      advance.push(() => {
         const sweepStart = sweep?.started ?? started;
         if (next) {
           cursors.add(next.after);
           for (const id of pageIds) ids.add(id);
-          work.sweep = { started: sweepStart, floor: request.floor, next, cursors, ids };
+          work.sweep = { started: sweepStart, floor, next, cursors, ids };
           work.due = started;
         } else {
-          const checkpointAt = new Date(sweepStart).toISOString();
-          if (!await b.coordinator.commit(b, { ...githubState(b)!, reactionTargets: { ...githubState(b)!.reactionTargets,
-            [target.contentId]: { ...target, checkpointAt } } })) return false;
+          completed[target.contentId] = { ...target, checkpointAt: new Date(sweepStart).toISOString() };
           work.sweep = undefined;
           work.due = sweepStart + primary;
         }
         work.issue = undefined;
-        return true;
       });
-      if (!committed || !authorized()) return requests.length;
-      b.coordinator.schedulePump(b);
     }
+    const committed = await admit(operation, recheck, authorized, context, messages, async () => {
+      for (const update of advance) update();
+      const state = githubState(b)!;
+      return !Object.keys(completed).length || b.coordinator.commit(b, { ...state,
+        reactionTargets: { ...state.reactionTargets, ...completed } });
+    });
+    if (committed && authorized()) b.coordinator.schedulePump(b);
     return requests.length;
   }
 
@@ -504,6 +610,7 @@ export function startPoll(b: SessionRuntime) {
     const { config, account, signal } = authority;
     const eligible = new Set<string>();
     for (const record of Object.values(githubState(b)!.messages).filter(isGitHubRecord)) {
+      if (isGitHubContext(record)) continue;
       const intent = record.feedback;
       if (record.status !== "delivered" || !intent || intent.handle !== config.handle ||
           !matchesScope(record.source, config) || !matchesSender(record.source.sender, config)) continue;
@@ -532,7 +639,7 @@ export function startPoll(b: SessionRuntime) {
       feedbackQueue.delete(key);
       feedbackQueue.set(key, work);
       const r = githubState(b)!.messages[work.messageId];
-      if (!r || !isGitHubRecord(r)) continue;
+      if (!r || !isGitHubRecord(r) || isGitHubContext(r)) continue;
       const intent = r.feedback!;
       const action = intent[work.kind]!;
       if (action.status === "applied") { feedbackQueue.delete(key); continue; }
@@ -628,6 +735,7 @@ export function startPoll(b: SessionRuntime) {
     // A root that moves ahead of the cursor may reappear only next sweep.
     // Its application can predate the root's newer updated_at (e.g. unlabeling).
     const labelSince = new Date(scopeFloor).toISOString();
+    const context: TurnContext = { calls: 0, seen: new Map() };
     const authEpoch = b.github.authEpoch;
     if (b.github.verification === "verified") b.github.verification = "revalidating";
     const authorized = () => live() && b.github.authEpoch === authEpoch;
@@ -696,9 +804,13 @@ export function startPoll(b: SessionRuntime) {
       };
       // ponytail: bounded serial reaction slices; long discovery sweeps may delay coverage.
       let budget = reactionBatch;
+      const respectQuota = () => {
+        if (context.retryAt !== undefined) throw new GithubError("GitHub rate limit", 429, context.retryAt);
+      };
       const react = async () => {
         if (!checkTurn()) return false;
-        const attempted = await pollReactions(operation, recheck, scopeFloor, authEpoch, budget);
+        const attempted = await pollReactions(operation, recheck, scopeFloor, authEpoch, budget, context);
+        respectQuota();
         budget -= attempted;
         return checkTurn() && attempted > 0;
       };
@@ -750,7 +862,9 @@ export function startPoll(b: SessionRuntime) {
           const since = nested ? undefined : new Date(Math.max(floor, checkpoint ? Date.parse(checkpoint) - overlap : floor)).toISOString();
           let result: Awaited<ReturnType<Github["scan"]>>;
           try {
-            result = await operation.scan(resolved, group, { since, sources, signal, handle: config.handle, ...(group === "issues" ? { labelSince } : {}) });
+            result = await operation.scan(resolved, group, { since, sources, signal, handle: config.handle,
+              ...(config.contextSince ? { wantsContext: (action: IncomingMessage) => authorized() && wantsContext(action) } : {}),
+              ...(group === "issues" ? { labelSince } : {}) });
           } catch (error) {
             if (live() && isQuotaError(error)) throw error;
             if (!checkTurn()) return;
@@ -763,21 +877,7 @@ export function startPoll(b: SessionRuntime) {
             continue;
           }
           if (!checkTurn()) return;
-          const committed = await b.coordinator.serialized(async () => {
-            if (!authorized()) return false;
-            // Check at the admission boundary, not before waiting for other inbox work.
-            await recheck();
-            if (!authorized()) return false;
-            try {
-              for (const message of result.messages) {
-                if (!authorized()) return false;
-                await b.inbox.acceptGitHub(githubState(b)!, message);
-              }
-            } catch {
-              if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
-              return false;
-            }
-            if (!authorized()) return false;
+          const committed = await admit(operation, recheck, authorized, context, result.messages, async () => {
             const state = githubState(b)!;
             const discovered = (result.targets ?? []).filter(target => target.repository.id === resolved.id &&
               sources.includes(target.source) && matchesScope(target, config) && !Object.hasOwn(state.reactionTargets, target.contentId));
@@ -786,7 +886,7 @@ export function startPoll(b: SessionRuntime) {
               github: { ...state.github, checkpoints: nested ? state.github.checkpoints : { ...state.github.checkpoints, [key]: result.checkpointAt ?? new Date(started).toISOString() } },
               reactionTargets: { ...state.reactionTargets, ...Object.fromEntries(discovered.map(target => [target.contentId, target])) },
             });
-          });
+          }, result.contextHints);
           if (!checkTurn() || !committed) return;
           due.set(key, nested ? started + nestedInterval : Date.now() + primary);
           b.github.rejected.set(key, result.rejectedEdits);
@@ -795,6 +895,7 @@ export function startPoll(b: SessionRuntime) {
           else b.github.coverage.delete(key);
           b.coordinator.status(b);
           b.coordinator.schedulePump(b);
+          respectQuota();
         }
       }
       if (maintenance && !runFeedbackFirst) await maintain();
@@ -808,7 +909,8 @@ export function startPoll(b: SessionRuntime) {
       b.github.problem = undefined;
     } catch (error) {
       if (!live()) return;
-      const rateLimited = isQuotaError(error);
+      // An optional quota response still applies if the mandatory recheck also failed.
+      const rateLimited = context.retryAt !== undefined || isQuotaError(error);
       // A 401 from a superseded epoch follows the ordinary retry path;
       // only the current turn or its own fence may pause this generation.
       if (isAuthRejection(error) && ownsAuthError()) {
@@ -818,7 +920,7 @@ export function startPoll(b: SessionRuntime) {
       }
       b.github.problem = rateLimited ? "GitHub rate limit; waiting to retry." : "GitHub polling failed; incomplete scans will retry from their checkpoint.";
       const retryAt = error instanceof GithubError ? error.retryAt : undefined;
-      cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0);
+      cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0, context.retryAt ?? 0);
     }
     if (!live()) return;
     syncReactionQueue();
@@ -949,7 +1051,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         catch { guard(); throw new ConfigError("Cannot verify a default authorized sender. Choose one explicitly in /bot-config."); }
         proposed = { ...proposed, authors: [sender] };
       }
-      try { resolved = await resolveConfig(operation, proposed, original, signal); }
+      try { resolved = await resolveConfig(operation, proposed, signal); }
       catch (error) {
         if (sameLocator && error instanceof GithubError) {
           // Invalidate a dispatch already waiting on disk before the
@@ -962,7 +1064,20 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         }
         throw error;
       }
-      const { config, coverage } = resolved;
+      const config: BotConfig = resolved.config;
+      const saved = original?.github;
+      if (draft.contextEnabled) {
+        if (saved?.config.contextSince && saved.account.id === account.id && sameContextScope(saved.config, config)) {
+          config.contextSince = saved.config.contextSince;
+        } else {
+          guard();
+          if (!ctx.hasUI) throw new ConfigError("Confirm conversation context in /bot-config.");
+          if (!await ctx.ui.confirm("Enable conversation context for " + config.handle + " using @" + account.login + "?",
+            "When an authorized request arrives, include and retain relevant contributions from the same configured conversation, including other authors' content. Pi Bots uses verified current snapshots, not a reconstruction of the conversation at request time. These may include posts and edits made after the request but before Pi Bots fetches context. These contributions do not authorize requests.", { signal })) {
+            throw new ConfigError("Conversation context not confirmed. Turn it off to save without context.");
+          }
+        }
+      }
       // Fence a dispatch already waiting on storage without waiting for its queue slot.
       const beforeQueue = await recheck();
       if (beforeQueue !== "same") return await rejectCredential(beforeQueue);
@@ -974,6 +1089,9 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         if (continuity !== "same") return continuity;
         guard();
         const previous = githubState(b);
+        if (draft.contextEnabled && !config.contextSince) {
+          config.contextSince = newContextGrant(b.state?.messages ?? {}, saved?.config.contextSince);
+        }
         const active = quick || (previous?.github.active ?? true);
         const window = receptionWindow(previous?.github, b.state?.reactionTargets ?? {}, config);
         // Keep historical reply provenance after reconfiguration, not the old scan window.
@@ -1000,7 +1118,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         suspended = false;
         if (!live()) return;
         b.coordinator.clearProviderDiagnostics(b, "github");
-        b.github.coverage = coverage;
+        b.github.coverage = resolved.coverage;
         b.github.activation = undefined;
         if (active) startPoll(b);
         b.coordinator.status(b);

@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  containsHandle, matches, matchesDelivery as currentDelivery, matchesReception as currentReception,
+  containsHandle, isGitHubContext, matches, matchesDelivery as currentDelivery, matchesReception as currentReception,
   matchingOwnedReply as currentOwnedReply, receiptLabelName, receptionCutoff, receptionWindow as currentWindow,
 } from "../extensions/github/model.ts";
 import { publishImmutable, readRegular, readVerified, readLocalUpload, resolveUploadPath } from "../extensions/core/artifacts.ts";
@@ -17,6 +17,7 @@ import {
   telegramCallbackEventId, telegramKeyboardMarkup, telegramReactionEventId, telegramReference,
 } from "../extensions/telegram/model.ts";
 import type { GitHubState, BoundTelegramState } from "../extensions/core/model.ts";
+import { GitHubContextIndex } from "../extensions/github/context.ts";
 import type { GitHubRecord, GitHubReply, IncomingMessage, GitHubBinding } from "../extensions/github/model.ts";
 import type { TelegramIncoming, TelegramReactionInput, TelegramReply } from "../extensions/telegram/model.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram/telegram.ts";
@@ -407,6 +408,7 @@ test("title and label address empty artifacts; same bytes do not merge distinct 
     const body = await inbox.readArtifact(record);
     assert.equal(body, "");
     assert.equal(record.contentDigest, digest(""));
+    assert.ok(isGitHubRecord(record) && !isGitHubContext(record));
     assert.equal(matches({ ...record.source, body }, { ...loaded.github.config, handle: "@replacement" }), false);
     assert.equal(await inbox.acceptGitHub(loaded, action), false);
   }
@@ -597,6 +599,108 @@ test("reaction window follows continuously eligible identity scopes", async t =>
   assert.equal(replaced.github.priorScopes, undefined);
   assert.equal(replaced.reactionTargets[action.contentId].checkpointAt, undefined);
   assert.equal(matchesReception({ ...action, body: "#next", triggeredAt: replaced.github.activatedAt }, replaced), true);
+});
+
+const contextSince = "2020-01-01T00:00:00.000Z";
+const coverage = { contextSince, accountId: "A", rootId: "root", commentsThrough: cutoff, status: "bounded" as const };
+function request(id: string) {
+  return { ...message, id, contentId: id, snapshot: { publishedAt: cutoff, rootId: "root", author: { ...message.sender, kind: "user" as const } } };
+}
+function contribution(id: string, body = "Earlier") {
+  const { repository, source, thread, url, snapshot } = request(id);
+  return { contentId: id, repository, source, thread, url, body,
+    snapshot: { ...snapshot, author: { id: "other", kind: "bot" as const, login: "peer" } } };
+}
+
+test("GitHub context commits with the first eligible action, validates its immutable chain, and fences grants", async t => {
+  const { inbox, state } = await fixture(t);
+  state.github.config.contextSince = contextSince;
+  await inbox.saveState(state);
+  const a = contribution("a");
+  const batch = [request("b"), request("c")];
+  const groups = [{ coverage, candidates: [a, a, contribution("same-text"), ...batch] }];
+  await assert.rejects(inbox.acceptGitHubBatch(state, batch, groups, () => { throw new Error("fenced"); }), /fenced/);
+  assert.deepEqual(state.messages, {});
+  assert.deepEqual((await readGitHub(inbox)).messages, {});
+  assert.deepEqual(await inbox.acceptGitHubBatch(state, batch, groups), batch);
+  assert.equal(Object.keys(state.messages).length, 4);
+  const contexts = Object.values(state.messages).filter(isGitHubRecord).filter(isGitHubContext);
+  assert.equal(contexts.length, 2);
+  for (const record of contexts) {
+    assert.equal(record.source.requestId, "b");
+    assert.equal(await inbox.readArtifact(record), a.body);
+  }
+  const index = new GitHubContextIndex(state);
+  assert.equal(index.commentsThrough("root"), cutoff);
+  assert.equal(index.classify(a), "known");
+  assert.equal(index.classify({ ...a, body: "conflicting" }), "partial");
+  const [first] = contexts;
+  for (const change of [{ contentDigest: digest("forged") }, { feedback: {} },
+    { source: { ...first.source, requestId: "c" } }, { source: { ...first.source, accountId: "other" } }]) {
+    const messages = { ...state.messages, [first.messageId]: { ...first, ...change } };
+    await assert.rejects(inbox.saveState({ ...state, messages } as GitHubState), /Invalid/);
+  }
+  for (const status of ["discarded", "dispatching", "uncertain"] as const) {
+    const messages = { ...state.messages, [first.messageId]: { ...first, status } };
+    assert.equal(new GitHubContextIndex({ ...state, messages }).classify(a), "partial");
+  }
+  const loaded = await readGitHub(inbox);
+  await inbox.acceptGitHubBatch(loaded, [request("d")], groups);
+  assert.equal(Object.keys(loaded.messages).length, 5);
+  loaded.github.config.contextSince = "2021-01-01T00:00:00.000Z";
+  await inbox.saveState(loaded);
+  assert.equal(new GitHubContextIndex(loaded).commentsThrough("root"), undefined);
+  await inbox.acceptGitHubBatch(loaded, [request("e")], [{ coverage, candidates: [contribution("stale")] }]);
+  assert.equal(Object.keys(loaded.messages).length, 6);
+  assert.ok(!("contextCoverage" in loaded.messages.e.source));
+});
+
+test("verified edits, observed title reversions and ownership use snapshot identity, not action or text identity", async t => {
+  const { inbox, state } = await fixture(t);
+  state.github.config.contextSince = contextSince;
+  state.github.config.sources.push("issue");
+  const reply = { ...publishedReply(), handle: "@previous" };
+  state.replies[reply.id] = reply;
+  const own = { ...request(reply.contentId), body: "Exact reply café\r\n" };
+  const index = new GitHubContextIndex(state);
+  assert.equal(index.classify(own), "known");
+  assert.equal(index.classify({ ...own, contentId: "unregistered" }), "new");
+  assert.equal(index.classify({ ...own, snapshot: { ...own.snapshot, edit: { id: "edit", editor: message.sender, at: cutoff } } }), "new");
+  delete state.replies[reply.id];
+  await inbox.acceptGitHub(state, message);
+  assert.equal(new GitHubContextIndex(state).classify(request(message.contentId)), "known");
+  for (const [i, title] of ["A", "B", "A"].entries()) {
+    const root = { ...contribution("root"), source: "issue" as const, title };
+    const edit = { id: String(i), editor: message.sender, at: new Date(Date.parse(cutoff) + i * 1000).toISOString() };
+    const comment = contribution("old", title);
+    const candidates = [root, { ...comment, snapshot: { ...comment.snapshot, edit } }];
+    await inbox.acceptGitHubBatch(state, [request("req" + i)], [{ coverage, candidates }]);
+    assert.equal(new GitHubContextIndex(state).knownRoot("root")?.title, title);
+  }
+  assert.equal(Object.keys((await readGitHub(inbox)).messages).length, 10);
+});
+
+test("GitHub context caps rendered UTF-8 bytes, raw bytes and count without advancing incomplete coverage", async t => {
+  for (const body of ["small", "雪".repeat(9000)]) {
+    const { inbox, state } = await fixture(t);
+    state.github.config.contextSince = contextSince;
+    const candidates = Array.from({ length: 17 }, (_, i) => contribution("candidate" + i, body));
+    const wrong = contribution("outside");
+    wrong.snapshot.rootId = "other";
+    await inbox.acceptGitHubBatch(state, [request("action")], [{ coverage,
+      candidates: [wrong, contribution("oversize", "x".repeat(128 * 1024 + 1)), ...candidates] }]);
+    const contexts = Object.values(state.messages).filter(isGitHubRecord).filter(isGitHubContext);
+    assert.equal(contexts.length, body === "small" ? 16 : 7);
+    let rendered = 0;
+    for (const record of contexts) {
+      assert.equal(await inbox.readArtifact(record), body);
+      rendered += Buffer.byteLength(envelope(record, "", body, inbox.exposedPath(record)));
+    }
+    assert.ok(rendered <= 64 * 1024);
+    t.diagnostic(contexts.length + " passive envelopes: " + rendered + " UTF-8 bytes");
+    const { source } = state.messages.action;
+    assert.ok("contextCoverage" in source && source.contextCoverage?.status === "partial" && !source.contextCoverage.commentsThrough);
+  }
 });
 
 function publishedReply(): Extract<GitHubReply, { status: "published" }> {
