@@ -21,9 +21,15 @@ import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.
 import {
   githubEnvelope, type GlobalSettings, type IncomingMessage, type GitHubRecord, type GitHubReply, sameThread, reactionReply,
   matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubReply,
-  validateGitHubRecord,
+  validateGitHubRecord, githubAttachmentReferences, githubAttachmentBytes, type GitHubAttachment,
 } from "../github/model.ts";
 import { githubContextHistory, GitHubContextIndex, type GitHubContextGroup } from "../github/context.ts";
+
+type GitHubAcquisition = {
+  items: readonly (GitHubAttachment | { url: string; status: "available"; bytes: Uint8Array; fileName: string })[];
+  omitted: number;
+};
+export type GitHubAttachmentAcquisitions = ReadonlyMap<string, GitHubAcquisition>;
 
 type Admission = { source: ProviderRecord["source"]; body: string; stem: string };
 
@@ -435,21 +441,56 @@ export class Inbox {
     });
   }
 
+  canAcceptGitHub(state: GitHubState, message: IncomingMessage): boolean {
+    const { body, ...source } = message;
+    return state.github.active && typeof body === "string" && nonempty(message.id) && !Object.hasOwn(state.messages, message.id) &&
+      source.contextCoverage === undefined && validSource(source, message.id) && matchesReception(message, state.github, state.replies);
+  }
+
+  private async githubAttachments(message: IncomingMessage, accountId: string, acquisition?: GitHubAcquisition, fence?: () => void) {
+    const { body, ...source } = message;
+    const { urls, omitted } = githubAttachmentReferences(body);
+    if (!acquisition && !urls.length) return;
+    if (!acquisition || acquisition.omitted !== omitted || acquisition.items.length !== urls.length ||
+        urls.some((url, i) => acquisition.items[i]?.url !== url)) throw new Error("GitHub attachment references mismatch");
+    let remaining = githubAttachmentBytes;
+    const downloads = new Map<number, Buffer>();
+    const items = acquisition.items.map((item, i): GitHubAttachment => {
+      if (item.status !== "available" || !("bytes" in item)) return item;
+      if (!(item.bytes instanceof Uint8Array) || item.bytes.byteLength > remaining) throw new Error("Invalid GitHub attachment bytes");
+      const bytes = Buffer.from(item.bytes);
+      remaining -= bytes.length;
+      downloads.set(i, bytes);
+      return { status: "available", url: item.url, artifact: fileArtifact(bytes, item.fileName) };
+    });
+    const attachments = { accountId, items, omitted };
+    if (!validSource({ ...source, attachments }, message.id, true)) throw new Error("Invalid GitHub attachments");
+    for (const [i, item] of items.entries()) {
+      if (item.status !== "available") continue;
+      fence?.();
+      const bytes = downloads.get(i);
+      if (bytes) {
+        const stored = await this.storeFile(bytes, item.artifact.fileName);
+        if (!isDeepStrictEqual(stored, item.artifact)) throw new Error("GitHub attachment mismatch");
+      } else await this.readFileArtifact(item.artifact, item.artifact.size);
+      fence?.();
+    }
+    return attachments;
+  }
+
   async acceptGitHub(state: GitHubState, message: IncomingMessage): Promise<boolean> {
     return (await this.acceptGitHubBatch(state, [message])).length > 0;
   }
 
   async acceptGitHubBatch(state: GitHubState, messages: readonly IncomingMessage[], groups: readonly GitHubContextGroup[] = [],
-    fence?: () => void): Promise<IncomingMessage[]> {
+    fence?: () => void, acquisitions?: GitHubAttachmentAcquisitions): Promise<IncomingMessage[]> {
     this.validateSession(state);
     const stored = await this.peekState();
     const github = state.github;
     const ids = new Set<string>();
     const accepted = messages.filter(message => {
+      if (ids.has(message.id) || !this.canAcceptGitHub(state, message)) return false;
       const { body, ...source } = message;
-      if (!github.active || typeof body !== "string" || ids.has(message.id) || Object.hasOwn(state.messages, message.id) ||
-        !nonempty(message.id) || source.contextCoverage !== undefined || !validSource(source, message.id) ||
-        !matchesReception(message, github, state.replies)) return false;
       if (stored && (!stored.github || stored.github.activatedAt !== github.activatedAt ||
           !samePersistedValue(stored.telegram ?? {}, state.telegram ?? {}))) throw new Error("Reload inbox before writing state");
       if (stored && Object.hasOwn(stored.messages, message.id)) return false;
@@ -481,7 +522,11 @@ export class Inbox {
         byRoot.delete(plan.coverage.rootId);
         source.contextCoverage = plan.coverage;
       }
-      stage({ ...source, provider: "github" }, body);
+      const acquisition = acquisitions?.get(message.id);
+      if (acquisition && stored && (!stored.github?.active || stored.github.account.id !== github.account.id ||
+          !samePersistedValue(stored.github.config, github.config))) throw new Error("Reload inbox before writing state");
+      const attachments = await this.githubAttachments(message, github.account.id, acquisition, fence);
+      stage({ ...source, provider: "github", ...(attachments && { attachments }) }, body);
       for (const item of plan?.selected ?? []) stage(item.source, item.body);
     }
     await this.admitBatch(state, batch, stored, fence);
@@ -670,6 +715,6 @@ export function envelope(record: GitHubRecord | TelegramRecord, handle: string, 
   filePath?: (ref: FileArtifact) => string, referencePath?: string): string {
   const metadata = record.source;
   return "repository" in metadata
-    ? githubEnvelope(metadata, record.deliveryId, handle, body, resolvedPath)
+    ? githubEnvelope(metadata, record.deliveryId, handle, body, resolvedPath, filePath)
     : telegramEnvelope(metadata, record.deliveryId, body, resolvedPath, referenceBody, filePath, referencePath);
 }

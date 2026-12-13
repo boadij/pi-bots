@@ -755,7 +755,8 @@ for (const interruption of ["stop", "replacement"] as const) {
 }
 
 test("durably dispatches after native settlement and confirms exact receipt outside the active branch", async t => {
-  const message = original("msg", "@bot\n# Startup recovery\r\n末尾\n");
+  t.mock.method(globalThis, "fetch", async () => new Response("fixture", { headers: { "content-type": "application/pdf" } }));
+  const message = original("msg", "@bot\n# Startup recovery\r\n末尾\n" + githubFile);
   const h = await harness(t, async (_repo, group) => group === "issue_comments" ? {
     messages: [original("historical", "@bot old", "2025-01-01T00:00:00.000Z"), message], rejectedEdits: 0,
   } : noMessages);
@@ -781,7 +782,8 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.ok(submission.text.split("\n").includes("Artifact: " + path));
   assert.deepEqual(await readFile(path), Buffer.from(message.body));
   assert.equal(submission.text.endsWith(message.body), true);
-  const expected = envelope(attempted, "@bot", message.body, path);
+  assert.match(submission.text, /^Attachment: .*"path":/m);
+  const expected = envelope(attempted, "@bot", message.body, path, undefined, ref => session.inbox.exposedFilePath(ref));
   assert.deepEqual(Buffer.from(submission.text), Buffer.from(expected));
   assert.deepEqual(submission.options, { deliverAs: "followUp", triggerTurn: true });
   assert.deepEqual(submission.message, { customType: "pi-bots-github", content: expected, display: true,
@@ -797,6 +799,8 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.equal((await session.state())?.messages.msg.feedback, undefined);
   await appendFile(session.file, JSON.stringify(entry) + "\n");
   // No agent settlement or restart: the normal receipt path should wake feedback.
+  await waitFor(async () => (await session.state())?.messages.msg.status === "delivered");
+  assert.ok((await session.state())?.messages.msg.feedback?.eyes);
   await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes.status === "applied");
   assert.equal((await session.state())?.messages.msg.status, "delivered");
   assert.equal(h.sent.length, 1);
@@ -1657,6 +1661,100 @@ function pollClock(t: TestContext) {
   };
 }
 
+const githubFile = "https://github.com/user-attachments/files/123/example.pdf";
+
+test("GitHub attachments share a poll budget across independent scans and reactions without context", async t => {
+  const clock = pollClock(t);
+  const requests: AbortSignal[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    requests.push(init.signal!);
+    return new Response(null, { status: 404 });
+  });
+  const body = "@bot " + githubFile;
+  const messages = Array.from({ length: 7 }, (_, i) => original("active-" + i, body, reactionAt));
+  const h = await harness(t, async () => ({ ...noMessages, messages: [...messages, messages[0]] }),
+    undefined, undefined, async requests => requests.map(({ target }) => {
+      const result = page(target, ["one", "two"]);
+      result.snapshot.body = body;
+      return result;
+    }));
+  const s = h.session("attachment-budget");
+  s.setIdle(false);
+  const saved = state("attachment-budget", s.file, true);
+  saved.reactionTargets = { tracked: target("tracked") };
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  const admitted = (await s.state())!;
+  assert.equal(Object.keys(admitted.messages).length, 9);
+  assert.equal(requests.length, 8);
+  assert.ok(requests.slice(0, 7).every(signal => signal === requests[0]));
+  assert.notEqual(requests[7], requests[0]);
+  for (const id of ["one", "two"]) {
+    const source = admitted.messages["reaction:" + id].source;
+    assert.ok("attachments" in source);
+    assert.deepEqual(source.attachments?.items, [{ url: githubFile, status: "unavailable", reason: id === "one" ? "unavailable" : "limit" }]);
+  }
+  await clock.tick();
+  await clock.scheduled();
+  assert.equal(requests.length, 8);
+});
+
+test("GitHub attachment reuse requires the same contribution and revision within and across batches", async t => {
+  const clock = pollClock(t);
+  let downloads = 0;
+  t.mock.method(globalThis, "fetch", async () => new Response(String(++downloads), {
+    headers: { "content-type": "application/pdf", "content-length": "1" },
+  }));
+  const h = await harness(t, async () => noMessages, undefined, undefined, async requests => requests.map(({ target, after }) => {
+    const result = page(target, after ? ["later-" + target.contentId] : ["first-" + target.contentId, "second-" + target.contentId],
+      after ? undefined : "cursor");
+    result.snapshot.body = "@bot " + githubFile;
+    result.snapshot.snapshot = { rootId: "issue-1", author: { ...account, kind: "user" }, publishedAt: "2026-01-03T00:00:00Z",
+      ...(after && target.contentId === "changed" ? { edit: { id: "edit", editor: account, at: "2026-01-04T00:00:00Z" } } : {}) };
+    return result;
+  }));
+  const s = h.session("attachment-reuse");
+  s.setIdle(false);
+  const saved = state("attachment-reuse", s.file, true);
+  saved.reactionTargets = { same: target("same"), changed: target("changed") };
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  const admitted = (await s.state())!;
+  const artifact = (id: string) => {
+    const source = admitted.messages["reaction:" + id].source;
+    const file = "attachments" in source && source.attachments?.items[0];
+    assert.ok(file && file.status === "available");
+    return file.artifact.digest;
+  };
+  assert.equal(artifact("first-same"), artifact("second-same"));
+  assert.equal(artifact("first-same"), artifact("later-same"));
+  assert.notEqual(artifact("first-same"), artifact("first-changed"));
+  assert.notEqual(artifact("first-changed"), artifact("later-changed"));
+  assert.equal(downloads, 3);
+});
+
+test("stopping during GitHub attachment acquisition fences admission and checkpoint", async t => {
+  let active: AbortSignal | undefined;
+  const resume = gate<void>();
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    active = init.signal!;
+    await resume.promise;
+    return new Response(null, { status: 404 });
+  });
+  const h = await harness(t, async () => ({ ...noMessages, messages: [original("active", "@bot " + githubFile)] }));
+  const s = h.session("attachment-stop");
+  await s.inbox.saveState(state("attachment-stop", s.file, true));
+  await s.start();
+  const signal = await waitFor(() => active);
+  try { await s.command("bot-stop"); } finally { resume.release(); }
+  assert.ok(signal.aborted);
+  const stopped = (await s.state())!;
+  assert.deepEqual(stopped.messages, {});
+  assert.deepEqual(stopped.github.checkpoints, {});
+});
+
 test("issue, comment and paginated reaction admissions share one native context query per turn", async t => {
   const clock = pollClock(t);
   const rootId = "issue-1";
@@ -1702,9 +1800,14 @@ test("context acquisition groups eligible scan and reaction actions and skips du
   const rootId = "issue-1";
   const author = { ...account, kind: "user" as const };
   const snapshot = { rootId, author, publishedAt: reactionAt };
-  const messages = ["first", "second"].map(id => ({ ...original(id, undefined, reactionAt), ...target(id), snapshot }));
+  const downloads: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    downloads.push(url);
+    return new Response(null, { status: 404 });
+  });
+  const messages = ["first", "second"].map(id => ({ ...original(id, "@bot " + githubFile, reactionAt), ...target(id), snapshot }));
   const outsider = { id: "outsider", login: "outsider" };
-  messages.push({ ...original("unauthorized", undefined, reactionAt), ...target("unauthorized"), sender: outsider, snapshot: { ...snapshot, author: { ...outsider, kind: "user" } } });
+  messages.push({ ...original("unauthorized", "@bot " + githubFile, reactionAt), ...target("unauthorized"), sender: outsider, snapshot: { ...snapshot, author: { ...outsider, kind: "user" } } });
   const hints = new Map([[rootId, {}]]);
   const wanted: boolean[][] = [];
   const h = await harness(t, async (_repo, group, options) => {
@@ -1721,7 +1824,7 @@ test("context acquisition groups eligible scan and reaction actions and skips du
   h.github.acquireContext = async (actions, options) => {
     calls.push([actions, options]);
     options.budget.calls++;
-    return { candidates: [{ ...target("earlier"), url: original("earlier").url, body: "Not a request", snapshot }],
+    return { candidates: [{ ...target("earlier"), url: original("earlier").url, body: "Not a request " + githubFile, snapshot }],
       coverage: { rootId, status: "bounded", commentsThrough: through } };
   };
   const s = h.session("context-groups");
@@ -1746,6 +1849,7 @@ test("context acquisition groups eligible scan and reaction actions and skips du
   await clock.tick();
   await clock.scheduled();
   assert.deepEqual(wanted, [[true, true, false], [false, false, false]]);
+  assert.deepEqual(downloads, [githubFile, githubFile]);
   assert.equal(calls.length, 1);
   messages.push({ ...original("next-turn", undefined, reactionAt), ...target("next-turn"), snapshot });
   await clock.tick();

@@ -1,6 +1,6 @@
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { contextPreview, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
+import { contextPreview, githubFiles, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
 import { digest, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
 import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles } from "../telegram/model.ts";
@@ -240,13 +240,14 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       continue;
     }
     if (startup && bytes + size > fanInBytes) break;
-    if (!isGitHubRecord(r)) {
-      const files = new Map(telegramFiles(r.source).map(ref => [ref.digest + ":" + ref.size + ":" + ref.fileName, ref]));
+    const refs = isGitHubRecord(r) ? githubFiles(r.source) : telegramFiles(r.source);
+    if (refs.length) {
+      const files = new Map(refs.map(ref => [ref.digest + ":" + ref.size + ":" + ref.fileName, ref]));
       for (const key of files.keys()) if (verified.has(key)) files.delete(key);
       // Budget the whole candidate before opening any file, charging failed reads too.
       const required = [...files.values()].reduce((total, ref) => total + ref.size, 0);
       // Reactions and callbacks have only a parent file; only submitted snapshots can exceed the batch limit.
-      if (startup && required && fileBytes + required > fanInFileBytes && !(firstFile && isTelegramInteraction(r.source))) break;
+      if (startup && required && fileBytes + required > fanInFileBytes && !(firstFile && !isGitHubRecord(r) && isTelegramInteraction(r.source))) break;
       try {
         for (const [key, ref] of files) {
           firstFile = false;

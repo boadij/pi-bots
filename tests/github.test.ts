@@ -10,7 +10,7 @@ import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, va
 import { Inbox } from "../extensions/core/inbox.ts";
 import { isGitHubRecord, type GitHubState } from "../extensions/core/model.ts";
 import { GitHubContextIndex } from "../extensions/github/context.ts";
-import { isGitHubContext } from "../extensions/github/model.ts";
+import { githubAttachmentReference, githubAttachmentReferences, githubFiles, isGitHubContext, validateGitHubRecord, validSource } from "../extensions/github/model.ts";
 import type { ContextBudget } from "../extensions/github/github.ts";
 import type { IncomingMessage, SourceKind, ReactionTarget } from "../extensions/github/model.ts";
 
@@ -1375,4 +1375,71 @@ test("reaction pages retain generic 404 failures and distinguish explicit null s
   const clean = await gh.reactionPages(batch);
   assert.deepEqual(clean[0], { target, status: "unresolved", reason: "null node" });
   assert.deepEqual(clean[1].reactions?.map(item => item.id), ["ok"]);
+});
+
+const nativeAsset = "https://github.com/user-attachments/assets/7ce934ba-433f-41a3-a075-6092987592da";
+const nativeFiles = "https://github.com/user-attachments/files/12345/";
+
+test("native attachments: recognize stable destinations in order, preserving filename punctuation and bounding distinct results", () => {
+  const doc = nativeFiles + "report%20(final).pdf";
+  const markdown = [
+    "`" + nativeFiles + "example` and `` " + nativeAsset + " ``",
+    "~~~md", nativeFiles + "example", "~~~", "```", nativeFiles + "example", "```",
+    '![image](' + nativeAsset + ') [doc](' + nativeFiles + 'report%20\\(final\\).pdf)',
+    '<img width="600" alt="Image" src="' + nativeFiles + 'fig.png" />',
+    "<" + nativeFiles + "a!.zip> " + nativeAsset.replace("github.com", "GITHUB.COM:443") + ".",
+    "[other](" + nativeFiles + "other.pdf), " + nativeFiles + "extra.csv " + nativeFiles + "other.pdf",
+  ].join("\r\n");
+  assert.deepEqual(githubAttachmentReferences(markdown), {
+    urls: [nativeAsset, doc, nativeFiles + "fig.png", nativeFiles + "a!.zip"], omitted: 2,
+  });
+  assert.deepEqual(githubAttachmentReference(doc), { url: doc, fileName: "report_final_.pdf" });
+  assert.deepEqual(githubAttachmentReference(nativeAsset), { url: nativeAsset, assetId: nativeAsset.split("/").at(-1) });
+});
+
+test("native attachments: distinguish filename punctuation from surrounding prose", () => {
+  for (const suffix of ["!", ".", ";", ":", ","]) {
+    const url = nativeFiles + "file" + suffix;
+    for (const body of [`[file](${url} "title").`, `![image](${url}),`, `<${url}>.`, `<img src="${url}" />`, `see ${url}`]) {
+      assert.deepEqual(githubAttachmentReferences(body).urls, [url], body);
+    }
+  }
+  assert.deepEqual(githubAttachmentReferences("See " + nativeAsset + ", then (" + nativeFiles + "report.pdf).").urls,
+    [nativeAsset, nativeFiles + "report.pdf"]);
+});
+
+test("native attachments: reject unsafe and non-native syntax before URL normalization", () => {
+  for (const raw of [
+    ...["http://github.com", "https://user@github.com", "https://github.com:444", "https://github.com.example",
+      "https://github.com@other.example", "https://camo.githubusercontent.com", "https://github.com/a/..",
+      "https://github.com/repo/releases"].map(host => nativeAsset.replace("https://github.com", host)),
+    nativeAsset + "?token=x", nativeAsset + "#x", nativeAsset + "/", nativeAsset.slice(0, -1),
+    nativeFiles.replace("12345", "0") + "a", nativeFiles.replace("12345", "-1") + "a",
+    ...["", ".", "%2e.", "../a", "a/b", "a\\b", "a%2fb", "a%5Cb", "a%", "a%ff", "a%0Ab", "a\0b", "x?y", "x#y"].map(name => nativeFiles + name),
+  ]) {
+    assert.equal(githubAttachmentReference(raw), undefined, raw);
+    assert.deepEqual(githubAttachmentReferences("[file](" + raw + ")").urls, [], raw);
+  }
+});
+
+test("native attachments: only active persisted records may carry strictly bounded outcomes", () => {
+  const { body: _body, ...message } = issueAction("attached");
+  const artifact = { digest: "a".repeat(64), size: 10_000_001, fileName: "photo.png" };
+  const available = { status: "available", url: nativeAsset, artifact } as const;
+  const missing = { status: "unavailable", reason: "limit", url: nativeFiles + "a.pdf" } as const;
+  const source = { ...message, provider: "github" as const, attachments: { accountId: "bot", items: [available, missing], omitted: 0 } };
+  const check = (items: unknown[], omitted = 0, accountId = "bot") =>
+    validateGitHubRecord({ source: { ...source, attachments: { accountId, items, omitted } } }, message.id, {});
+  assert.equal(validSource(source, message.id), false);
+  check(source.attachments.items);
+  assert.deepEqual(githubFiles(source), [artifact]);
+  assert.throws(() => check([available], 0, "reaction:fake"));
+  assert.throws(() => check([], 0));
+  assert.throws(() => check([available], 1));
+  assert.throws(() => check([available, available]));
+  assert.throws(() => check([available, { ...available, url: missing.url }]));
+  assert.throws(() => check([{ ...available, artifact: { ...artifact, size: 0 } }]));
+  assert.throws(() => check([{ ...missing, artifact }]));
+  assert.throws(() => check([{ ...missing, reason: "unknown" }]));
+  assert.throws(() => check([{ ...missing, url: nativeAsset + "?secret" }]));
 });

@@ -48,6 +48,7 @@ With an authenticated [GitHub CLI](https://cli.github.com/), open Pi in your rep
 Post a GitHub comment: `@reviewer Review this PR and reply here.`
 
 By default, the bot listens in the current repository for requests from your verified normal GitHub CLI identity.
+It tries [native attachment links](docs/behavior.md#receiving-github-attachments) without signing in and keeps the original Markdown.
 
 ### Telegram
 

@@ -1,11 +1,97 @@
 import { execFile } from "node:child_process";
 import { debuglog } from "node:util";
-import { contextPreview, sameConversation, snapshotMaterial, addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./model.ts";
-import { isGitHubRecord } from "../core/model.ts";
+import { githubAttachmentBytes, githubAttachmentReference, contextPreview, sameConversation, snapshotMaterial, addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./model.ts";
+import { isGitHubRecord, safeFileName } from "../core/model.ts";
 import type { GitHubState } from "../core/model.ts";
 import type { GitHubSnapshot, GitHubSnapshotEvidence, GitHubContextCoverage, GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./model.ts";
 
 const childProcessDebug = debuglog("child_process");
+
+// Remaining across sequential acquisitions in one poll, including failed transfers.
+export type GitHubAttachmentBudget = { attempts: number; bytes: number };
+type AttachmentDownload = { status: "available"; bytes: Buffer; fileName: string } |
+  { status: "unavailable"; reason: "unavailable" | "too_large" | "transfer_failed" | "limit" };
+
+const attachmentExtensions = new Map([
+  ["image/png", "png"], ["image/jpeg", "jpg"], ["image/gif", "gif"], ["image/webp", "webp"],
+  ["video/mp4", "mp4"], ["video/webm", "webm"], ["video/quicktime", "mov"],
+  ["application/pdf", "pdf"], ["application/zip", "zip"], ["application/octet-stream", "bin"],
+]);
+
+export async function downloadGitHubAttachment(url: string, budget: GitHubAttachmentBudget, requestBytes: number,
+  signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<AttachmentDownload> {
+  const reference = githubAttachmentReference(url);
+  const unavailable = { status: "unavailable", reason: "unavailable" } as const;
+  if (!reference || reference.url !== url) return unavailable;
+  const limit = Math.min(requestBytes, budget.bytes, githubAttachmentBytes);
+  if (signal.aborted || budget.attempts <= 0 || limit <= 0) return { status: "unavailable", reason: "limit" };
+  budget.attempts--;
+  try {
+    // Opaque public links prove no repository authority. No gh credentials or unverified redirect hops.
+    const options = { credentials: "omit", redirect: "manual", referrerPolicy: "no-referrer", signal } as const;
+    let response = await fetcher(url, options);
+    let hopType: "image/png" | "text/plain" | undefined;
+    if (response.status === 302) {
+      void response.body?.cancel().catch(() => undefined);
+      const location = response.headers.get("location");
+      if (response.redirected || !location || location.length > 8192) return unavailable;
+      // Match the observed object key before fetch can normalize the path. Keep the signed query opaque.
+      if (reference.assetId) {
+        const target = /^https:\/\/github-production-user-asset-6210df\.s3\.amazonaws\.com(?::443)?\/[1-9]\d*\/[1-9]\d*-([\da-fA-F-]+)\.png\?[^#\s]+$/.exec(location);
+        if (target?.[1] !== reference.assetId) return unavailable;
+        hopType = "image/png";
+      } else {
+        const target = /^https:\/\/objects\.githubusercontent\.com(?::443)?\/github-production-repository-file-5c1aeb\/[1-9]\d*\/([1-9]\d*)\?[^#\s]+$/.exec(location);
+        if (!target || target[1] !== url.split("/").at(-2)) return unavailable;
+        hopType = "text/plain";
+      }
+      signal.throwIfAborted();
+      response = await fetcher(location, options);
+    }
+    if (!response.body) return unavailable;
+    const reader = response.body.getReader();
+    const cancel = () => { void reader.cancel().catch(() => undefined); };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      signal.throwIfAborted();
+      const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+      if (hopType && type !== hopType) return unavailable;
+      const extension = hopType === "text/plain" ? "txt" : attachmentExtensions.get(type ?? "");
+      if (response.status !== 200 || response.redirected || !extension || response.headers.has("content-range")) return unavailable;
+      const length = response.headers.get("content-length");
+      if (length !== null && !/^\d+$/.test(length)) return unavailable;
+      if (Number(length) > limit) return { status: "unavailable", reason: "too_large" };
+      // Fetch decodes content codings, but Content-Length describes the encoded body.
+      const coding = response.headers.get("content-encoding")?.toLowerCase();
+      const expected = length === null || (coding && coding !== "identity") ? undefined : Number(length);
+      const buffer = Buffer.alloc(expected ?? limit);
+      let size = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (!done) budget.bytes = Math.max(0, budget.bytes - value.byteLength);
+        signal.throwIfAborted();
+        if (done) break;
+        if (size + value.byteLength > limit) return { status: "unavailable", reason: "too_large" };
+        if (size + value.byteLength > buffer.length) return { status: "unavailable", reason: "transfer_failed" };
+        buffer.set(value, size);
+        size += value.byteLength;
+      }
+      if (!size || (expected !== undefined && size !== expected)) return { status: "unavailable", reason: "transfer_failed" };
+      if (/^\s*<(?:!doctype\s+html|html|head|body|form)\b/i.test(buffer.toString("utf8", 0, Math.min(size, 512)))) return unavailable;
+      if (hopType === "image/png" && !buffer.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return unavailable;
+      const disposition = hopType ? null : response.headers.get("content-disposition");
+      const name = disposition && disposition.length <= 1024 ? /;\s*filename="([^";]+)"/i.exec(disposition)?.[1] : undefined;
+      const fileName = reference.fileName ?? safeFileName(name, `${reference.assetId}.${extension}`);
+      return { status: "available", bytes: size === buffer.length ? buffer : Buffer.from(buffer.subarray(0, size)), fileName };
+    } finally {
+      signal.removeEventListener("abort", cancel);
+      cancel();
+      reader.releaseLock();
+    }
+  } catch {
+    return { status: "unavailable", reason: signal.aborted ? "limit" : "transfer_failed" };
+  }
+}
 
 export type ScanGroup = "issues" | "issue_comments" | "review_comments" | "reviews" | "discussions";
 type Candidate = GitHubSnapshot & { body: string };

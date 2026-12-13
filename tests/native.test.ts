@@ -443,12 +443,17 @@ test("native Pi appends only new GitHub context alongside its request across reo
     title: "Restart", url: "https://github.com/owner/repo/issues/1" };
   const a = contribution("1", "Reproduced on Linux.");
   const c = contribution("3", "Also on Windows.");
+  const url = "https://github.com/user-attachments/files/123/fixture.png";
+  const markdown = "@bot request 2\r\n![雪](" + url + ")\n  ";
+  const image = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0xff]);
+  const acquisitions = new Map([["2", { items: [{ url, status: "available" as const, bytes: image, fileName: "fixture.png" }], omitted: 0 }]]);
   const admit = async (id: string, number: number, candidates: (typeof a | typeof root)[]) => {
-    const item = contribution(id, "@bot request " + id, number);
+    const item = contribution(id, id === "2" ? markdown : "@bot request " + id, number);
     const request: IncomingMessage = { ...item, id, sender: account, triggeredAt: contextSince, trigger: { kind: "published" },
       snapshot: { ...item.snapshot, author: { ...account, kind: "user" } } };
     const coverage = { rootId: item.snapshot.rootId, contextSince, accountId: account.id, status: "bounded" as const };
-    assert.deepEqual(await inbox.acceptGitHubBatch(state, [request], [{ coverage, candidates }]), [request]);
+    assert.deepEqual(await inbox.acceptGitHubBatch(state, [request], [{ coverage, candidates }], undefined,
+      id === "2" ? acquisitions : undefined), [request]);
   };
   await inbox.saveState(state);
   // Leave a valid passive reservation with no participating request, even on local startup.
@@ -506,7 +511,16 @@ test("native Pi appends only new GitHub context alongside its request across reo
     assert.equal(active.status, "delivered");
     assert.doesNotMatch(String(entries[0].text), /^(?:GitHub )?Context /im);
     assert.equal(active.envelopeDigest, digest(String(entries[0].text)));
-    assert.ok(inputs[calls].includes(String(entries[0].text)));
+    const delivered = String(entries[0].text);
+    assert.ok(inputs[calls].includes(delivered));
+    if (id === "2") {
+      assert.ok(delivered.endsWith("\n\n" + markdown));
+      const metadata = /^Attachment: (.+)$/m.exec(delivered);
+      assert.ok(metadata);
+      const attachment = JSON.parse(metadata[1]);
+      assert.equal(attachment.url, url);
+      assert.deepEqual(await readFile(attachment.path), image);
+    }
     const passive = entries.slice(1);
     const bytes = passive.reduce((sum, entry) => sum + Buffer.byteLength(String(entry.text)), 0);
     t.diagnostic("request " + id + ": " + passive.length + " passive messages, " + bytes + " UTF-8 bytes");

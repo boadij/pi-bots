@@ -40,6 +40,7 @@ See [principles](../principles.md) for enduring goals and
 | [0025: Telegram inline buttons](0025-telegram-inline-buttons.md) | Accepted |
 | [0026: Request-driven GitHub conversation context](0026-github-conversation-context.md) | Accepted |
 | [0027: Telegram forwards and external replies](0027-telegram-forwards-and-external-replies.md) | Accepted |
+| [0028: Native GitHub conversation attachments](0028-github-conversation-attachments.md) | Accepted |
 
 Capture new decisions when a concrete problem and evidence justify them.
 Use the next numeric ID, a descriptive filename, status (Proposed, Accepted,
