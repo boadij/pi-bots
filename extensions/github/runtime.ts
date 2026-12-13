@@ -306,7 +306,8 @@ export async function queueGitHubFeedback(b: SessionRuntime, s: GitHubState, rec
     const body = await b.inbox.readArtifact(record);
     // A receipt proves delivery, not necessarily current feedback authority.
     if (matchesDelivery(record, body, s.github.config, s.replies) &&
-        record.envelopeDigest === digest(envelope(record, s.github.config.handle, body, b.inbox.exposedPath(record)))) {
+        record.envelopeDigest === digest(envelope(record, s.github.config.handle, body, b.inbox.exposedPath(record),
+          undefined, ref => b.inbox.exposedFilePath(ref)))) {
       const name = record.source.thread.kind === "discussion" ? undefined : receiptLabelName(s.github.config.receiptLabelSuffix);
       return { ...record, feedback: { handle: s.github.config.handle, eyes: { status: "queued" },
         ...(name ? { label: { name, status: "queued" } } : {}) } };

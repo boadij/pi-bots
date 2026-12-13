@@ -755,7 +755,8 @@ for (const interruption of ["stop", "replacement"] as const) {
 }
 
 test("durably dispatches after native settlement and confirms exact receipt outside the active branch", async t => {
-  const message = original("msg", "@bot\n# Startup recovery\r\n末尾\n");
+  t.mock.method(globalThis, "fetch", async () => new Response("fixture", { headers: { "content-type": "application/pdf" } }));
+  const message = original("msg", "@bot\n# Startup recovery\r\n末尾\n" + githubFile);
   const h = await harness(t, async (_repo, group) => group === "issue_comments" ? {
     messages: [original("historical", "@bot old", "2025-01-01T00:00:00.000Z"), message], rejectedEdits: 0,
   } : noMessages);
@@ -781,7 +782,8 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.ok(submission.text.split("\n").includes("Artifact: " + path));
   assert.deepEqual(await readFile(path), Buffer.from(message.body));
   assert.equal(submission.text.endsWith(message.body), true);
-  const expected = envelope(attempted, "@bot", message.body, path);
+  assert.match(submission.text, /^Attachment: .*"path":/m);
+  const expected = envelope(attempted, "@bot", message.body, path, undefined, ref => session.inbox.exposedFilePath(ref));
   assert.deepEqual(Buffer.from(submission.text), Buffer.from(expected));
   assert.deepEqual(submission.options, { deliverAs: "followUp", triggerTurn: true });
   assert.deepEqual(submission.message, { customType: "pi-bots-github", content: expected, display: true,
@@ -797,6 +799,8 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.equal((await session.state())?.messages.msg.feedback, undefined);
   await appendFile(session.file, JSON.stringify(entry) + "\n");
   // No agent settlement or restart: the normal receipt path should wake feedback.
+  await waitFor(async () => (await session.state())?.messages.msg.status === "delivered");
+  assert.ok((await session.state())?.messages.msg.feedback?.eyes);
   await waitFor(async () => (await session.state())?.messages.msg.feedback?.eyes.status === "applied");
   assert.equal((await session.state())?.messages.msg.status, "delivered");
   assert.equal(h.sent.length, 1);
