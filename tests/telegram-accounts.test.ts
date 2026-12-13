@@ -160,6 +160,11 @@ test('pairing requires native command, account fence, expected chat and authoriz
     approvals++;
   };
   const admit = () => { normal++; };
+  const forwarded: TelegramUpdate = { ...message, message: { ...message.message,
+    forwardedFrom: { kind: 'hidden_user', name: 'Unknown', date: message.message.triggeredAt } } };
+  assert.equal(isTelegramPairingControl(forwarded), false);
+  await pairing.handle(forwarded, save, update => assert.equal(update, forwarded));
+  assert.equal(approvals, 0);
   const caption: TelegramUpdate = { ...message, message: { ...message.message, protectedContent: true,
     attachment: { kind: 'document', fileId: 'temporary', fileUniqueId: 'stable' } } };
   assert.equal(isTelegramPairingControl(caption), false);
@@ -174,7 +179,8 @@ test('pairing requires native command, account fence, expected chat and authoriz
   await pairing.handle(message, save, admit);
   await pairing.handle(message, save, admit);
   assert.equal(isTelegramPairingControl(message), true);
-  assert.equal(normal, 2);
+  await pairing.handle(forwarded, save, admit);
+  assert.equal(normal, 3);
   assert.equal(approvals, 1);
   assert.equal((await f.accounts.setGroupReception(operation)).canReadAllGroupMessages, true);
   await f.accounts.enablePeerReception(operation);

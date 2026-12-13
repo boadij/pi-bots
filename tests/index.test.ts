@@ -4561,6 +4561,25 @@ test("Telegram startup fan-in charges corrupt files, reuses verified bytes and d
   assert.equal((await s.observeState())!.messages[corrupt].status, "pending");
 });
 
+test("Telegram contextual limit holds a forward without truncating its body or blocking a later request", async t => {
+  const text = "a".repeat(128 * 1024);
+  const message = { chat: privateChat, date: 1_800_000_000, from: telegramHuman };
+  const { h, s, readyAgain } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    return body.offset ? untilAborted(signal) : telegramOk([
+      { update_id: 1, message: { ...message, message_id: 1, text,
+        forward_origin: { type: "user", date: 1, sender_user: telegramHuman } } },
+      { update_id: 2, message: { ...message, message_id: 2, text: "later request" } },
+    ]);
+  }), false);
+  await readyAgain();
+  const first = await waitFor(() => h.sent[0]);
+  assert.ok(first.text.endsWith("later request"));
+  const record = (await s.observeState())!.messages["telegram:710:42:1"];
+  assert.equal(record.status, "pending");
+  assert.equal(await s.inbox.readArtifact(record), text);
+});
+
 test("Telegram acquires eligible files once per message, preserves failed outcomes and suppresses incomplete feedback", async t => {
   const files: unknown[] = [];
   const reactions: unknown[] = [];
@@ -4568,7 +4587,8 @@ test("Telegram acquires eligible files once per message, preserves failed outcom
     { ...fileMessage(1), from: { ...telegramHuman, id: 99 } },
     { ...fileMessage(2), chat: { id: -555, type: "group", title: "Other" } },
     fileMessage(3, "broken"), fileMessage(3, "rotated"), fileMessage(4), fileMessage(4, "rotated"), fileMessage(5),
-  ];
+  ].map(message => message.message_id === 5 ? message : ({ ...message, forward_origin: { type: "hidden_user", sender_user_name: "Anonymous", date: 1 },
+    external_reply: { origin: { type: "user", sender_user: telegramBot, date: 2 }, document: { ...telegramDocument, file_id: "external-only" } } }));
   const { h, s, readyAgain } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
     if (method === "getUpdates") return body.offset ? untilAborted(signal) :
       telegramOk(messages.map((message, i) => ({ update_id: i + 1, message })));
@@ -4590,6 +4610,10 @@ test("Telegram acquires eligible files once per message, preserves failed outcom
   assert.doesNotMatch(JSON.stringify(saved.messages), /temporary|rotated/);
   const delivered = await waitFor(() => h.sent[0]);
   assert.match(delivered.text, /transfer_failed/);
+  assert.match(delivered.text, /Forwarded from .*Anonymous/);
+  assert.match(delivered.text, /Referenced attachment unavailable: .*document/);
+  assert.match(delivered.text, /Reply reference: telegram:710:42:0:3/);
+  assert.doesNotMatch(JSON.stringify(saved.messages), /external-only/);
   const entry = delivered.message ? customEntry(delivered.text, "pi-bots-telegram") : userEntry(delivered.text);
   s.entries.push(entry);
   await appendFile(s.file, JSON.stringify(entry) + "\n");

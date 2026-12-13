@@ -235,7 +235,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody,
       ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r));
     const size = Buffer.byteLength(text);
-    if (!isGitHubRecord(r) && r.source.reference && size > inlineLimit) {
+    if (!isGitHubRecord(r) && (r.source.reference || r.source.forwardedFrom) && size > inlineLimit) {
       b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
       continue;
     }

@@ -939,15 +939,16 @@ senders or chats. A changed chat ID does not carry over authorization.
 Accepted plain text is kept verbatim as UTF-8 with its native entity metadata.
 Supported rich content is stored as the structured rich-message JSON, not
 as reconstructed Markdown. Oversized accepted artifacts remain intact. Eligible bot authors may
-supply passive group context under the policy below. Other bot senders, anonymous and
-forwarded messages, and channel posts are excluded.
+supply passive group context under the policy below. Other bot senders, anonymous senders,
+channel posts and automatic channel forwards are excluded.
 Edits, unsupported media,
 unsupported rich blocks, service messages and Guest Mode are not ordinary
 request inputs. The transport does not turn a caption or a text projection
 of unsupported content into a partial request.
 
-For unaddressed replies and all peer bot messages, Pi Bots retains the verified reply relationship but
-omits the embedded author, parent body, attachment and quote. The sender's own message
+For unaddressed local replies and all local replies from peer bots, Pi Bots
+retains the verified reply relationship but omits the embedded author,
+parent body, attachment and quote. The sender's own message
 is unchanged. For addressed same-chat/same-topic replies, the envelope
 also includes the referenced message identity, available author and plain
 or rich content, and any selected text/rich quote supplied by Telegram.
@@ -955,9 +956,10 @@ For a protected media parent, reply addressing still applies, but Pi Bots
 omits the parent author and does not resolve a local file.
 The original incoming artifact remains unchanged. Referenced content is
 stored separately under its verified digest; the first accepted snapshot is
-immutable. Cross-chat/topic replies and downloading referenced media are
-not supported; unavailable parent content is identified explicitly. Quoted
-text and referenced authors do not establish addressing or write authority.
+immutable. For a locally received forward, the parent author is the forwarder.
+Only a verified snapshot for that local parent can supply its file. Pi Bots
+never downloads referenced media and identifies unavailable parent content
+explicitly. Quoted text and referenced authors grant no write authority.
 
 The listener also subscribes to native `message_reaction` updates. Telegram
 [requires administrator status](https://core.telegram.org/bots/api#update) in
@@ -980,6 +982,32 @@ stored before publication; it is not claimed to be a snapshot of Telegram's
 rendering. Neither feature creates additional reply destinations or changes
 session/account ownership. No additional polling or history retrieval.
 
+### Forwards and external replies
+
+An authorized human can forward supported text, rich content or a
+[primary attachment](#receiving-telegram-files) privately. In a group or
+forum, the forward itself must be a verified reply to the bot in the same
+chat and topic. Pi Bots skips unaddressed forwards and forwards from peer
+bots even with conversational reception enabled, before downloading files.
+Inherited mentions and commands cannot address the bot, pair it or change
+consent. The forwarder's permission does not establish third-party consent;
+see [data protection and retention](#telegram-data-protection-and-retention).
+
+Pi Bots labels forwarded content separately from the sender and preserves
+Telegram's original publication date and origin (user, hidden user, chat or
+channel) without guessing missing identities. The receiving sender, chat,
+topic and publication time govern reception. Forwarding the same source twice
+creates two messages; replaying one does not revise its accepted provenance.
+Replies and feedback target the receiving message, never the original.
+
+An addressed human message with an external reply remains a request. Pi Bots
+keeps the supplied origin, any source chat or message ID, selected quote and
+supported media description. The full parent and attachment bytes are
+unavailable, even if an ID matches a local message. Pi Bots does not fetch
+either. Forward the source directly to share it. External context cannot
+establish a local reply or trigger controls. For unaddressed messages and
+peer bots, Pi Bots keeps the current message without any external context.
+
 ### Receiving Telegram files
 
 An eligible ordinary message can carry one document, photo, audio, voice,
@@ -989,8 +1017,8 @@ prefers variants not known to exceed the limit, then the largest pixel area,
 then the largest declared size. It downloads only the selected variant,
 not thumbnails or alternate versions. These are Telegram’s bytes, not
 necessarily the sender’s original. The exact caption and entities are kept;
-no caption means an empty body. Captions can address requests but cannot pair
-a bot or change consent. Unsupported combinations are not caption-only requests.
+no caption means an empty body. Non-forwarded captions can address requests.
+No caption can pair a bot or change consent. Unsupported combinations are not caption-only requests.
 
 Reception rules apply before acquisition and again before admission. The
 receiver attempts one sequential hosted Bot API transfer (60 seconds across
