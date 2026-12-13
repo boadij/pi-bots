@@ -55,10 +55,11 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
     lockBinding: () => ({ fence: () => true, close() {} }),
   };
   const prompts: string[] = [];
+  const notifications: string[] = [];
   const saved: unknown[] = [];
   const b = {
     id: owner.sessionId, telegram: {}, github: {}, state: { telegram: { active: false, activatedAt: new Date().toISOString(), config } },
-    ctx: { ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; } } },
+    ctx: { ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; }, notify: (message: string) => notifications.push(message) } },
     inbox: { peekState: () => b.state },
     coordinator: {
       registry: () => registry, bound: () => true, serialized: (work: () => Promise<boolean>) => work(), reconcile() {}, schedulePump() {},
@@ -69,7 +70,7 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
       },
     },
   } as unknown as SessionRuntime;
-  return { b, config, prompts, saved };
+  return { b, config, prompts, saved, notifications };
 }
 
 test("Typing indicator scope requires disclosure, can be cleared and ends with sender access", async () => {
@@ -117,10 +118,10 @@ test("Outgoing feedback blocks typing and files without clearing their settings"
     return actions.shift();
   }, b, new AbortController().signal);
   assert.deepEqual(values, [
-    ["Blocked", "Blocked · Entire session: Private chat 22", "Allowed (blocked)"],
-    ["Blocked", "Blocked · Entire session: Private chat 22", "Allowed (blocked)"],
+    ["Blocked", "Inactive · Entire session: Private chat 22", "Inactive · Allowed"],
+    ["Blocked", "Inactive · Entire session: Private chat 22", "Inactive · Allowed"],
     ["Allowed", "Entire session: Private chat 22", "Allowed"],
-    ["Blocked", "Blocked · Entire session: Private chat 22", "Allowed (blocked)"],
+    ["Blocked", "Inactive · Entire session: Private chat 22", "Inactive · Allowed"],
   ]);
   assert.deepEqual(saved, [{ ...config, writesEnabled: true }, config]);
 });
@@ -361,7 +362,7 @@ test("native immediate settings rows return stable IDs and Escape cancels", asyn
 test("Conversation context is a per-bot draft choice independent of GitHub writes", async () => {
   for (const enabled of [false, true]) {
     const { ctx, draft, controller } = fixture([
-      keys(up, up, up, enter), keys(down, down, enter), keys(esc), keys(esc),
+      keys(up, up, up, enter), keys(down, enter), keys(esc), keys(esc),
     ]);
     draft.contextEnabled = enabled;
     await editSettings(ctx, draft, {
@@ -380,11 +381,9 @@ test("Conversation context is a per-bot draft choice independent of GitHub write
 
 test("editing one GitHub thread filter preserves the other configured filters", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(up, up, up, enter), // Incoming requests
-    keys(down, enter), // Thread filters
+    keys(down, down, down, enter), // Allowed conversations
     keys(down, enter), // Pull requests for owner/repo
     keys("9", enter),
-    keys(esc), // Back to incoming requests
     keys(esc), // Back to GitHub settings
     keys(esc), // Save and return
   ]);
@@ -406,6 +405,109 @@ test("editing one GitHub thread filter preserves the other configured filters", 
 });
 
 
+test("Unrestricted GitHub conversations show All and restricting requires confirmation", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(down, down, down, enter),
+    component => {
+      const screen = stripVTControlCharacters(component.render(90).join("\n"));
+      assert.match(screen, /All allowed/);
+      assert.match(screen, /owner\/repo · Issues\s+All/);
+      assert.match(screen, /owner\/repo · Pull requests\s+All/);
+      assert.match(screen, /owner\/repo · Discussions\s+All/);
+      assert.doesNotMatch(screen, /None allowed|Allow all conversations/);
+      keys(down, enter)(component);
+    },
+    keys("9", enter),
+    component => {
+      assert.match(stripVTControlCharacters(component.render(90).join("\n")), /All allowed/);
+      assert.equal(draft.threadEdit, undefined);
+      keys(enter)(component);
+    },
+    keys("9", enter),
+    component => {
+      const screen = stripVTControlCharacters(component.render(90).join("\n"));
+      assert.match(screen, /Only selected allowed/);
+      assert.match(screen, /owner\/repo · Issues\s+None allowed/);
+      assert.match(screen, /owner\/repo · Pull requests\s+9/);
+      assert.match(screen, /Allow all conversations/);
+      keys(esc)(component);
+    },
+    keys(esc),
+  ], [false, true]);
+  let saves = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => [],
+    save: async candidate => {
+      saves++;
+      assert.deepEqual(candidate.threadEdit, { kind: "replace", groups: [
+        { repository: "owner/repo", kind: "pull_request", numbers: "9" },
+      ] });
+      candidate.botDirty = false;
+      return undefined;
+    },
+  });
+  assert.equal(saves, 1);
+});
+
+test("Request source selection keeps the cursor and can cancel or apply independently of saving", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(up, up, up, enter), keys(enter), keys(down, enter),
+    component => {
+      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Issue comments"));
+      assert.ok(row?.startsWith(stripVTControlCharacters(getSettingsListTheme().cursor)));
+      assert.match(row ?? "", /\[x\]/);
+      keys(esc)(component);
+    },
+    component => {
+      assert.deepEqual(draft.sources, ["issue"]);
+      keys(enter)(component);
+    },
+    keys(down, enter), keys(up, up, enter),
+    component => {
+      assert.deepEqual(draft.sources, ["issue", "issue_comment"]);
+      assert.match(stripVTControlCharacters(component.render(90).join("\n")), /Unsaved changes/);
+      keys(esc)(component);
+    },
+    keys(esc),
+  ]);
+  let saves = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => [],
+    save: async candidate => {
+      saves++;
+      assert.deepEqual(candidate.sources, ["issue", "issue_comment"]);
+      candidate.botDirty = false;
+      return undefined;
+    },
+  });
+  assert.equal(saves, 1);
+});
+
+test("Telegram navigation identifies categories, paired access and explicit actions", async () => {
+  const at = new Date().toISOString();
+  const { b, config, saved, notifications } = telegramAccess({ "22": at, "-24": at }, { "22": at });
+  const actions = [config.botId, "chats", "-24", "reception", "addressed", "consent", "22", undefined, undefined, "senders"];
+  await telegramSettings(async (_ctx, _signal, title, rows) => {
+    if (title.startsWith("Telegram › @Review_bot") && !title.includes(" › Connected chats") && !title.includes(" › Allowed senders")) {
+      assert.equal(rows.find(row => row.id === "outgoing")?.value, "›");
+      assert.ok(!rows.some(row => row.id === "link" || row.id === "group-link"));
+    } else if (title.endsWith(" › Connected chats")) {
+      assert.match(rows.find(row => row.id === "-24")?.value ?? "", /Group ›/);
+      assert.match(rows.find(row => row.id === "22")?.label ?? "", /^Disconnect:/);
+      assert.equal(rows.find(row => row.id === "private")?.label, "Connect private chat & sender");
+      assert.equal(rows.filter(row => row.id === "link").length, 1);
+    } else if (title.endsWith(" › Allowed senders")) {
+      assert.equal(rows.find(row => row.id === "private")?.label, "Connect private chat & sender");
+      assert.match(rows.find(row => row.id === "22")?.label ?? "", /^Remove sender:/);
+    } else if (title.endsWith(" › Consent to ordinary messages")) {
+      assert.match(rows.find(row => row.id === "22")?.label ?? "", /^View consent:/);
+    }
+    return actions.shift();
+  }, b, new AbortController().signal);
+  assert.deepEqual(saved, [], "unchanged scope and read-only consent must not save");
+  assert.match(notifications.at(-1) ?? "", /has not opted in.*Only they can opt in/);
+});
+
 test("GitHub writes toggle refreshes the draft; Escape saves directly", async () => {
   const { ctx, draft, controller } = fixture([
     keys(up, up, enter), keys(enter),
@@ -415,7 +517,8 @@ test("GitHub writes toggle refreshes the draft; Escape saves directly", async ()
     },
     component => {
       const screen = component.render(90).join(" ");
-      assert.match(screen, /Outgoing messages & feedback.*Blocked/);
+      assert.match(stripVTControlCharacters(screen), /Outgoing messages & feedback\s+›/);
+      assert.doesNotMatch(stripVTControlCharacters(screen), /Outgoing messages & feedback\s+(Allowed|Blocked)/);
       const lines = component.render(90).map(stripVTControlCharacters);
       assert.equal(lines[3].trim(), "");
       assert.ok(lines.find(line => line.includes("Outgoing messages & feedback"))?.startsWith(stripVTControlCharacters(getSettingsListTheme().cursor)),
@@ -455,16 +558,16 @@ test("GitHub clean exit does not save; explicit discard abandons a dirty draft",
 
 test("first GitHub configuration explains activation before saving on Escape", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(down, down, down, down, down, enter), keys(enter), keys(esc),
+    keys(down, down, down, down, down, down, enter), keys(enter), keys(esc),
     component => {
-      assert.match(component.render(90).join(" "), /Esc Save & start listening/);
+      assert.match(component.render(90).join(" "), /Esc Save & start communication/);
       keys(esc)(component);
     },
   ]);
   let saves = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
-    lifecycle: { label: () => "Start listening", status: () => "Not configured", saveStarts: () => true,
+    lifecycle: { label: () => "Start communication", status: () => "Not configured", saveStarts: () => true,
       run: async () => assert.fail("save must use the save callback") },
     save: async candidate => {
       saves++;

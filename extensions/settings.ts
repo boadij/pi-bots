@@ -218,12 +218,9 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       set: (focused: boolean) => { field.focused = focused; },
     });
   });
-  const select = async (title: string, choices: string[]) => {
-    signal.throwIfAborted();
-    const value = await ctx.ui.select(title, choices, { signal });
-    signal.throwIfAborted();
-    return value;
-  };
+  const draftTitle = (title: string) => title + (draft.botDirty || draft.globalDirty ? " · Unsaved changes" : " · Draft");
+  const threadCount = () => draft.threadEdit?.kind === "replace" ? draft.threadEdit.groups.reduce((count, group) => count + csv(group.numbers).length, 0)
+    : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
   async function accountField(global: boolean) {
     let logins: readonly string[] = [];
     let warning: string | undefined;
@@ -243,8 +240,8 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     const chosen = await view<Account>(ctx, signal, title, (theme, finish, rows) => {
       const list = new SelectList(choices.map((account, index) => ({
         value: String(index),
-        label: display(account.kind === "global" ? "Use current default (" + (draft.defaults.defaultAccount ?? cli) + ")" : accountLabel(account)),
-        description: account.kind === "global" ? "Use this default now; later default changes do not affect this bot." : undefined,
+        label: display(account.kind === "global" ? "Use default on save (" + (draft.defaults.defaultAccount ?? cli) + ")" : accountLabel(account)),
+        description: account.kind === "global" ? "Use the default in this draft when saved; later changes do not affect this bot." : undefined,
       })), rows, getSelectListTheme());
       list.setSelectedIndex(Math.max(0, choices.findIndex(choice => isDeepStrictEqual(choice, current))));
       list.onSelect = item => finish(choices[Number(item.value)]);
@@ -305,19 +302,25 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         break;
       case "sources": {
         const enabled = new Set(draft.sources);
+        let focused: string | undefined;
         for (;;) {
-          const menu = SOURCE_KINDS.map(kind => (enabled.has(kind) ? "✓ " : "○ ") + sourceLabels[kind]);
-          const choice = await select("Request sources · Done accepts · Esc cancels", ["Done", ...menu]);
+          const choice = await selectSettingsAction(ctx, signal, draftTitle("Request sources") + (enabled.size ? " · " + enabled.size + " selected" : " · Select at least one"), [
+            ...SOURCE_KINDS.map(kind => ({ id: kind, label: sourceLabels[kind], value: enabled.has(kind) ? "[x]" : "[ ]" })),
+            ...(enabled.size ? [{ id: "apply", label: "Apply selection", description: "Accept this selection into the GitHub settings draft; Esc cancels." }] : []),
+          ], focused);
           if (!choice) return;
-          if (choice === "Done") {
+          if (choice === "apply") {
             if (!isDeepStrictEqual(enabled, new Set(draft.sources))) draft.sources = SOURCE_KINDS.filter(kind => enabled.has(kind));
             return;
           }
-          const kind = SOURCE_KINDS[menu.indexOf(choice)];
-          if (kind && !enabled.delete(kind)) enabled.add(kind);
+          const kind = SOURCE_KINDS.find(kind => kind === choice);
+          if (!kind) return;
+          focused = kind;
+          if (!enabled.delete(kind)) enabled.add(kind);
         }
       }
       case "threads": {
+        let focused: string | undefined;
         for (;;) {
           const names = csv(repoNames());
           if (!names.length) throw new Error("Specify repositories before editing thread filters.");
@@ -329,24 +332,31 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
                 : draft.threadEdit?.kind === "clear" ? "" : draft.threads?.filter(thread => thread.repositoryId === id && thread.kind === kind).map(thread => thread.number).join(", ") ?? "",
             }));
           });
-          const choice = await selectSettingsAction(ctx, signal, "GitHub › Issues, PRs & discussions", [
+          const unrestricted = threadCount() === undefined;
+          const choice = await selectSettingsAction(ctx, signal, draftTitle("GitHub › Allowed conversations") + (unrestricted ? " · All allowed" : " · Only selected allowed"), [
             ...groups.map((group, index) => ({ id: String(index), label: group.repository + " · " + ({ issue: "Issues", pull_request: "Pull requests", discussion: "Discussions" })[group.kind],
-              value: group.numbers || "None selected" })),
-            { id: "clear", label: "Listen to all issues, PRs & discussions" },
-          ]);
-          if (choice === "clear") { draft.threadEdit = { kind: "clear" }; continue; }
+              value: unrestricted ? "All" : group.numbers || "None allowed",
+              description: "Enter conversation numbers to restrict both incoming requests and outgoing messages." })),
+            ...(!unrestricted ? [{ id: "clear", label: "Allow all conversations", description: "Remove conversation restrictions in every allowed repository." }] : []),
+          ], focused);
+          if (choice === "clear") { draft.threadEdit = { kind: "clear" }; updateDirty(); continue; }
           if (choice === undefined) return;
+          focused = choice;
           const group = groups[Number(choice)];
           if (!group) return;
           const numbers = await input(display(group.repository) + ": " + ({ issue: "issue", pull_request: "PR", discussion: "discussion" })[group.kind] + " numbers (comma-separated)", group.numbers);
           if (numbers === undefined || isDeepStrictEqual(csv(numbers), csv(group.numbers))) continue;
           group.numbers = numbers;
           const next = groups.filter(entry => csv(entry.numbers).length);
-          if (next.length) draft.threadEdit = { kind: "replace", groups: next };
-          else if (await ctx.ui.confirm("Clear all thread filters?", "Saving will listen to all threads in the selected repositories.", { signal })) {
+          if (next.length) {
+            if (unrestricted && !await ctx.ui.confirm("Restrict to selected conversations?", "After saving, all other conversations in allowed repositories are excluded from incoming requests and outgoing messages.", { signal })) continue;
+            signal.throwIfAborted();
+            draft.threadEdit = { kind: "replace", groups: next };
+          } else if (await ctx.ui.confirm("Allow all conversations?", "Saving removes conversation restrictions for incoming requests and outgoing messages in all allowed repositories.", { signal })) {
             signal.throwIfAborted();
             draft.threadEdit = { kind: "clear" };
           }
+          updateDirty();
         }
       }
     }
@@ -367,16 +377,18 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
       const items: SettingItem[] = [
-        field("handle", "Bot handle", draft.handle ?? (draft.defaults.defaultHandle === undefined ? "Automatic (GitHub login)" : "Default: " + draft.defaults.defaultHandle), "Address the bot in GitHub content, e.g. @reviewer."),
+        field("handle", "Bot handle", draft.handle ?? (draft.defaults.defaultHandle === undefined ? "Automatic (GitHub login)" : "Default: " + draft.defaults.defaultHandle), "Address the bot in GitHub content or with its matching label, e.g. @reviewer."),
         field("account", "GitHub account", accountLabel(draft.account, draft.defaults.defaultAccount), "Account used to read GitHub and publish comments and feedback."),
-        field("repositories", "Repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories the bot listens to."),
+        field("repositories", "Allowed repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories where this bot can receive requests and send messages."),
+        field("threads", "Allowed conversations", (threadCount() === undefined ? "All" : threadCount() + " selected") + " ›",
+          "Limit incoming requests and outgoing messages to specific issues, PRs and discussions."),
         field("authors", "Allowed senders", senderPending ? "Current CLI user, if verified" : summary(csv(authorLogins()), "None"),
           senderPending ? "Defaults to your verified CLI user."
             : "People allowed to send requests."),
-        actionRow("incoming", "Incoming requests", "›", "Choose request sources, conversations, context and check interval."),
-        actionRow("outgoing", "Outgoing messages & feedback", outgoingPermissionLabel(draft.writesEnabled) + " ›", "Control GitHub comments and 👀 delivery feedback."),
+        actionRow("incoming", "Incoming requests", "›", "Choose request sources, conversation context and check interval."),
+        actionRow("outgoing", "Outgoing messages & feedback", "›", "Control GitHub comments and 👀 delivery feedback."),
         actionRow("defaults", "Defaults for new bots", "›", "Used for new GitHub bots; existing bots are unchanged."),
-        ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label(), "", "Keep configuration and history.")] : []),
+        ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label(), "", "Control receiving and sending through this bot; keep configuration and history.")] : []),
         ...(draft.botDirty || draft.globalDirty ? [
           actionRow("discard", "Discard changes"),
         ] : []),
@@ -390,7 +402,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
-      const hint = draft.botDirty && lifecycle?.saveStarts() ? "Esc Save & start listening"
+      const hint = draft.botDirty && lifecycle?.saveStarts() ? "Esc Save & start communication"
         : draft.botDirty || draft.globalDirty ? "Esc Save & back" : "Esc Back";
       container.addChild(new Text(theme.fg("dim", hint), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
@@ -417,13 +429,9 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         let focused: string | undefined;
         const category = { incoming: "Incoming requests", outgoing: "Outgoing messages & feedback", defaults: "Defaults for new bots" }[action.kind];
         for (;;) {
-          const threads = draft.threadEdit?.kind === "replace" ? draft.threadEdit.groups.reduce((count, group) => count + csv(group.numbers).length, 0)
-            : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
           const fields: (SettingsRow & { id: Field })[] = action.kind === "incoming" ? [
-            { id: "sources", label: "Request sources", value: draft.sources.length === SOURCE_KINDS.length ? "All types" : summary(draft.sources.map(kind => sourceLabels[kind]), "None"),
+            { id: "sources", label: "Request sources", value: draft.sources.length === SOURCE_KINDS.length ? "All types" : draft.sources.length + " of " + SOURCE_KINDS.length + " selected",
               description: "Choose GitHub content types that can address the bot." },
-            { id: "threads", label: "Issues, PRs & discussions", value: threads === undefined ? "All" : threads + " selected",
-              description: "Restrict the conversations where this bot can receive requests and send messages." },
             { id: "context", label: "Include conversation context", value: draft.contextEnabled ? "On" : "Off",
               description: "Include and retain additional contributions from the same conversation with a request; they do not start a run alone. Confirm on save." },
             { id: "interval", label: "Check for new requests", value: "Every " + draft.pollIntervalSeconds + "s",
@@ -439,7 +447,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
             { id: "defaultAccount", label: "GitHub account", value: draft.defaults.defaultAccount ?? cli,
               description: "Used for new GitHub bots; existing bots are unchanged." },
           ];
-          const choice = await selectSettingsAction(ctx, signal, "Pi Bots settings › GitHub › " + category, fields, focused);
+          const choice = await selectSettingsAction(ctx, signal, draftTitle("Pi Bots settings › GitHub › " + category), fields, focused);
           const field = fields.find(row => row.id === choice);
           if (!field) break;
           focused = field.id;

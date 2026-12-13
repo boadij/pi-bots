@@ -261,10 +261,10 @@ Escape from GitHub settings validates and saves changes before returning to
 the chooser; a clean exit does not save. A failed save keeps unapplied edits
 and displays the error. **Discard changes** abandons unapplied edits.
 Saving a new bot configuration starts listening; saving an existing paused
-bot keeps it paused. Escape inside a field cancels that edit. **Incoming requests**
-contains request sources, issues/PRs/discussions, conversation context and the
-request check interval. Select a repository and conversation type to edit its
-filter, or explicitly listen to all conversations. **Outgoing messages & feedback**
+bot keeps it paused. Escape inside a field cancels that edit. **Allowed conversations**
+restricts incoming requests and outgoing messages to specific issues, PRs and
+discussions. **Incoming requests** contains request sources, conversation context
+and the request check interval. **Outgoing messages & feedback**
 contains the outgoing permission and delivery confirmation label. **Defaults for
 new bots** contains the bot handle and GitHub account; clear the handle to use
 the verified login.
@@ -295,7 +295,7 @@ A global-only save does not create, validate or restart the current bot;
 a changed named account default is independently verified. A handle-only preference
 save needs no GitHub authentication. Neither preference changes existing bindings;
 an explicit handle overrides the default on initial configuration. Identical handles
-in overlapping scopes can each receive a matching request. Selecting **Use current default** in the GitHub account editor saves the
+in overlapping scopes can each receive a matching request. Selecting **Use default on save** in the GitHub account editor saves the
 draft's proposed default as a concrete choice, not a live link to the preference.
 When both parts change, validation precedes saving, then the bot is saved
 before the profile preference. If only the latter write fails, the applied
@@ -765,10 +765,13 @@ paused bot remains paused when browsing its settings. Pairing more chats on a
 previously activated, paused bot with authorized backlog requires an explicit
 resume; if no scope is authorized, pairing can proceed while it remains paused.
 
-Use **Allowed senders** to pair another human or remove a sender; use
-**Connected chats** to remove a chat. Continuously authorized IDs retain their reception
-cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause listening** or
-`/bot-stop` to pause without releasing the assignment or clearing history.
+**Connect private chat & sender** in either **Connected chats** or **Allowed senders**
+authorizes both the person and their private chat. Disconnecting a chat and
+removing a sender revoke only their respective authorization; removing a sender
+also revokes group consent. Chat links are under **Connected chats**.
+Continuously authorized IDs retain their reception
+cutoffs; new or re-added IDs have a fresh cutoff. Use **Pause communication** or
+`/bot-stop` to pause receiving and sending without releasing the assignment or clearing history.
 Use `/bot-status` for diagnostics and `/bot-inbox` to inspect held deliveries.
 
 Telegram operations are durable on confirmation. Browsing providers does not
@@ -791,8 +794,8 @@ another bot:
 
 | Reception | Unaddressed messages from authorized, consenting humans |
 | --- | --- |
-| Also ordinary messages (newly connected groups) | Throughout the group |
-| Also ordinary messages in selected topics (verified forums) | Only in identified, selected topics |
+| Direct + ordinary messages (newly connected groups) | Throughout the group |
+| Direct + ordinary messages in selected topics (verified forums) | Only in identified, selected topics |
 | Direct requests only | None |
 
 When Telegram reports an authorized basic group migrating to a supergroup,
@@ -832,7 +835,7 @@ The Bot API provides no general topic list. To surface a missing topic, have
 an authorized sender mention the bot there. Names may be unavailable; use
 numeric IDs. In a verified forum, a topic message needs a native thread ID;
 other messages count as General (1), even with a generic reply thread.
-Unknown topic identity cannot qualify under **Selected topics**. Reception
+Unknown topic identity cannot qualify under selected ordinary-message topics. Reception
 uses the original message evidence, not later names or chat observations.
 It never substitutes the policy ID for native reply routing.
 

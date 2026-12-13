@@ -28,9 +28,9 @@ export function peerLabel(peer: TelegramPeer | undefined, id: string, fallback: 
 export function receptionLabel(config: TelegramConfig, id: string, detailed = false) {
   const policy = config.conversationReception?.[id];
   if (!policy) return "Direct requests only";
-  if (policy.allSince) return detailed ? "All messages" : config.metadata?.chats[id]?.isForum ? "All topics" : "Also ordinary messages";
+  if (policy.allSince) return config.metadata?.chats[id]?.isForum ? "Direct + ordinary: all topics" : "Direct + ordinary";
   const ids = Object.keys(policy.topics);
-  return detailed ? "Selected topics: " + ids.join(", ") : ids.length + (ids.length === 1 ? " selected topic" : " selected topics");
+  return detailed ? "Direct + ordinary · Selected topics: " + ids.join(", ") : "Direct + ordinary: " + ids.length + (ids.length === 1 ? " topic" : " topics");
 }
 export function consentingSenders(config: TelegramConfig, id: string) {
   return Object.values(config.conversationConsent?.[id] ?? {}).filter(decision => decision.allowed).length;
@@ -38,7 +38,7 @@ export function consentingSenders(config: TelegramConfig, id: string) {
 export function telegramScopeLabel(config: TelegramState["telegram"]["config"], chats: boolean) {
   return Object.keys(chats ? config.chats : config.senders)
     .map(id => !chats ? telegramSenderLabel(config, id) : telegramChatLabel(config, id) +
-      (id.startsWith("-") ? " [" + receptionLabel(config, id, !config.conversationReception?.[id]?.allSince) + "]" : "")).join(", ");
+      (id.startsWith("-") ? " [" + receptionLabel(config, id, true) + "]" : "")).join(", ");
 }
 
 export function telegramChatLabel(config: TelegramState["telegram"]["config"], id: string) {
@@ -53,21 +53,21 @@ export const sourceLabels: Record<(typeof SOURCE_KINDS)[number], string> = {
 export const outgoingPermissionLabel = (allowed: boolean) => allowed ? "Allowed" : "Blocked";
 
 export function deliveryLabel(suffix: string | undefined, allowed: boolean): string {
-  return suffix ? RECEIPT_PREFIX + suffix + (allowed ? "" : " (blocked)") : "None";
+  return suffix ? (allowed ? "" : "Inactive · ") + RECEIPT_PREFIX + suffix : "None";
 }
 
 export function typingScopeLabel(config: TelegramConfig): string {
   const scope = config.activityChatId ? "Entire session: " + telegramChatLabel(config, config.activityChatId) : "Request chats only";
-  return config.writesEnabled ? scope : "Blocked · " + scope;
+  return config.writesEnabled ? scope : "Inactive · " + scope;
 }
 
 export function fileSendingLabel(config: TelegramConfig): string {
-  return config.uploadsEnabled !== true ? "Not allowed" : config.writesEnabled ? "Allowed" : "Allowed (blocked)";
+  return config.uploadsEnabled !== true ? "Not allowed" : config.writesEnabled ? "Allowed" : "Inactive · Allowed";
 }
 
 export function peerMessagesLabel(config: TelegramConfig, id: string): string {
   return telegramPeerSince(config, id) === undefined ? "Ignore" :
-    config.conversationReception?.[id] ? "Include as context" : "Include (no ordinary messages)";
+    config.conversationReception?.[id] ? "Context only" : "Context only (inactive)";
 }
 
 export function telegramSenderLabel(config: TelegramState["telegram"]["config"], id: string) {
@@ -290,7 +290,7 @@ export function statusDetails(b: SessionRuntime): string {
       "\nGitHub account: " + (state.github.accountLogin ?? "normal CLI credentials") + " (last verified: " + state.github.account.login + ")" +
       "\nRepositories: " + config.repositories.map(r => r.nameWithOwner).join(", ") +
       "\nAuthorized senders: " + config.authors.map(a => a.login).join(", ") +
-      "\nRequest sources: " + config.sources.map(kind => sourceLabels[kind]).join(", ") + "\nIssues, PRs & discussions: " + (config.threads?.map(t =>
+      "\nRequest sources: " + config.sources.map(kind => sourceLabels[kind]).join(", ") + "\nAllowed conversations: " + (config.threads?.map(t =>
         (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
       "\nInclude conversation context: " + (config.contextSince ? "On" : "Off") +
       "\nCheck for new requests: Every " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
