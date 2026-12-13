@@ -12,7 +12,7 @@ import { GithubDestinationRejected, GithubError, GithubWriteRejected, type Githu
 import { Check } from "typebox/value";
 import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 import { registerBot } from "../extensions/index.ts";
-import { Inbox, envelope, readGlobalSettings } from "../extensions/core/inbox.ts";
+import { Inbox, envelope, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import { digest, hasGitHub, hasTelegram, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
 import { telegramEventId, telegramReactionEventId, type TelegramReply } from "../extensions/telegram/model.ts";
 import { type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
@@ -2977,7 +2977,7 @@ test("global-only save leaves a running bot untouched and new activation saves a
   await waitFor(async () => Object.keys((await existing.state())!.github.checkpoints).length);
   const before = await existing.state();
   pins.length = 0;
-  await existing.configure({ botDirty: false, globalDirty: true, defaultAccount: named.login });
+  await existing.configure({ botDirty: false, globalDirty: true, defaults: { defaultAccount: named.login } });
   assert.deepEqual(pins, [named.login]);
   assert.deepEqual(await existing.state(), before);
   assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: named.login });
@@ -2990,9 +2990,72 @@ test("global-only save leaves a running bot untouched and new activation saves a
   assert.equal((await fresh.state())?.github.config.handle, "@named");
   assert.deepEqual((await fresh.state())?.github.config.authors, [account]);
   await fresh.command("bot-stop");
-  await fresh.configure({ botDirty: false, globalDirty: true, defaultAccount: undefined });
+  await fresh.configure({ botDirty: false, globalDirty: true, defaults: {} });
   await fresh.command("bot", "@bot");
   assert.equal((await fresh.state())?.github.accountLogin, named.login);
+});
+
+test("profile default handles initialize once, preserve account preferences and do not require authentication to edit", async t => {
+  const named = { id: "named-id", login: "named" };
+  const pins: (string | undefined)[] = [];
+  const h = await harness(t, async () => noMessages, async login => {
+    pins.push(login);
+    return login === named.login ? named : account;
+  });
+  const settings = h.session("handle-settings");
+  await settings.start();
+  await settings.configure({ botDirty: false, globalDirty: true, defaults: { defaultAccount: named.login } });
+  pins.length = 0;
+  const handle = "@named:manager";
+  await settings.configure({ botDirty: false, globalDirty: true, defaults: { defaultAccount: named.login, defaultHandle: handle } });
+  assert.deepEqual(pins, []);
+  assert.equal(await settings.state(), undefined);
+  assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: named.login, defaultHandle: handle });
+  await settings.command("bot");
+  assert.equal((await settings.state())?.github.config.handle, handle);
+  assert.equal((await settings.state())?.github.accountLogin, named.login);
+  assert.deepEqual((await settings.state())?.github.config.authors, [account]);
+  await settings.command("bot-stop");
+
+  const fresh = h.session("handle-interactive");
+  await fresh.start();
+  await fresh.configure({ writesEnabled: false });
+  assert.equal((await fresh.state())?.github.config.handle, handle);
+  await fresh.command("bot-stop");
+
+  const explicit = h.session("handle-explicit");
+  await explicit.start();
+  await explicit.command("bot", "@reviewer");
+  assert.equal((await explicit.state())?.github.config.handle, "@reviewer");
+  await explicit.command("bot-stop");
+
+  await settings.start();
+  const paused = await settings.state();
+  pins.length = 0;
+  await settings.configure({ botDirty: false, globalDirty: true, defaults: { defaultAccount: named.login } });
+  assert.deepEqual(pins, []);
+  assert.deepEqual(await settings.state(), paused);
+  assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: named.login });
+  await settings.command("bot");
+  assert.equal((await settings.state())?.github.config.handle, handle);
+  const automatic = h.session("handle-automatic");
+  await automatic.start();
+  await automatic.command("bot");
+  assert.equal((await automatic.state())?.github.config.handle, "@named");
+});
+
+test("profile handle save merges a stale draft without overwriting an unrelated account change", async t => {
+  const h = await harness(t, async () => noMessages);
+  const s = h.session("handle-stale");
+  await s.start();
+  await s.configureScript(async (draft, save) => {
+    await saveGlobalSettings(h.dir, { defaultAccount: "named" });
+    draft.defaults.defaultHandle = "@manager";
+    draft.globalDirty = true;
+    assert.equal(await save(draft), undefined);
+  });
+  assert.deepEqual(await readGlobalSettings(h.dir), { defaultAccount: "named", defaultHandle: "@manager" });
+  assert.equal(await s.state(), undefined);
 });
 
 test("named candidate failure leaves live authority intact; switching carries queued label but never retries attempted eyes", async t => {
@@ -3123,7 +3186,7 @@ test("a partial global write failure rebases the bot draft and retries only the 
   const path = join(h.dir, "pi-bots", "settings.json");
   await s.configureScript(async (draft, save) => {
     Object.assign(draft, { botDirty: true, globalDirty: true, account: { kind: "global" }, accountEdited: true,
-      authorLogins: account.login, defaultAccount: named.login });
+      authorLogins: account.login, defaults: { defaultAccount: named.login } });
     await writeFile(path, "malformed test fixture");
     assert.match(await save(draft) ?? "", /Bot configuration saved and applied; global default was not saved/);
     assert.equal(draft.botDirty, false);
@@ -3239,7 +3302,7 @@ test("a fresh session opens settings and saves global-only changes without waiti
     opened = true;
     assert.equal(draft.botDirty, false);
     assert.deepEqual(draft.authors, []);
-    Object.assign(draft, { globalDirty: true, defaultAccount: named.login });
+    Object.assign(draft, { globalDirty: true, defaults: { defaultAccount: named.login } });
     assert.equal(await save(draft), undefined);
     saved = true;
   });
@@ -3284,7 +3347,7 @@ for (const stage of ["before rename", "after rename"] as const) {
     let rejected = false;
     const command = old.configureScript(async (draft, save) => {
       draft.globalDirty = true;
-      draft.defaultAccount = account.login;
+      draft.defaults.defaultAccount = account.login;
       await assert.rejects(save(draft), { name: "AbortError" });
       assert.equal(draft.globalDirty, true);
       rejected = true;
@@ -4787,7 +4850,7 @@ test("adding Telegram retains GitHub reply provenance and explicit GitHub remova
   assert.deepEqual(await s.inbox.peekState(), telegram, "browsing another provider must not release the binding");
   await s.configureScript(async (draft, save) => {
     draft.globalDirty = true;
-    draft.defaultAccount = account.login;
+    draft.defaults.defaultAccount = account.login;
     assert.equal(await save(draft), undefined);
   });
   assert.equal((await readGlobalSettings(h.dir)).defaultAccount, account.login);

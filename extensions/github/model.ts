@@ -1,4 +1,4 @@
-import { type RecordBase, type ProviderReply, type ProviderState, digest, object, nonempty, positiveInteger, timestamp, onlyKeys, sha256 } from "../core/model.ts";
+import { ConfigError, type RecordBase, type ProviderReply, type ProviderState, digest, object, nonempty, positiveInteger, timestamp, onlyKeys, sha256 } from "../core/model.ts";
 
 export const SOURCE_KINDS = [
   "issue", "issue_comment", "pull_request", "pull_request_comment",
@@ -66,7 +66,7 @@ export type DeliveryFeedback = {
   eyes: FeedbackAction;
   label?: FeedbackAction & { name: string };
 };
-export type GlobalSettings = { defaultAccount?: string };
+export type GlobalSettings = { defaultAccount?: string; defaultHandle?: string };
 type ScopeSnapshot = { cutoff: string; scope: ReceptionScope };
 export type Trigger =
   | { kind: "published" }
@@ -102,6 +102,12 @@ export type GitHubBinding = {
 };
 
 export type GitHubReply = ReplyIntent & { provider: "github" };
+export function validateHandle(handle: unknown): asserts handle is string {
+  // oxlint-disable-next-line no-control-regex -- Literal handles intentionally reject ASCII control characters and DEL.
+  if (typeof handle !== "string" || !handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new ConfigError("Invalid literal handle.");
+  if (isReceiptLabel(handle)) throw new ConfigError("Bot handles cannot start with the reserved " + RECEIPT_PREFIX + " prefix.");
+}
+
 export function handlePattern(handle: string, flags: string): RegExp {
   const escaped = handle.replace(/[$.*+?^{}()|[\]\\]/g, "\\$&");
   const token = "[\\p{L}\\p{N}_@-]";

@@ -19,7 +19,7 @@ import {
 import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.ts";
 import {
   githubEnvelope, type GlobalSettings, type IncomingMessage, type GitHubRecord, type GitHubReply, sameThread, reactionReply,
-  matchesReception, validAccountLogin, validTarget, validSource, validateGitHubBinding, validateGitHubReply,
+  matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubReply,
   validateGitHubRecord,
 } from "../github/model.ts";
 
@@ -32,10 +32,12 @@ export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
 }
 
 function validateGlobalSettings(settings: unknown): asserts settings is GlobalSettings {
-  if (!object(settings) || !onlyKeys(settings, "defaultAccount") ||
+  if (!object(settings) || !onlyKeys(settings, "defaultAccount", "defaultHandle") ||
     (settings.defaultAccount !== undefined && !validAccountLogin(settings.defaultAccount))) {
     throw new Error("Invalid Pi Bots global settings");
   }
+  try { if (settings.defaultHandle !== undefined) validateHandle(settings.defaultHandle); }
+  catch { throw new Error("Invalid Pi Bots global settings"); }
 }
 
 export async function readGlobalSettings(agentDir: string): Promise<GlobalSettings> {

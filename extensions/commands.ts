@@ -1,23 +1,23 @@
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { GithubError } from "./github/github.ts";
-import { DEFAULT_WRITES_ENABLED, SOURCE_KINDS, reactionEmoji } from "./github/model.ts";
+import { DEFAULT_WRITES_ENABLED, SOURCE_KINDS, reactionEmoji, validateHandle, type GlobalSettings } from "./github/model.ts";
 import { envelope, readGlobalSettings, saveGlobalSettings, SessionWriterBusy } from "./core/inbox.ts";
 import { isGitHubRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
 import { telegramFiles, telegramReference } from "./telegram/model.ts";
 import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
 import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/session.ts";
-import { validateHandle, githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
+import { githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
 import { stopTelegram, telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
 import { oneLine, operationalStatus, settingsStatus, statusDetails } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
-function settingsDraft(state?: GitHubState, defaultAccount?: string): SettingsDraft & { defaultSenderPending: boolean } {
+function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): SettingsDraft & { defaultSenderPending: boolean } {
   const config = state?.github.config;
   return {
-    botDirty: false, globalDirty: false, defaultAccount, accountEdited: false, defaultSenderPending: !state,
+    botDirty: false, globalDirty: false, defaults: { ...defaults }, accountEdited: false, defaultSenderPending: !state,
     account: state ? state.github.accountLogin ? { kind: "named", login: state.github.accountLogin } : { kind: "cli" } : { kind: "global" },
     handle: config?.handle, repositories: [...(config?.repositories ?? [])],
     authors: [...(config?.authors ?? [])], sources: [...(config?.sources ?? SOURCE_KINDS)], threads: config?.threads,
@@ -238,7 +238,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           try {
             if (arg) validateHandle(arg);
             if (arg || !b.state?.github?.active || !b.github.poll || b.github.poll.signal.aborted) {
-              const draft = settingsDraft(s, s ? undefined : (await readGlobalSettings(coordinator.agentDir())).defaultAccount);
+              const draft = settingsDraft(s, s ? undefined : await readGlobalSettings(coordinator.agentDir()));
               if (arg) draft.handle = arg;
               await apply(draft, true);
               if (live()) ctx.ui.notify("Activated as " + githubState(b)!.github.config.handle + " · " +
@@ -286,9 +286,9 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         }
         if (provider !== "github") return;
         command.provider = "github";
-        const global = await readGlobalSettings(profile);
+        let savedDefaults = await readGlobalSettings(profile);
         guard();
-        const draft = settingsDraft(githubState(b), global.defaultAccount);
+        const draft = settingsDraft(githubState(b), savedDefaults);
         let saving = false;
         await openSettings(ctx, draft, {
           signal,
@@ -308,7 +308,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
               if (githubState(b)?.github.active) await coordinator.pauseBinding(b, signal, "github");
               else await apply(candidate, true);
               guard();
-              Object.assign(candidate, settingsDraft(githubState(b), candidate.defaultAccount));
+              Object.assign(candidate, settingsDraft(githubState(b), candidate.defaults));
               return undefined;
             },
           },
@@ -323,21 +323,38 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
             if (saving) throw new ConfigError("A settings save is already in progress.");
             saving = true;
             try {
-              if (draft.globalDirty && draft.defaultAccount !== undefined) {
-                const { operation, account } = await pinIdentity(draft.defaultAccount);
+              const { defaultAccount, defaultHandle } = draft.defaults;
+              const accountChanged = draft.globalDirty && defaultAccount !== savedDefaults.defaultAccount;
+              const handleChanged = draft.globalDirty && defaultHandle !== savedDefaults.defaultHandle;
+              if (handleChanged && defaultHandle !== undefined) validateHandle(defaultHandle);
+              if (accountChanged && defaultAccount !== undefined) {
+                const { operation, account } = await pinIdentity(defaultAccount);
                 if (await operation.recheck(account, signal) !== "same") throw new ConfigError("Default GitHub credential changed. Retry the save.");
               }
               const botApplied = draft.botDirty;
               if (botApplied) {
                 await apply(draft, false);
                 guard();
-                Object.assign(draft, settingsDraft(githubState(b), draft.defaultAccount), {
+                Object.assign(draft, settingsDraft(githubState(b), draft.defaults), {
                   globalDirty: draft.globalDirty, repositoryNames: undefined, authorLogins: undefined, threadEdit: undefined,
                 });
               }
               guard();
               if (draft.globalDirty) {
-                try { await saveGlobalSettings(profile, { defaultAccount: draft.defaultAccount }, signal); }
+                try {
+                  const merged = await readGlobalSettings(profile);
+                  if (accountChanged) {
+                    if (defaultAccount === undefined) delete merged.defaultAccount;
+                    else merged.defaultAccount = defaultAccount;
+                  }
+                  if (handleChanged) {
+                    if (defaultHandle === undefined) delete merged.defaultHandle;
+                    else merged.defaultHandle = defaultHandle;
+                  }
+                  await saveGlobalSettings(profile, merged, signal);
+                  savedDefaults = merged;
+                  draft.defaults = { ...merged };
+                }
                 catch {
                   guard();
                   return (botApplied ? "Bot configuration saved and applied; " : "") +

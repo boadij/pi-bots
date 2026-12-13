@@ -5,7 +5,7 @@ import {
   type ReactionPageResult, type ScanGroup,
 } from "./github.ts";
 import {
-  RECEIPT_PREFIX, SOURCE_KINDS, isReceiptLabel, matchingOwnedReply, matchesDelivery, matchesScope,
+  SOURCE_KINDS, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
   matchesThreadScope, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
   validAccountLogin, type FeedbackAction, type BotConfig, type GitHubRecord, type IncomingMessage,
   type ReplyIntent, type SourceKind,
@@ -36,12 +36,6 @@ const groups: [ScanGroup, SourceKind[], boolean][] = [
 
 function csv(input: string): string[] {
   return [...new Set(input.split(",").map(item => item.trim()).filter(Boolean))];
-}
-
-export function validateHandle(handle: string): void {
-  // oxlint-disable-next-line no-control-regex -- Literal handles intentionally reject ASCII control characters and DEL.
-  if (!handle.trim() || /[\x00-\x1f\x7f]/u.test(handle)) throw new ConfigError("Invalid literal handle.");
-  if (isReceiptLabel(handle)) throw new ConfigError("Bot handles cannot start with the reserved " + RECEIPT_PREFIX + " prefix.");
 }
 
 async function resolveConfig(gh: Github, draft: SettingsDraft, previous: GitHubState | undefined, signal: AbortSignal) {
@@ -873,7 +867,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
     guard();
     const original = githubState(b);
     command.provider = "github";
-    const accountLogin = draft.account.kind === "global" ? draft.defaultAccount : draft.account.kind === "named" ? draft.account.login : undefined;
+    const accountLogin = draft.account.kind === "global" ? draft.defaults.defaultAccount : draft.account.kind === "named" ? draft.account.login : undefined;
     const sameLocator = original && original.github.accountLogin?.toLowerCase() === accountLogin?.toLowerCase();
     const oldPoll = b.github.poll;
     const authEpoch = b.github.authEpoch;
@@ -936,7 +930,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
       let resolved;
       let proposed = draft;
       if (!original) {
-        proposed = { ...draft, handle: draft.handle ?? `@${account.login}` };
+        proposed = { ...draft, handle: draft.handle ?? draft.defaults.defaultHandle ?? `@${account.login}` };
         if (draft.repositoryNames === undefined && draft.repositories.length === 0) {
           let discovered;
           try { discovered = await operation.discover(signal); }

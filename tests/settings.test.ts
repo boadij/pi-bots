@@ -19,7 +19,7 @@ const keys = (...data: string[]) => (component: Component) => data.forEach(key =
 
 function fixture(views: ((component: Component) => void)[], answers: boolean[] = []) {
   const draft: SettingsDraft = {
-    botDirty: false, globalDirty: false, account: { kind: "cli" }, accountEdited: false,
+    botDirty: false, globalDirty: false, defaults: {}, account: { kind: "cli" }, accountEdited: false,
     handle: "@bot", sources: ["issue"], pollIntervalSeconds: "30", writesEnabled: true,
     repositories: [{ id: "R_1", nameWithOwner: "owner/repo" }], authors: [{ id: "42", login: "sender" }],
   };
@@ -187,12 +187,30 @@ test("global-only selection saves independently; save rebases draft to clean", a
       saveCalls++;
       assert.equal(candidate.botDirty, false);
       assert.equal(candidate.globalDirty, true);
-      assert.equal(candidate.defaultAccount, "test-default");
+      assert.equal(candidate.defaults.defaultAccount, "test-default");
       candidate.globalDirty = false;
       return undefined;
     },
   });
   assert.equal(saveCalls, 1);
+  assert.equal(views.length, 0);
+});
+
+test("profile handle uses native input and saves independently of the session", async () => {
+  const handle = "@bot:manager";
+  const views = [keys(up, enter), keys(up, up, enter), keys(...handle, enter), keys(esc), keys(esc), keys(down, enter)];
+  const { ctx, draft, controller } = fixture(views);
+  await editSettings(ctx, draft, {
+    signal: controller.signal,
+    listAccounts: () => assert.fail("no account lookup for a handle preference"),
+    save: async candidate => {
+      assert.equal(candidate.botDirty, false);
+      assert.equal(candidate.globalDirty, true);
+      assert.equal(candidate.defaults.defaultHandle, handle);
+      candidate.globalDirty = false;
+      return undefined;
+    },
+  });
   assert.equal(views.length, 0);
 });
 

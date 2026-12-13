@@ -28,8 +28,8 @@ equivalent filesystem security or power-loss durability.
 ## Activation and polling
 
 Installation alone does not start monitoring. Run `/bot` in a repository to
-activate: it verifies the selected bot account, derives an initial handle from
-that verified login, discovers the current repository, and authorizes the
+activate: it verifies the selected bot account, uses the profile default handle
+or derives one from that verified login, discovers the current repository, and authorizes the
 verified normal CLI identity by default. These defaults are resolved only for
 initialization and saved concretely on successful activation or first settings
 save; choosing a named bot account does not change the default sender.
@@ -115,7 +115,7 @@ reception windows for that binding. Removing GitHub does not pause or detach Tel
 
 `/bot-stop` pauses all configured listeners without deleting the backlog.
 Bare `/bot` resumes configured, eligible listeners independently; if neither
-is configured, it initializes GitHub using the verified bot account login.
+is configured, it initializes GitHub using the profile default handle or the verified bot account login.
 `/bot <handle>` only configures or resumes GitHub. An already-active GitHub
 listener with a live poll generation and unchanged handle is a no-op.
 Use
@@ -144,7 +144,8 @@ save, discard or continue editing. Editing alone does not restart polling.
 bot keeps it paused. Esc cancels an individual field edit. Message sources,
 specific threads, polling interval and receipt label are under **Advanced**.
 Select a repository and thread kind to edit its filter, or explicitly listen
-to all threads. The profile default is under **GitHub → Advanced → Default GitHub account**.
+to all threads. **GitHub → Advanced** contains **Default GitHub account** and
+**Default GitHub handle** for new bots. Clear the latter to use the verified login.
 
 The bot's credential selector, verified GitHub identity, literal handle and
 authorized sender IDs are separate. Normal CLI mode uses the usual `gh`
@@ -167,14 +168,19 @@ under the same selector requires confirmation. An invalid replacement
 candidate does not stop a healthy listener. Untouched sender and repository
 selections retain their stable IDs.
 
-The default for new bots is stored in `<agent-dir>/pi-bots/settings.json`.
+The defaults for new bots are stored in `<agent-dir>/pi-bots/settings.json`.
 A global-only save does not create, validate or restart the current bot;
-a changed named default is independently verified. Selecting **Use profile default** in the GitHub account editor saves the
+a changed named account default is independently verified. A handle-only preference
+save needs no GitHub authentication. Neither preference changes existing bindings;
+an explicit handle overrides the default on initial configuration. Identical handles
+in overlapping scopes can each receive a matching request. Selecting **Use profile default** in the GitHub account editor saves the
 draft's proposed default as a concrete choice, not a live link to the preference.
 When both parts change, validation precedes saving, then the bot is saved
 before the profile preference. If only the latter write fails, the applied
 bot settings stay clean and the global draft stays dirty for retry without
 restarting the bot again. The two files are not one atomic transaction.
+Preference saves merge changed fields into the latest settings; simultaneous
+cross-process saves can still race.
 
 Switching accounts preserves pending deliveries, artifacts, deduplication,
 sender authorization and reply history. If the verified account ID changes,
