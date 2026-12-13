@@ -193,6 +193,67 @@ in that conversation under the same account and grant. Context that exceeds
 [startup limits](#inbox-and-recovery) stays pending for a later matching request.
 Restart and Pi compaction do not replay delivered snapshots or guarantee recall.
 
+## Receiving GitHub attachments
+
+Pi Bots checks the original Markdown of each new, independently authorized
+request, including eligible edits, labels and reactions. This needs no
+conversation context grant. Passive context never triggers downloads, and
+file outcomes do not change context coverage or the identity of a revision.
+
+Pi Bots looks for stable HTTPS links on `github.com` under
+`/user-attachments/assets/<UUID>` or `/user-attachments/files/<positive-id>/<filename>`.
+It recognizes Markdown links and images, bare URLs, autolinks and GitHub
+image tags. It skips common code spans and fences, not every possible
+Markdown example. Other links, including signed URLs, remain text only.
+
+**Public downloads only.** Pi Bots sends no account credentials, cookies or
+referrer. Public access does not prove ownership: a link may point outside
+the configured repository. Private retrieval is unsupported, and Pi Bots
+cannot reliably distinguish private from missing files.
+
+Pi Bots accepts direct responses for both URL forms. It follows at most one
+HTTP 302 redirect to HTTPS with a nonempty query. The exact host, path and
+final HTTP 200 response must match the original link type:
+
+- Asset: `github-production-user-asset-6210df.s3.amazonaws.com` with path
+  `/<positive-decimal>/<positive-decimal>-<same-UUID>.png`, type `image/png`
+  and a PNG signature.
+- Document: `objects.githubusercontent.com` with path
+  `/github-production-repository-file-5c1aeb/<positive-decimal>/<same-document-id>`
+  and type `text/plain`.
+
+The signed redirect URL is used only for that transfer, never logged or
+stored. The hop shares the original attempt, deadline and byte limits.
+Live checks verified one public PNG and one public plain-text document,
+not direct responses. All other redirects leave the file unavailable.
+
+The first four distinct native URLs in order get individual outcomes; Pi Bots
+reports how many more it omitted. Downloads run sequentially with one
+five-second deadline per admission batch. Each request allows 20,000,000
+bytes. All scan and reaction batches in a poll turn share eight download
+attempts and 20,000,000 transfer bytes, separate from context lookups.
+Partial and failed reads count. Reused files count toward the request limit.
+
+Before the unchanged Markdown, Pi receives the stable URL and either a
+verified local path, safe name, size and SHA-256 digest or an unavailable
+reason: `unavailable`, `too_large`, `transfer_failed` or `limit`. Files do not
+start another turn. Feedback confirms delivery of the request and its
+recorded outcomes, not successful downloads or task completion.
+
+Replay never retries or revises an accepted outcome. A new request may try
+again. Reuse requires verified bytes and the same authorized account,
+repository, thread, contribution, revision, body and reference, not just a
+matching URL. Storage failure holds admission; a corrupt snapshot holds
+delivery. Startup checks distinct files against the shared 20,000,000-byte
+verification budget before exposing paths.
+
+Treat files as untrusted. Pi Bots does not unpack, execute, transcribe or
+automatically send their bytes to a vision model. Snapshots persist under
+`attachments/<sha256>/<safe-file-name>` in the session directory. Discarding a
+request or removing the binding does not erase them. Restrict host access,
+protect the profile, transcripts and backups with encryption, and manage
+retention and deletion. Links, names and paths enter model context.
+
 ## Settings saves and account identity
 
 `/bot-config` opens a native provider chooser with GitHub and Telegram.
@@ -507,6 +568,10 @@ Publication intent IDs are session-wide, not provider-specific: changing or remo
 a binding does not free an ID for reuse. Startup recovery changes saved in-flight
 publication intents to uncertain, not to pending publication. Provider reconnection
 does not run session recovery.
+
+GitHub attachment outcomes are optional v6 fields. Existing records keep
+their original envelopes and receipts without backfill. Do not downgrade
+after accepting these outcomes: older readers cannot validate them.
 
 Standalone Telegram intents, attachments, upload grants and inline buttons
 extend v6. On read, Pi Bots discards a valid legacy workspace grant rather than expanding
@@ -1329,6 +1394,9 @@ For Telegram limits, see [Telegram](#telegram). The following apply to GitHub.
   than reusing results checked before cooldown.
 - Authorization identifies the sender, not the trustworthiness of quoted
   instructions or links in the incoming message.
+- [Native attachment reception](#receiving-github-attachments) is limited to
+  public downloads. GitHub replies remain Markdown only; Pi Bots
+  cannot upload files to GitHub.
 
 ## Status and troubleshooting
 

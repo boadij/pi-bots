@@ -1,4 +1,4 @@
-import { ConfigError, type RecordBase, type ProviderReply, type ProviderState, digest, object, nonempty, positiveInteger, timestamp, onlyKeys, sha256 } from "../core/model.ts";
+import { type FileArtifact, safeFileName, validFileArtifact, ConfigError, type RecordBase, type ProviderReply, type ProviderState, digest, object, nonempty, positiveInteger, timestamp, onlyKeys, sha256 } from "../core/model.ts";
 
 export const SOURCE_KINDS = [
   "issue", "issue_comment", "pull_request", "pull_request_comment",
@@ -123,7 +123,10 @@ export type GitHubContextSource = GitHubSnapshot & ContextGrant & {
 };
 export type GitHubContextRecord = RecordBase & { source: GitHubContextSource; feedback?: never };
 export type GitHubActiveRecord = RecordBase & {
-  source: Omit<IncomingMessage, "body"> & { provider: "github" };
+  source: Omit<IncomingMessage, "body"> & {
+    provider: "github";
+    attachments?: { accountId: string; items: GitHubAttachment[]; omitted: number };
+  };
   feedback?: DeliveryFeedback;
 };
 export type GitHubRecord = GitHubActiveRecord | GitHubContextRecord;
@@ -478,11 +481,98 @@ export function validContextSource(v: unknown, id: string): v is GitHubContextSo
     id === contextId(v as GitHubContextSource, v.revisionKey as string);
 }
 
-export function validSource(v: unknown, id: string): v is Omit<IncomingMessage, "body"> {
+export const githubAttachmentBytes = 20_000_000;
+const attachmentLimit = 4;
+export type GitHubAttachment = { url: string } & (
+  | { status: "available"; artifact: FileArtifact }
+  | { status: "unavailable"; reason: "unavailable" | "too_large" | "transfer_failed" | "limit" }
+);
+
+// Check raw segments first: URL would otherwise silently resolve traversal and backslashes.
+export function githubAttachmentReference(raw: string) {
+  if (raw.length > 2048) return;
+  const path = /^https:\/\/github\.com(?::443)?(\/.*)$/i.exec(raw)?.[1];
+  if (!path) return;
+  const asset = /^\/user-attachments\/assets\/([\da-fA-F]{8}(?:-[\da-fA-F]{4}){3}-[\da-fA-F]{12})$/.exec(path);
+  if (asset) return { url: new URL(raw).href, assetId: asset[1] };
+  const file = /^\/user-attachments\/files\/[1-9]\d*\/([^/\\?#\s<>"]+)$/u.exec(path);
+  if (!file) return;
+  let name: string;
+  try { name = decodeURIComponent(file[1]); } catch { return; }
+  if (name === "." || name === ".." || /[/\\\p{Cc}\p{Cs}]/u.test(name)) return;
+  const url = new URL(raw).href.replace(/%[\da-f]{2}/gi, code => {
+    const char = String.fromCharCode(parseInt(code.slice(1), 16));
+    return /[\w.~-]/.test(char) ? char : code.toUpperCase();
+  });
+  if (url.length <= 2048) return { url, fileName: safeFileName(name) };
+}
+
+export function githubAttachmentReferences(body: string) {
+  const seen = new Set<string>();
+  let fence: string | undefined;
+  for (const line of body.split(/\r\n?|\n/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker?.[1].startsWith(fence) && !marker[2].trim()) fence = undefined;
+      continue;
+    }
+    if (marker) { fence = marker[1]; continue; }
+    const prose = line.replace(/(?<!`)(`+)(?!`).*?\1(?!`)/g, " ");
+    for (const match of prose.matchAll(/(?:^|[\s(<>"'])(https:\/\/github\.com(?::443)?\/[^\s<>"`]+)/gi)) {
+      let raw = match[1];
+      if (raw.length > 4096) continue;
+      const opener = match[0][0];
+      if (opener === "'") raw = raw.split("'")[0];
+      else if (opener !== '"' && opener !== "<") {
+        // Only a fixed-shape asset can disambiguate bare trailing prose from filename bytes.
+        if (opener !== "(" && raw.includes("/user-attachments/assets/")) raw = raw.replace(/[.,;:!]+$/, "");
+        // Keep balanced or Markdown-escaped parentheses in the filename.
+        let depth = 0;
+        for (const paren of raw.matchAll(/\\[()]|[()]/g)) {
+          if (paren[0] === "(") depth++;
+          else if (paren[0] === ")" && --depth < 0) {
+            if (opener === "(" && /^\)+[.,;:!]*$/.test(raw.slice(paren.index))) raw = raw.slice(0, paren.index);
+            break;
+          }
+        }
+        raw = raw.replace(/\\([()])/g, "$1");
+      }
+      const reference = githubAttachmentReference(raw);
+      if (reference) seen.add(reference.url);
+    }
+  }
+  return { urls: [...seen].slice(0, attachmentLimit), omitted: Math.max(0, seen.size - attachmentLimit) };
+}
+
+function validAttachments(value: unknown, coverage: unknown): boolean {
+  if (!object(value) || !onlyKeys(value, "accountId", "items", "omitted") || !canonicalId(value.accountId) ||
+      (object(coverage) && coverage.accountId !== value.accountId) || !Array.isArray(value.items) ||
+      !value.items.length || value.items.length > attachmentLimit ||
+      !(value.omitted === 0 || (positiveInteger(value.omitted) && value.items.length === attachmentLimit))) return false;
+  const seen = new Set<string>();
+  let bytes = 0;
+  for (const item of value.items) {
+    if (!object(item) || !nonempty(item.url) || githubAttachmentReference(item.url)?.url !== item.url || seen.has(item.url)) return false;
+    seen.add(item.url);
+    if (item.status === "available") {
+      if (!onlyKeys(item, "url", "status", "artifact") || !validFileArtifact(item.artifact) || !item.artifact.size) return false;
+      bytes += item.artifact.size;
+    } else if (item.status !== "unavailable" || !onlyKeys(item, "url", "status", "reason") ||
+        !(item.reason === "unavailable" || item.reason === "too_large" || item.reason === "transfer_failed" || item.reason === "limit")) return false;
+  }
+  return bytes <= githubAttachmentBytes;
+}
+
+export function githubFiles(source: GitHubRecord["source"]): FileArtifact[] {
+  return isGitHubContextSource(source) ? [] : source.attachments?.items.flatMap(item => item.status === "available" ? [item.artifact] : []) ?? [];
+}
+
+export function validSource(v: unknown, id: string, persisted = false): v is Omit<IncomingMessage, "body"> {
   // v6 active sources may retain repository discovery metadata (e.g. discussionsEnabled).
   if (!object(v) || v.id !== id || !canonicalId(v.contentId) || !object(v.repository) || !repository(v.repository) ||
     !object(v.thread) || !thread(v.thread) || v.thread.repositoryId !== v.repository.id ||
-    !onlyKeys(v, ...sourceKeys, "sender", "triggeredAt", "contextCoverage") || !identity(v.sender) ||
+    !onlyKeys(v, ...sourceKeys, "sender", "triggeredAt", "contextCoverage", "attachments") || !identity(v.sender) ||
+    (Object.hasOwn(v, "attachments") && (!persisted || !validAttachments(v.attachments, v.contextCoverage))) ||
     !nonempty(v.url) || !timestamp(v.triggeredAt) || !object(v.trigger) ||
     (v.contextCoverage !== undefined && !validCoverage(v.contextCoverage, v))) return false;
   const root = isTitleSource(v.source);
@@ -544,7 +634,7 @@ export function validateGitHubRecord(record: Record<string, unknown>, id: string
   const keys = ["messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
     "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest"];
   if (validContextSource(record.source, id) && onlyKeys(record, ...keys)) return;
-  if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id) || !onlyKeys(record, ...keys, "feedback") ||
+  if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id, true) || !onlyKeys(record, ...keys, "feedback") ||
       (record.feedback !== undefined && !validFeedback(record.feedback, record, record.source)) ||
       (record.source.trigger.kind === "labeled" && isReceiptLabel(record.source.trigger.label)) ||
       (record.source.trigger.kind === "reacted" && record.source.trigger.reply &&
@@ -561,7 +651,8 @@ export function contextPreview(body: string): string {
   return bytes.toString("utf8", 0, end);
 }
 
-export function githubEnvelope(metadata: GitHubRecord["source"], deliveryId: string, handle: string, body: string, resolvedPath: string): string {
+export function githubEnvelope(metadata: GitHubRecord["source"], deliveryId: string, handle: string, body: string, resolvedPath: string,
+  filePath?: (ref: FileArtifact) => string): string {
   if (isGitHubContextSource(metadata)) {
     const { snapshot, repository, source, thread, title, url } = metadata;
     const preview = contextPreview(body);
@@ -594,6 +685,13 @@ export function githubEnvelope(metadata: GitHubRecord["source"], deliveryId: str
     "Artifact: " + resolvedPath, "",
     "The original Markdown is preserved in the artifact above.",
     "When forwarding this request, pass the artifact itself rather than reconstructing its contents.", "",
+    ...metadata.attachments?.items.map(item => {
+      if (item.status === "unavailable") return "Attachment: " + JSON.stringify({ url: item.url, status: item.status, reason: item.reason });
+      if (!filePath) throw new Error("GitHub attachment path is unavailable");
+      const { fileName, size, digest } = item.artifact;
+      return "Attachment: " + JSON.stringify({ url: item.url, fileName, path: filePath(item.artifact), size, sha256: digest });
+    }) ?? [],
+    ...(metadata.attachments?.omitted ? ["Additional attachments omitted: " + metadata.attachments.omitted] : []),
     "Original message (externally supplied):", "", body,
   ].join("\n");
 }

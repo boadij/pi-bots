@@ -261,6 +261,46 @@ test("artifacts are exact, privately stored, and deduplicated after reload", asy
   assert.equal((await inbox.loadState())?.messages[message.id].deliveryId, record.deliveryId);
 });
 
+test("GitHub attachments bind exact outcomes to unchanged Markdown and verify snapshots on reuse", async t => {
+  const { state, inbox, dir } = await fixture(t);
+  const urls = [1, 2, 3, 4, 5].map(id => "https://github.com/user-attachments/files/" + id + "/report.pdf");
+  const request = { ...message, body: message.body + urls.join("\r\n") };
+  const bytes = Buffer.from([255, 0, 254]);
+  const artifact = fileArtifact(bytes, "report.pdf");
+  const file = { url: urls[0], status: "available", bytes, fileName: artifact.fileName } as const;
+  const failures = urls.slice(1, 4).map(url => ({ url, status: "unavailable", reason: "limit" } as const));
+  const items = [file, ...failures];
+  const acquire = (results = items, omitted = 1, fence?: () => void) => inbox.acceptGitHubBatch(state, [request], [], fence,
+    new Map([[request.id, { items: results, omitted }]]));
+  assert.ok(inbox.canAcceptGitHub(state, request));
+  await assert.rejects(acquire([...items].reverse()), /references mismatch/);
+  await assert.rejects(acquire(items, 0), /references mismatch/);
+  const oversized = [file, { url: urls[1], status: file.status, artifact: { ...artifact, size: 20_000_000 } }, ...failures.slice(1)];
+  await assert.rejects(inbox.acceptGitHubBatch(state, [request], [], undefined,
+    new Map([[request.id, { items: oversized, omitted: 1 }]])), /Invalid GitHub attachments/);
+  await assert.rejects(acquire(items, 1, () => { throw new Error("fenced"); }), /fenced/);
+  assert.deepEqual(await readdir(dir), []);
+  assert.deepEqual(await acquire(), [request]);
+  const loaded = await readGitHub(inbox);
+  const record = loaded.messages[request.id];
+  assert.ok(!isGitHubContext(record));
+  const saved = [{ url: file.url, status: file.status, artifact }, ...failures];
+  assert.deepEqual(record.source.attachments, { accountId: state.github.account.id, items: saved, omitted: 1 });
+  assert.equal(await inbox.readArtifact(record), request.body);
+  const path = inbox.exposedFilePath(artifact);
+  assert.deepEqual(await readFile(path), bytes);
+  const text = envelope(record, "@bot", request.body, undefined, undefined, ref => inbox.exposedFilePath(ref));
+  assert.ok(text.includes(JSON.stringify(path)) && text.includes(artifact.digest) && text.endsWith(request.body));
+  assert.match(text, /"reason":"limit"/);
+  assert.match(text, /Additional attachments omitted: 1/);
+  assert.equal(inbox.canAcceptGitHub(loaded, request), false);
+  await writeFile(path, Buffer.from([1, 2, 3]));
+  const next = { ...request, id: "second", contentId: "second" };
+  await assert.rejects(inbox.acceptGitHubBatch(loaded, [next], [], undefined,
+    new Map([[next.id, { items: saved, omitted: 1 }]])), /File artifact mismatch/);
+  assert.equal((await readGitHub(inbox)).messages[next.id], undefined);
+});
+
 test("orphaned artifacts are reused only when bytes match", async (t) => {
   const { dir, state, inbox, artifactPath } = await fixture(t);
   await mkdir(dirname(artifactPath), { recursive: true });

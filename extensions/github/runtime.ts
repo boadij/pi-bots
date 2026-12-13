@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
+  downloadGitHubAttachment, type GitHubAttachmentBudget,
   Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets,
   validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest,
   type ReactionPageResult, type ScanGroup, type ScanResult, type ContextBudget,
@@ -8,7 +9,8 @@ import {
   SOURCE_KINDS, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
   matchesThreadScope, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
   sameContextScope, validAccountLogin, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
-  isGitHubContext, validSource, matchesReception, sameConversation,
+  isGitHubContext, matchesReception, sameConversation, contextId, snapshotMaterial,
+  githubAttachmentBytes, githubAttachmentReferences, type GitHubAttachment,
   type ReplyIntent, type SourceKind,
 } from "./model.ts";
 import { GitHubContextIndex, type GitHubContextGroup } from "./context.ts";
@@ -411,14 +413,73 @@ export function startPoll(b: SessionRuntime) {
 
   function wantsContext(message: IncomingMessage) {
     const state = githubState(b);
-    if (!state?.github.config.contextSince || !live() || Object.hasOwn(state.messages, message.id)) return false;
-    const { body, ...source } = message;
-    return typeof body === "string" && validSource(source, message.id) && matchesReception(message, state.github, state.replies);
+    return !!state?.github.config.contextSince && live() && b.inbox.canAcceptGitHub(state, message);
   }
 
   // The pending records themselves are reusable at startup. Remember only the
   // request linking them and the native relations checked in this pinned turn.
-  type TurnContext = ContextBudget & { seen: Map<string, { requestId: string; relations: Set<string> }> };
+  type TurnContext = ContextBudget & {
+    seen: Map<string, { requestId: string; relations: Set<string> }>;
+    attachments: GitHubAttachmentBudget;
+  };
+
+  function attachmentRevision(source: Omit<IncomingMessage, "body">, bodyDigest: string) {
+    if (!source.snapshot) return;
+    const snapshot = { ...source, snapshot: source.snapshot };
+    return contextId(snapshot, snapshotMaterial(snapshot, bodyDigest));
+  }
+
+  // ponytail: only new active events drive downloads. Reuse verified native
+  // revisions within this batch, never build a URL cache or walk passive links.
+  async function acquireAttachments(messages: IncomingMessage[], budget: GitHubAttachmentBudget, authorized: () => boolean) {
+    type Item = GitHubAttachment | ({ url: string } & Awaited<ReturnType<typeof downloadGitHubAttachment>>);
+    const acquisitions = new Map<string, { items: Item[]; omitted: number }>();
+    const state = githubState(b)!;
+    const pending = new Map<string, { urls: string[]; omitted: number; revision?: string }>();
+    const revisions = new Map<string, { body: string; available: Map<string, Item> }>();
+    for (const message of messages) {
+      if (pending.has(message.id) || !b.inbox.canAcceptGitHub(state, message)) continue;
+      const { urls, omitted } = githubAttachmentReferences(message.body);
+      const revision = urls.length && message.snapshot ? attachmentRevision(message, digest(message.body)) : undefined;
+      pending.set(message.id, { urls, omitted, revision });
+      if (revision) revisions.set(revision, { body: message.body, available: new Map() });
+    }
+    if (revisions.size) for (const record of Object.values(state.messages)) {
+      if (!isGitHubRecord(record) || isGitHubContext(record)) continue;
+      const { source } = record;
+      if (source.attachments?.accountId !== state.github.account.id) continue;
+      const revision = attachmentRevision(source, record.contentDigest);
+      const match = revision && revisions.get(revision);
+      if (!match || !matchesReception({ ...source, body: match.body }, state.github, state.replies)) continue;
+      // Inbox verifies each persisted artifact before admitting the new request.
+      for (const item of source.attachments.items) if (item.status === "available") match.available.set(item.url, item);
+    }
+    let deadline: AbortSignal | undefined;
+    for (const [id, { urls, omitted, revision }] of pending) {
+      if (!urls.length) continue;
+      deadline ??= AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+      const available = revision ? revisions.get(revision)?.available : undefined;
+      const items: Item[] = [];
+      let remaining = githubAttachmentBytes;
+      for (const url of urls) {
+        if (!authorized()) return acquisitions;
+        const prior = available?.get(url);
+        if (prior?.status === "available") {
+          const size = "artifact" in prior ? prior.artifact.size : prior.bytes.byteLength;
+          if (size > remaining || deadline.aborted) items.push({ url, status: "unavailable", reason: "limit" });
+          else { remaining -= size; items.push(prior); }
+          continue;
+        }
+        const before = budget.bytes;
+        const item = { url, ...await downloadGitHubAttachment(url, budget, remaining, deadline) };
+        remaining -= before - budget.bytes;
+        items.push(item);
+        if (item.status === "available") available?.set(url, item);
+      }
+      acquisitions.set(id, { items, omitted });
+    }
+    return acquisitions;
+  }
 
   // Optional I/O never holds the session writer. Both discovery paths recheck the
   // pinned account inside the queue; the inbox revalidates authority and reservations.
@@ -487,15 +548,17 @@ export function startPoll(b: SessionRuntime) {
         }
       }
     }
+    if (!authorized()) return false;
+    const acquisitions = await acquireAttachments(messages, budget.attachments, authorized);
     return b.coordinator.serialized(async () => {
       if (!authorized()) return false;
       await recheck();
       if (!authorized()) return false;
       try {
-        if (groups.length) {
+        if (groups.length || acquisitions.size) {
           await b.inbox.acceptGitHubBatch(githubState(b)!, messages, groups, () => {
             if (!authorized()) throw new Error("GitHub admission fenced");
-          });
+          }, acquisitions);
         } else for (const message of messages) {
           if (!authorized()) return false;
           await b.inbox.acceptGitHub(githubState(b)!, message);
@@ -735,7 +798,8 @@ export function startPoll(b: SessionRuntime) {
     // A root that moves ahead of the cursor may reappear only next sweep.
     // Its application can predate the root's newer updated_at (e.g. unlabeling).
     const labelSince = new Date(scopeFloor).toISOString();
-    const context: TurnContext = { calls: 0, byConversation: new Map(), seen: new Map() };
+    const context: TurnContext = { calls: 0, byConversation: new Map(), seen: new Map(),
+      attachments: { attempts: 8, bytes: githubAttachmentBytes } };
     const authEpoch = b.github.authEpoch;
     if (b.github.verification === "verified") b.github.verification = "revalidating";
     const authorized = () => live() && b.github.authEpoch === authEpoch;
