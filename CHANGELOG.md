@@ -1,5 +1,47 @@
 # Changelog
 
+## [0.11.0](https://github.com/boadij/pi-bots/compare/v0.10.0...v0.11.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* unify conversation publication with bot_send ([#118](https://github.com/boadij/pi-bots/issues/118))
+
+### Features
+
+* **github:** deliver incremental conversation context ([#126](https://github.com/boadij/pi-bots/issues/126)) ([05453b9](https://github.com/boadij/pi-bots/commit/05453b9a7fbd0bb03006dac438c22c171553f805))
+* **github:** receive native conversation attachments ([#128](https://github.com/boadij/pi-bots/issues/128)) ([b81817b](https://github.com/boadij/pi-bots/commit/b81817bc889738f9d0f39f21722ef1982942b554))
+* **github:** support profile-scoped default bot handles ([#121](https://github.com/boadij/pi-bots/issues/121)) ([5540219](https://github.com/boadij/pi-bots/commit/554021920a2e3780166ccc85a63a9a103fb067b0))
+* support bidirectional Telegram file and media attachments ([#119](https://github.com/boadij/pi-bots/issues/119)) ([a65e068](https://github.com/boadij/pi-bots/commit/a65e068381458c4fc8e915dd6bd65af5d7d16c8f))
+* **telegram:** show native agent activity indicators ([#122](https://github.com/boadij/pi-bots/issues/122)) ([7b5b92f](https://github.com/boadij/pi-bots/commit/7b5b92fe587cc76bd9d76817ad3e843b2d32675a))
+* **telegram:** support forwarded messages and external replies ([#127](https://github.com/boadij/pi-bots/issues/127)) ([628d808](https://github.com/boadij/pi-bots/commit/628d808530e0e466ae5c224b93978e73cf184216))
+* **telegram:** support native interactive buttons ([#125](https://github.com/boadij/pi-bots/issues/125)) ([642e9c9](https://github.com/boadij/pi-bots/commit/642e9c9246f7e3cb5860ae3510f3394ff6222af6))
+* unify conversation publication with bot_send ([#118](https://github.com/boadij/pi-bots/issues/118)) ([9aa61d1](https://github.com/boadij/pi-bots/commit/9aa61d111744cd6bf98ddfeba956efc2d853ffdb))
+
+
+### Fixes
+
+* **test:** await Telegram admission before General replies ([#107](https://github.com/boadij/pi-bots/issues/107)) ([29503cd](https://github.com/boadij/pi-bots/commit/29503cd5b8e64899308959e837ca4bc282636dc4))
+
+
+### Refactoring
+
+* modularize shared communication core and provider runtimes ([#117](https://github.com/boadij/pi-bots/issues/117)) ([21cd7f1](https://github.com/boadij/pi-bots/commit/21cd7f132238c460c1ff6ff836c601ef51c10a5f))
+* **settings:** clarify observable communication controls ([#129](https://github.com/boadij/pi-bots/issues/129)) ([d8ccbef](https://github.com/boadij/pi-bots/commit/d8ccbef803d1b91d018527735a32a45be0a1aed5))
+* **settings:** save GitHub changes on exit ([#123](https://github.com/boadij/pi-bots/issues/123)) ([72d4705](https://github.com/boadij/pi-bots/commit/72d47057cac8e83eb8b8047a655680f3791914c9))
+* simplify attachment handling and upload authorization ([#120](https://github.com/boadij/pi-bots/issues/120)) ([d6e6084](https://github.com/boadij/pi-bots/commit/d6e60845792f55b6edfe0e1b3b0aee5b8e395b80))
+
+
+### Documentation
+
+* consolidate documentation into a minimal reference network ([#124](https://github.com/boadij/pi-bots/issues/124)) ([ca72068](https://github.com/boadij/pi-bots/commit/ca720689f9d038369d910ddd8dc7b6e421470aa2))
+
+
+### Other Changes
+
+* **package:** improve package discoverability ([#130](https://github.com/boadij/pi-bots/issues/130)) ([6039fdb](https://github.com/boadij/pi-bots/commit/6039fdb28694ca8bfa8b64699a4d33d9b13af1eb))
+* **package:** retain playful bot branding ([#131](https://github.com/boadij/pi-bots/issues/131)) ([93a1291](https://github.com/boadij/pi-bots/commit/93a1291886b1437ab0410ee669917fce4babf95f))
+
 ## [0.10.0](https://github.com/boadij/pi-bots/compare/v0.9.0...v0.10.0) (2026-12-12)
 
 
