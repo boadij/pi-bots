@@ -10,10 +10,15 @@ const attachment = Type.Object({
   presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")])),
 }, { additionalProperties: false });
 export type AttachmentInput = Static<typeof attachment>;
+const buttons = Type.Array(
+  Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 16 }),
+  { minItems: 1, maxItems: 8, description: "Telegram only: up to 16 distinct labels total, each 1–64 Unicode code points." },
+);
 export const sendParameters = Type.Object({
   destination: Type.String({ minLength: 1 }),
   body: Type.Optional(Type.String()),
   attachment: Type.Optional(attachment),
+  buttons: Type.Optional(buttons),
 }, { additionalProperties: false });
 const replyFailureReason = Type.Union([
   Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),

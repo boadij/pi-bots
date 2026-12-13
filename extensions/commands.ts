@@ -39,7 +39,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     const hold = b.holds.get(r.messageId);
     const label = (i + 1) + ". " + (r.status === "dispatching" ? "Delivering" : r.status === "uncertain" ? "Delivery unconfirmed" : "Pending");
     const suffix = hold ? " · " + hold : "";
-    if (!isGitHubRecord(r)) return label + (r.source.reaction ? " · reaction" : "") + " · " + telegramReference(r.source.target) + suffix;
+    if (!isGitHubRecord(r)) return label + (r.source.callback ? " · button selection" : r.source.reaction ? " · reaction" : "") + " · " + telegramReference(r.source.target) + suffix;
     const { trigger, sender, url } = r.source;
     const reaction = trigger.kind === "reacted" ? " · " + reactionEmoji(trigger.reaction) + " by " + sender.login : "";
     return label + reaction + " · " + url + suffix;
@@ -75,7 +75,8 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
           if (!coordinator.bound(b) || signal.aborted) return;
           if (!index || !samePersistedValue(files[0], ref)) await b.inbox.readFileArtifact(ref, ref.size);
         }
-        text = envelope(r, "", body, artifact, await b.inbox.readTelegramReference(r), ref => b.inbox.exposedFilePath(ref));
+        text = envelope(r, "", body, artifact, await b.inbox.readTelegramReference(r),
+          ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r));
       }
       // Pi's read-only inspection has no abortable editor API. It owns no
       // mutation authority, so do not make command settlement await its UI.

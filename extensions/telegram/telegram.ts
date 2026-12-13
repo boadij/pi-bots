@@ -1,12 +1,14 @@
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isMessageTarget, matchesTelegramStandaloneRoute, validTelegramDestination, type TelegramDestination,
   addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, validTelegramFile, type TelegramFile, type TelegramIncoming, type TelegramTarget,
   type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput,
   type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
+  type TelegramCallbackCandidate, type TelegramKeyboardMarkup, validTelegramCallbackId, validTelegramKeyboardMarkup,
   type TelegramGroupDetails, type TelegramChat,
 } from "./model.ts";
-import { digest, positiveInteger, safeFileName } from "../core/model.ts";
+import { digest, onlyKeys, positiveInteger, safeFileName } from "../core/model.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -162,7 +164,7 @@ async function download(response: Response, expected: number | undefined, signal
 }
 
 export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
-type Method = "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
+type Method = "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
   "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
@@ -181,7 +183,9 @@ export function selectTelegramPublication(body: string): TelegramPublication {
   if (!body.trim() || unpairedSurrogate.test(body) || Buffer.byteLength(body) > 262_144) throw new TelegramError("invalid_request", true);
   return [...body].length <= 32_768 ? "rich" : "document";
 }
-export type TelegramUpdateKind = "message" | "managed_bot" | "message_reaction" | "my_chat_member";
+const updateKinds = ["message", "managed_bot", "message_reaction", "my_chat_member", "callback_query"] as const;
+export type TelegramUpdateKind = typeof updateKinds[number];
+function isUpdateKind(kind: string): kind is TelegramUpdateKind { return updateKinds.some(k => k === kind); }
 
 export class TelegramClient {
   readonly #token: string;
@@ -344,7 +348,7 @@ export class TelegramClient {
   }
 
   async getUpdates(allowedUpdates: readonly TelegramUpdateKind[], offset?: number, signal?: AbortSignal) {
-    if (!allowedUpdates.length || allowedUpdates.some(kind => kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction" && kind !== "my_chat_member") ||
+    if (!allowedUpdates.length || allowedUpdates.some(kind => !isUpdateKind(kind)) ||
       (offset !== undefined && (!Number.isSafeInteger(offset) || offset <= 0))) throw new TelegramError("invalid_request", true);
     const batch = array(await this.#call("getUpdates", {
       allowed_updates: allowedUpdates, limit: 20, offset, timeout: offset === undefined ? 30 : 0,
@@ -384,13 +388,20 @@ export class TelegramClient {
       action: "typing" }, signal, AbortSignal.timeout(3_000)) !== true) invalid();
   }
 
+  async answerCallbackQuery(queryId: string, signal?: AbortSignal): Promise<void> {
+    if (!validTelegramCallbackId(queryId)) throw new TelegramError("invalid_request", true);
+    if (await this.#call("answerCallbackQuery", { callback_query_id: queryId, cache_time: 0 }, signal, AbortSignal.timeout(3_000)) !== true) invalid();
+  }
+
   async react(target: TelegramTarget, signal?: AbortSignal): Promise<void> {
     this.#checkTarget(target);
     if (await this.#call("setMessageReaction", { chat_id: Number(target.chatId), message_id: target.messageId,
       reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
   }
 
-  async publish(target: TelegramDestination, body: string, mode: TelegramPublication | TelegramUpload, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
+  async publish(target: TelegramDestination, body: string, mode: TelegramPublication | TelegramUpload,
+    signal?: AbortSignal, general = false, markup?: TelegramKeyboardMarkup): Promise<TelegramTarget> {
+    if (markup !== undefined && !validTelegramKeyboardMarkup(markup)) throw new TelegramError("invalid_request", true);
     if (!validTelegramDestination(target) || target.botId !== this.#botId || (typeof mode === "string" && selectTelegramPublication(body) !== mode) ||
       (general && (!isMessageTarget(target) || !target.chatId.startsWith("-")))) throw new TelegramError("invalid_request", true);
     const anchored = isMessageTarget(target);
@@ -400,10 +411,11 @@ export class TelegramClient {
     let sent: unknown;
     if (mode === "rich") {
       sent = await this.#call("sendRichMessage", { chat_id: Number(target.chatId), message_thread_id: threadId,
-        reply_parameters: reply, rich_message: { markdown: body } }, signal);
+        reply_parameters: reply, reply_markup: markup, rich_message: { markdown: body } }, signal);
     } else {
       const form = new FormData();
       form.set("chat_id", target.chatId);
+      if (markup) form.set("reply_markup", JSON.stringify(markup));
       if (threadId !== undefined) form.set("message_thread_id", String(threadId));
       if (reply) form.set("reply_parameters", JSON.stringify(reply));
       if (mode === "document") {
@@ -418,6 +430,7 @@ export class TelegramClient {
       }
     }
     const message = object(sent);
+    if (markup && (message.from === undefined || !isDeepStrictEqual(message.reply_markup, markup))) invalid();
     const location = locator(message);
     const chat = object(message.chat);
     const sender = message.from === undefined ? undefined : user(message.from);
@@ -488,6 +501,7 @@ export type TelegramMessage = {
   topic?: TelegramTopic;
 };
 export type TelegramUpdate =
+  | { kind: "callback"; updateId: number; queryId: string; observedAt: string; candidate?: TelegramCallbackCandidate }
   | { updateId: number; kind: "message"; message: TelegramMessage }
   | { updateId: number; kind: "managed_bot"; creatorId: string; botId: string }
   | ({ kind: "membership" } & TelegramMembershipEvent)
@@ -661,15 +675,45 @@ function referencedContent(reply: ObjectValue): { format: "text" | "rich"; body:
   if (reply.text !== undefined) return { format: "text", body: string(reply.text) };
 }
 
+// A usable query ID still needs a neutral answer when the origin or actor is ineligible.
+function callbackCandidate(query: ObjectValue): TelegramCallbackCandidate | undefined {
+  try {
+    if (!onlyKeys(query, "id", "from", "message", "chat_instance", "data")) return;
+    const sender = user(query.from);
+    const data = string(query.data);
+    const message = object(query.message);
+    const { chatType, chatId, topicId, messageId } = locator(message);
+    const chat = object(message.chat);
+    const author = user(message.from);
+    if (sender.bot || !author.bot || !messageId || chatType === "channel" || (chatType === "private" && sender.id !== chatId) ||
+      !data || Buffer.byteLength(data) > 64 || !validTelegramKeyboardMarkup(message.reply_markup) ||
+      (chat.is_direct_messages !== undefined && boolean(chat.is_direct_messages)) || "external_reply" in message ||
+      Object.keys(message).some(k => !ordinaryFields.has(k) && !["document", "photo", "caption", "caption_entities"].includes(k))) return;
+    const isForum = chat.is_forum === undefined ? undefined : boolean(chat.is_forum);
+    if (chatType === "group" && isForum) return;
+    return { target: { botId: author.id, chatId, messageId, ...(topicId === undefined ? {} : { topicId }) },
+      senderId: sender.id, data, markup: message.reply_markup, isTopicMessage: message.is_topic_message === true,
+      context: { sender: sender.peer, chat: { ...peer(chat, chat.title), type: chatType, isForum: chatType === "group" ? undefined : isForum } } };
+  } catch (error) {
+    if (!(error instanceof TelegramError) || error.kind !== "invalid_response") throw error;
+    return;
+  }
+}
+
 function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValue },
   allowed: readonly TelegramUpdateKind[]): TelegramUpdate {
   const fields = Object.keys(value).filter(k => k !== "update_id");
   if (fields.length !== 1) invalid();
   const kind = fields[0];
   const ignored = { updateId, kind: "ignored" } as const;
-  if ((kind !== "message" && kind !== "managed_bot" && kind !== "message_reaction" && kind !== "my_chat_member") || !allowed.includes(kind)) {
+  if (!isUpdateKind(kind) || !allowed.includes(kind)) {
     object(value[kind]);
     return ignored;
+  }
+  if (kind === "callback_query") {
+    const query = object(value.callback_query);
+    if (!validTelegramCallbackId(query.id)) invalid();
+    return { kind: "callback", updateId, queryId: query.id, observedAt: new Date().toISOString(), candidate: callbackCandidate(query) };
   }
   if (kind === "my_chat_member") {
     const event = object(value.my_chat_member);
@@ -951,8 +995,24 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
       if (signal.aborted) return;
       await fence();
       if (signal.aborted) return;
+      let cooldown: TelegramError | undefined;
       try {
-        await handle(decodeUpdate(raw, allowedUpdates));
+        const update = decodeUpdate(raw, allowedUpdates);
+        if (update.kind === "callback") {
+          // Clear the spinner before admission (which may wait for publication registration).
+          try { await client.answerCallbackQuery(update.queryId, signal); }
+          catch (error) {
+            if (!(error instanceof TelegramError) || error.kind === "credential" || error.kind === "conflict") throw error;
+            if (error.kind === "rate_limited") {
+              cooldown = error;
+              onError?.(error);
+            }
+          }
+          if (signal.aborted) return;
+          await fence();
+          if (signal.aborted) return;
+        }
+        await handle(update);
       } catch (error) {
         if (signal.aborted) return;
         const failure = error instanceof TelegramError ? error : new TelegramError("held");
@@ -960,6 +1020,9 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
         if (failure.kind === "credential" || failure.kind === "conflict") throw failure;
         hold = true;
         break;
+      } finally {
+        // Even a held update must not cause another answer or offset ACK during cooldown.
+        if (cooldown) await backoff(cooldown);
       }
       prefix = { id: raw.updateId, wall, monotonic };
       if (shouldStop?.()) break;

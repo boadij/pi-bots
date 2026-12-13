@@ -24,7 +24,7 @@ async function until<T>(check: () => T | Promise<T>, description: string): Promi
   throw new Error("Timed out: " + description);
 }
 
-test("native Pi fans in passive peers without extra inference and deduplicates after reopening", { timeout: 60_000 }, async t => {
+test("native Pi fans in passive peers, runs button selections and deduplicates after reopening", { timeout: 60_000 }, async t => {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-"));
   const agentDir = join(dir, "agent");
   const sessions = join(dir, "sessions");
@@ -57,7 +57,14 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const file = { file_id: "temporary", file_unique_id: "fixture", file_size: bytes.length };
   const { text: caption, ...sender } = message(5, "Request E").message;
   const e = { update_id: 5, message: { ...sender, caption, document: { ...file, file_name: "fixture.bin" } } };
-  const pending: (typeof b | typeof e)[] = [b];
+  const question = "Which **solution** should I implement?";
+  const choice = "Refactor";
+  const origin = { message_id: 183, date: a.message.date, chat: a.message.chat,
+    from: { id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot" },
+    rich_message: { blocks: [{ type: "paragraph", text: "Which solution should I implement?" }] } };
+  const publications: (typeof origin & { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } })[] = [];
+  const answers: unknown[] = [];
+  const pending: unknown[] = [b];
   const blocked: unknown[] = [];
   const uploads: string[] = [];
   const acknowledgements: number[] = [];
@@ -90,6 +97,17 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
       return assert.fail("Blocked publication reached Telegram");
     }
     const body = JSON.parse(String(init?.body));
+    if (method === "sendRichMessage") {
+      assert.equal(body.chat_id, 42);
+      assert.deepEqual(body.rich_message, { markdown: question });
+      const sent = { ...origin, reply_markup: body.reply_markup };
+      publications.push(sent);
+      return ok(sent);
+    }
+    if (method === "answerCallbackQuery") {
+      answers.push(body);
+      return ok(true);
+    }
     if (method === "sendChatAction") {
       actions.push(body);
       typingSignal = init?.signal ?? undefined;
@@ -132,6 +150,8 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const gate = new Promise<void>(resolve => { release = resolve; });
   let finish!: () => void;
   const continuation = new Promise<void>(resolve => { finish = resolve; });
+  let finishSelection!: () => void;
+  const selectionGate = new Promise<void>(resolve => { finishSelection = resolve; });
   let releaseStartup!: () => void;
   const startupGate = new Promise<void>(resolve => { releaseStartup = resolve; });
   let firstStartup = true;
@@ -140,6 +160,7 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
     releaseStartup();
     release();
     finish();
+    finishSelection();
     try { await runtime?.dispose(); }
     finally { await rm(dir, { recursive: true, force: true }); }
   });
@@ -182,7 +203,7 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
             });
             pi.on("agent_settled", (_event, ctx) => { lifecycle.push(["settled", ctx.isIdle()]); });
             pi.on("tool_call", event => {
-              if (event.toolName !== "bot_send") return;
+              if (event.toolName !== "bot_send" || !("attachment" in event.input)) return;
               blocked.push(event.input);
               return { block: true, reason: "Fixture policy denied upload" };
             });
@@ -330,6 +351,55 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   assert.deepEqual(result.content, [{ type: "text", text: "Fixture policy denied upload" }]);
   assert.deepEqual((await snapshot()).replies, {});
   assert.deepEqual(uploads, []);
+
+  const send = { destination: request.destination, body: question, buttons: [["Minimal fix", choice]] };
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("bot_send", send), { stopReason: "toolUse" }), response(), response(selectionGate)]);
+  await resumed.prompt("Offer a choice");
+  assert.equal(publications.length, 1);
+  const published = publications[0];
+  assert.ok(published.reply_markup, "sendRichMessage must include the keyboard");
+  const button = published.reply_markup.inline_keyboard[0][1];
+  assert.equal(button.text, choice);
+  const query = { id: "fixture-selection", from: a.message.from, chat_instance: "123", message: published, data: button.callback_data };
+  const answer = { callback_query_id: query.id, cache_time: 0 };
+  const priorActions = actions.length;
+  const priorCalls = faux.state.callCount;
+  const priorInputs = modelInputs.length;
+  pending.push({ update_id: 6, callback_query: query });
+  await until(() => acknowledgements.includes(7), "selection update acknowledged");
+  assert.deepEqual(answers, [answer]);
+  const input = await until(() => modelInputs[priorInputs], "selection triggered inference");
+  const selection = input.at(-1)!;
+  assert.match(selection, /button selection/i);
+  assert.match(selection, /context/i);
+  assert.ok(selection.includes(question));
+  assert.ok(selection.endsWith("\n\n" + choice));
+  await until(() => actions.length > priorActions, "typing during selection execution");
+  assert.deepEqual(actions.slice(priorActions), [{ chat_id: 42, action: "typing" }]);
+  finishSelection();
+  await resumed.waitForIdle();
+  assert.equal(typingSignal?.aborted, true);
+  const selectionRecord = await until(async () => Object.values((await snapshot()).messages).find(r =>
+    r.envelopeDigest === digest(selection) && r.status === "delivered"), "selection receipt");
+  assert.deepEqual(await readFile(selectionRecord.artifactPath), Buffer.from(choice));
+  expected.push({ kind: "custom", text: selection });
+  assert.deepEqual(await diskReceipts(), expected);
+  await runtime!.dispose();
+  runtime = undefined;
+
+  pending.push({ update_id: 7, callback_query: query });
+  const replay = SessionManager.open(sessionFile, sessions);
+  const afterReplay = await open(replay);
+  await until(() => acknowledgements.includes(8), "replayed query acknowledged");
+  await afterReplay.waitForIdle();
+  assert.deepEqual(answers, [answer, answer]);
+  const messages = (await snapshot()).messages;
+  assert.equal(Object.keys(messages).length, 6);
+  assert.deepEqual(messages[selectionRecord.messageId], selectionRecord);
+  assert.deepEqual(receipts(replay.getEntries()), expected);
+  assert.deepEqual(await diskReceipts(), expected);
+  assert.equal(faux.state.callCount, priorCalls + 1);
+  assert.deepEqual(reactions, [1, 2, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
 });

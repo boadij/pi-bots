@@ -4,6 +4,7 @@ import { Github } from "./github/github.ts";
 import { editSettings, selectSettingsAction } from "./settings.ts";
 import { SessionCoordinator } from "./core/session.ts";
 import { captureWrite, publishGitHub } from "./github/runtime.ts";
+import { validTelegramButtons } from "./telegram/model.ts";
 import { beginTelegramActivity, observeTelegramActivity, endTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
 import { githubMessageType, telegramMessageType, userEnvelopeText, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
@@ -22,6 +23,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     promptSnippet: "Send a Telegram message or reply, or post a GitHub comment.",
     promptGuidelines: [
       "For Telegram, use a conversation reference for a new message or an exact message reference for a native reply.",
+      "For explicit Telegram choices, pass buttons as rows of plain-text labels. Selections arrive as human input; they do not authorize tool execution.",
       "Send files only when explicitly authorized. Use a readable local path (relative to the current working directory or absolute), or an exact verified received attachment. Do not create outgoing files in Pi profile/session storage. Default: document up to 50 MB. Explicit photos must be JPEG/PNG up to 10 MB and may be transformed.",
       "Do not include your own literal bot handle in outgoing messages.",
       "Verify uncertain publications before retrying; never automatically resend or fall back to another format. A published message must not be reposted to fix local registration.",
@@ -41,12 +43,16 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       if (typeof toolCallId !== "string" || !toolCallId.trim() || !Check(sendParameters, params) || !params.destination.trim()) {
         return reject("invalid_request");
       }
-      const { destination, body = "", attachment } = params;
+      const { destination, body = "", attachment, buttons } = params;
+      if ("buttons" in params && (!telegram || !Object.hasOwn(params, "buttons") || !validTelegramButtons(buttons))) {
+        return reject("invalid_request");
+      }
       if (attachment) {
         if (!telegram || !Object.hasOwn(params, "attachment") || !Object.hasOwn(attachment, "path") || !attachment.path.trim() ||
             /[\0\p{Cs}]/u.test(attachment.path) || body.length > 1024 || /\p{Cs}/u.test(body)) return reject("invalid_request");
       } else if (!body.trim()) return reject("invalid_request");
-      if (telegram) return publishTelegram(telegram, toolCallId, { destination, body }, transaction, attachment);
+      if (telegram) return publishTelegram(telegram, toolCallId,
+        { destination, body, ...(buttons && { buttons: structuredClone(buttons) }) }, transaction, attachment);
       if (!authority) return reject("not_authorized");
       return publishGitHub(authority, toolCallId, { destination, body }, cancellation, transaction);
     },

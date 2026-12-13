@@ -319,6 +319,7 @@ prefix independently.
 Use `bot_send({destination, body})` for an intentional external publication.
 Text-only sends require a nonblank body. Only Telegram accepts an optional
 [attachment](#telegram-file-uploads), which makes the body an optional caption.
+Telegram also supports [inline buttons](#telegram-inline-buttons).
 Copy an exact GitHub URL or
 [Telegram reference](#telegram-destinations) from the current configuration
 notice, an accepted envelope or a registered result. Never infer authority
@@ -449,16 +450,16 @@ a binding does not free an ID for reuse. Startup recovery changes saved in-fligh
 publication intents to uncertain, not to pending publication. Provider reconnection
 does not run session recovery.
 
-Standalone Telegram intents, attachments and upload grants extend v6. On
-read, Pi Bots discards a valid legacy workspace grant rather than expanding
+Standalone Telegram intents, attachments, upload grants and inline buttons
+extend v6. On read, Pi Bots discards a valid legacy workspace grant rather than expanding
 it to all local files. Uploads stay disabled until you confirm the new
 [File uploads permission](#telegram-file-uploads). The next ordinary save
 persists the change. Malformed or mixed grants fail validation. No session
 reset is needed: bindings, messages, publication history, artifacts, transcript
 entries (including historical tool names) and receipt envelopes are unchanged.
 **Do not reopen a session with
-an older binary after saving standalone intents, attachments or an upload
-grant**: older readers cannot validate them. History retains the requested destination separately from any
+an older binary after saving standalone intents, attachments, upload
+grants or buttons**: older readers cannot validate them. History retains the requested destination separately from any
 verified result. Removing a chat, migrating it or changing topic metadata
 does not invalidate earlier records or authorize new sends.
 
@@ -1022,7 +1023,8 @@ enabled; file upload permission is irrelevant.
   reload, but a new assignment never inherits it, even with reused access.
 - **Off** still allows typing for an authorized human's own private request.
   Groups and forum topics qualify only for mentions, native replies to the
-  bot and accepted human reactions, never passive peers or unaddressed talk.
+  bot, human reactions and [button selections](#telegram-inline-buttons),
+  never passive peers or unaddressed talk.
   The request must actually enter execution, not just wait in the inbox.
   Pi Bots skips uncertain routes rather than switching chats or topics.
   In private topic mode there is no session-wide default; a request needs
@@ -1087,6 +1089,48 @@ throughout a reply chain, tracing registered results back to an accepted
 General message or standalone General intent. A reply can acquire a generic
 thread ID equal to the root message ID; its reference retains that thread
 without changing the original. Named topic replies retain the native topic ID.
+
+#### Telegram inline buttons
+
+Attach rows of plain-text choices to a Telegram message or reply:
+
+```ts
+bot_send({
+  destination: "telegram:710:42:0",
+  body: "Which solution should I implement?",
+  buttons: [["Minimal fix", "Refactor"], ["Explain alternatives"]]
+})
+```
+
+Use 1–8 nonempty rows and at most 16 distinct labels in total. Each label
+must be 1–64 Unicode code points, nonblank and single-line, without controls
+or surrounding whitespace. Pi Bots preserves labels exactly. Buttons work
+with rich Markdown, long Markdown documents and authorized file uploads.
+They cannot replace required content or be sent to GitHub. The assignment
+and layout are part of the saved request. Missing or mismatched buttons in
+the send result leave publication uncertain; Pi Bots does not resend.
+
+Keep Telegram’s default callback mode: Pi Bots needs the accessible original
+message, not just an inline message ID. The bot, chat, thread, message and
+keyboard must match this session’s verified, locally registered publication.
+Only currently authorized humans in authorized chats can select a choice.
+Group presses address the bot directly without requiring all-message reception
+or granting consent. Telegram supplies no click time, so admission and delivery
+require the same assignment and a publication intent started within the current
+activation and uninterrupted sender and chat grants. Pairing later, restoring
+revoked access or moving the bot does not enable old buttons.
+
+Each press can wake Pi as new human input, not tool approval. Replaying the
+same query for that bot does not create another request. Pi receives the exact
+label, local observation time and original submission as context. Above 16 KiB
+of UTF-8 text, Pi sees a marked preview with the verified full artifact’s path
+and digest. File references preserve the original upload provenance.
+
+A verified receiver tries to dismiss the spinner even for ignored or duplicate
+presses and with **Replies & feedback** off. This neutral answer is separate
+from the polling offset: it confirms neither acceptance, delivery nor task
+completion. A timeout alone does not discard a valid choice. Pi Bots checks
+internal receipts as usual but adds no 👀 reaction for a selection.
 
 #### Telegram file uploads
 

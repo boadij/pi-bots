@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { matchesDelivery } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
 import { digest, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
-import { matchesTelegramDelivery, telegramFiles } from "../telegram/model.ts";
+import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles } from "../telegram/model.ts";
 import type { SessionRuntime } from "./session.ts";
 import { queueGitHubFeedback } from "../github/runtime.ts";
 import { telegramLive, queueTelegramFeedback, telegramFeedback } from "../telegram/runtime.ts";
@@ -195,7 +195,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       continue;
     }
     const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody,
-      ref => b.inbox.exposedFilePath(ref));
+      ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r));
     const size = Buffer.byteLength(text);
     if (!isGitHubRecord(r) && r.source.reference && size > inlineLimit) {
       b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
@@ -207,8 +207,8 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       for (const key of files.keys()) if (verified.has(key)) files.delete(key);
       // Budget the whole candidate before opening any file, charging failed reads too.
       const required = [...files.values()].reduce((total, ref) => total + ref.size, 0);
-      // Reactions have only a parent file; only submitted snapshots can exceed the batch limit.
-      if (startup && required && fileBytes + required > fanInFileBytes && !(firstFile && r.source.reaction)) break;
+      // Reactions and callbacks have only a parent file; only submitted snapshots can exceed the batch limit.
+      if (startup && required && fileBytes + required > fanInFileBytes && !(firstFile && isTelegramInteraction(r.source))) break;
       try {
         for (const [key, ref] of files) {
           firstFile = false;

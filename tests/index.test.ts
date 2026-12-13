@@ -2753,6 +2753,8 @@ test("bot_send uses exact direct and nested keys, saves intent before mutation, 
   assert.deepEqual((await s.execute(legacy)).structuredContent, { status: "failed", reason: "invalid_request" });
   assert.deepEqual((await s.execute({ ...valid, attachment: { path: "report.bin" } })).structuredContent,
     { status: "failed", reason: "invalid_request" });
+  assert.deepEqual((await s.execute({ ...valid, buttons: [["One"]] })).structuredContent, { status: "failed", reason: "invalid_request" });
+  assert.equal(calls, 0);
   const first = s.reply("parent/0");
   try {
     await Promise.race([entered.promise, first.then(result => assert.fail(JSON.stringify(result)))]);
@@ -4604,6 +4606,139 @@ for (const fence of ["disabled", "cancelled", "assignment", "session", "topology
     assert.deepEqual((await s.observeState())?.replies, {});
   });
 
+const choiceResult = { status: "published", registered: true, reference: "telegram:710:-1001:13:90" };
+const choiceRequest = { destination: "telegram:710:-1001:13", body: "Choose", buttons: [["One", "Two"]] };
+
+async function buttonSession(t: TestContext, answer: (id: string) => Response, holdSend = false) {
+  const updates = gate<unknown[]>();
+  const registration = gate<boolean>();
+  const offsets: unknown[] = [];
+  const answers: string[] = [];
+  const typing: unknown[][] = [];
+  let sends = 0;
+  let press: ((id: number, actor?: number) => unknown) | undefined;
+  const { h, s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      offsets.push(body.offset);
+      if (offsets.length > 1) return untilAborted(signal);
+      return telegramOk(await Promise.race([updates.promise, untilAborted(signal)]));
+    }
+    if (method === "answerCallbackQuery") {
+      const id = String(body.callback_query_id);
+      answers.push(id);
+      return answer(id);
+    }
+    if (method === "sendChatAction") {
+      typing.push([body.chat_id, body.message_thread_id]);
+      return telegramOk(true);
+    }
+    if (method === "getChat") return telegramOk(forum);
+    assert.equal(method, "sendRichMessage");
+    sends++;
+    const message = { chat: forum, date: 1_800_000_000, from: telegramBot, message_id: 90, rich_message: { blocks: [] },
+      message_thread_id: 13, is_topic_message: true, reply_markup: body.reply_markup };
+    const markup = body.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+    const data = markup.inline_keyboard[0][1].callback_data;
+    press = (id, actor = 42) => ({ update_id: id, callback_query: { id: "query-" + id, chat_instance: "123",
+      from: { ...telegramHuman, id: actor }, message, data } });
+    return telegramOk(holdSend && !await registration.promise ? { ...message, reply_markup: undefined } : message);
+  }));
+  return { h, s, updates, registration, offsets, answers, typing, sends: () => sends, press: () => waitFor(() => press) };
+}
+
+for (const verified of [true, false]) test("Telegram acknowledges before keyboard registration and waits for " +
+  (verified ? "verified publication" : "an uncertain outcome"), async t => {
+  const { h, s, updates, registration, offsets, answers, typing, sends, press } = await buttonSession(t, () => telegramOk(true), true);
+  assert.deepEqual((await s.execute({ ...choiceRequest, buttons: [["One", "One"]] })).structuredContent,
+    { status: "failed", reason: "invalid_request" });
+  const publication = s.execute(choiceRequest);
+  try {
+    const click = await press();
+    updates.release([click(1)]);
+    await waitFor(() => answers.length);
+    assert.deepEqual(answers, ["query-1"]);
+    assert.deepEqual(offsets, [undefined]);
+    const state = await s.observeState();
+    assert.equal(state?.replies.validation.status, "publishing");
+    assert.deepEqual(state?.messages, {});
+  } finally {
+    registration.release(verified);
+  }
+  const expected = verified ? choiceResult : { status: "uncertain" };
+  assert.deepEqual((await publication).structuredContent, expected);
+  await waitFor(() => offsets.length > 1);
+  assert.deepEqual(offsets, [undefined, 2]);
+  assert.deepEqual((await s.execute(choiceRequest)).structuredContent, expected);
+  assert.deepEqual((await s.execute({ ...choiceRequest, buttons: [["One"], ["Two"]] })).structuredContent, { status: "uncertain" });
+  assert.equal(sends(), 1);
+  if (!verified) {
+    assert.deepEqual((await s.observeState())?.messages, {});
+    assert.equal(h.sent.length, 0);
+    return;
+  }
+  const request = await waitFor(() => h.sent[0]);
+  s.setIdle(false);
+  await s.promptContext("user", request);
+  await s.agentStart();
+  assert.deepEqual(typing, []);
+  await s.messageStarted(userEntry(request.text).message);
+  await waitFor(() => typing.length);
+  assert.deepEqual(typing, [[-1001, 13]]);
+  await s.agentEnd();
+});
+
+test("Telegram callback 429 delays the next answer; expired answers do not lose choices or admit strangers", async t => {
+  const times: number[] = [];
+  const { s, updates, offsets, answers, press } = await buttonSession(t, id => {
+    times.push(performance.now());
+    const status = id === "query-1" ? 429 : 400;
+    return Response.json({ ok: false, error_code: status, parameters: { retry_after: 1 } }, { status });
+  });
+  s.setIdle(false);
+  assert.deepEqual((await s.execute(choiceRequest)).structuredContent, choiceResult);
+  const click = await press();
+  updates.release([click(1), click(2), click(3, 43)]);
+  await waitFor(() => offsets.length > 1);
+  assert.deepEqual(offsets, [undefined, 4]);
+  assert.deepEqual(answers, ["query-1", "query-2", "query-3"]);
+  assert.ok(times[1] - times[0] >= 950);
+  assert.deepEqual(Object.keys((await s.observeState())!.messages).sort(),
+    ["query-1", "query-2"].map(id => "telegram-callback:710:" + digest(id)).sort());
+});
+
+test("Telegram answers unsupported callbacks even with replies disabled", async t => {
+  const calls: unknown[] = [];
+  const { s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      calls.push(body.offset);
+      if (calls.length > 1) return untilAborted(signal);
+      return telegramOk([{ update_id: 7, callback_query: { id: "inline", from: telegramHuman, inline_message_id: "other",
+        chat_instance: "123", data: "unsupported" } }]);
+    }
+    calls.push(body.callback_query_id);
+    return telegramOk(true);
+  }), false);
+  await waitFor(() => calls.length >= 3);
+  assert.deepEqual(calls, [undefined, "inline", 8]);
+  assert.deepEqual((await s.observeState())?.messages, {});
+});
+
+for (const failure of ["credential", "storage"]) test("Telegram holds the callback prefix on " + failure + " failure", async t => {
+  const { s, updates, offsets, answers, press } = await buttonSession(t, () => failure === "credential"
+    ? Response.json({ ok: false, error_code: 401 }, { status: 401 }) : telegramOk(true));
+  assert.deepEqual((await s.execute(choiceRequest)).structuredContent, choiceResult);
+  const click = await press();
+  if (failure === "storage") t.mock.method(Inbox.prototype, "readTelegramContent", async () => { throw new Error("disk failure"); });
+  updates.release([click(1), click(2)]);
+  await waitFor(async () => {
+    await s.command("bot-status");
+    return s.notifications.some(message => message.includes(failure === "credential" ? "Telegram credential rejected" : "Inbox storage failed"));
+  });
+  assert.deepEqual(answers, ["query-1"]);
+  assert.deepEqual(offsets, [undefined]);
+  assert.deepEqual((await s.observeState())?.messages, {});
+});
+
 test("Telegram standalone sends never replay ambiguous or verified but unregistered publications", async t => {
   let sends = 0;
   const { s, readyAgain } = await standaloneSession(t, telegramFixture(async (method, _body, signal) => {
@@ -5543,7 +5678,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
   let s: ReturnType<Awaited<ReturnType<typeof harness>>["session"]>;
   const fakeFetch = telegramFixture(async (method, body, signal) => {
     if (method === "getUpdates") {
-      assert.deepEqual(body.allowed_updates, ["message", "message_reaction", "my_chat_member"]);
+      assert.deepEqual(body.allowed_updates, ["message", "message_reaction", "my_chat_member", "callback_query"]);
       if (++polls === 1) {
         polling.release();
         await publishing.promise;

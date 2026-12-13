@@ -72,7 +72,7 @@ function githubCard(source: GithubMessageDetails["source"] | undefined) {
 }
 
 function messageRenderer<T extends { bodyStart: number }>(heading: string,
-  card: (details: T | undefined) => { label: string; title: string } | undefined): MessageRenderer<T> {
+  card: (details: T | undefined) => { label: string; title: string; plainText?: boolean } | undefined): MessageRenderer<T> {
   return ({ content, details }, options, theme) => {
     const metadata = card(details);
     const bodyStart = details?.bodyStart;
@@ -91,10 +91,11 @@ function messageRenderer<T extends { bodyStart: number }>(heading: string,
       const body = valid ? text.slice(bodyStart) : text;
       if (!expanded) {
         const title = valid ? metadata.title : "";
-        box.addChild(new TruncatedText(theme.fg("dim", oneLine(body) || title || "(empty body)"), 0, 0));
+        box.addChild(new TruncatedText(theme.fg("dim", (valid && metadata.plainText ? displayText(body) : oneLine(body)) || title || "(empty body)"), 0, 0));
       } else if (valid) {
         box.addChild(new Text(color(displayText(text.slice(0, bodyStart)).trimEnd()), 0, 0));
-        if (body) box.addChild(new Markdown(displayText(body), 0, 0, getMarkdownTheme(), { color }));
+        if (body) box.addChild(metadata.plainText ? new Text(color(displayText(body)), 0, 0) :
+          new Markdown(displayText(body), 0, 0, getMarkdownTheme(), { color }));
       } else {
         box.addChild(new Text(color(displayText(text)), 0, 0));
       }
@@ -365,10 +366,11 @@ export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Te
     (source.target.topicId === undefined ? "" : " › " + (topic || "Topic #" + source.target.topicId)) +
     " · " + peerLabel(context?.sender, source.senderId, source.senderBot ? "Bot" : "Sender", false) +
     (source.senderBot ? " · peer context" : "") +
-    (source.reaction && Array.isArray(source.reaction.old) && Array.isArray(source.reaction.next) ?
+    (source.callback ? " · button selection" : source.reaction && Array.isArray(source.reaction.old) && Array.isArray(source.reaction.next) ?
       " · reaction " + addedTelegramReactions(source.reaction.old, source.reaction.next).map(value =>
         value?.type === "emoji" && typeof value.emoji === "string" ? value.emoji : "custom emoji").join(" ") :
-      source.reference ? " · reply" : "") + (indicator ? " · " + indicator : "")), title: file ? "(no caption)" : "" };
+      source.reference ? " · reply" : "") + (indicator ? " · " + indicator : "")),
+    title: file ? "(no caption)" : "", plainText: !!source.callback };
 });
 
 function telegramDestinations(config: TelegramConfig) {
