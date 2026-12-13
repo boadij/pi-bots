@@ -562,10 +562,21 @@ void test("getFile binds refreshed identity, fixed encoded URL, bounds and actua
   assert.deepEqual(await fixture(() => ok(nativeFile)).acquire(descriptor, false), { reason: "unavailable" });
 });
 
+void test("Telegram JSON rejects invalid UTF-8 and excess bytes before EOF and releases the stream", async () => {
+  for (const chunk of [Uint8Array.of(0xff), new Uint8Array(8 * 1024 * 1024 + 1)]) {
+    let cancelled = false;
+    const stream = new ReadableStream({ start(c) { c.enqueue(chunk); }, cancel() { cancelled = true; } });
+    await assert.rejects(fixture(() => new Response(stream)).getGroupChat("-1001"), { kind: "invalid_response" });
+    assert.equal(cancelled, true);
+    assert.equal(stream.locked, false);
+  }
+});
+
 void test("acquisition cancels oversized and interrupted streams and sanitizes failures", async () => {
   const acquire = (result: () => Response, signal?: AbortSignal) => new TelegramClient(token, async (_, init) =>
     init?.method === "POST" ? ok({ ...nativeFile, file_path: "doc" }) : result()).acquire(descriptor, false, signal);
   for (const response of [() => new Response("short", { headers: { "content-length": "8" } }),
+    () => new Response("long", { headers: { "content-length": "3" } }),
     () => new Response(null, { status: 302 }), () => Object.defineProperty(new Response("ok"), "redirected", { value: true }),
     () => new Response(new ReadableStream({ start(c) { c.error(new Error(token)); } })), () => { throw new Error(token); }]) {
     assert.deepEqual(await acquire(response), { reason: "transfer_failed" });
@@ -575,12 +586,17 @@ void test("acquisition cancels oversized and interrupted streams and sanitizes f
   assert.deepEqual(await acquire(() => new Response(null, { status: 429, headers: { "retry-after": "3" } })),
     { reason: "transfer_failed", retryAfter: 3 });
   let cancelled = 0;
+  for (const [length, reason] of [["bad", "transfer_failed"], [String(inboundLimit + 1), "too_large"]] as const) {
+    const stream = new ReadableStream({ cancel() { cancelled++; } });
+    assert.deepEqual(await acquire(() => new Response(stream, { headers: { "content-length": length } })), { reason });
+    assert.equal(stream.locked, false);
+  }
   const oversize = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(inboundLimit)); c.enqueue(new Uint8Array(1)); }, cancel() { cancelled++; } });
   assert.deepEqual(await acquire(() => new Response(oversize)), { reason: "too_large" });
   const controller = new AbortController();
   const pending = new ReadableStream({ cancel() { cancelled++; } });
   await assert.rejects(acquire(() => { setImmediate(() => controller.abort()); return new Response(pending); }, controller.signal), { kind: "cancelled" });
-  assert.equal(cancelled, 2);
+  assert.equal(cancelled, 4);
   assert.equal(pending.locked, false);
 });
 

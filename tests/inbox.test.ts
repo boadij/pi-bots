@@ -141,7 +141,7 @@ test("local uploads follow ordinary aliases but exclude protected identities and
   await assert.rejects(readLocalUpload(source, [], 2));
   await assert.rejects(readLocalUpload(source, [join(alias, "source")], 3));
   for (const path of [dir, transcript, join(profile, "credentials"), join(dir, "private", "credentials"), "source", source + "\0", source + "\ud800"]) {
-    await assert.rejects(read(path), /^Error: Unverified local file$/);
+    await assert.rejects(read(path));
   }
   if (process.platform === "win32") {
     for (const path of ["\\\\?\\C:\\source", "\\\\server\\share", "C:source", "NUL/../source", "source:stream", "source."]) {

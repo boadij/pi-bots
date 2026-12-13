@@ -113,31 +113,29 @@ export function resolveUploadPath(path: string, cwd: string): string {
 // Portable path checks cannot sandbox a hostile directory writer.
 export async function readLocalUpload(path: string, excluded: readonly string[], maxBytes: number): Promise<Buffer> {
   const unsafe = new Error("Unverified local file");
-  try {
-    checkUploadPath(path);
-    if (!isAbsolute(path)) throw unsafe;
-    const target = await realpath(path);
-    checkUploadPath(target);
-    async function verify() {
-      // Compare identities too: exclusions may have different casing or use a profile symlink.
-      const blocked: BigIntStats[] = [];
-      for (const store of excluded) {
-        if (!isAbsolute(store)) throw unsafe;
-        try { blocked.push(await stat(store, { bigint: true })); }
-        catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
-      }
-      const file = await lstat(target, { bigint: true });
-      if (!file.isFile() || file.nlink !== 1n) throw unsafe;
-      for (let component = target; ; component = dirname(component)) {
-        const entry = component === target ? file : await lstat(component, { bigint: true });
-        if ((component !== target && !entry.isDirectory()) || blocked.some(item => item.dev === entry.dev && item.ino === entry.ino)) throw unsafe;
-        if (dirname(component) === component) return file;
-      }
+  checkUploadPath(path);
+  if (!isAbsolute(path)) throw unsafe;
+  const target = await realpath(path);
+  checkUploadPath(target);
+  async function verify() {
+    // Compare identities too: exclusions may have different casing or use a profile symlink.
+    const blocked: BigIntStats[] = [];
+    for (const store of excluded) {
+      if (!isAbsolute(store)) throw unsafe;
+      try { blocked.push(await stat(store, { bigint: true })); }
+      catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
     }
-    const source = await readRegular(target, await verify(), maxBytes);
-    if (source.stat.nlink !== 1n || await realpath(path) !== target || !sameFile(source.stat, await verify())) throw unsafe;
-    return source.bytes;
-  } catch { throw unsafe; }
+    const file = await lstat(target, { bigint: true });
+    if (!file.isFile() || file.nlink !== 1n) throw unsafe;
+    for (let component = target; ; component = dirname(component)) {
+      const entry = component === target ? file : await lstat(component, { bigint: true });
+      if ((component !== target && !entry.isDirectory()) || blocked.some(item => item.dev === entry.dev && item.ino === entry.ino)) throw unsafe;
+      if (dirname(component) === component) return file;
+    }
+  }
+  const source = await readRegular(target, await verify(), maxBytes);
+  if (source.stat.nlink !== 1n || await realpath(path) !== target || !sameFile(source.stat, await verify())) throw unsafe;
+  return source.bytes;
 }
 
 export function sameFile(expected: BigIntStats, entry: BigIntStats): boolean {
