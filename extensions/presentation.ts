@@ -1,6 +1,6 @@
 import { getMarkdownTheme, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
-import { REACTION_CONTENTS, SOURCE_KINDS, isGitHubContextSource, matchesScope, receiptLabelName, reactionEmoji, type GitHubRecord } from "./github/model.ts";
+import { REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isGitHubContextSource, matchesScope, reactionEmoji, type GitHubRecord } from "./github/model.ts";
 import { isGitHubRecord, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
 import {
   telegramFeedbackRetryAt, type TelegramRecord, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
@@ -28,9 +28,9 @@ export function peerLabel(peer: TelegramPeer | undefined, id: string, fallback: 
 export function receptionLabel(config: TelegramConfig, id: string, detailed = false) {
   const policy = config.conversationReception?.[id];
   if (!policy) return "Direct requests only";
-  if (policy.allSince) return "All messages";
+  if (policy.allSince) return detailed ? "All messages" : config.metadata?.chats[id]?.isForum ? "All topics" : "Also ordinary messages";
   const ids = Object.keys(policy.topics);
-  return detailed ? "Selected topics: " + ids.join(", ") : ids.length + (ids.length === 1 ? " topic" : " topics");
+  return detailed ? "Selected topics: " + ids.join(", ") : ids.length + (ids.length === 1 ? " selected topic" : " selected topics");
 }
 export function consentingSenders(config: TelegramConfig, id: string) {
   return Object.values(config.conversationConsent?.[id] ?? {}).filter(decision => decision.allowed).length;
@@ -38,13 +38,38 @@ export function consentingSenders(config: TelegramConfig, id: string) {
 export function telegramScopeLabel(config: TelegramState["telegram"]["config"], chats: boolean) {
   return Object.keys(chats ? config.chats : config.senders)
     .map(id => !chats ? telegramSenderLabel(config, id) : telegramChatLabel(config, id) +
-      (id.startsWith("-") ? " [" + receptionLabel(config, id, true) + "]" : "")).join(", ");
+      (id.startsWith("-") ? " [" + receptionLabel(config, id, !config.conversationReception?.[id]?.allSince) + "]" : "")).join(", ");
 }
 
 export function telegramChatLabel(config: TelegramState["telegram"]["config"], id: string) {
   const chat = config.metadata?.chats[id];
   return peerLabel(chat, id, id.startsWith("-") ? "Group" : "Private chat");
 }
+export const sourceLabels: Record<(typeof SOURCE_KINDS)[number], string> = {
+  issue: "Issue titles & descriptions", issue_comment: "Issue comments", pull_request: "PR titles & descriptions", pull_request_comment: "PR conversation comments",
+  review: "PR reviews", review_comment: "PR review comments", discussion: "Discussion posts", discussion_comment: "Discussion comments & replies",
+};
+
+export const outgoingPermissionLabel = (allowed: boolean) => allowed ? "Allowed" : "Blocked";
+
+export function deliveryLabel(suffix: string | undefined, allowed: boolean): string {
+  return suffix ? RECEIPT_PREFIX + suffix + (allowed ? "" : " (blocked)") : "None";
+}
+
+export function typingScopeLabel(config: TelegramConfig): string {
+  const scope = config.activityChatId ? "Entire session: " + telegramChatLabel(config, config.activityChatId) : "Request chats only";
+  return config.writesEnabled ? scope : "Blocked · " + scope;
+}
+
+export function fileSendingLabel(config: TelegramConfig): string {
+  return config.uploadsEnabled !== true ? "Not allowed" : config.writesEnabled ? "Allowed" : "Allowed (blocked)";
+}
+
+export function peerMessagesLabel(config: TelegramConfig, id: string): string {
+  return telegramPeerSince(config, id) === undefined ? "Ignore" :
+    config.conversationReception?.[id] ? "Include as context" : "Include (no ordinary messages)";
+}
+
 export function telegramSenderLabel(config: TelegramState["telegram"]["config"], id: string) {
   return peerLabel(config.metadata?.senders[id], id, "Sender");
 }
@@ -265,15 +290,15 @@ export function statusDetails(b: SessionRuntime): string {
       "\nGitHub account: " + (state.github.accountLogin ?? "normal CLI credentials") + " (last verified: " + state.github.account.login + ")" +
       "\nRepositories: " + config.repositories.map(r => r.nameWithOwner).join(", ") +
       "\nAuthorized senders: " + config.authors.map(a => a.login).join(", ") +
-      "\nSources: " + config.sources.join(", ") + "\nThreads: " + (config.threads?.map(t =>
+      "\nRequest sources: " + config.sources.map(kind => sourceLabels[kind]).join(", ") + "\nIssues, PRs & discussions: " + (config.threads?.map(t =>
         (config.repositories.find(r => r.id === t.repositoryId)?.nameWithOwner ?? t.repositoryId) + " " + t.kind + " #" + t.number).join(", ") || "all") +
-      "\nConversation context: " + (config.contextSince ? "enabled" : "off") +
-      "\nPrimary poll: " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
+      "\nInclude conversation context: " + (config.contextSince ? "On" : "Off") +
+      "\nCheck for new requests: Every " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
       "\nReaction targets in scope: " + Object.values(state.reactionTargets).filter(target => matchesScope(target, config)).length +
       (b.github.reactionCoverage ? "\n" + b.github.reactionCoverage.detail : "") +
       (b.github.feedbackProblem ? "\n" + b.github.feedbackProblem : "") +
       (held ? "\n" + held + " feedback operations held: attempted by another GitHub account." : "") +
-      "\nGitHub writes: " + (config.writesEnabled ? "enabled" : "disabled") + "; receipt label: " + (receiptLabelName(config.receiptLabelSuffix) ?? "off") +
+      "\nOutgoing messages & feedback: " + outgoingPermissionLabel(config.writesEnabled) + "\nDelivery confirmation label: " + deliveryLabel(config.receiptLabelSuffix, config.writesEnabled) +
       "\nSource availability is determined during polling. Initial source discovery continues after activation." +
       "\nScope window starts " + state.github.activatedAt + " (unchanged scope keeps its earlier window)" +
       (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
@@ -303,13 +328,13 @@ export function statusDetails(b: SessionRuntime): string {
       "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
       "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
       Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
-        const enabled = telegramPeerSince(state.telegram.config, id) !== undefined;
-        return "\nConsenting senders in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) +
-          (enabled ? "; peer context: passive in covered conversations" : "; peer context: muted") +
+        return "\nConsent to ordinary messages in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) + " opted in" +
+          "; messages from other bots: " + peerMessagesLabel(state.telegram.config, id) +
           (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
       }).join("") +
-      "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") +
-      "; upload grant: " + (state.telegram.config.uploadsEnabled === true ? "on" : "off") + "; last contact: " + (b.telegram.contact ?? "not observed") +
+      "\nOutgoing messages & feedback: " + outgoingPermissionLabel(state.telegram.config.writesEnabled) +
+      "\nTyping indicator scope: " + typingScopeLabel(state.telegram.config) +
+      "\nSend local files: " + fileSendingLabel(state.telegram.config) + "\nLast contact: " + (b.telegram.contact ?? "not observed") +
       ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
       (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +
       (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram.run?.peerVisibility ?? "not verified") : "") +

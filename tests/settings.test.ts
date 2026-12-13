@@ -72,12 +72,16 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
   return { b, config, prompts, saved };
 }
 
-test("Private activity requires disclosure, can be cleared and ends with sender access", async () => {
+test("Typing indicator scope requires disclosure, can be cleared and ends with sender access", async () => {
   const at = new Date().toISOString();
   const { b, config, prompts, saved } = telegramAccess({ "22": at, "23": at, "-24": at }, { "22": at, "25": at });
-  const actions = [config.botId, "activity", "22", "activity", "22", "activity", "off", "activity", "22", "senders", "22"];
+  const actions = [config.botId, "outgoing", "activity", "22", "activity", "22", "activity", "off", "activity", "22", undefined, "senders", "22"];
   await telegramSettings(async (_ctx, _signal, title, rows) => {
-    if (title === "Private activity") assert.deepEqual(rows.map(row => row.id), ["off", "22"]);
+    if (title === "Typing indicator scope") {
+      assert.deepEqual(rows.map(row => row.id), ["off", "22"]);
+      assert.equal(rows[0].label, "Request chats only");
+      assert.match(rows[1].label, /^Entire session: .*22/);
+    }
     return actions.shift();
   }, b, new AbortController().signal);
   assert.match(prompts[0]!, /22.*including work started elsewhere/);
@@ -91,13 +95,34 @@ test("Private activity requires disclosure, can be cleared and ends with sender 
 
 test("Telegram file access requires confirmation, independent of cwd and writes, and can be revoked", async () => {
   const { b, config, prompts, saved } = telegramAccess();
-  const actions = [config.botId, "uploads", "uploads", "uploads"];
+  const actions = [config.botId, "outgoing", "uploads", "uploads", "uploads"];
   await telegramSettings(async () => actions.shift(), b, new AbortController().signal);
   assert.equal(prompts[0], prompts[1]);
   assert.match(prompts[0]!, /process permissions.*outside the workspace/);
   assert.match(prompts[0]!, /read tool do not apply.*host policy/);
   assert.match(prompts[0]!, /raw bytes.*Telegram/);
   assert.deepEqual(saved, [{ ...config, uploadsEnabled: true }, config]);
+});
+
+test("Outgoing feedback blocks typing and files without clearing their settings", async () => {
+  const at = new Date().toISOString();
+  const { b, config, saved } = telegramAccess({ "22": at }, { "22": at });
+  Object.assign(config, { activityChatId: "22", uploadsEnabled: true });
+  const actions = [config.botId, "outgoing", "writes", "writes", "writes"];
+  const values: string[][] = [];
+  await telegramSettings(async (_ctx, _signal, title, rows) => {
+    if (title.endsWith("› Outgoing messages & feedback")) {
+      values.push(rows.map(row => row.value ?? ""));
+    }
+    return actions.shift();
+  }, b, new AbortController().signal);
+  assert.deepEqual(values, [
+    ["Blocked", "Blocked · Entire session: Private chat 22", "Allowed (blocked)"],
+    ["Blocked", "Blocked · Entire session: Private chat 22", "Allowed (blocked)"],
+    ["Allowed", "Entire session: Private chat 22", "Allowed"],
+    ["Blocked", "Blocked · Entire session: Private chat 22", "Allowed (blocked)"],
+  ]);
+  assert.deepEqual(saved, [{ ...config, writesEnabled: true }, config]);
 });
 
 test("native Telegram waiting dialog cancels work and closes when work finishes", async () => {
@@ -197,7 +222,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
 });
 
 test("global-only selection saves independently; save rebases draft to clean", async () => {
-  const views = [keys(up, enter), keys(up, enter), keys(down, enter), keys(esc), keys(esc)];
+  const views = [keys(up, enter), keys(down, enter), keys(down, enter), keys(esc), keys(esc)];
   const { ctx, draft, controller } = fixture(views);
   let saveCalls = 0;
   await editSettings(ctx, draft, {
@@ -218,7 +243,7 @@ test("global-only selection saves independently; save rebases draft to clean", a
 
 test("profile handle uses native input and saves independently of the session", async () => {
   const handle = "@bot:manager";
-  const views = [keys(up, enter), keys(up, up, enter), keys(...handle, enter), keys(esc), keys(esc)];
+  const views = [keys(up, enter), keys(enter), keys(...handle, enter), keys(esc), keys(esc)];
   const { ctx, draft, controller } = fixture(views);
   await editSettings(ctx, draft, {
     signal: controller.signal,
@@ -235,7 +260,7 @@ test("profile handle uses native input and saves independently of the session", 
 });
 
 test("aborting a dirty settings view closes it without saving and ignores stale input", async () => {
-  const { ctx, draft, controller } = fixture([keys(down, down, down, down, enter), component => {
+  const { ctx, draft, controller } = fixture([keys(up, up, enter), keys(enter), component => {
     assert.equal(draft.botDirty, true);
     controller.abort();
     keys(down, enter, esc)(component);
@@ -336,7 +361,7 @@ test("native immediate settings rows return stable IDs and Escape cancels", asyn
 test("Conversation context is a per-bot draft choice independent of GitHub writes", async () => {
   for (const enabled of [false, true]) {
     const { ctx, draft, controller } = fixture([
-      keys(up, enter), keys(down, down, enter), keys(esc), keys(esc),
+      keys(up, up, up, enter), keys(down, down, enter), keys(esc), keys(esc),
     ]);
     draft.contextEnabled = enabled;
     await editSettings(ctx, draft, {
@@ -355,11 +380,11 @@ test("Conversation context is a per-bot draft choice independent of GitHub write
 
 test("editing one GitHub thread filter preserves the other configured filters", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(up, enter), // Advanced
+    keys(up, up, up, enter), // Incoming requests
     keys(down, enter), // Thread filters
     keys(down, enter), // Pull requests for owner/repo
     keys("9", enter),
-    keys(esc), // Back to Advanced
+    keys(esc), // Back to incoming requests
     keys(esc), // Back to GitHub settings
     keys(esc), // Save and return
   ]);
@@ -383,13 +408,17 @@ test("editing one GitHub thread filter preserves the other configured filters", 
 
 test("GitHub writes toggle refreshes the draft; Escape saves directly", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(down, down, down, down, enter),
+    keys(up, up, enter), keys(enter),
+    component => {
+      assert.match(component.render(90).join(" "), /Send messages & feedback.*Blocked/);
+      keys(esc)(component);
+    },
     component => {
       const screen = component.render(90).join(" ");
-      assert.match(screen, /Replies & feedback.*Disabled/);
+      assert.match(screen, /Outgoing messages & feedback.*Blocked/);
       const lines = component.render(90).map(stripVTControlCharacters);
       assert.equal(lines[3].trim(), "");
-      assert.match(lines[4], /^>/);
+      assert.match(lines.find(line => line.includes("Outgoing messages & feedback")) ?? "", /^>/);
       assert.match(screen, /Esc Save & back/);
       assert.doesNotMatch(screen, /Save changes/);
       assert.match(screen, /Discard changes/);
@@ -413,7 +442,7 @@ test("GitHub writes toggle refreshes the draft; Escape saves directly", async ()
 test("GitHub clean exit does not save; explicit discard abandons a dirty draft", async () => {
   for (const dirty of [false, true]) {
     const { ctx, draft, controller } = fixture(dirty ? [
-      keys(down, down, down, down, enter),
+      keys(up, up, enter), keys(enter), keys(esc),
       keys(down, down, enter), // Discard changes
     ] : [keys(esc)], dirty ? [true] : []);
     await editSettings(ctx, draft, {
@@ -425,7 +454,7 @@ test("GitHub clean exit does not save; explicit discard abandons a dirty draft",
 
 test("first GitHub configuration explains activation before saving on Escape", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(down, down, down, down, enter),
+    keys(down, down, down, down, down, enter), keys(enter), keys(esc),
     component => {
       assert.match(component.render(90).join(" "), /Esc Save & start listening/);
       keys(esc)(component);
@@ -447,9 +476,9 @@ test("first GitHub configuration explains activation before saving on Escape", a
 
 test("failed profile save retains only pending changes after editing and retrying", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(down, down, down, down, enter), // Change bot writes
-    keys(down, enter), // Advanced
-    keys(up, up, enter), // Default handle
+    keys(up, up, enter), keys(enter), keys(esc), // Change bot writes
+    keys(down, enter), // Defaults for new bots
+    keys(enter), // Default handle
     keys(..."@default", enter),
     keys(esc), // Back to GitHub
     keys(esc), // Partial save
@@ -457,7 +486,7 @@ test("failed profile save retains only pending changes after editing and retryin
       assert.match(component.render(90).join(" "), /Profile save failed/);
       assert.equal(draft.botDirty, false);
       assert.equal(draft.globalDirty, true);
-      keys(enter)(component); // Advanced again
+      keys(enter)(component); // Defaults again
     },
     keys(up, enter), // Default account
     keys(down, enter), // Named account
@@ -488,8 +517,8 @@ test("failed profile save retains only pending changes after editing and retryin
 test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
   const { ctx, draft, controller } = fixture([
     component => {
-      assert.match(component.render(90).join(" "), /Disconnect GitHub bot/);
-      keys(down, down, down, down, down, down, enter)(component);
+      assert.match(component.render(90).join(" "), /Disconnect from session/);
+      keys(up, enter)(component);
     },
     keys(enter),
   ]);

@@ -10,6 +10,11 @@ implementation's guarantees and limitations.
 
 ## Product experience
 
+- **Self-explanatory controls.** Name and organize controls around observable
+  effects and familiar platform terminology. Labels, current values and choices
+  should make behavior predictable without documentation. Use concise descriptions
+  for additional context and explicit confirmations for consequential changes.
+
 - **Zero-config by default.** Discover verified identities, destinations and
   sensible defaults where possible. Ask only for information that cannot be
   safely discovered or reused. Resolve defaults on setup rather than silently

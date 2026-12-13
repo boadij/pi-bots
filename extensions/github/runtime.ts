@@ -1137,7 +1137,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         } else {
           guard();
           if (!ctx.hasUI) throw new ConfigError("Confirm conversation context in /bot-config.");
-          if (!await ctx.ui.confirm("Enable conversation context for " + config.handle + " using @" + account.login + "?",
+          if (!await ctx.ui.confirm("Include conversation context for " + config.handle + " using @" + account.login + "?",
             "When an authorized request arrives, include and retain relevant contributions from the same configured conversation, including other authors' content. Pi Bots uses verified current snapshots, not a reconstruction of the conversation at request time. These may include posts and edits made after the request but before Pi Bots fetches context. These contributions do not authorize requests.", { signal })) {
             throw new ConfigError("Conversation context not confirmed. Turn it off to save without context.");
           }

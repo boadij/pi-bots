@@ -295,7 +295,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         await openSettings(ctx, draft, {
           signal,
           remove: githubState(b) ? async () => {
-            if (!await ctx.ui.confirm("Remove GitHub bot from Pi Bots?", "Stop listening and remove session settings. History, CLI credentials and the profile default are preserved. Unapplied changes are discarded.", { signal })) return false;
+            if (!await ctx.ui.confirm("Disconnect GitHub bot from this session?", "Stop listening and remove session settings. History, CLI credentials and the profile default are preserved. Unapplied changes are discarded.", { signal })) return false;
             guard();
             if (!await removeGitHub(b, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
             ctx.ui.notify("Removed GitHub bot from Pi Bots.", "info");
