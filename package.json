@@ -1,7 +1,7 @@
 {
   "name": "pi-bots",
   "version": "0.10.0",
-  "description": "Connect your Pi coding agents to GitHub and Telegram. Send requests, receive replies, exchange files and interact remotely without additional infrastructure.",
+  "description": "Connect your Pi coding agents to GitHub and Telegram. Send requests, receive replies, exchange files and interact remotely without additional infrastructure. 🤖 Beep Boop!",
   "type": "module",
   "license": "Apache-2.0",
   "author": "boadij",
