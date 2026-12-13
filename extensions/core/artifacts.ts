@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { join } from "node:path";
-import { link, lstat, mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { link, lstat, mkdir, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { type RecordBase, hash, object } from "./model.ts";
@@ -52,7 +52,7 @@ export function semanticStem(body: string, lastResort: string, handle?: string, 
 }
 
 export const errorCode = (error: unknown, code: string): boolean => object(error) && error.code === code;
-export async function readRegular(path: string, expected?: BigIntStats): Promise<{ bytes: Buffer; stat: BigIntStats }> {
+export async function readRegular(path: string, expected?: BigIntStats, maxBytes?: number): Promise<{ bytes: Buffer; stat: BigIntStats }> {
   // Windows lacks atomic O_NOFOLLOW. Only use a trusted, private profile;
   // entry/handle checks detect substitutions but cannot replace that boundary.
   const entry = process.platform === "win32" ? await lstat(path, { bigint: true }) : undefined;
@@ -63,14 +63,75 @@ export async function readRegular(path: string, expected?: BigIntStats): Promise
     const stat = await file.stat({ bigint: true });
     if (!stat.isFile()) throw new Error("Inbox entry is not a regular file");
     if ((expected !== undefined && !sameFile(expected, stat)) || (entry && !sameFile(entry, stat))) throw new Error("Inbox artifact conflict");
-    const bytes = await file.readFile();
-    if (entry && !sameFile(stat, await lstat(path, { bigint: true }).catch(() => { throw new Error("Inbox artifact conflict"); }))) {
+    let bytes: Buffer;
+    if (maxBytes === undefined) bytes = await file.readFile();
+    else {
+      if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || stat.size > BigInt(maxBytes)) throw new Error("Invalid file size");
+      // Probe one byte beyond the observed size; a changing source is not a stable snapshot.
+      const size = Number(stat.size);
+      const buffer = Buffer.alloc(size + 1);
+      let offset = 0;
+      while (offset <= size) {
+        const { bytesRead } = await file.read(buffer, offset, Math.min(64 * 1024, buffer.length - offset));
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      const after = await file.stat({ bigint: true });
+      if (offset !== size || after.size !== stat.size || !sameFile(stat, after)) throw new Error("File changed during read");
+      bytes = buffer.subarray(0, size);
+    }
+    if ((entry || maxBytes !== undefined) && !sameFile(stat, await lstat(path, { bigint: true }).catch(() => { throw new Error("Inbox artifact conflict"); }))) {
       throw new Error("Inbox artifact conflict");
     }
     return { stat, bytes };
   } finally {
     await file.close();
   }
+}
+
+// Trusted local workspaces only. Portable path checks cannot sandbox a hostile directory writer.
+export async function readWorkspaceFile(root: string, cwd: string, path: string, excluded: readonly string[], maxBytes: number): Promise<Buffer> {
+  const unsafe = new Error("Unverified workspace file");
+  try {
+    if (!isAbsolute(root) || !isAbsolute(cwd) || !path || /\p{Cs}/u.test(path) || path.includes("\0") ||
+      /^[\\/]{2}/.test(path) || path.split(/[\\/]/).includes("..") ||
+      (process.platform !== "win32" && (path.includes("\\") || /^[a-z]:/i.test(path)))) throw unsafe;
+    const target = resolve(root, path);
+    const local = relative(root, target);
+    if (!local || resolve(root, local) !== target || isAbsolute(local) || local === ".." || local.startsWith(".." + sep)) throw unsafe;
+    const volume = parse(target).root;
+    const parts = target.slice(volume.length).split(sep);
+    if (process.platform === "win32" && (!/^[a-z]:\\$/i.test(volume) ||
+      (parse(path).root && !/^[a-z]:[\\/]$/i.test(parse(path).root)) ||
+      parts.some(part => /[:. ]$|:|^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(part)))) throw unsafe;
+
+    async function verify() {
+      if (await realpath(cwd) !== root || await realpath(root) !== root) throw unsafe;
+      // Compare identities too: exclusions may have different casing or use a profile symlink.
+      const blocked: BigIntStats[] = [];
+      for (const store of excluded) {
+        if (!isAbsolute(store) || resolve(store) === volume) throw unsafe;
+        try { blocked.push(await stat(store, { bigint: true })); }
+        catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
+      }
+      let component = volume;
+      for (const part of parts) {
+        component = join(component, part);
+        const entry = await lstat(component, { bigint: true });
+        if (entry.isSymbolicLink() || blocked.some(item => item.dev === entry.dev && item.ino === entry.ino) ||
+          await realpath(component) !== component) throw unsafe;
+        if (component === target) {
+          if (!entry.isFile() || entry.nlink !== 1n) throw unsafe;
+          return entry;
+        }
+        if (!entry.isDirectory()) throw unsafe;
+      }
+      throw unsafe;
+    }
+    const source = await readRegular(target, await verify(), maxBytes);
+    if (source.stat.nlink !== 1n || !sameFile(source.stat, await verify())) throw unsafe;
+    return source.bytes;
+  } catch { throw unsafe; }
 }
 
 export function sameFile(expected: BigIntStats, entry: BigIntStats): boolean {
@@ -118,9 +179,9 @@ export async function publishImmutable(path: string, bytes: Buffer): Promise<voi
   catch (error) { if (!errorCode(error, "EEXIST")) throw error; }
 }
 
-export async function readVerified(path: string, expected: string, mismatch: string) {
-  const stored = await readRegular(path);
-  if (hash(stored.bytes) !== expected) throw new Error(mismatch);
+export async function readVerified(path: string, expected: string, mismatch: string, maxBytes?: number, expectedSize?: number) {
+  const stored = await readRegular(path, undefined, maxBytes);
+  if ((expectedSize !== undefined && stored.bytes.length !== expectedSize) || hash(stored.bytes) !== expected) throw new Error(mismatch);
   return stored;
 }
 

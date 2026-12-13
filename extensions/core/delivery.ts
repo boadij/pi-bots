@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { matchesDelivery } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
 import { digest, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
-import { matchesTelegramDelivery } from "../telegram/model.ts";
+import { matchesTelegramDelivery, telegramFiles } from "../telegram/model.ts";
 import type { SessionRuntime } from "./session.ts";
 import { queueGitHubFeedback } from "../github/runtime.ts";
 import { telegramLive, queueTelegramFeedback, telegramFeedback } from "../telegram/runtime.ts";
@@ -13,6 +13,7 @@ const receiptRetry = 250;
 const inlineLimit = 128 * 1024;
 const fanInBytes = 256 * 1024;
 const fanInCount = 32;
+const fanInFileBytes = 20_000_000;
 
 export const githubMessageType = "pi-bots-github";
 export const telegramMessageType = "pi-bots-telegram";
@@ -144,10 +145,18 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const selected: { record: ProviderRecord; attempt: ProviderRecord; text: string; bodyStart: number }[] = [];
   let bytes = startup ? Buffer.byteLength(startup.text) : 0;
   let remainingChecks = fanInCount - 1;
+  let fileBytes = 0;
+  let firstFile = true;
+  const verified = new Set<string>();
   const run = b.telegram.run;
   const live = (r: ProviderRecord) => b.coordinator.bound(b) && !b.blocked && (isGitHubRecord(r)
     ? !!s.github?.active && b.github.poll === poll && b.github.verification === "verified" && b.github.authEpoch === authEpoch
     : !!s.telegram?.active && telegramLive(b, run));
+  const holdArtifact = (r: ProviderRecord) => {
+    if (!live(r)) return;
+    if (!b.holds.has(r.messageId)) b.ctx.ui.notify("An inbox artifact cannot be verified; delivery was held.", "error");
+    b.holds.set(r.messageId, "artifact unavailable or digest mismatch");
+  };
   for (const r of ordered) {
     if (r.status !== "pending") continue;
     if (startup ? !ownStartup && !isPassiveDelivery(r) : isPassiveDelivery(r) && !persistedSession) continue;
@@ -167,9 +176,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       path = b.inbox.exposedPath(r);
     } catch {
       if (!b.coordinator.bound(b)) return;
-      if (!live(r)) continue;
-      if (!b.holds.has(r.messageId)) b.ctx.ui.notify("An inbox artifact cannot be verified; delivery was held.", "error");
-      b.holds.set(r.messageId, "artifact unavailable or digest mismatch");
+      holdArtifact(r);
       continue;
     }
     if (!b.coordinator.bound(b)) return;
@@ -184,14 +191,37 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       b.holds.set(r.messageId, "over 128 KiB inline limit");
       continue;
     }
-    const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody);
+    const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody,
+      ref => b.inbox.exposedFilePath(ref));
     const size = Buffer.byteLength(text);
     if (!isGitHubRecord(r) && r.source.reference && size > inlineLimit) {
       b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
       continue;
     }
-    b.holds.delete(r.messageId);
     if (startup && bytes + size > fanInBytes) break;
+    if (!isGitHubRecord(r)) {
+      const files = new Map(telegramFiles(r.source).map(ref => [ref.digest + ":" + ref.size + ":" + ref.fileName, ref]));
+      for (const key of files.keys()) if (verified.has(key)) files.delete(key);
+      // Budget the whole candidate before opening any file, charging failed reads too.
+      const required = [...files.values()].reduce((total, ref) => total + ref.size, 0);
+      const parent = r.source.reference?.attachment;
+      const largeReaction = firstFile && r.source.reaction && parent && parent !== "unavailable" && "presentation" in parent && files.size === 1;
+      if (startup && required && fileBytes + required > fanInFileBytes && !largeReaction) break;
+      try {
+        for (const [key, ref] of files) {
+          firstFile = false;
+          fileBytes += ref.size;
+          await b.inbox.readFileArtifact(ref, ref.size);
+          if (!b.coordinator.bound(b)) return;
+          verified.add(key);
+        }
+      } catch {
+        if (!b.coordinator.bound(b)) return;
+        holdArtifact(r);
+        continue;
+      }
+    }
+    b.holds.delete(r.messageId);
     bytes += size;
     const attempt: ProviderRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
     selected.push({ record: r, attempt, text, bodyStart: text.length - body.length });

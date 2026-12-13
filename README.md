@@ -51,9 +51,13 @@ By default, the bot listens in the current repository for requests from your ver
 
 ### Telegram
 
+Before processing user data, review [consent, encryption and retention requirements](docs/behavior.md#telegram-data-protection-and-retention).
+
 Open `/bot-config` → **Telegram**. Create, select or import a bot and follow the [setup](docs/behavior.md#setup-and-controls) in Pi. Then send it a message in Telegram.
 
 As an authorized operator, you can also add your bot to groups, where it can follow the conversation and reply when useful. Before adding it, review and share the [group disclosure and consent instructions](docs/behavior.md#group-conversations). Ordinary human messages require both sender authorization and individual consent.
+
+Send a document or photo with or without a caption. Pi gets a [verified local path or an unavailable reason](docs/behavior.md#receiving-telegram-files). [File uploads](docs/behavior.md#telegram-file-uploads) are off by default. Enable them only if your host allows raw file access and disclosure. Then try: “Send ./report.pdf to the Release topic as a document.”
 
 Keep Pi running to receive messages. Both providers can run in the same session and share the agent's context, not separate privacy boundaries. Replies are not forwarded automatically.
 
@@ -69,7 +73,7 @@ Keep Pi running to receive messages. Both providers can run in the same session 
 
 Ask your agent to reply on GitHub or Telegram, or start a conversation in an authorized Telegram chat or topic: “Send the test results to the Release topic.” No prior message there is needed. Reactions are messages, not predefined workflow commands.
 
-**Upgrading?** [`bot_send({destination, body})`](docs/behavior.md#publishing-messages) replaces `bot_reply`. Update explicit tool allowlists and callers. [Do not downgrade](docs/behavior.md#inbox-and-recovery) sessions with standalone sends.
+**Upgrading?** [`bot_send({destination, body})`](docs/behavior.md#publishing-messages) replaces `bot_reply`. Update explicit tool allowlists and callers. [Do not downgrade](docs/behavior.md#inbox-and-recovery) sessions with standalone sends, attachments or upload grants.
 
 ## Multiple bots
 

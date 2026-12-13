@@ -310,7 +310,9 @@ prefix independently.
 ## Publishing messages
 
 Use `bot_send({destination, body})` for an intentional external publication.
-Only these two nonempty string fields are accepted. Copy an exact GitHub URL or
+Text-only sends require a nonblank body. Only Telegram accepts an optional
+[attachment](#telegram-file-uploads), which makes the body an optional caption.
+Copy an exact GitHub URL or
 [Telegram reference](#telegram-destinations) from the current configuration
 notice, an accepted envelope or a registered result. Never infer authority
 from a name or disclose unrelated private context. Ordinary assistant output
@@ -327,7 +329,8 @@ callable through native Code Mode when active and permitted. Both paths use the
 same execution and authorization, including Pi’s tool selection and permission
 hooks. Herdsman is optional; a restricted role must explicitly allow the tool
 under its existing policy. Code Mode does not grant Bash or bypass that policy.
-The tool is an append-only external write, not a read or an idempotent API.
+The tool publishes externally; it is not an idempotent API. File publication
+requires separate authority to read local bytes.
 
 Scripts can use the tool’s structured result without parsing text:
 
@@ -360,7 +363,7 @@ outcomes. Pi’s `isError` is set for `failed`, `uncertain` and even `published`
 with `registered: false`. A session-scoped intent
 is saved before submission under the exact native tool-call ID, including
 nested IDs such as
-`<parent id>/<n>`. A repeated ID with the same destination and body does not
+`<parent id>/<n>`. A repeated ID with the same request fingerprint does not
 submit again; reusing the ID with a different fingerprint is rejected. This
 is not remote idempotency. An account switch does not change the intent's
 original author or permit reposting. A previous outcome is disclosed only
@@ -439,11 +442,12 @@ a binding does not free an ID for reuse. Startup recovery changes saved in-fligh
 publication intents to uncertain, not to pending publication. Provider reconnection
 does not run session recovery.
 
-Standalone Telegram intents extend v6 without a migration or reset. Existing
-message targets, artifacts, transcript entries (including historical tool
+Standalone Telegram intents, attachments and upload grants extend v6 without
+a migration or reset. Existing message targets, artifacts, transcript entries
+(including historical tool
 names) and receipt envelopes are unchanged. **Do not reopen a session with
-an older binary once it contains standalone intents**: older readers cannot
-validate them. History retains the requested destination separately from any
+an older binary after saving standalone intents, attachments or an upload
+grant**: older readers cannot validate them. History retains the requested destination separately from any
 verified result. Removing a chat, migrating it or changing topic metadata
 does not invalidate earlier records or authorize new sends.
 
@@ -543,6 +547,38 @@ The 30-second uncertainty grace is not a normal acknowledgement delay.
 ## Telegram
 
 Telegram uses a dedicated bot per session. See [development evidence](#development-evidence) for verification scope.
+
+### Telegram data protection and retention
+
+Before processing user data in production, assess applicable law and
+[Telegram’s Bot Developer Terms, §4](https://telegram.org/tos/bot-developers#4-privacy).
+Provide an accessible privacy policy, explain what you collect, why, who
+receives it (including model providers), and how to withdraw consent or
+request deletion. Obtain individual, explicit, active and revocable consent
+for the intended use of voluntarily submitted data. Include files, captions,
+metadata and possible onward disclosure. Pairing, sender authorization and
+an operator’s upload grant are not substitutes for informed consent.
+
+Use a compliant deployment with **user data encrypted at rest and keys stored
+separately**. Pi Bots does not supply that encryption. Private permissions
+are not encryption, and disk encryption alone does not establish compliance.
+Operators are responsible for access controls, secure operation, breach
+notification and deletion without undue delay when required, including on
+request or when data is no longer needed, subject to applicable law.
+
+There is no automatic expiry or garbage collection. Budget for received files,
+submitted snapshots (even for failed or uncertain sends) and unreferenced
+files left by interrupted saves. Discarding, unlinking, withdrawing consent
+and archiving are not erasure. Plan deletion across the inbox, archives,
+Pi transcripts, profile artifacts, copies, provider storage and backups.
+Do not remove individual artifacts from active history: verification will
+fail. To retire a session, resolve outstanding sends, release its bot
+assignment through settings and stop all profile writers. Under exclusive
+control identify its canonical files and matching public hard links and
+reservation links **before** removing them and the session data. Removing
+one name does not erase the other links. Preserve other sessions’ files,
+credentials and reservations. Retiring history loses local receipts and
+deduplication evidence; do not resume from partial state.
 
 ### Setup and controls
 
@@ -831,16 +867,18 @@ Supported rich content is stored as the structured rich-message JSON, not
 as reconstructed Markdown. Oversized accepted artifacts remain intact. Eligible bot authors may
 supply passive group context under the policy below. Other bot senders, anonymous and
 forwarded messages, and channel posts are excluded.
-Edits, inbound documents and arbitrary media,
+Edits, unsupported media,
 unsupported rich blocks, service messages and Guest Mode are not ordinary
 request inputs. The transport does not turn a caption or a text projection
 of unsupported content into a partial request.
 
 For unaddressed replies and all peer bot messages, Pi Bots retains the verified reply relationship but
-omits the embedded author, parent body and quote. The sender's own message
+omits the embedded author, parent body, attachment and quote. The sender's own message
 is unchanged. For addressed same-chat/same-topic replies, the envelope
-also includes the referenced message identity, observed author, available
-plain or rich content and any selected text/rich quote supplied by Telegram.
+also includes the referenced message identity, available author and plain
+or rich content, and any selected text/rich quote supplied by Telegram.
+For a protected media parent, reply addressing still applies, but Pi Bots
+omits the parent author and does not resolve a local file.
 The original incoming artifact remains unchanged. Referenced content is
 stored separately under its verified digest; the first accepted snapshot is
 immutable. Cross-chat/topic replies and downloading referenced media are
@@ -867,6 +905,47 @@ is explicitly unavailable. For new publications, exact submitted Markdown is
 stored before publication; it is not claimed to be a snapshot of Telegram's
 rendering. Neither feature creates additional reply destinations or changes
 session/account ownership. No additional polling or history retrieval.
+
+### Receiving Telegram files
+
+An eligible ordinary message can carry one document, photo, audio, voice,
+video, video note, animation or sticker. Album items are separate messages.
+An animation’s compatibility document is not a second file. For photos Pi Bots
+prefers variants not known to exceed the limit, then the largest pixel area,
+then the largest declared size. It downloads only the selected variant,
+not thumbnails or alternate versions. These are Telegram’s bytes, not
+necessarily the sender’s original. The exact caption and entities are kept;
+no caption means an empty body. Captions can address requests but cannot pair
+a bot or change consent. Unsupported combinations are not caption-only requests.
+
+Reception rules apply before acquisition and again before admission. The
+receiver attempts one sequential hosted Bot API transfer (60 seconds across
+`getFile` and download, 20,000,000 bytes maximum). Pi Bots skips downloads for known
+oversize files and when protection is signaled on the message or supplied
+chat data; ordinary chat objects need not include a protection flag.
+The inbox records either verified bytes or a terminal reason: `too_large`,
+`protected`, `unavailable` or `transfer_failed`. A missing file or transfer
+failure need not block later messages. Credential errors, receiver conflicts, cancellation and
+local persistence failures do not count as unavailable files. Accepted
+outcomes are durable before acknowledgement. Replay verifies existing
+history without downloading again; resend as a new message to try again.
+
+Received files and outgoing snapshots use the session’s
+`attachments/<sha256>/<safe-file-name>` directory structure, not profile-wide
+aliases. Reusing verified bytes does not merge messages. Pi receives a text
+envelope with metadata, size, SHA-256 and a verified local path (not inline
+media), or a reason without a path. Treat files and supplied names and MIME
+types as untrusted; do not automatically execute or extract them. A receipt
+confirms the envelope, not that anyone inspected the file. Missing or corrupt
+accepted bytes hold delivery rather than changing history. No new 👀 is sent
+for an unavailable current attachment or unverifiable file.
+
+Eligible reactions and addressed replies can refer to an authorized, known
+target’s accepted attachment or registered submitted snapshot. The latter
+shows the bytes submitted, not what Telegram displayed. Unknown parent files
+are not fetched. Startup verifies up to 20,000,000 bytes per batch across
+distinct file references; a reaction to a submitted file can use up to
+50,000,000 bytes if verified first. Binary bytes do not consume the text budget.
 
 ### Peer bot context
 
@@ -905,7 +984,7 @@ terms, disclosure and privacy permissions permit it. See
 
 Telegram reuses the [durable inbox and receipt checks](#inbox-and-recovery).
 The native card uses `pi-bots-telegram`, with an ordinary user-message fallback
-for a first request without a verifiable transcript. Oversized artifacts
+for a first request without a verifiable transcript. Oversized text artifacts
 (over 128 KiB) and contextual envelopes over 128 KiB are held for inspection,
 not truncated. Fan-in still uses the total envelope byte budget. Delivery
 is not task completion.
@@ -964,9 +1043,60 @@ General message or standalone General intent. A reply can acquire a generic
 thread ID equal to the root message ID; its reference retains that thread
 without changing the original. Named topic replies retain the native topic ID.
 
+#### Telegram file uploads
+
+Uploads are **off by default**, independently of reception and Telegram
+writes. In `/bot-config` → Telegram → **File uploads**, confirm the displayed
+canonical working directory only if you authorize raw-byte disclosure from
+that workspace **and** verified files received in this session. Both the
+grant and writes must be enabled. Disable File uploads to revoke the grant;
+changing working directory invalidates its use. Confirm again after relinking.
+Reception alone never grants upload authority.
+
+**Host requirement:** Leave uploads disabled unless the host explicitly
+permits these reads and disclosures. The extension reads bytes with process
+permissions, not through Pi’s read tool. A tool allowlist or customized read
+tool does not enforce filesystem restrictions here. Pi `tool_call` policies
+can inspect `attachment.path` and block `bot_send` itself. There is no universal
+Pi raw-byte authorization check or sandbox detector. Use a trusted workspace
+and host isolation where needed: portable path checks cannot protect against
+a hostile concurrent directory writer or arbitrary extension code.
+
+Use a relative workspace path or an absolute path inside the granted root.
+Choose a nonempty regular file, not a symlink, hard link, device, traversal
+path or Pi profile/session file. Pi Bots excludes known profile and session
+directories, including the directory containing the active transcript. The
+only alternative to a workspace file is an exact verified path from available
+received history in this session, not
+an arbitrary snapshot or another session’s file. Never infer permission to
+share a file from its presence. GitHub rejects attachments before file access.
+
+~~~js
+bot_send({ destination: "telegram:710:42:0", attachment: { path: "./report.pdf" } })
+bot_send({ destination: "telegram:710:-1001234567890:25:183", body: "Dashboard",
+  attachment: { path: "./chart.png", presentation: "photo" } })
+~~~
+
+Send one file per call. The optional body is a literal Unicode caption, not
+Markdown (Pi Bots limit: 1,024 UTF-16 code units). No extra fields, splitting
+or automatic fallback. The default **document** allows 50,000,000 bytes;
+explicit **photo** allows JPEG or PNG up to 10,000,000 bytes. Telegram can
+reject dimensions or aspect ratio and may transform photos. Use a document
+when the original bytes matter. Existing destination rules apply; channel
+direct-message topics are not supported.
+
+Only one file call can prepare or upload at a time per Telegram operation.
+Pi Bots snapshots the bytes before saving the intent and submits those bytes,
+not a reopened source path. The fingerprint binds destination, caption,
+file digest, size, safe filename and presentation. Changing the file cannot
+repurpose a call ID. The upload deadline is 90 seconds. A verified result
+confirms native message identity and representation, not a cloud byte hash.
+An ambiguous response or timeout after submission is uncertain; do not retry
+or switch formats automatically.
+
 #### Telegram publication and feedback
 
-The body must be nonblank, valid Unicode and at most 256 KiB in UTF-8. At up
+Without an attachment, the body must be nonblank, valid Unicode and at most 256 KiB in UTF-8. At up
 to 32,768 Unicode code points the extension selects native rich Markdown;
 Telegram's own rich-content limits still apply. Above that threshold it
 selects one exact UTF-8 Markdown document: `message.md` for a standalone

@@ -1,12 +1,12 @@
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isMessageTarget, matchesTelegramStandaloneRoute, validTelegramDestination, type TelegramDestination,
-  addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, type TelegramIncoming, type TelegramTarget,
+  addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, validTelegramFile, type TelegramFile, type TelegramIncoming, type TelegramTarget,
   type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput,
   type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
   type TelegramGroupDetails, type TelegramChat,
 } from "./model.ts";
-import { digest } from "../core/model.ts";
+import { digest, safeFileName } from "../core/model.ts";
 
 export type TelegramIdentity = {
   botId: string;
@@ -41,6 +41,9 @@ export class TelegramError extends Error {
 }
 
 const MAX_ID = 2 ** 52 - 1;
+export const inboundLimit = 20_000_000;
+export const documentLimit = 50_000_000;
+export const photoLimit = 10_000_000;
 const MAX_RESPONSE = 8 * 1024 * 1024;
 const MAX_ACK_AGE = 60_000;
 const tokenPattern = /^([1-9]\d*):[A-Za-z0-9_-]+$/;
@@ -126,8 +129,58 @@ async function responseJson(response: Response): Promise<unknown> {
   }
 }
 
-type Method = "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
+export type TelegramAcquisition = { bytes: Buffer } |
+  { reason: "too_large" | "protected" | "unavailable" | "transfer_failed"; retryAfter?: number };
+
+async function download(response: Response, expected: number | undefined, signal: AbortSignal): Promise<TelegramAcquisition> {
+  if (!response.body) invalid();
+  const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const length = response.headers.get("content-length");
+    if (length !== null) {
+      if (!/^\d+$/.test(length)) invalid();
+      if (Number(length) > inboundLimit) return { reason: "too_large" };
+      if (expected !== undefined && expected !== Number(length)) invalid();
+      expected = Number(length);
+    }
+    const bytes = Buffer.alloc(expected ?? inboundLimit);
+    let size = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) {
+        if (expected !== undefined && size !== expected) invalid();
+        return { bytes: bytes.subarray(0, size) };
+      }
+      if (size + value.length > inboundLimit) return { reason: "too_large" };
+      if (size + value.length > bytes.length) invalid();
+      bytes.set(value, size);
+      size += value.length;
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    cancel();
+    reader.releaseLock();
+  }
+}
+
+type Method = "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
   "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators";
+export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
+export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
+  if (body.length > 1024 || unpairedSurrogate.test(body) || !bytes.length || safeFileName(fileName) !== fileName) {
+    throw new TelegramError("invalid_request", true);
+  }
+  if (presentation === "document" && bytes.length <= documentLimit) return "application/octet-stream";
+  if (presentation === "photo" && bytes.length <= photoLimit) {
+    if (bytes.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) return "image/jpeg";
+    if (bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) return "image/png";
+  }
+  throw new TelegramError("invalid_request", true);
+}
 export type TelegramPublication = "rich" | "document";
 export function selectTelegramPublication(body: string): TelegramPublication {
   if (!body.trim() || unpairedSurrogate.test(body) || Buffer.byteLength(body) > 262_144) throw new TelegramError("invalid_request", true);
@@ -148,9 +201,9 @@ export class TelegramClient {
     this.#fetch = fetcher;
   }
 
-  async #call(method: Method, params: ObjectValue | FormData, signal?: AbortSignal): Promise<unknown> {
+  async #call(method: Method, params: ObjectValue | FormData, signal?: AbortSignal,
+    deadline = AbortSignal.timeout(method === "getUpdates" ? 40_000 : 25_000)): Promise<unknown> {
     if (signal?.aborted) throw new TelegramError("cancelled", true);
-    const deadline = AbortSignal.timeout(method === "getUpdates" ? 40_000 : 25_000);
     const multipart = params instanceof FormData;
     let response: Response;
     try {
@@ -187,6 +240,50 @@ export class TelegramClient {
     if (definitive) throw new TelegramError("rejected", true);
     if (response.status >= 500 || (code !== undefined && code >= 500)) throw new TelegramError("unavailable");
     return invalid();
+  }
+
+  async acquire(file: TelegramFile, protectedContent: boolean, signal?: AbortSignal): Promise<TelegramAcquisition> {
+    if (signal?.aborted) throw new TelegramError("cancelled", true);
+    if (protectedContent) return { reason: "protected" };
+    if (file.declaredSize !== undefined && file.declaredSize > inboundLimit) return { reason: "too_large" };
+    const deadline = AbortSignal.timeout(60_000);
+    const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    try {
+      const result = object(await this.#call("getFile", { file_id: file.fileId }, signal, deadline));
+      combined.throwIfAborted();
+      fileString(result.file_id);
+      if (result.file_unique_id !== file.fileUniqueId) invalid();
+      const size = result.file_size === undefined ? file.declaredSize : integer(result.file_size, 0, Number.MAX_SAFE_INTEGER);
+      if (size !== undefined && size > inboundLimit) return { reason: "too_large" };
+      if (file.declaredSize !== undefined && file.declaredSize !== size) invalid();
+      if (!result.file_path) return { reason: "unavailable" };
+      const segments = string(result.file_path).split("/");
+      if (segments.some(s => !s.trim() || s === "." || s === ".." || /[\p{Cc}\\?#%:]/u.test(s))) invalid();
+      const response = await this.#fetch("https://api.telegram.org/file/bot" + this.#token + "/" +
+        segments.map(encodeURIComponent).join("/"), { redirect: "error", signal: combined });
+      if (response.redirected || response.status !== 200 || combined.aborted) {
+        void response.body?.cancel().catch(() => undefined);
+        combined.throwIfAborted();
+        if (response.redirected) invalid();
+        if (response.status === 401) throw new TelegramError("credential");
+        if (response.status === 409) throw new TelegramError("conflict");
+        if (response.status === 429) {
+          const retry = Number(response.headers.get("retry-after"));
+          return { reason: "transfer_failed", retryAfter: Number.isSafeInteger(retry) && retry > 0 ? retry : 60 };
+        }
+        if ([400, 403, 404, 410].includes(response.status)) return { reason: "unavailable" };
+        invalid();
+      }
+      return await download(response, size, combined);
+    } catch (error) {
+      if (signal?.aborted) throw new TelegramError("cancelled");
+      if (error instanceof TelegramError) {
+        if (error.kind === "credential" || error.kind === "conflict") throw error;
+        if (error.kind === "rejected") return { reason: "unavailable" };
+        if (error.kind === "rate_limited") return { reason: "transfer_failed", retryAfter: error.retryAfter ?? 60 };
+      }
+      return { reason: "transfer_failed" };
+    }
   }
 
   async getMe(signal?: AbortSignal): Promise<TelegramIdentity> {
@@ -291,8 +388,8 @@ export class TelegramClient {
       reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
   }
 
-  async publish(target: TelegramDestination, body: string, mode: TelegramPublication, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
-    if (!validTelegramDestination(target) || target.botId !== this.#botId || selectTelegramPublication(body) !== mode ||
+  async publish(target: TelegramDestination, body: string, mode: TelegramPublication | TelegramUpload, signal?: AbortSignal, general = false): Promise<TelegramTarget> {
+    if (!validTelegramDestination(target) || target.botId !== this.#botId || (typeof mode === "string" && selectTelegramPublication(body) !== mode) ||
       (general && (!isMessageTarget(target) || !target.chatId.startsWith("-")))) throw new TelegramError("invalid_request", true);
     const anchored = isMessageTarget(target);
     // Only standalone destinations encode General as logical topic 1.
@@ -307,8 +404,16 @@ export class TelegramClient {
       form.set("chat_id", target.chatId);
       if (threadId !== undefined) form.set("message_thread_id", String(threadId));
       if (reply) form.set("reply_parameters", JSON.stringify(reply));
-      form.set("document", new Blob([body], { type: "text/markdown;charset=utf-8" }), anchored ? "reply.md" : "message.md");
-      sent = await this.#call("sendDocument", form, signal);
+      if (mode === "document") {
+        form.set("document", new Blob([body], { type: "text/markdown;charset=utf-8" }), anchored ? "reply.md" : "message.md");
+        sent = await this.#call("sendDocument", form, signal);
+      } else {
+        const type = validateTelegramUpload(body, mode);
+        if (body) form.set("caption", body);
+        if (mode.presentation === "document") form.set("disable_content_type_detection", "true");
+        form.set(mode.presentation, new Blob([Uint8Array.from(mode.bytes)], { type }), mode.fileName);
+        sent = await this.#call(mode.presentation === "document" ? "sendDocument" : "sendPhoto", form, signal, AbortSignal.timeout(90_000));
+      }
     }
     const message = object(sent);
     const location = locator(message);
@@ -343,7 +448,13 @@ export class TelegramClient {
       }
     }
     if (mode === "rich") array(object(message.rich_message).blocks);
-    else {
+    else if (typeof mode !== "string") {
+      if ((message.caption === undefined ? "" : string(message.caption)) !== body ||
+        "text" in message || "rich_message" in message || otherMedia.some(key => key in message)) invalid();
+      const media = primaryFile(message);
+      if (media?.kind !== mode.presentation || (media.kind === "document" &&
+        media.declaredSize !== undefined && media.declaredSize !== mode.bytes.length)) invalid();
+    } else {
       const document = object(message.document);
       if (!string(document.file_id).trim() || !string(document.file_unique_id).trim() ||
         (document.file_size !== undefined && integer(document.file_size) !== Buffer.byteLength(body))) invalid();
@@ -353,7 +464,10 @@ export class TelegramClient {
 }
 
 type Entity = { type: string; offset: number; length: number };
+export type TelegramRequest = Omit<TelegramIncoming, "attachment"> & { attachment?: TelegramFile; protectedContent?: true };
 export type TelegramMessage = {
+  attachment?: TelegramFile;
+  protectedContent?: true;
   chatId: string;
   chatType: "private" | "group" | "supergroup";
   topicId?: number;
@@ -383,11 +497,51 @@ export type TelegramUpdate =
 
 // Fail closed if Telegram adds new content fields alongside text. Only metadata
 // understood not to replace the content or substitute an actor is allowlisted.
+const primaryMedia = ["document", "photo", "audio", "voice", "video", "video_note", "animation", "sticker"] as const;
+const otherMedia = ["paid_media", "live_photo", "contact", "dice", "game", "poll", "venue", "location", "story", "checklist", "widget"];
+const mediaFields = [...primaryMedia, "caption", "caption_entities", "media_group_id", "has_media_spoiler", "show_caption_above_media"];
 const ordinaryFields = new Set([
   "message_id", "message_thread_id", "date", "from", "chat", "is_topic_message", "sender_boost_count", "sender_tag",
   "reply_to_message", "external_reply", "quote", "link_preview_options", "has_protected_content", "effect_id",
   "text", "entities", "rich_message", "reply_markup",
 ]);
+function fileString(value: unknown): string {
+  const result = description(value);
+  return result?.trim() ? result : invalid();
+}
+function primaryFile(message: ObjectValue): TelegramFile | undefined {
+  // Animation has a second Document projection for backwards compatibility.
+  const kinds = primaryMedia.filter(k => k in message && !(k === "document" && "animation" in message));
+  if (!kinds.length) return;
+  if (kinds.length !== 1) invalid();
+  const kind = kinds[0];
+  let best: TelegramFile | undefined;
+  let bestArea = 0;
+  for (const raw of kind === "photo" ? array(message.photo) : [message[kind]]) {
+    const value = object(raw);
+    const file = { kind, fileId: value.file_id, fileUniqueId: value.file_unique_id,
+      ...(value.file_size === undefined ? {} : { declaredSize: value.file_size }),
+      ...(value.file_name === undefined ? {} : { originalName: value.file_name }),
+      ...(value.mime_type === undefined ? {} : { mimeType: value.mime_type }) };
+    if (!validTelegramFile(file)) invalid();
+    if (kind === "video_note") integer(value.length);
+    if (kind === "animation" || kind === "sticker" || kind === "video") {
+      integer(value.width);
+      integer(value.height);
+    }
+    if (kind !== "photo") return file;
+    const area = integer(value.width) * integer(value.height);
+    if (!Number.isSafeInteger(area)) invalid();
+    const size = file.declaredSize ?? 0;
+    const bestSize = best?.declaredSize ?? 0;
+    const fits = size <= inboundLimit;
+    if (!best || (fits !== (bestSize <= inboundLimit) ? fits : area > bestArea || (area === bestArea && size > bestSize))) {
+      best = file;
+      bestArea = area;
+    }
+  }
+  return best ?? invalid();
+}
 function splitsSurrogate(text: string, index: number): boolean {
   const code = text.charCodeAt(index);
   return code >= 0xDC00 && code <= 0xDFFF;
@@ -611,13 +765,20 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
       : ignored;
   }
   const sender = m.from === undefined ? undefined : user(m.from);
-  if (!sender || m.sender_chat !== undefined || (chatType === "private" && (sender.bot || location.chatId !== sender.id))) return ignored;
+  if (!sender || m.sender_chat !== undefined || chat.is_direct_messages === true || (chatType === "private" && (sender.bot || location.chatId !== sender.id))) return ignored;
   context.sender = sender.peer;
   // Service messages without a request-shaped payload are ordinary activity.
-  const media = ["animation", "audio", "document", "paid_media", "photo", "live_photo", "sticker", "video", "video_note", "voice",
-    "contact", "dice", "game", "poll", "venue", "location", "story", "checklist"].some(k => k in m);
+  const media = primaryMedia.some(k => k in m) || otherMedia.some(k => k in m);
   if (m.text === undefined && m.rich_message === undefined && m.caption === undefined && !media) return ignored;
-  let unsupported = Object.keys(m).some(k => !ordinaryFields.has(k)) || (m.text === undefined && m.rich_message === undefined);
+  let attachment: TelegramFile | undefined;
+  try { attachment = primaryFile(m); }
+  catch (error) { if (!(error instanceof TelegramError)) throw error; }
+  let unsupported = Object.keys(m).some(k => !ordinaryFields.has(k) && !(attachment && mediaFields.includes(k))) ||
+    (attachment ? m.text !== undefined || m.rich_message !== undefined ||
+      (m.caption_entities !== undefined && m.caption === undefined) ||
+      (m.media_group_id !== undefined && !description(m.media_group_id)?.trim()) ||
+      [m.has_media_spoiler, m.show_caption_above_media, m.has_protected_content, chat.has_protected_content]
+        .some(v => v !== undefined && typeof v !== "boolean") : m.text === undefined && m.rich_message === undefined);
   const text = m.text === undefined ? undefined : string(m.text);
   if (m.entities !== undefined && text === undefined) invalid();
   const entities = m.entities === undefined || text === undefined ? [] : array(m.entities).map(v => entity(v, text));
@@ -645,9 +806,13 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
       topic = topicObservation(reply, original.messageId, original.topicId);
       const content = referencedContent(reply);
       referenceBody = content?.body;
+      const hasMedia = primaryMedia.some(k => k in reply);
+      // Do not supply the author evidence needed to resolve a protected parent to local bytes.
+      const protectedMedia = hasMedia && (reply.has_protected_content || object(reply.chat).has_protected_content || chat.has_protected_content);
       reference = { messageId: original.messageId, origin: "telegram",
-        author: author && !Object.hasOwn(reply, "sender_chat") ? { ...author.peer, id: author.id, bot: author.bot } : undefined,
+        author: author && !protectedMedia && !Object.hasOwn(reply, "sender_chat") ? { ...author.peer, id: author.id, bot: author.bot } : undefined,
         content: content ? { format: content.format, digest: digest(content.body) } : undefined,
+        ...(hasMedia ? { attachment: "unavailable" as const } : {}),
         quote: selectedQuote(m.quote) };
     }
   }
@@ -656,6 +821,8 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   // Never address or pair from a parallel text projection of a rich message.
   const message: TelegramMessage = { ...location, chatType, senderId: sender.id, ...(sender.bot ? { senderBot: true as const } : {}),
     context, topic, replyBotId, reference, referenceBody,
+    ...(attachment ? { attachment } : {}),
+    ...(attachment && (m.has_protected_content || chat.has_protected_content) ? { protectedContent: true as const } : {}),
     text: rich ? undefined : text ?? caption, entities: rich ? [] : text === undefined ? captionEntities : entities, rich: usableRich };
   // General may have a generic reply thread. Only the native topic flag
   // identifies a forum thread; locator rejects flagged messages without an ID.
@@ -671,7 +838,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
 /** Recognize controls only on supported, decoded message updates. Authorization is separate. */
 export function telegramConversationConsent(identity: TelegramIdentity, message: TelegramMessage): boolean | undefined {
   const { text, entities } = message;
-  if (message.chatType === "private" || message.senderBot || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
+  if (message.attachment || message.chatType === "private" || message.senderBot || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
   const command = entities[0];
   if (command.type !== "bot_command" || command.offset !== 0 || command.length !== text.length) return;
   const match = /^\/(allow|revoke)_conversation@([A-Za-z0-9_]+)$/.exec(text);
@@ -707,13 +874,15 @@ export function telegramMessageSource(identity: TelegramIdentity, message: Teleg
   return { target, senderId, ...(message.senderBot ? { senderBot: true as const } : {}), triggeredAt, addressing,
     ...(message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
 }
-export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramIncoming | undefined {
-  const body = message.rich ? JSON.stringify(message.rich) : message.text;
+export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramRequest | undefined {
+  const body = message.rich ? JSON.stringify(message.rich) : message.text ?? "";
   const source = telegramMessageSource(identity, message);
-  if (!body?.trim() || !source) return;
+  if ((!body.trim() && !message.attachment) || !source) return;
   return { provider: "telegram", id: telegramEventId(source.target), ...source, body,
     context: message.context ? { ...message.context, botUsername: identity.username } : undefined,
     reference: message.reference, referenceBody: message.referenceBody,
+    ...(message.attachment ? { attachment: message.attachment } : {}),
+    ...(message.attachment && message.protectedContent ? { protectedContent: true as const } : {}),
     format: message.rich ? "rich" : "text", ...(message.rich ? {} : { entities: message.entities }) };
 }
 

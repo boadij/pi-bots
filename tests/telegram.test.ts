@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
+import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
 
 const token = "123:synthetic_test_token";
@@ -495,6 +495,145 @@ void test("document reply may omit size but still requires document and destinat
   }
 });
 
+const nativeFile = { file_id: "file", file_unique_id: "unique" };
+const photo = { ...nativeFile, width: 100, height: 100 };
+const descriptor = { kind: "document", fileId: "old", fileUniqueId: "unique" } as const;
+
+void test("decode one primary file, retaining caption entities but not granting consent", async () => {
+  const command = "/allow_conversation@alias";
+  const kinds = ["document", "photo", "animation", "video", "video_note", "audio", "voice", "sticker"];
+  const items = await receive(kinds.map((kind, i) => update(i + 1, {
+    ...base, message_id: 50 + i, [kind]: kind === "photo" ? [
+      { ...photo, width: 300, file_size: inboundLimit + 1 }, { ...photo, width: 10, file_size: 1000 },
+      photo, { ...photo, file_size: 10, file_id: "selected" }, { ...photo, file_size: 10 },
+    ] : { ...photo, length: 10 },
+    ...(kind === "animation" ? { document: nativeFile, has_protected_content: true } : {}),
+    ...(kind === "document" ? { caption: command, caption_entities: [entity("bot_command", 0, command.length)] } : {}),
+    ...(kind === "photo" ? { media_group_id: "album", caption: "🌕 @alias", caption_entities: [entity("mention", 3, 6)] } : {}),
+  })));
+  for (const [i, item] of items.entries()) {
+    assert.equal(item.kind, "message");
+    assert.equal(telegramConversationConsent(identity, item.message), undefined);
+    const request = normalizeTelegramMessage(identity, item.message)!;
+    assert.equal(request.attachment?.kind, kinds[i]);
+    assert.equal(request.attachment?.fileId, i === 1 ? "selected" : "file");
+    assert.equal(request.body, i === 0 ? command : i === 1 ? "🌕 @alias" : "");
+    assert.equal(request.protectedContent, i === 2 ? true : undefined);
+    assert.equal(request.addressing.kind, i < 2 ? "username" : "unaddressed");
+  }
+});
+
+void test("unsupported or malformed media never becomes a caption-only request", async () => {
+  const items = await receive([{ photo: [photo] }, { paid_media: {} }, { live_photo: {} }, { widget: {} }, { text: "parallel" },
+    { document: { ...nativeFile, file_size: -1 } }, { document: { ...nativeFile, file_name: "a".repeat(513) } },
+    { document: { ...nativeFile, file_id: " " } }, { document: undefined, photo: [{ ...photo, width: 0 }] },
+    { forward_origin: {} }, { chat: { ...chat, has_protected_content: true } }]
+    .map((fields, i) => update(i + 1, { ...base, document: nativeFile, caption: "hello", ...fields })));
+  assert.deepEqual(items.map(item => item.kind), [...Array<string>(9).fill("unsupported"), "ignored", "message"]);
+  const last = items.at(-1)!;
+  assert.equal(last.kind, "message");
+  assert.equal(last.message.protectedContent, true);
+});
+
+void test("getFile binds refreshed identity, fixed encoded URL, bounds and actual bytes", async () => {
+  const file = { ...nativeFile, file_path: "docs/test file.pdf" };
+  const requests: string[] = [];
+  const client = new TelegramClient(token, async (input, init) => {
+    requests.push(String(input));
+    assert.equal(init?.redirect, "error");
+    if (init?.method === "POST") {
+      assert.equal(init.body, JSON.stringify({ file_id: "old" }));
+      return ok(file);
+    }
+    return new Response(new Uint8Array([0, 255]));
+  });
+  assert.deepEqual(await client.acquire(descriptor, true), { reason: "protected" });
+  assert.deepEqual(await client.acquire({ ...descriptor, declaredSize: inboundLimit + 1 }, false), { reason: "too_large" });
+  assert.deepEqual(await client.acquire(descriptor, false), { bytes: Buffer.from([0, 255]) });
+  assert.deepEqual(requests, ["https://api.telegram.org/bot" + token + "/getFile",
+    "https://api.telegram.org/file/bot" + token + "/docs/test%20file.pdf"]);
+  for (const fields of [{ file_unique_id: "wrong" }, { file_id: "" }, { file_size: 3 },
+    ...["/doc", "../doc", "a//b", "a/./b", "a\\b", "a?b", "a#b", "%2e%2e/doc", "https://other", "a\nb"].map(file_path => ({ file_path }))]) {
+    let calls = 0;
+    const bad = fixture(() => { calls++; return ok({ ...file, ...fields }); });
+    assert.deepEqual(await bad.acquire({ ...descriptor, declaredSize: 2 }, false), { reason: "transfer_failed" });
+    assert.equal(calls, 1);
+  }
+  assert.deepEqual(await fixture(() => ok(nativeFile)).acquire(descriptor, false), { reason: "unavailable" });
+});
+
+void test("acquisition cancels oversized and interrupted streams and sanitizes failures", async () => {
+  const acquire = (result: () => Response, signal?: AbortSignal) => new TelegramClient(token, async (_, init) =>
+    init?.method === "POST" ? ok({ ...nativeFile, file_path: "doc" }) : result()).acquire(descriptor, false, signal);
+  for (const response of [() => new Response("short", { headers: { "content-length": "8" } }),
+    () => new Response(null, { status: 302 }), () => Object.defineProperty(new Response("ok"), "redirected", { value: true }),
+    () => new Response(new ReadableStream({ start(c) { c.error(new Error(token)); } })), () => { throw new Error(token); }]) {
+    assert.deepEqual(await acquire(response), { reason: "transfer_failed" });
+  }
+  for (const status of [401, 409]) await assert.rejects(acquire(() => new Response(token, { status })),
+    { kind: status === 401 ? "credential" : "conflict" });
+  assert.deepEqual(await acquire(() => new Response(null, { status: 429, headers: { "retry-after": "3" } })),
+    { reason: "transfer_failed", retryAfter: 3 });
+  let cancelled = 0;
+  const oversize = new ReadableStream({ start(c) { c.enqueue(new Uint8Array(inboundLimit)); c.enqueue(new Uint8Array(1)); }, cancel() { cancelled++; } });
+  assert.deepEqual(await acquire(() => new Response(oversize)), { reason: "too_large" });
+  const controller = new AbortController();
+  const pending = new ReadableStream({ cancel() { cancelled++; } });
+  await assert.rejects(acquire(() => { setImmediate(() => controller.abort()); return new Response(pending); }, controller.signal), { kind: "cancelled" });
+  assert.equal(cancelled, 2);
+  assert.equal(pending.locked, false);
+});
+
+for (const presentation of ["document", "photo"] as const) void test("multipart " + presentation + " preserves native routing and literal caption", async () => {
+  const upload = { bytes: Buffer.from([255, 216, 255, 0]), fileName: "snapshot.jpg", presentation };
+  const forum = { ...chat, is_forum: true };
+  for (const [conversation, topicId, anchored] of [[{ id: 42, type: "private" }], [{ id: -73, type: "group" }], [chat],
+    [forum, 1], [forum, 13], [forum, 13, true], [forum, undefined, true]] as const) {
+    const named = topicId === 13;
+    const general = !!anchored && !named;
+    const destination = { botId: "123", chatId: String(conversation.id), topicId, ...(anchored ? { messageId: 50 } : {}) };
+    const caption = anchored ? "**literal** 🌕" : "";
+    const client = fixture(async (method, form) => {
+      assert.equal(method, presentation === "document" ? "sendDocument" : "sendPhoto");
+      assert.ok(form instanceof FormData);
+      assert.equal(form.get("chat_id"), destination.chatId);
+      assert.equal(form.get("message_thread_id"), named ? "13" : null);
+      assert.equal(form.get("reply_parameters"), anchored ? '{"message_id":50,"allow_sending_without_reply":false}' : null);
+      assert.equal(form.get("caption"), caption || null);
+      assert.equal(form.has("parse_mode"), false);
+      assert.equal(form.get("disable_content_type_detection"), presentation === "document" ? "true" : null);
+      const file = form.get(presentation);
+      assert.ok(file instanceof File);
+      assert.equal(file.name, upload.fileName);
+      assert.equal(file.type, presentation === "document" ? "application/octet-stream" : "image/jpeg");
+      assert.deepEqual(Buffer.from(await file.arrayBuffer()), upload.bytes);
+      const original = { chat: conversation, date: base.date, message_id: 50, ...(named ? { message_thread_id: 13, is_topic_message: true } : {}) };
+      return ok({ ...original, from: bot, message_id: 51, caption: caption || undefined,
+        ...(anchored ? { reply_to_message: original } : {}), ...(general ? { message_thread_id: 50 } : {}),
+        [presentation]: presentation === "photo" ? [{ ...photo, file_size: 200 }] : { ...nativeFile, file_size: 4 } });
+    });
+    assert.equal((await client.publish(destination, caption, upload, undefined, general)).messageId, 51);
+  }
+});
+
+void test("invalid uploads never send; mismatched native evidence stays uncertain without fallback", async () => {
+  const upload = { bytes: Buffer.from("89504e470d0a1a0a", "hex"), fileName: "a.png", presentation: "document" as const };
+  let calls = 0;
+  const rejected = fixture(() => { calls++; return Response.json({ ok: false, error_code: 400 }, { status: 400 }); });
+  for (const caption of ["🌕".repeat(513), "\ud800"]) await assert.rejects(rejected.publish(target, caption, upload), { kind: "invalid_request" });
+  await assert.rejects(rejected.publish(target, "", { ...upload, bytes: Buffer.from("bad"), presentation: "photo" }), { kind: "invalid_request" });
+  assert.equal(calls, 0);
+  await assert.rejects(rejected.publish(target, "🌕".repeat(512), upload), { kind: "rejected", definitive: true });
+  const sent = { ...base, message_id: 51, from: bot, reply_to_message: base, document: nativeFile };
+  for (const fields of [{ caption: "wrong" }, { document: { ...nativeFile, file_size: 7 } }, { reply_to_message: undefined },
+    { document: { ...nativeFile, file_unique_id: "" } }, { photo: [photo] }, { document: undefined, photo: [] }]) {
+    const client = fixture(() => { calls++; return ok({ ...sent, ...fields }); });
+    await assert.rejects(client.publish(target, "", { ...upload, presentation: "photo" in fields ? "photo" : "document" }),
+      { kind: "invalid_response", definitive: false });
+  }
+  assert.equal(calls, 7);
+});
+
 void test("native context and topic observations do not turn service activity into requests", async () => {
   const named = { ...base, chat: { ...chat, title: "Pi Bots", is_forum: true },
     from: { ...human, first_name: "Jeffrey", last_name: "Boadi", username: "boadij" } };
@@ -537,6 +676,7 @@ void test("native reply snapshots and quotes do not address or replace the incom
     { ...base, text: "Do this", reply_to_message: { ...parent, from: human, text: "@alias" } },
     { ...base, chat: { id: 42, type: "private" }, message_thread_id: undefined, is_topic_message: undefined,
       text: "Yes", reply_to_message: { ...parent, chat: { id: 42, type: "private" }, message_thread_id: undefined, is_topic_message: undefined } },
+    { ...base, text: "protected", reply_to_message: { ...parent, text: undefined, document: nativeFile, has_protected_content: true } },
   ].map((message, index) => update(index + 1, message)));
   const sources = updates.map(v => v.kind === "message" ? normalizeTelegramMessage(identity, v.message) : undefined);
   assert.equal(sources[0]?.body, "Do this");
@@ -549,10 +689,14 @@ void test("native reply snapshots and quotes do not address or replace the incom
   assert.deepEqual(sources[1]?.reference?.quote?.richTexts, [{ type: "bold", text: "proposal" }]);
   assert.equal(sources[2]?.reference?.messageId, 30);
   assert.equal(sources[2]?.referenceBody, undefined);
+  assert.equal(sources[2]?.reference?.attachment, "unavailable");
   assert.equal(sources[3]?.reference, undefined);
   assert.equal(sources[4]?.addressing.kind, "unaddressed");
   assert.equal(sources[5]?.referenceBody, parent.text);
   assert.equal(sources[5]?.addressing.kind, "private");
+  assert.equal(sources[6]?.addressing.kind, "reply");
+  assert.equal(sources[6]?.reference?.attachment, "unavailable");
+  assert.equal(sources[6]?.reference?.author, undefined);
 });
 
 void test("native reaction updates retain standard and custom emoji changes without a whitelist", async () => {

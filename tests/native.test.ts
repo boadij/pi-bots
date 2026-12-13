@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
-import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, type FauxResponseFactory } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../extensions/core/inbox.ts";
 import { digest, isGitHubRecord, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
@@ -52,8 +52,14 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   c.message.from = b.message.from;
   const d = message(4, "Peer D", { id: Number(groupId), type: "group" });
   d.message.from = b.message.from;
-  const e = message(5, "Request E");
-  const pending = [b];
+  const bytes = Buffer.from([0, 0xff, 0x80, 42]);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const file = { file_id: "temporary", file_unique_id: "fixture", file_size: bytes.length };
+  const { text: caption, ...sender } = message(5, "Request E").message;
+  const e = { update_id: 5, message: { ...sender, caption, document: { ...file, file_name: "fixture.bin" } } };
+  const pending: (typeof b | typeof e)[] = [b];
+  const blocked: unknown[] = [];
+  const uploads: string[] = [];
   const acknowledgements: number[] = [];
   const reactions: number[] = [];
   const errors: string[] = [];
@@ -61,6 +67,7 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const telegramFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     assert.equal(url.origin, "https://api.telegram.org");
+    if (url.pathname === "/file/bot" + token + "/documents/fixture.bin") return new Response(bytes);
     const credential = url.pathname.split("/")[1];
     const method = url.pathname.split("/")[2];
     if (credential === "bot711:synthetic_peer_fixture") {
@@ -75,7 +82,15 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
     if (method === "getChatMemberCount") return ok(3);
     if (method === "getChatMember") return ok({ status: "member", user: { id: 710, is_bot: true, first_name: "Fixture" } });
     if (method === "getChatAdministrators") return ok([]);
+    if (method === "sendDocument" || method === "sendPhoto") {
+      uploads.push(method);
+      return assert.fail("Blocked publication reached Telegram");
+    }
     const body = JSON.parse(String(init?.body));
+    if (method === "getFile") {
+      assert.deepEqual(body, { file_id: file.file_id });
+      return ok({ ...file, file_path: "documents/fixture.bin" });
+    }
     if (method === "setMySettings") {
       assert.deepEqual(body, { can_communicate_with_bots: true });
       return ok(true);
@@ -140,6 +155,11 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
                 await startupGate;
               }
             });
+            pi.on("tool_call", event => {
+              if (event.toolName !== "bot_send") return;
+              blocked.push(event.input);
+              return { block: true, reason: "Fixture policy denied upload" };
+            });
             registerBot(pi, () => agentDir, undefined, undefined, telegramFetch);
           }] },
       });
@@ -193,7 +213,7 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const publication = session.getAllTools().find(tool => tool.name === "bot_send");
   assert.equal(publication?.exposure, "direct");
   assert.deepEqual(session.getActiveToolNames(), ["bot_send"]);
-  assert.deepEqual("required" in publication.parameters && publication.parameters.required, ["destination", "body"]);
+  assert.deepEqual("required" in publication.parameters && publication.parameters.required, ["destination"]);
   await until(async () => (await record(1))?.status === "pending", "fresh passive backlog");
   await until(() => acknowledgements.includes(2), "fresh backlog admitted");
   assert.equal(faux.state.callCount, 0);
@@ -240,19 +260,38 @@ test("native Pi fans in passive peers without extra inference and deduplicates a
   const reopened = SessionManager.open(sessionFile, sessions);
   assert.equal(reopened.getSessionId(), sessionId);
   const resumed = await open(reopened);
-  await delivered(5);
+  const received = await delivered(5);
   await resumed.waitForIdle();
   await until(() => acknowledgements.includes(6), "replayed batch acknowledged");
-  const textE = await exactEnvelope(5, e.message.text);
+  const textE = modelInputs[1].find(text => text.endsWith("\n\n" + caption));
+  assert.ok(textE);
+  assert.equal(received.envelopeDigest, digest(textE));
+  assert.equal(received.contentDigest, digest(caption));
+  assert.deepEqual(await readFile(received.artifactPath), Buffer.from(caption));
+  const metadata = /^Attachment: (.+)$/m.exec(textE);
+  assert.ok(metadata);
+  const attachment = JSON.parse(metadata[1]);
+  assert.equal(attachment.sha256, sha256);
+  assert.equal(attachment.size, bytes.length);
+  assert.equal(attachment.path, join(agentDir, "pi-bots", "sessions", sessionId, "attachments", sha256, "fixture.bin"));
+  assert.deepEqual(await readFile(attachment.path), bytes);
   expected.push({ kind: "custom", text: textE });
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(reopened.getEntries()), expected);
   for (const [i, value] of confirmed.entries()) assert.deepEqual(await record(i + 1), value);
   assert.ok(modelInputs[1].includes(textC));
   assert.ok(modelInputs[1].includes(textD));
-  assert.ok(modelInputs[1].includes(textE));
   assert.equal(faux.state.callCount, 2);
   assert.deepEqual(reactions.sort((x, y) => x - y), [1, 2, 3, 4, 5]);
+  const request = { destination: "telegram:710:42:0", attachment: { path: attachment.path } };
+  faux.setResponses([fauxAssistantMessage(fauxToolCall("bot_send", request), { stopReason: "toolUse" }), response()]);
+  await resumed.prompt("Exercise upload policy");
+  assert.deepEqual(blocked, [request]);
+  const result = resumed.messages.find(message => message.role === "toolResult" && message.toolName === "bot_send");
+  assert.ok(result?.role === "toolResult" && result.isError);
+  assert.deepEqual(result.content, [{ type: "text", text: "Fixture policy denied upload" }]);
+  assert.deepEqual((await snapshot()).replies, {});
+  assert.deepEqual(uploads, []);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
 });

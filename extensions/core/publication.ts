@@ -5,7 +5,16 @@ import type { GitHubState, ProviderReply } from "./model.ts";
 import { telegramReference } from "../telegram/model.ts";
 import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
-export const sendParameters = Type.Object({ destination: Type.String({ minLength: 1 }), body: Type.String({ minLength: 1 }) }, { additionalProperties: false });
+const attachment = Type.Object({
+  path: Type.String({ minLength: 1 }),
+  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")])),
+}, { additionalProperties: false });
+export type AttachmentInput = Static<typeof attachment>;
+export const sendParameters = Type.Object({
+  destination: Type.String({ minLength: 1 }),
+  body: Type.Optional(Type.String()),
+  attachment: Type.Optional(attachment),
+}, { additionalProperties: false });
 const replyFailureReason = Type.Union([
   Type.Literal("not_authorized"), Type.Literal("authority_changed"), Type.Literal("invalid_request"),
   Type.Literal("destination_rejected"), Type.Literal("verification_failed"), Type.Literal("rate_limited"),
@@ -69,11 +78,11 @@ export type ReplyTransaction = ReturnType<typeof replyTransaction>;
 
 export function replyTransaction(coordinator: SessionCoordinator, ctx: ExtensionContext, toolCallId: string, telegramBinding: boolean) {
   const telegramProblems: Partial<Record<ReplyFailureReason, string>> = {
-    not_authorized: "An active, verified session with Telegram writes enabled is required.",
+    not_authorized: "Telegram writes require an active verified session. File publication also requires an upload grant.",
     authority_changed: "Telegram write authority changed before submission; check the session and account.",
-    invalid_request: "Expected a verified Telegram destination, valid call ID and nonblank Markdown body.",
+    invalid_request: "Expected a Telegram destination, valid call ID and nonblank Markdown or one attachment with an optional plain caption.",
     destination_rejected: "The Telegram destination is invalid or outside the current authorized scope.",
-    verification_failed: "Could not verify the Telegram binding or destination.",
+    verification_failed: "Could not verify the Telegram binding, destination or attachment.",
     rate_limited: "Telegram rate limited verification before submission.",
     write_rejected: "Telegram definitively rejected the message.",
   };
@@ -97,7 +106,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
   // Wait for earlier intent commits before concluding that there was no prior publication.
   const reject = (reason: ReplyFailureReason) => coordinator.serialized(async () => withoutFingerprint(reason));
   const reserve = async (b: SessionRuntime, intent: ProviderReply, assertLive: () => void, failure: (error: unknown) => ReplyFailureReason,
-    telegramBody?: string) => b.coordinator.serialized(async () => {
+    telegramBody?: string, attachmentBytes?: Buffer) => b.coordinator.serialized(async () => {
     try { assertLive(); }
     catch (error) { return withoutFingerprint(failure(error)); }
     const state = b.state!;
@@ -110,6 +119,18 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       if (prior.status === "published") return published(prior.provider === "github" ? prior.url : telegramReference(prior.result), true);
       if (prior.status === "failed") return failed("previously_failed");
       return uncertain();
+    }
+    const artifact = intent.provider === "telegram" ? intent.attachment?.artifact : undefined;
+    if (artifact) {
+      if (!attachmentBytes || telegramBody === undefined) return failed("verification_failed");
+      try {
+        const stored = await b.inbox.storeFile(attachmentBytes, artifact.fileName);
+        if (stored.digest !== artifact.digest || stored.size !== artifact.size || stored.fileName !== artifact.fileName) {
+          return failed("verification_failed");
+        }
+      } catch { if (b.coordinator.bound(b)) b.coordinator.failStorage(b); return failed("storage_failed"); }
+      try { assertLive(); }
+      catch (error) { return withoutFingerprint(failure(error)); }
     }
     if (telegramBody !== undefined) {
       try { await b.inbox.storeTelegramContent(telegramBody); }

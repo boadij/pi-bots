@@ -140,7 +140,8 @@ function configurationSummary(content: string): string[] | undefined {
     } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
         Array.isArray(destinations) && Array.isArray(binding.authorizedSenders)) {
       lines.push("Telegram · Bot " + binding.botId,
-        "Authorized chats: " + destinations.length + " · Authorized senders: " + binding.authorizedSenders.length, capabilities);
+        "Authorized chats: " + destinations.length + " · Authorized senders: " + binding.authorizedSenders.length,
+        capabilities + (typeof binding.uploadGrantConfigured === "boolean" ? " · Upload grant: " + (binding.uploadGrantConfigured ? "on" : "off") : ""));
     } else return;
   }
   if (data.telegramConversation && typeof data.telegramConversation.chatId === "string") lines.push("Conversation: " +
@@ -303,7 +304,8 @@ export function statusDetails(b: SessionRuntime): string {
           (enabled ? "; peer context: passive in covered conversations" : "; peer context: muted") +
           (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
       }).join("") +
-      "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") + "; last contact: " + (b.telegram.contact ?? "not observed") +
+      "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") +
+      "; upload grant: " + (state.telegram.config.uploadRoot ? "on" : "off") + "; last contact: " + (b.telegram.contact ?? "not observed") +
       ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
       (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +
       (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram.run?.peerVisibility ?? "not verified") : "") +
@@ -356,6 +358,9 @@ export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Te
   if (source?.provider !== "telegram" || typeof source.senderId !== "string" || typeof source.target?.chatId !== "string") return;
   const context = source.context;
   const topic = typeof context?.topicName === "string" ? oneLine(context.topicName).replace(/\p{Bidi_Control}/gu, "") : "";
+  const file = source.attachment ?? source.reference?.attachment;
+  const indicator = !file ? "" : file === "unavailable" || (typeof file === "object" && "status" in file && file.status === "unavailable")
+    ? "file unavailable" : "file";
   return { label: oneLine(peerLabel(context?.chat, source.target.chatId, "Chat", false) +
     (source.target.topicId === undefined ? "" : " › " + (topic || "Topic #" + source.target.topicId)) +
     " · " + peerLabel(context?.sender, source.senderId, source.senderBot ? "Bot" : "Sender", false) +
@@ -363,7 +368,7 @@ export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Te
     (source.reaction && Array.isArray(source.reaction.old) && Array.isArray(source.reaction.next) ?
       " · reaction " + addedTelegramReactions(source.reaction.old, source.reaction.next).map(value =>
         value?.type === "emoji" && typeof value.emoji === "string" ? value.emoji : "custom emoji").join(" ") :
-      source.reference ? " · reply" : "")), title: "" };
+      source.reference ? " · reply" : "") + (indicator ? " · " + indicator : "")), title: file ? "(no caption)" : "" };
 });
 
 function telegramDestinations(config: TelegramConfig) {
@@ -418,6 +423,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
       })),
       receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled,
+      uploadGrantConfigured: !!tg.config.uploadRoot,
     }] : []),
   ];
   // The projected context, not the inbox or raw history, owns announcement deduplication.

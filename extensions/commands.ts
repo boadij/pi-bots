@@ -4,7 +4,7 @@ import { GithubError } from "./github/github.ts";
 import { DEFAULT_WRITES_ENABLED, SOURCE_KINDS, reactionEmoji } from "./github/model.ts";
 import { envelope, readGlobalSettings, saveGlobalSettings, SessionWriterBusy } from "./core/inbox.ts";
 import { isGitHubRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
-import { telegramReference } from "./telegram/model.ts";
+import { telegramFiles, telegramReference } from "./telegram/model.ts";
 import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
 import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/session.ts";
@@ -52,7 +52,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
   if (!r || r.status !== selected.status || r.deliveryId !== selected.deliveryId) return;
   const inspect = "View message";
   const inspectContext = "View message context";
-  const actions = [inspect, ...(!isGitHubRecord(r) && r.source.reference ? [inspectContext] : [])];
+  const actions = [inspect, ...(!isGitHubRecord(r) && (r.source.reference || r.source.attachment) ? [inspectContext] : [])];
   const canEdit = !!b.writer?.fence() && !b.blocked;
   if (canEdit && r.status !== "dispatching") actions.push("Discard message");
   if (canEdit && r.status === "uncertain") actions.push("Retry delivery");
@@ -68,7 +68,15 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     try {
       const body = await b.inbox.readArtifact(r);
       const artifact = b.inbox.exposedPath(r);
-      const text = action === inspectContext ? envelope(r, "", body, artifact, await b.inbox.readTelegramReference(r)) : body;
+      let text = body;
+      if (action === inspectContext && !isGitHubRecord(r)) {
+        const files = telegramFiles(r.source);
+        for (const [index, ref] of files.entries()) {
+          if (!coordinator.bound(b) || signal.aborted) return;
+          if (!index || !samePersistedValue(files[0], ref)) await b.inbox.readFileArtifact(ref, ref.size);
+        }
+        text = envelope(r, "", body, artifact, await b.inbox.readTelegramReference(r), ref => b.inbox.exposedFilePath(ref));
+      }
       // Pi's read-only inspection has no abortable editor API. It owns no
       // mutation authority, so do not make command settlement await its UI.
       if (coordinator.bound(b) && !signal.aborted) void ctx.ui.editor("Read-only inspection (edits ignored): " + artifact, text)

@@ -1,4 +1,5 @@
 import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Check } from "typebox/value";
 import { Github } from "./github/github.ts";
 import { editSettings, selectSettingsAction } from "./settings.ts";
 import { SessionCoordinator } from "./core/session.ts";
@@ -17,12 +18,13 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.registerTool({
     name: "bot_send",
     label: "Send to conversation",
-    description: "Publish Markdown to an authorized GitHub conversation URL or Telegram destination using the configured Pi Bots account.",
+    description: "Publish Markdown to an authorized GitHub conversation URL or Telegram destination, or send one Telegram file with an optional plain-text caption (1024 UTF-16 units max).",
     promptSnippet: "Send a Telegram message or reply, or post a GitHub comment.",
     promptGuidelines: [
       "For Telegram, use a conversation reference for a new message or an exact message reference for a native reply.",
+      "Send files only when explicitly authorized, from the granted workspace or a verified file received in this session. Default: document up to 50 MB. Explicit photos must be JPEG/PNG up to 10 MB and may be transformed.",
       "Do not include your own literal bot handle in outgoing messages.",
-      "Verify uncertain publications before retrying. A published message must not be reposted to fix local registration.",
+      "Verify uncertain publications before retrying; never automatically resend or fall back to another format. A published message must not be reposted to fix local registration.",
     ],
     exposure: "direct",
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -36,11 +38,17 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const { reject } = transaction;
       if (!authority && !telegram) return reject("not_authorized");
       if (cancellation?.aborted) return reject("cancelled");
-      if (typeof toolCallId !== "string" || !toolCallId.trim() || !params || typeof params.destination !== "string" || !params.destination.trim() ||
-          typeof params.body !== "string" || Object.keys(params).some(key => key !== "destination" && key !== "body")) return reject("invalid_request");
-      if (telegram) return publishTelegram(telegram, toolCallId, params, transaction);
+      if (typeof toolCallId !== "string" || !toolCallId.trim() || !Check(sendParameters, params) || !params.destination.trim()) {
+        return reject("invalid_request");
+      }
+      const { destination, body = "", attachment } = params;
+      if (attachment) {
+        if (!telegram || !Object.hasOwn(params, "attachment") || !Object.hasOwn(attachment, "path") || !attachment.path.trim() ||
+            /[\0\p{Cs}]/u.test(attachment.path) || body.length > 1024 || /\p{Cs}/u.test(body)) return reject("invalid_request");
+      } else if (!body.trim()) return reject("invalid_request");
+      if (telegram) return publishTelegram(telegram, toolCallId, { destination, body }, transaction, attachment);
       if (!authority) return reject("not_authorized");
-      return publishGitHub(authority, toolCallId, params, cancellation, transaction);
+      return publishGitHub(authority, toolCallId, { destination, body }, cancellation, transaction);
     },
   });
   registerCommands(pi, coordinator, openSettings, selectAction);
