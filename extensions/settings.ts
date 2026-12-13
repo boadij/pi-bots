@@ -33,7 +33,7 @@ type Options = {
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
 type Field = "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "interval" | "label" | "defaultAccount" | "defaultHandle";
-type Action = { kind: "close" | "save" | "discard" | "refresh" | "advanced" | "lifecycle" | "remove" } | { kind: "edit"; field: Field };
+type Action = { kind: "close" | "discard" | "refresh" | "advanced" | "lifecycle" | "remove" } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
 const summary = (items: readonly string[], fallback: string) => items.length ? items[0] + (items.length > 1 ? " +" + (items.length - 1) : "") : fallback;
@@ -200,7 +200,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
   let baseline = botValues(draft);
   let defaultBaseline = { ...draft.defaults };
   let diagnostic: string | undefined;
-  let selected: Field | "writes" | "advanced" | "lifecycle" | "save" | "discard" | "remove" | undefined;
+  let selected: Field | "writes" | "advanced" | "lifecycle" | "discard" | "remove" | undefined;
   const updateDirty = () => {
     draft.botDirty = !isDeepStrictEqual(baseline, botValues(draft));
     draft.globalDirty = !isDeepStrictEqual(defaultBaseline, draft.defaults);
@@ -349,7 +349,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
   }
 
   for (;;) {
-    let action = await view<Action>(ctx, signal, "Pi Bots settings", (theme, finish, rows) => {
+    const action = await view<Action>(ctx, signal, "Pi Bots settings", (theme, finish, rows) => {
       const field = (id: Field, label: string, currentValue: string, description: string): SettingItem => ({
         id, label, currentValue: display(currentValue), description,
         submenu: () => {
@@ -358,7 +358,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           return new Container();
         },
       });
-      const actionRow = (id: "advanced" | "lifecycle" | "save" | "discard" | "remove", label: string, currentValue = "", description?: string): SettingItem => ({
+      const actionRow = (id: "advanced" | "lifecycle" | "discard" | "remove", label: string, currentValue = "", description?: string): SettingItem => ({
         id, label, currentValue, description, submenu: () => { selected = id; finish({ kind: id }); return new Container(); },
       });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
@@ -374,7 +374,6 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label())] : []),
         actionRow("advanced", "Advanced", "›"),
         ...(draft.botDirty || draft.globalDirty ? [
-          actionRow("save", draft.botDirty && lifecycle?.saveStarts() ? "Save & start listening" : "Save changes"),
           actionRow("discard", "Discard changes"),
         ] : []),
         ...(remove ? [actionRow("remove", "Disconnect GitHub bot", "", "Remove session settings; keep history.")] : []),
@@ -392,7 +391,9 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
-      container.addChild(new Text(theme.fg("dim", "Esc Back"), 0, 0));
+      const hint = draft.botDirty && lifecycle?.saveStarts() ? "Esc Save & start listening"
+        : draft.botDirty || draft.globalDirty ? "Esc Save & back" : "Esc Back";
+      container.addChild(new Text(theme.fg("dim", hint), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
       container.addChild(new Spacer(1));
       container.addChild(list);
@@ -403,17 +404,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     });
     if (!action) return;
     if (action.kind === "refresh") continue;
-    if (action.kind === "close") {
-      if (!draft.botDirty && !draft.globalDirty) return;
-      const choice = await selectSettingsAction(ctx, signal, "Unsaved GitHub changes", [
-        { id: "save", label: draft.botDirty && lifecycle?.saveStarts() ? "Save & start listening" : "Save changes" },
-        { id: "discard", label: "Discard changes" },
-        { id: "continue", label: "Continue editing" },
-      ], "continue");
-      if (choice === "discard") return;
-      if (choice !== "save") continue;
-      action = { kind: "save" };
-    }
+    if (action.kind === "close" && !draft.botDirty && !draft.globalDirty) return;
     if (action.kind === "discard") {
       const discard = await ctx.ui.confirm("Discard unapplied changes?", "Already applied settings will not change.", { signal });
       signal.throwIfAborted();
@@ -450,7 +441,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         diagnostic = await lifecycle.run(draft);
         baseline = botValues(draft);
         defaultBaseline = { ...draft.defaults };
-      } else if (draft.botDirty || draft.globalDirty) {
+      } else if (action.kind === "close") {
         diagnostic = await save(draft);
         signal.throwIfAborted();
         if (!diagnostic && !draft.botDirty && !draft.globalDirty) return;
@@ -459,7 +450,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       signal.throwIfAborted();
       diagnostic = error instanceof Error ? error.message : String(error);
     } finally {
-      if (action.kind === "save" && !signal.aborted) {
+      if (action.kind === "close" && !signal.aborted) {
         if (!draft.botDirty) baseline = botValues(draft);
         if (!draft.globalDirty) defaultBaseline = { ...draft.defaults };
       }

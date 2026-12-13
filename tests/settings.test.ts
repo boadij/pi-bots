@@ -13,7 +13,6 @@ const esc = String.fromCharCode(27);
 const down = esc + "[B";
 const up = esc + "[A";
 const enter = String.fromCharCode(13);
-const save = String.fromCharCode(19);
 const keys = (...data: string[]) => (component: Component) => data.forEach(key => component.handleInput?.(key));
 
 function fixture(views: ((component: Component) => void)[], answers: boolean[] = []) {
@@ -163,7 +162,7 @@ test("secret prompt cancels without accepting buffered text on Escape or abort",
 });
 
 test("account Esc cancels only the field; same selector reselection is explicit; failed save retains draft", async () => {
-  const views = [keys(down, enter), keys(esc), keys(enter), keys(enter), keys(esc), keys(down, enter),
+  const views = [keys(down, enter), keys(esc), keys(enter), keys(enter), keys(esc),
     (component: Component) => {
       const screen = component.render(90).join(" ");
       assert.match(screen, /Unsaved changes/);
@@ -198,7 +197,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
 });
 
 test("global-only selection saves independently; save rebases draft to clean", async () => {
-  const views = [keys(up, enter), keys(up, enter), keys(down, enter), keys(esc), keys(esc), keys(down, enter)];
+  const views = [keys(up, enter), keys(up, enter), keys(down, enter), keys(esc), keys(esc)];
   const { ctx, draft, controller } = fixture(views);
   let saveCalls = 0;
   await editSettings(ctx, draft, {
@@ -219,7 +218,7 @@ test("global-only selection saves independently; save rebases draft to clean", a
 
 test("profile handle uses native input and saves independently of the session", async () => {
   const handle = "@bot:manager";
-  const views = [keys(up, enter), keys(up, up, enter), keys(...handle, enter), keys(esc), keys(esc), keys(down, enter)];
+  const views = [keys(up, enter), keys(up, up, enter), keys(...handle, enter), keys(esc), keys(esc)];
   const { ctx, draft, controller } = fixture(views);
   await editSettings(ctx, draft, {
     signal: controller.signal,
@@ -235,10 +234,11 @@ test("profile handle uses native input and saves independently of the session", 
   assert.equal(views.length, 0);
 });
 
-test("aborting an open settings view closes it and ignores stale input", async () => {
-  const { ctx, draft, controller } = fixture([component => {
+test("aborting a dirty settings view closes it without saving and ignores stale input", async () => {
+  const { ctx, draft, controller } = fixture([keys(down, down, down, down, enter), component => {
+    assert.equal(draft.botDirty, true);
     controller.abort();
-    keys(down, enter, save)(component);
+    keys(down, enter, esc)(component);
   }]);
   await assert.rejects(editSettings(ctx, draft, {
     signal: controller.signal,
@@ -290,7 +290,7 @@ test("unresolved handle is labeled automatic, and Esc preserves it while Enter c
       const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Bot handle"));
       assert.doesNotMatch(row ?? "", /Automatic/);
       keys(esc)(component);
-    }, keys(down, enter),
+    },
   ]);
   draft.handle = undefined;
   await editSettings(ctx, draft, {
@@ -341,8 +341,7 @@ test("editing one GitHub thread filter preserves the other configured filters", 
     keys("9", enter),
     keys(esc), // Back to Advanced
     keys(esc), // Back to GitHub settings
-    keys(esc), // Unsaved changes
-    keys(down, enter), // Save explicitly
+    keys(esc), // Save and return
   ]);
   draft.threads = [{ repositoryId: "R_1", kind: "issue", number: 7 }];
   let saves = 0;
@@ -362,7 +361,7 @@ test("editing one GitHub thread filter preserves the other configured filters", 
 });
 
 
-test("GitHub writes toggle refreshes the draft; Escape requires explicit saving", async () => {
+test("GitHub writes toggle refreshes the draft; Escape saves directly", async () => {
   const { ctx, draft, controller } = fixture([
     keys(down, down, down, down, enter),
     component => {
@@ -371,14 +370,11 @@ test("GitHub writes toggle refreshes the draft; Escape requires explicit saving"
       const lines = component.render(90).map(stripVTControlCharacters);
       assert.equal(lines[3].trim(), "");
       assert.match(lines[4], /^>/);
-      assert.match(screen, /Esc Back/);
-      assert.match(screen, /Save changes/);
+      assert.match(screen, /Esc Save & back/);
+      assert.doesNotMatch(screen, /Save changes/);
       assert.match(screen, /Discard changes/);
       keys(esc)(component);
     },
-    keys(esc), // cancel the exit dialog
-    keys(esc), // reopen exit dialog
-    keys(down, enter), // explicitly save
   ]);
   let saves = 0;
   await editSettings(ctx, draft, {
@@ -394,24 +390,79 @@ test("GitHub writes toggle refreshes the draft; Escape requires explicit saving"
   assert.equal(saves, 1);
 });
 
-test("GitHub draft saves only by an explicit action and can be discarded on exit", async () => {
-  for (const apply of [true, false]) {
-    const { ctx, draft, controller } = fixture([
+test("GitHub clean exit does not save; explicit discard abandons a dirty draft", async () => {
+  for (const dirty of [false, true]) {
+    const { ctx, draft, controller } = fixture(dirty ? [
       keys(down, down, down, down, enter),
-      ...(apply ? [keys(down, down, enter)] : [keys(esc), keys(up, enter)]),
-    ]);
-    let saves = 0;
+      keys(down, down, enter), // Discard changes
+    ] : [keys(esc)], dirty ? [true] : []);
     await editSettings(ctx, draft, {
       signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
-      save: async candidate => {
-        saves++;
-        assert.equal(candidate.writesEnabled, false);
-        candidate.botDirty = false;
-        return undefined;
-      },
+      save: async () => assert.fail("clean exit or explicit discard must not save"),
     });
-    assert.equal(saves, Number(apply));
   }
+});
+
+test("first GitHub configuration explains activation before saving on Escape", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(down, down, down, down, enter),
+    component => {
+      assert.match(component.render(90).join(" "), /Esc Save & start listening/);
+      keys(esc)(component);
+    },
+  ]);
+  let saves = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
+    lifecycle: { label: () => "Start listening", status: () => "Not configured", saveStarts: () => true,
+      run: async () => assert.fail("save must use the save callback") },
+    save: async candidate => {
+      saves++;
+      candidate.botDirty = false;
+      return undefined;
+    },
+  });
+  assert.equal(saves, 1);
+});
+
+test("failed profile save retains only pending changes after editing and retrying", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(down, down, down, down, enter), // Change bot writes
+    keys(down, enter), // Advanced
+    keys(up, up, enter), // Default handle
+    keys(..."@default", enter),
+    keys(esc), // Back to GitHub
+    keys(esc), // Partial save
+    component => {
+      assert.match(component.render(90).join(" "), /Profile save failed/);
+      assert.equal(draft.botDirty, false);
+      assert.equal(draft.globalDirty, true);
+      keys(enter)(component); // Advanced again
+    },
+    keys(up, enter), // Default account
+    keys(down, enter), // Named account
+    keys(esc),
+    keys(esc), // Retry
+  ]);
+  let saves = 0;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => ["named"],
+    save: async candidate => {
+      assert.equal(candidate.writesEnabled, false);
+      assert.equal(candidate.defaults.defaultHandle, "@default");
+      assert.equal(candidate.globalDirty, true);
+      if (++saves === 1) {
+        assert.equal(candidate.botDirty, true);
+        candidate.botDirty = false;
+        return "Profile save failed";
+      }
+      assert.equal(candidate.botDirty, false);
+      assert.equal(candidate.defaults.defaultAccount, "named");
+      candidate.globalDirty = false;
+      return undefined;
+    },
+  });
+  assert.equal(saves, 2);
 });
 
 test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
