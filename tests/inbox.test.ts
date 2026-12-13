@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import fs, { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
   containsHandle, matches, matchesDelivery as currentDelivery, matchesReception as currentReception,
   matchingOwnedReply as currentOwnedReply, receiptLabelName, receptionCutoff, receptionWindow as currentWindow,
 } from "../extensions/github/model.ts";
-import { publishImmutable, readRegular, readVerified, readWorkspaceFile } from "../extensions/core/artifacts.ts";
+import { publishImmutable, readRegular, readVerified, readLocalUpload, resolveUploadPath } from "../extensions/core/artifacts.ts";
 import { fileArtifact, validFileArtifact, safeFileName, digest, hasGitHub, hasTelegram, isGitHubRecord } from "../extensions/core/model.ts";
 import { envelope, Inbox, SessionWriterBusy, sameReplyRequest, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import {
@@ -122,27 +122,34 @@ test("bounded reads detect growth after fstat", async t => {
   finally { mock.mock.restore(); syncBuiltinESMExports(); }
 });
 
-test("workspace reads require a matching grant, regular unlinked source and no profile or transcript", async t => {
+test("local uploads follow ordinary aliases but exclude protected identities and unsafe files", async t => {
   const { dir } = await fixture(t);
-  const root = await fs.realpath(dir);
-  const profile = join(root, "profile");
-  const transcript = join(root, "session.jsonl");
-  const source = join(root, "source");
+  const profile = join(dir, "profile");
+  const transcript = join(dir, "session.jsonl");
+  const source = join(dir, "source");
   await mkdir(profile);
   for (const file of [source, transcript, join(profile, "credentials")]) await writeFile(file, "abc");
-  const read = (path: string, cwd = root) => readWorkspaceFile(root, cwd, path, [profile, transcript], 3);
-  assert.deepEqual(await read("./source"), Buffer.from("abc"));
+  const read = (path: string) => readLocalUpload(path, [profile, transcript], 3);
   assert.deepEqual(await read(source), Buffer.from("abc"));
-  await assert.rejects(read(source, profile));
-  for (const path of [profile, transcript, join(profile, "credentials"), "profile/../source", dirname(root), "\\\\?\\source", "source\0"]) {
-    await assert.rejects(read(path), /^Error: Unverified workspace file$/);
+  assert.deepEqual(await read(resolveUploadPath("../source", profile)), Buffer.from("abc"));
+  assert.equal(resolveUploadPath("~/report", dir), join(homedir(), "report"));
+  const type = process.platform === "win32" ? "junction" : "dir";
+  const alias = join((await fixture(t)).dir, "alias");
+  await symlink(dir, alias, type);
+  await symlink(profile, join(dir, "private"), type);
+  assert.deepEqual(await read(join(alias, "source")), Buffer.from("abc"));
+  await assert.rejects(readLocalUpload(source, [], 2));
+  await assert.rejects(readLocalUpload(source, [join(alias, "source")], 3));
+  for (const path of [dir, transcript, join(profile, "credentials"), join(dir, "private", "credentials"), "source", source + "\0", source + "\ud800"]) {
+    await assert.rejects(read(path));
   }
-  await mkdir(join(root, "nested"));
-  await writeFile(join(root, "nested", "file"), "abc");
-  await symlink(join(root, "nested"), join(root, "alias"), process.platform === "win32" ? "junction" : "dir");
-  await assert.rejects(read("alias/file"));
-  await assert.rejects(read("nested"));
-  await link(source, join(root, "copy"));
+  if (process.platform === "win32") {
+    for (const path of ["\\\\?\\C:\\source", "\\\\server\\share", "C:source", "NUL/../source", "source:stream", "source."]) {
+      assert.throws(() => resolveUploadPath(path, dir));
+      await assert.rejects(read(path));
+    }
+  }
+  await link(source, join(dir, "copy"));
   await assert.rejects(read(source));
 });
 
@@ -884,8 +891,33 @@ test("Telegram preflight, admission and replay preserve only authorized immutabl
   await assert.rejects(inbox.preflightTelegram(binding, request, names), /mismatch/);
 });
 
+test("legacy v6 scoped upload grants reset without changing attachment history or writing on peek", async t => {
+  const { dir, inbox, state, statePath } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  const attachment = { kind: "photo" as const, fileId: "temporary", fileUniqueId: "unique" };
+  await inbox.acceptTelegram(binding, { ...telegramMessage, attachment }, ["review_bot"], undefined, { bytes: Buffer.from("received") });
+  const saved = JSON.parse(await readFile(statePath, "utf8"));
+  const config = saved.telegram.config;
+  for (const grant of [{ uploadRoot: "relative" }, { uploadRoot: dir, uploadsEnabled: true }, { uploadsEnabled: false }]) {
+    saved.telegram.config = { ...config, ...grant };
+    await writeFile(statePath, JSON.stringify(saved));
+    await assert.rejects(inbox.peekState(), /Invalid Telegram/);
+  }
+  saved.telegram.config = { ...config, uploadRoot: dir };
+  const legacy = JSON.stringify(saved);
+  await writeFile(statePath, legacy);
+  const restored = await inbox.peekState();
+  assert.ok(restored);
+  assert.equal(await readFile(statePath, "utf8"), legacy);
+  saved.telegram.config = config;
+  assert.deepEqual(restored, saved);
+  await inbox.saveState(restored);
+  assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), saved);
+});
+
 test("Telegram attachment context requires exact historical ownership and publishing grants", async t => {
-  const { dir, inbox, state } = await fixture(t);
+  const { inbox, state } = await fixture(t);
   const binding = telegramBinding(state);
   await inbox.saveState(binding);
   const names = ["review_bot"];
@@ -909,14 +941,21 @@ test("Telegram attachment context requires exact historical ownership and publis
     attachment: { presentation: "photo", artifact: await inbox.storeFile(Buffer.from("submitted"), "photo.jpg") } };
   const reserve = () => inbox.saveState({ ...binding, replies: { photo: intent } });
   await assert.rejects(reserve(), /Invalid new Telegram reply intent/);
-  binding.telegram.config.uploadRoot = dir;
+  binding.telegram.config.uploadsEnabled = true;
   await assert.rejects(reserve(), /Invalid new Telegram reply intent/);
   await inbox.saveState(binding);
+  delete binding.telegram.config.uploadsEnabled;
+  await assert.rejects(reserve(), /Invalid new Telegram reply intent/);
+  binding.telegram.config.uploadsEnabled = true;
+  const { assignmentId } = binding.telegram.config;
+  binding.telegram.config.assignmentId = "a".repeat(8) + assignmentId.slice(8);
+  await assert.rejects(reserve(), /Invalid new Telegram reply intent/);
+  binding.telegram.config.assignmentId = assignmentId;
   await reserve();
   binding.replies.photo = { ...intent, status: "published", result: { ...telegramTarget, messageId: 90 }, publishedAt: cutoff };
   await assert.rejects(inbox.saveState({ ...binding, replies: { photo: { ...binding.replies.photo,
     attachment: { ...intent.attachment!, presentation: "document" } } } }), /replace reply intent/);
-  delete binding.telegram.config.uploadRoot;
+  delete binding.telegram.config.uploadsEnabled;
   await inbox.saveState(binding);
   for (const messageId of [42, 90]) {
     const input: TelegramReactionInput = { updateId: messageId, chatId: telegramTarget.chatId, messageId,

@@ -1,4 +1,3 @@
-import { realpath } from "node:fs/promises";
 import { hasTelegram, type BoundTelegramState, ConfigError } from "../core/model.ts";
 import {
   conversationSince, disconnectTelegramChat, revokeConversationConsent, telegramPeerSince,
@@ -376,7 +375,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             { id: "chats", label: "Chats", value: String(Object.keys(state.telegram.config.chats).length) },
             { id: "senders", label: "Allowed senders", value: String(Object.keys(state.telegram.config.senders).length) },
             { id: "writes", label: "Replies & feedback", value: state.telegram.config.writesEnabled ? "Enabled" : "Disabled" },
-            { id: "uploads", label: "File uploads", value: state.telegram.config.uploadRoot ? "Allowed" : "Disabled",
+            { id: "uploads", label: "File uploads", value: state.telegram.config.uploadsEnabled === true ? "Allowed" : "Disabled",
               description: "Uploads also require replies & feedback to be enabled." });
           if (state.telegram.active && !b.telegram.run && telegramReady(state)) rows.push({ id: "retry", label: "Retry connection" });
           if (state.telegram.active || telegramReady(state)) rows.push({ id: "lifecycle", label: state.telegram.active ? "Pause listening" : "Resume listening" });
@@ -412,23 +411,20 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           else await activateTelegram(b, signal);
         }
         if (action === "uploads" && state) {
-          const { assignmentId, uploadRoot } = state.telegram.config;
-          const root = uploadRoot ? undefined : await realpath(ctx.cwd);
-          guard();
-          if (root && (/[\p{Cc}\p{Bidi_Control}]/u.test(root) || root.startsWith("\\\\"))) {
-            throw new ConfigError("Cannot grant uploads for this workspace.");
-          }
-          if (await confirm((root ? "Enable" : "Disable") + " file uploads for " + name + "?", root ?
-            "Allow bot_send to read and send raw bytes from this workspace to Telegram:\n" + root +
-            "\nThis also allows verified files received in this session. Enable only if host policy explicitly permits both. Restrictions on Pi’s read tool do not apply." :
+          const { assignmentId, uploadsEnabled } = state.telegram.config;
+          const enable = !uploadsEnabled;
+          if (await confirm((enable ? "Enable" : "Disable") + " file uploads for " + name + "?", enable ?
+            "Allow bot_send to read local files with process permissions and send raw bytes to Telegram, including files outside the workspace. " +
+            "Pi profile and session data are excluded except for verified attachments received in this session.\n" +
+            "Restrictions on Pi’s read tool do not apply. Enable only if host policy explicitly permits these reads and uploads." :
             "Revoke file access for bot_send. Text replies and feedback do not change.")) {
             await saveAccess(latest => {
-              if (latest.botId !== botId || latest.assignmentId !== assignmentId || latest.uploadRoot !== uploadRoot) {
+              if (latest.botId !== botId || latest.assignmentId !== assignmentId || latest.uploadsEnabled !== uploadsEnabled) {
                 throw new ConfigError("Telegram binding changed; reopen settings.");
               }
               const config = { ...latest };
-              if (root) config.uploadRoot = root;
-              else delete config.uploadRoot;
+              if (enable) config.uploadsEnabled = true;
+              else delete config.uploadsEnabled;
               return config;
             });
           }

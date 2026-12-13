@@ -34,7 +34,8 @@ See [principles](../principles.md) for enduring goals and
 | [0019: Passive peer context](0019-passive-peer-context.md) | Accepted |
 | [0020: Modular communication core](0020-modular-communication-core.md) | Accepted; tool contract superseded by 0021 |
 | [0021: Unified conversation publication](0021-unified-conversation-publication.md) | Accepted |
-| [0022: Telegram attachments and binary artifacts](0022-telegram-attachments.md) | Accepted |
+| [0022: Telegram attachments and binary artifacts](0022-telegram-attachments.md) | Accepted; workspace scope superseded by 0023 |
+| [0023: Local file upload authorization](0023-local-file-upload-authorization.md) | Accepted |
 
 Capture new decisions when a concrete problem and evidence justify them.
 Use the next numeric ID, a descriptive filename, status (Proposed, Accepted,

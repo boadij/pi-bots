@@ -204,9 +204,8 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       for (const key of files.keys()) if (verified.has(key)) files.delete(key);
       // Budget the whole candidate before opening any file, charging failed reads too.
       const required = [...files.values()].reduce((total, ref) => total + ref.size, 0);
-      const parent = r.source.reference?.attachment;
-      const largeReaction = firstFile && r.source.reaction && parent && parent !== "unavailable" && "presentation" in parent && files.size === 1;
-      if (startup && required && fileBytes + required > fanInFileBytes && !largeReaction) break;
+      // Reactions have only a parent file; only submitted snapshots can exceed the batch limit.
+      if (startup && required && fileBytes + required > fanInFileBytes && !(firstFile && r.source.reaction)) break;
       try {
         for (const [key, ref] of files) {
           firstFile = false;

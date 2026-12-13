@@ -305,7 +305,7 @@ export function statusDetails(b: SessionRuntime): string {
           (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
       }).join("") +
       "\nWrites: " + (state.telegram.config.writesEnabled ? "enabled" : "disabled") +
-      "; upload grant: " + (state.telegram.config.uploadRoot ? "on" : "off") + "; last contact: " + (b.telegram.contact ?? "not observed") +
+      "; upload grant: " + (state.telegram.config.uploadsEnabled === true ? "on" : "off") + "; last contact: " + (b.telegram.contact ?? "not observed") +
       ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
       (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +
       (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram.run?.peerVisibility ?? "not verified") : "") +
@@ -423,7 +423,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
       })),
       receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled,
-      uploadGrantConfigured: !!tg.config.uploadRoot,
+      uploadGrantConfigured: tg.config.uploadsEnabled === true,
     }] : []),
   ];
   // The projected context, not the inbox or raw history, owns announcement deduplication.

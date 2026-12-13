@@ -442,10 +442,14 @@ a binding does not free an ID for reuse. Startup recovery changes saved in-fligh
 publication intents to uncertain, not to pending publication. Provider reconnection
 does not run session recovery.
 
-Standalone Telegram intents, attachments and upload grants extend v6 without
-a migration or reset. Existing message targets, artifacts, transcript entries
-(including historical tool
-names) and receipt envelopes are unchanged. **Do not reopen a session with
+Standalone Telegram intents, attachments and upload grants extend v6. On
+read, Pi Bots discards a valid legacy workspace grant rather than expanding
+it to all local files. Uploads stay disabled until you confirm the new
+[File uploads permission](#telegram-file-uploads). The next ordinary save
+persists the change. Malformed or mixed grants fail validation. No session
+reset is needed: bindings, messages, publication history, artifacts, transcript
+entries (including historical tool names) and receipt envelopes are unchanged.
+**Do not reopen a session with
 an older binary after saving standalone intents, attachments or an upload
 grant**: older readers cannot validate them. History retains the requested destination separately from any
 verified result. Removing a chat, migrating it or changing topic metadata
@@ -1046,33 +1050,38 @@ without changing the original. Named topic replies retain the native topic ID.
 #### Telegram file uploads
 
 Uploads are **off by default**, independently of reception and Telegram
-writes. In `/bot-config` → Telegram → **File uploads**, confirm the displayed
-canonical working directory only if you authorize raw-byte disclosure from
-that workspace **and** verified files received in this session. Both the
-grant and writes must be enabled. Disable File uploads to revoke the grant;
-changing working directory invalidates its use. Confirm again after relinking.
-Reception alone never grants upload authority.
+writes. In `/bot-config` → Telegram → **File uploads**, enable uploads only
+if you authorize `bot_send` to send files readable by the process, **including
+files outside the workspace**. Both this permission and write authority are
+required, even for received files. Changing directories or pausing and
+resuming the binding preserves the grant. Disable File uploads to revoke it.
+Relinking requires fresh confirmation.
 
 **Host requirement:** Leave uploads disabled unless the host explicitly
 permits these reads and disclosures. The extension reads bytes with process
 permissions, not through Pi’s read tool. A tool allowlist or customized read
 tool does not enforce filesystem restrictions here. Pi `tool_call` policies
 can inspect `attachment.path` and block `bot_send` itself. There is no universal
-Pi raw-byte authorization check or sandbox detector. Use a trusted workspace
+Pi raw-byte authorization check or sandbox detector. Use a trusted runtime
 and host isolation where needed: portable path checks cannot protect against
 a hostile concurrent directory writer or arbitrary extension code.
 
-Use a relative workspace path or an absolute path inside the granted root.
-Choose a nonempty regular file, not a symlink, hard link, device, traversal
-path or Pi profile/session file. Pi Bots excludes known profile and session
-directories, including the directory containing the active transcript. The
-only alternative to a workspace file is an exact verified path from available
-received history in this session, not
-an arbitrary snapshot or another session’s file. Never infer permission to
+Choose a readable, nonempty regular file. Use a native absolute path or a
+path relative to the call’s working directory, including `../other-project/report.pdf`.
+A leading `~/` denotes the home directory; there is no shell expansion.
+Symlinks to eligible files work, but hard-linked files and devices do not.
+
+Keep generated files in ordinary local storage, such as a private temporary
+directory. Pi Bots excludes known Pi profile and session locations, including
+its own storage and the directory containing the active transcript, even
+through symlinks. The only exception is the exact path of an available
+attachment received in this session. Pi Bots verifies its length and digest;
+an alias, orphan snapshot or another session’s artifact does not qualify.
+These checks do not identify secrets elsewhere. Never infer permission to
 share a file from its presence. GitHub rejects attachments before file access.
 
 ~~~js
-bot_send({ destination: "telegram:710:42:0", attachment: { path: "./report.pdf" } })
+bot_send({ destination: "telegram:710:42:0", attachment: { path: "/tmp/my-private-dir/report.pdf" } })
 bot_send({ destination: "telegram:710:-1001234567890:25:183", body: "Dashboard",
   attachment: { path: "./chart.png", presentation: "photo" } })
 ~~~

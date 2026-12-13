@@ -318,12 +318,18 @@ export class Inbox {
     let state: unknown;
     try { state = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(contents)); }
     catch { throw new Error("Malformed inbox state"); }
-    // Collapse the former expansion timestamp into the sole reception cutoff.
-    // Preserve durable history and explicit mutes; there is no legacy eligibility mode.
-    if (object(state) && state.version === 6 && object(state.telegram) && object(state.telegram.config) &&
-        object(state.telegram.config.peerReception)) {
-      const policy = state.telegram.config.peerReception;
-      if (Object.hasOwn(policy, "externalSince") && timestamp(policy.since) && timestamp(policy.externalSince) &&
+    if (object(state) && state.version === 6 && object(state.telegram) && object(state.telegram.config)) {
+      const config = state.telegram.config;
+      // A scoped grant never authorizes unrestricted local uploads.
+      if (Object.hasOwn(config, "uploadRoot")) {
+        const root = config.uploadRoot;
+        if (Object.hasOwn(config, "uploadsEnabled") || !nonempty(root) || root.includes("\0") ||
+          !isAbsolute(root) || resolve(root) !== root || root.startsWith("\\\\")) throw new Error("Invalid Telegram upload grant");
+        delete config.uploadRoot;
+      }
+      // Collapse the former expansion timestamp into the sole reception cutoff.
+      const policy = config.peerReception;
+      if (object(policy) && Object.hasOwn(policy, "externalSince") && timestamp(policy.since) && timestamp(policy.externalSince) &&
           Date.parse(policy.externalSince as string) >= Date.parse(policy.since as string)) {
         policy.since = policy.externalSince;
         delete policy.externalSince;
@@ -380,7 +386,7 @@ export class Inbox {
       if (reply.provider !== "telegram" || (stored && Object.hasOwn(stored.replies, id))) continue;
       if (reply.status !== "publishing" || !stored?.telegram || !state.telegram ||
         !stored.telegram.config.writesEnabled || !state.telegram.config.writesEnabled ||
-        (reply.attachment && (!stored.telegram.config.uploadRoot || stored.telegram.config.uploadRoot !== state.telegram.config.uploadRoot ||
+        (reply.attachment && (stored.telegram.config.uploadsEnabled !== true || state.telegram.config.uploadsEnabled !== true ||
           stored.telegram.config.assignmentId !== state.telegram.config.assignmentId)) ||
         !resolveTelegramDestination(stored, telegramReference(reply.target)) ||
         !resolveTelegramDestination(state, telegramReference(reply.target))) throw new Error("Invalid new Telegram reply intent");

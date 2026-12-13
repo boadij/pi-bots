@@ -107,26 +107,36 @@ function decimal(v: string, signed = false): boolean {
   return (signed ? /^-?[1-9]\d*$/ : /^[1-9]\d*$/).test(v) && Math.abs(Number(v)) <= MAX_ID;
 }
 
-async function responseJson(response: Response): Promise<unknown> {
+async function readResponseBytes(response: Response, limit: number,
+  consume: (chunk: Uint8Array, offset: number) => void, signal?: AbortSignal): Promise<number | undefined> {
   if (!response.body) invalid();
   const reader = response.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => undefined); };
+  signal?.addEventListener("abort", cancel, { once: true });
   try {
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    let body = "";
     let size = 0;
     for (;;) {
+      signal?.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) return JSON.parse(body + decoder.decode()) as unknown;
+      signal?.throwIfAborted();
+      if (done) return size;
+      if (size + value.byteLength > limit) return undefined;
+      consume(value, size);
       size += value.byteLength;
-      if (size > MAX_RESPONSE) invalid();
-      body += decoder.decode(value, { stream: true });
     }
-  } catch {
-    void reader.cancel().catch(() => undefined);
-    return invalid();
   } finally {
+    signal?.removeEventListener("abort", cancel);
+    cancel();
     reader.releaseLock();
   }
+}
+
+async function responseJson(response: Response): Promise<unknown> {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let body = "";
+  const size = await readResponseBytes(response, MAX_RESPONSE, chunk => { body += decoder.decode(chunk, { stream: true }); });
+  if (size === undefined) invalid();
+  return JSON.parse(body + decoder.decode()) as unknown;
 }
 
 export type TelegramAcquisition = { bytes: Buffer } |
@@ -134,37 +144,21 @@ export type TelegramAcquisition = { bytes: Buffer } |
 
 async function download(response: Response, expected: number | undefined, signal: AbortSignal): Promise<TelegramAcquisition> {
   if (!response.body) invalid();
-  const reader = response.body.getReader();
-  const cancel = () => { void reader.cancel().catch(() => undefined); };
-  signal.addEventListener("abort", cancel, { once: true });
-  try {
-    const length = response.headers.get("content-length");
-    if (length !== null) {
-      if (!/^\d+$/.test(length)) invalid();
-      if (Number(length) > inboundLimit) return { reason: "too_large" };
-      if (expected !== undefined && expected !== Number(length)) invalid();
-      expected = Number(length);
+  const length = response.headers.get("content-length");
+  if (length !== null) {
+    const declared = /^\d+$/.test(length) ? Number(length) : NaN;
+    if (declared > inboundLimit || Number.isNaN(declared) || (expected !== undefined && expected !== declared)) {
+      void response.body.cancel().catch(() => undefined);
+      if (declared > inboundLimit) return { reason: "too_large" };
+      invalid();
     }
-    const bytes = Buffer.alloc(expected ?? inboundLimit);
-    let size = 0;
-    for (;;) {
-      signal.throwIfAborted();
-      const { done, value } = await reader.read();
-      signal.throwIfAborted();
-      if (done) {
-        if (expected !== undefined && size !== expected) invalid();
-        return { bytes: bytes.subarray(0, size) };
-      }
-      if (size + value.length > inboundLimit) return { reason: "too_large" };
-      if (size + value.length > bytes.length) invalid();
-      bytes.set(value, size);
-      size += value.length;
-    }
-  } finally {
-    signal.removeEventListener("abort", cancel);
-    cancel();
-    reader.releaseLock();
+    expected = declared;
   }
+  const bytes = Buffer.alloc(expected ?? inboundLimit);
+  const size = await readResponseBytes(response, inboundLimit, (chunk, offset) => bytes.set(chunk, offset), signal);
+  if (size === undefined) return { reason: "too_large" };
+  if (expected !== undefined && size !== expected) invalid();
+  return { bytes: bytes.subarray(0, size) };
 }
 
 type Method = "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |

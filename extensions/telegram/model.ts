@@ -1,4 +1,3 @@
-import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
   type FileArtifact, validFileArtifact, type RecordBase, type ProviderRecord, samePersistedValue, type ProviderState, type TelegramState, isGitHubRecord, digest,
@@ -131,7 +130,7 @@ export type TelegramConfig = {
   botId: string;
   assignmentId: string;
   writesEnabled: boolean;
-  uploadRoot?: string;
+  uploadsEnabled?: true;
   /** Stable IDs mapped to the cutoff at which they were continuously authorized. */
   senders: Record<string, string>;
   chats: Record<string, string>;
@@ -243,9 +242,8 @@ function validConversationGroups(groups: unknown, chats: object, valid: (entry: 
 }
 
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
-  if (!object(v) || !onlyKeys(v, "botId", "assignmentId", "writesEnabled", "uploadRoot", "senders", "chats", "metadata", "conversationReception", "conversationConsent", "groupEnrollment", "membershipEvents", "peerReception") ||
-    (v.uploadRoot !== undefined && (!nonempty(v.uploadRoot) || v.uploadRoot.includes("\0") ||
-      !isAbsolute(v.uploadRoot) || resolve(v.uploadRoot) !== v.uploadRoot || v.uploadRoot.startsWith("\\\\"))) ||
+  if (!object(v) || !onlyKeys(v, "botId", "assignmentId", "writesEnabled", "uploadsEnabled", "senders", "chats", "metadata", "conversationReception", "conversationConsent", "groupEnrollment", "membershipEvents", "peerReception") ||
+    (Object.hasOwn(v, "uploadsEnabled") && v.uploadsEnabled !== true) ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
   return telegramId(v.botId) && typeof v.assignmentId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v.assignmentId) &&
     (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
