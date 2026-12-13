@@ -4,7 +4,7 @@ import {
   isMessageTarget, matchesTelegramStandaloneRoute, validTelegramDestination, type TelegramDestination,
   addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, validTelegramFile, type TelegramFile, type TelegramIncoming, type TelegramTarget,
   type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput,
-  type TelegramEmoji, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
+  type TelegramEmoji, type TelegramOrigin, type TelegramExternalReference, validExternalReference, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
   type TelegramCallbackCandidate, type TelegramKeyboardMarkup, validTelegramCallbackId, validTelegramKeyboardMarkup,
   type TelegramGroupDetails, type TelegramChat,
 } from "./model.ts";
@@ -494,6 +494,7 @@ export type TelegramMessage = {
   text?: string;
   entities: readonly Entity[];
   rich?: ObjectValue;
+  forwardedFrom?: TelegramOrigin;
   replyBotId?: string;
   reference?: TelegramReferenceContext;
   referenceBody?: string;
@@ -518,7 +519,7 @@ const otherMedia = ["paid_media", "live_photo", "contact", "dice", "game", "poll
 const mediaFields = [...primaryMedia, "caption", "caption_entities", "media_group_id", "has_media_spoiler", "show_caption_above_media"];
 const ordinaryFields = new Set([
   "message_id", "message_thread_id", "date", "from", "chat", "is_topic_message", "sender_boost_count", "sender_tag",
-  "reply_to_message", "external_reply", "quote", "link_preview_options", "has_protected_content", "effect_id",
+  "reply_to_message", "external_reply", "forward_origin", "quote", "link_preview_options", "has_protected_content", "effect_id",
   "text", "entities", "rich_message", "reply_markup",
 ]);
 function fileString(value: unknown): string {
@@ -665,6 +666,63 @@ function selectedQuote(value: unknown): TelegramQuote | undefined {
   return { text, position, entities, richTexts, isManual: quote.is_manual === undefined ? undefined : boolean(quote.is_manual) };
 }
 
+function unsupportedPayload(m: ObjectValue, chat: ObjectValue, attachment?: TelegramFile): boolean {
+  return Object.keys(m).some(k => !ordinaryFields.has(k) && !(attachment && mediaFields.includes(k))) ||
+    (attachment ? m.text !== undefined || m.rich_message !== undefined ||
+      (m.caption_entities !== undefined && m.caption === undefined) ||
+      (m.media_group_id !== undefined && !description(m.media_group_id)?.trim()) ||
+      [m.has_media_spoiler, m.show_caption_above_media, m.has_protected_content, chat.has_protected_content]
+        .some(v => v !== undefined && typeof v !== "boolean") : m.text === undefined && m.rich_message === undefined);
+}
+
+function messageOrigin(value: unknown): TelegramOrigin {
+  const origin = object(value);
+  const date = new Date(integer(origin.date, 1, 253402300799) * 1000).toISOString();
+  const kind = origin.type;
+  if (kind === "user") {
+    const { id, bot, peer: details } = user(origin.sender_user);
+    return { kind, date, user: { id, bot, ...details } };
+  }
+  if (kind === "hidden_user") return { kind, date, name: fileString(origin.sender_user_name) };
+  if (kind !== "chat" && kind !== "channel") invalid();
+  const native = object(kind === "channel" ? origin.chat : origin.sender_chat);
+  if (native.type !== "channel" && (kind === "channel" || (native.type !== "group" && native.type !== "supergroup"))) invalid();
+  const chat = { id: String(integer(native.id, -MAX_ID, -1)), ...peer(native, native.title) };
+  const signature = origin.author_signature === undefined ? undefined : description(origin.author_signature) ?? invalid();
+  return kind === "channel" ? { kind, date, chat, signature, messageId: integer(origin.message_id) } : { kind, date, chat, signature };
+}
+
+// Invalid optional context must not replace the current message or establish a local reply.
+function optionalContext<T>(decode: () => T): T | undefined {
+  try { return decode(); }
+  catch (error) { if (!(error instanceof TelegramError)) throw error; }
+}
+function externalReference(value: unknown, quote: unknown): TelegramExternalReference {
+  const info = object(value);
+  const reference: TelegramExternalReference = { origin: "external", original: messageOrigin(info.origin) };
+  if (info.chat !== undefined) {
+    const chat = object(info.chat);
+    reference.chat = { id: String(integer(chat.id, -MAX_ID, -1)), type: string(chat.type), ...peer(chat, chat.title) };
+  }
+  if (info.message_id !== undefined) reference.messageId = integer(info.message_id);
+  const selected = optionalContext(() => selectedQuote(quote));
+  if (!selected?.entities?.some(entity => !entity.type)) reference.quote = selected;
+  const file = optionalContext(() => primaryFile(info));
+  if (file) {
+    const { fileId: _id, fileUniqueId: _unique, ...media } = file;
+    reference.media = media;
+  } else if (Object.keys(info).some(key => !["origin", "chat", "message_id", "link_preview_options", "has_media_spoiler"].includes(key))) {
+    reference.media = "unsupported";
+  }
+  return validExternalReference(reference) ? reference : invalid();
+}
+
+function supportedForwardedParent(reply: ObjectValue): boolean {
+  messageOrigin(reply.forward_origin);
+  return !unsupportedPayload(reply, object(reply.chat), primaryFile(reply)) &&
+    (reply.rich_message === undefined || referencedContent(reply) !== undefined);
+}
+
 function referencedContent(reply: ObjectValue): { format: "text" | "rich"; body: string } | undefined {
   if (reply.rich_message !== undefined) {
     const rich = object(reply.rich_message);
@@ -687,7 +745,7 @@ function callbackCandidate(query: ObjectValue): TelegramCallbackCandidate | unde
     const author = user(message.from);
     if (sender.bot || !author.bot || !messageId || chatType === "channel" || (chatType === "private" && sender.id !== chatId) ||
       !data || Buffer.byteLength(data) > 64 || !validTelegramKeyboardMarkup(message.reply_markup) ||
-      (chat.is_direct_messages !== undefined && boolean(chat.is_direct_messages)) || "external_reply" in message ||
+      (chat.is_direct_messages !== undefined && boolean(chat.is_direct_messages)) || "external_reply" in message || "forward_origin" in message ||
       Object.keys(message).some(k => !ordinaryFields.has(k) && !["document", "photo", "caption", "caption_entities"].includes(k))) return;
     const isForum = chat.is_forum === undefined ? undefined : boolean(chat.is_forum);
     if (chatType === "group" && isForum) return;
@@ -766,7 +824,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   const location = locator(m);
   const { chatType } = location;
   if (location.messageId === 0 || chatType === "channel" ||
-    ["forward_origin", "is_automatic_forward", "via_bot", "guest_query_id", "business_connection_id"].some(k => k in m)) return ignored;
+    ["is_automatic_forward", "via_bot", "guest_query_id", "business_connection_id"].some(k => k in m)) return ignored;
   const chat = object(m.chat);
   const context: TelegramContext = { chat: { ...peer(chat, chat.title), type: chatType,
     isForum: typeof chat.is_forum === "boolean" && chatType !== "group" ? chat.is_forum : undefined } };
@@ -800,6 +858,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   if (m.forum_topic_created !== undefined || m.forum_topic_edited !== undefined ||
       m.forum_topic_closed !== undefined || m.forum_topic_reopened !== undefined ||
       m.general_forum_topic_hidden !== undefined || m.general_forum_topic_unhidden !== undefined) {
+    if ("forward_origin" in m) return ignored;
     if (m.general_forum_topic_hidden !== undefined) object(m.general_forum_topic_hidden);
     if (m.general_forum_topic_unhidden !== undefined) object(m.general_forum_topic_unhidden);
     const generalState = m.general_forum_topic_hidden !== undefined ? "hidden" as const :
@@ -812,6 +871,8 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   }
   const sender = m.from === undefined ? undefined : user(m.from);
   if (!sender || m.sender_chat !== undefined || chat.is_direct_messages === true || (chatType === "private" && (sender.bot || location.chatId !== sender.id))) return ignored;
+  const forwardedFrom = optionalContext(() => m.forward_origin === undefined ? undefined : messageOrigin(m.forward_origin));
+  if ("forward_origin" in m && !forwardedFrom) return ignored;
   context.sender = sender.peer;
   // Service messages without a request-shaped payload are ordinary activity.
   const media = primaryMedia.some(k => k in m) || otherMedia.some(k => k in m);
@@ -819,12 +880,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   let attachment: TelegramFile | undefined;
   try { attachment = primaryFile(m); }
   catch (error) { if (!(error instanceof TelegramError)) throw error; }
-  let unsupported = Object.keys(m).some(k => !ordinaryFields.has(k) && !(attachment && mediaFields.includes(k))) ||
-    (attachment ? m.text !== undefined || m.rich_message !== undefined ||
-      (m.caption_entities !== undefined && m.caption === undefined) ||
-      (m.media_group_id !== undefined && !description(m.media_group_id)?.trim()) ||
-      [m.has_media_spoiler, m.show_caption_above_media, m.has_protected_content, chat.has_protected_content]
-        .some(v => v !== undefined && typeof v !== "boolean") : m.text === undefined && m.rich_message === undefined);
+  let unsupported = unsupportedPayload(m, chat, attachment);
   const text = m.text === undefined ? undefined : string(m.text);
   if (m.entities !== undefined && text === undefined) invalid();
   const entities = m.entities === undefined || text === undefined ? [] : array(m.entities).map(v => entity(v, text));
@@ -841,13 +897,18 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   let reference: TelegramReferenceContext | undefined;
   let referenceBody: string | undefined;
   let topic: TelegramTopic | undefined;
-  if (m.reply_to_message !== undefined) {
+  if ("external_reply" in m) {
+    reference = optionalContext(() => externalReference(m.external_reply, m.quote));
+    if (!reference) return ignored;
+  } else if (m.reply_to_message !== undefined) {
     const reply = object(m.reply_to_message);
     const original = locator(reply, 0);
     const author = reply.from === undefined ? undefined : user(reply.from);
     if (original.messageId > 0 && original.messageId < location.messageId && original.chatId === location.chatId &&
-      original.chatType === chatType && original.topicId === location.topicId && !m.external_reply &&
-      !["forward_origin", "business_connection_id", "guest_query_id"].some(k => k in reply)) {
+      original.chatType === chatType && original.topicId === location.topicId &&
+      !["business_connection_id", "guest_query_id"].some(k => k in reply) &&
+      (!("forward_origin" in reply) || (author && (chatType !== "private" || author.bot || author.id === location.chatId) &&
+        optionalContext(() => supportedForwardedParent(reply))))) {
       if (author?.bot && !Object.hasOwn(reply, "sender_chat")) replyBotId = author.id;
       topic = topicObservation(reply, original.messageId, original.topicId);
       const content = referencedContent(reply);
@@ -867,6 +928,7 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   // Never address or pair from a parallel text projection of a rich message.
   const message: TelegramMessage = { ...location, chatType, senderId: sender.id, ...(sender.bot ? { senderBot: true as const } : {}),
     context, topic, replyBotId, reference, referenceBody,
+    ...(forwardedFrom ? { forwardedFrom } : {}),
     ...(attachment ? { attachment } : {}),
     ...(attachment && (m.has_protected_content || chat.has_protected_content) ? { protectedContent: true as const } : {}),
     text: rich ? undefined : text ?? caption, entities: rich ? [] : text === undefined ? captionEntities : entities, rich: usableRich };
@@ -881,10 +943,14 @@ function decodeUpdate({ updateId, value }: { updateId: number; value: ObjectValu
   return unsupported ? { updateId, kind: "unsupported", message } : { updateId, kind, message };
 }
 
+export function authoredTelegramControl(message: TelegramMessage): boolean {
+  return !message.forwardedFrom && !message.attachment;
+}
+
 /** Recognize controls only on supported, decoded message updates. Authorization is separate. */
 export function telegramConversationConsent(identity: TelegramIdentity, message: TelegramMessage): boolean | undefined {
   const { text, entities } = message;
-  if (message.attachment || message.chatType === "private" || message.senderBot || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
+  if (!authoredTelegramControl(message) || message.chatType === "private" || message.senderBot || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
   const command = entities[0];
   if (command.type !== "bot_command" || command.offset !== 0 || command.length !== text.length) return;
   const match = /^\/(allow|revoke)_conversation@([A-Za-z0-9_]+)$/.exec(text);
@@ -897,7 +963,7 @@ export function telegramMessageSource(identity: TelegramIdentity, message: Teleg
   let addressing: TelegramIncoming["addressing"] | undefined;
   if (message.chatType === "private") addressing = { kind: "private" };
   else if (message.replyBotId === identity.botId) addressing = { kind: "reply" };
-  else {
+  else if (!message.forwardedFrom) {
     const runs = rich ? richRuns(rich) : [{ text: text ?? "", entities: message.entities }];
     for (const run of runs) {
       for (const { type, offset, length } of run.entities) {
@@ -918,6 +984,7 @@ export function telegramMessageSource(identity: TelegramIdentity, message: Teleg
   addressing ??= { kind: "unaddressed" };
   const target = { botId: identity.botId, chatId, topicId, messageId };
   return { target, senderId, ...(message.senderBot ? { senderBot: true as const } : {}), triggeredAt, addressing,
+    ...(message.forwardedFrom ? { forwardedFrom: message.forwardedFrom } : {}),
     ...(message.conversationTopic ? { conversationTopic: message.conversationTopic } : {}) };
 }
 export function normalizeTelegramMessage(identity: TelegramIdentity, message: TelegramMessage): TelegramRequest | undefined {

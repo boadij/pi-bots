@@ -242,12 +242,12 @@ export class Inbox {
   }
 
   telegramReferencePath(record: ProviderRecord): string | undefined {
-    const content = !isGitHubRecord(record) ? record.source.reference?.content : undefined;
+    const content = !isGitHubRecord(record) && record.source.reference?.origin !== "external" ? record.source.reference?.content : undefined;
     return content ? this.telegramContentPath(content.digest) : undefined;
   }
 
   async readTelegramReference(record: ProviderRecord): Promise<string | undefined> {
-    const content = !isGitHubRecord(record) ? record.source.reference?.content : undefined;
+    const content = !isGitHubRecord(record) && record.source.reference?.origin !== "external" ? record.source.reference?.content : undefined;
     return content ? this.readTelegramContent(content.digest) : undefined;
   }
 
@@ -561,6 +561,10 @@ export class Inbox {
     if (!telegram.active || telegram.activatedAt === undefined || source.target.botId !== telegram.config.botId) {
       throw new Error("Telegram inbox binding is not active");
     }
+    // Conversational consent and peer authorization never cover external context.
+    if ((source.senderBot || source.addressing.kind === "unaddressed") && source.reference?.origin === "external") {
+      delete source.reference;
+    }
     if (Object.hasOwn(stored.messages, source.id)) {
       const prior = stored.messages[source.id];
       validateTelegramDuplicate(source, prior, file);
@@ -614,7 +618,7 @@ export class Inbox {
       if (known?.name && known.messageId <= target.messageId) source.context = { ...source.context, topicName: known.name };
     }
     // Peer authorization and conversational consent do not cover the embedded parent or quote.
-    if ((source.senderBot || addressing.kind === "unaddressed") && source.reference) {
+    if ((source.senderBot || addressing.kind === "unaddressed") && source.reference && source.reference.origin !== "external") {
       source.reference = { origin: source.reference.origin, messageId: source.reference.messageId };
     } else {
       resolveTelegramReferenceAttachment(state, source, usernames);

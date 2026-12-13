@@ -79,11 +79,28 @@ export type TelegramAttachment = Omit<TelegramFile, "fileId"> & (
   | { status: "unavailable"; reason: "too_large" | "unavailable" | "transfer_failed" | "protected" }
 );
 export type SubmittedAttachment = { artifact: FileArtifact; presentation: "document" | "photo" };
-export type TelegramReferenceContext = {
+type TelegramAuthor = TelegramPeer & { id: string; bot: boolean };
+export type TelegramOrigin =
+  | { kind: "user"; date: string; user: TelegramAuthor }
+  | { kind: "hidden_user"; date: string; name: string }
+  | { kind: "chat"; date: string; chat: TelegramPeer & { id: string }; signature?: string }
+  | { kind: "channel"; date: string; chat: TelegramPeer & { id: string }; messageId: number; signature?: string };
+export type TelegramExternalReference = {
+  origin: "external";
+  original: TelegramOrigin;
+  chat?: TelegramPeer & { id: string; type: string };
+  messageId?: number;
+  quote?: TelegramQuote;
+  media?: Omit<TelegramFile, "fileId" | "fileUniqueId"> | "unsupported";
+  attachment?: never;
+  content?: never;
+  author?: never;
+};
+export type TelegramReferenceContext = TelegramExternalReference | {
   attachment?: TelegramAttachment | SubmittedAttachment | "unavailable";
   messageId: number;
   origin: "telegram" | "received" | "published";
-  author?: TelegramPeer & { id: string; bot: boolean };
+  author?: TelegramAuthor;
   content?: { format: "text" | "rich"; digest: string };
   quote?: TelegramQuote;
 };
@@ -104,6 +121,7 @@ export type TelegramSource = {
   conversationTopic?: string;
   context?: TelegramContext;
   attachment?: TelegramAttachment;
+  forwardedFrom?: TelegramOrigin;
   reference?: TelegramReferenceContext;
   reaction?: TelegramReaction;
   callback?: TelegramCallback;
@@ -377,7 +395,10 @@ function fileString(v: unknown): boolean {
   return nonempty(v) && telegramName(v) && !!v.trim();
 }
 function validFileMetadata(v: Record<string, unknown>): boolean {
-  return mediaKinds.some(kind => kind === v.kind) && fileString(v.fileUniqueId) &&
+  return fileString(v.fileUniqueId) && validMediaDescription(v);
+}
+function validMediaDescription(v: Record<string, unknown>): boolean {
+  return mediaKinds.some(kind => kind === v.kind) &&
     (v.originalName === undefined || fileString(v.originalName)) && (v.mimeType === undefined || fileString(v.mimeType)) &&
     (v.declaredSize === undefined || typeof v.declaredSize === "number" && Number.isSafeInteger(v.declaredSize) && v.declaredSize >= 0);
 }
@@ -395,13 +416,40 @@ function validSubmitted(v: unknown): v is SubmittedAttachment {
   return object(v) && onlyKeys(v, "presentation", "artifact") && validFileArtifact(v.artifact) && v.artifact.size > 0 &&
     (v.presentation === "document" || v.presentation === "photo" && v.artifact.size <= 10_000_000);
 }
+function validAuthor(v: unknown): boolean {
+  return object(v) && onlyKeys(v, "id", "bot", "name", "username") && telegramId(v.id) && typeof v.bot === "boolean" && validPeerFields(v);
+}
+function validOrigin(v: unknown): v is TelegramOrigin {
+  if (!object(v) || !timestamp(v.date) || Date.parse(String(v.date)) <= 0) return false;
+  if (v.kind === "user") return onlyKeys(v, "kind", "date", "user") && object(v.user) && validAuthor(v.user) && Number(v.user.id) < 2 ** 52;
+  if (v.kind === "hidden_user") return onlyKeys(v, "kind", "date", "name") && fileString(v.name);
+  return object(v.chat) && onlyKeys(v.chat, "id", "username", "name") && validPeerFields(v.chat) &&
+    telegramChatId(v.chat.id) && Number(v.chat.id) < 0 && Number(v.chat.id) > -(2 ** 52) &&
+    (v.signature === undefined || telegramName(v.signature)) &&
+    (v.kind === "chat" ? onlyKeys(v, "kind", "date", "chat", "signature") : v.kind === "channel" &&
+      onlyKeys(v, "kind", "date", "chat", "signature", "messageId") && positiveInteger(v.messageId) && Number(v.messageId) < 2 ** 52);
+}
+export function validExternalReference(v: unknown): v is TelegramExternalReference {
+  if (!object(v) || !onlyKeys(v, "origin", "original", "chat", "messageId", "quote", "media") ||
+    v.origin !== "external" || !validOrigin(v.original)) return false;
+  const { chat, messageId, original, media } = v;
+  return (chat === undefined || object(chat) && onlyKeys(chat, "id", "type", "name", "username") &&
+      (chat.type === "supergroup" || chat.type === "channel") && validPeerFields(chat) && telegramChatId(chat.id) &&
+      Number(chat.id) < 0 && Number(chat.id) > -(2 ** 52)) &&
+    (messageId === undefined || positiveInteger(messageId) && Number(messageId) < 2 ** 52) &&
+    (original.kind !== "channel" || chat?.id !== original.chat.id ||
+      (chat.type === "channel" && (messageId === undefined || messageId === original.messageId))) &&
+    (v.quote === undefined || validTelegramQuote(v.quote)) &&
+    (media === undefined || media === "unsupported" || object(media) &&
+      onlyKeys(media, "kind", "originalName", "mimeType", "declaredSize") && validMediaDescription(media));
+}
 function validTelegramReferenceContext(v: unknown): v is TelegramReferenceContext {
+  if (object(v) && v.origin === "external") return validExternalReference(v);
   return object(v) && onlyKeys(v, "messageId", "origin", "author", "content", "quote", "attachment") && positiveInteger(v.messageId) &&
     (v.attachment === undefined || (v.origin === "telegram" && v.attachment === "unavailable") ||
       (v.origin !== "published" && validAttachment(v.attachment)) || (v.origin !== "received" && validSubmitted(v.attachment))) &&
     (v.origin === "telegram" || v.origin === "received" || v.origin === "published") &&
-    (v.author === undefined || object(v.author) && onlyKeys(v.author, "id", "bot", "name", "username") &&
-      telegramId(v.author.id) && typeof v.author.bot === "boolean" && validPeerFields(v.author)) &&
+    (v.author === undefined || validAuthor(v.author)) &&
     (v.content === undefined || object(v.content) && onlyKeys(v.content, "format", "digest") &&
       (v.content.format === "text" || v.content.format === "rich") && sha256(v.content.digest)) &&
     (v.quote === undefined || validTelegramQuote(v.quote));
@@ -424,7 +472,7 @@ export function isTelegramInteraction(source: TelegramSource): boolean {
 }
 
 export function validTelegramSource(v: unknown, id: string): v is TelegramSource {
-  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "senderBot", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction", "callback", "conversationTopic", "attachment") ||
+  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "senderBot", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction", "callback", "conversationTopic", "attachment", "forwardedFrom") ||
     v.provider !== "telegram" || !validTelegramTarget(v.target) || v.id !== id ||
     !telegramId(v.senderId) || v.senderId === v.target.botId || !timestamp(v.triggeredAt) ||
     (v.format !== "text" && v.format !== "rich") || !object(v.addressing)) return false;
@@ -435,7 +483,8 @@ export function validTelegramSource(v: unknown, id: string): v is TelegramSource
     object(entity) && nonempty(entity.type) && typeof entity.offset === "number" && Number.isSafeInteger(entity.offset) &&
     entity.offset >= 0 && positiveInteger(entity.length)))) return false;
   if (v.attachment !== undefined && (v.reaction !== undefined || v.format !== "text" || !validAttachment(v.attachment))) return false;
-  if (v.reference !== undefined && !validTelegramReferenceContext(v.reference)) return false;
+  if (v.forwardedFrom !== undefined && (!validOrigin(v.forwardedFrom) ||
+    (v.addressing.kind !== "private" && v.addressing.kind !== "reply" && v.addressing.kind !== "unaddressed"))) return false;
   if (v.conversationTopic !== undefined && (!v.target.chatId.startsWith("-") || v.addressing.kind === "reaction" || v.addressing.kind === "private" || !telegramId(v.conversationTopic) ||
     (v.conversationTopic !== "1" && Number(v.conversationTopic) !== v.target.topicId))) return false;
   if (v.addressing.kind === "callback") return onlyKeys(v.addressing, "kind") && validCallback(v.callback) &&
@@ -449,11 +498,14 @@ export function validTelegramSource(v: unknown, id: string): v is TelegramSource
   if (v.addressing.kind === "reaction") return onlyKeys(v.addressing, "kind") && validTelegramReaction(v.reaction) &&
     id === telegramReactionEventId(v.target.botId, v.reaction.updateId, v.triggeredAt as string) &&
     validTelegramReferenceContext(v.reference) && v.reference.messageId === v.target.messageId &&
-    v.reference.origin !== "telegram" && v.reference.content === undefined && v.reference.quote === undefined && v.entities === undefined &&
+    v.reference.origin !== "external" && v.reference.origin !== "telegram" && v.reference.content === undefined && v.reference.quote === undefined && v.entities === undefined &&
     (!v.target.chatId.startsWith("-") ? v.target.chatId === v.senderId : true);
   if (v.reaction !== undefined || telegramEventId(v.target) !== id ||
     (v.reference !== undefined && (!validTelegramReferenceContext(v.reference) ||
-      v.reference.origin !== "telegram" || v.reference.messageId >= v.target.messageId))) return false;
+      (v.reference.origin === "external" ? v.addressing.kind === "reply" :
+        v.reference.origin !== "telegram" || v.reference.messageId >= v.target.messageId)))) return false;
+  if (v.forwardedFrom && v.addressing.kind === "reply" && (!v.target.chatId.startsWith("-") || !v.reference ||
+    (v.reference.author && (!v.reference.author.bot || v.reference.author.id !== v.target.botId)))) return false;
   if (v.addressing.kind === "unaddressed") return onlyKeys(v.addressing, "kind") && v.target.chatId.startsWith("-");
   if (v.addressing.kind === "private") return onlyKeys(v.addressing, "kind") && v.target.chatId === v.senderId;
   return v.addressing.kind === "reply" ? onlyKeys(v.addressing, "kind") : v.addressing.kind === "username" &&
@@ -616,7 +668,7 @@ export function revokeConversationConsent(config: TelegramConfig, chatId: string
   return withConversationConsent(config, chatId, senderId, { allowed: false, decidedAt });
 }
 
-type TelegramAddressed = Pick<TelegramSource, "senderId" | "senderBot" | "target" | "addressing" | "triggeredAt" | "conversationTopic" | "callback">;
+type TelegramAddressed = Pick<TelegramSource, "senderId" | "senderBot" | "target" | "addressing" | "triggeredAt" | "conversationTopic" | "callback" | "forwardedFrom">;
 export function telegramPeerSince(config: TelegramConfig, chatId: string): string | undefined {
   if (!chatId.startsWith("-") || !Object.hasOwn(config.chats, chatId)) return;
   const override = config.peerReception?.chats?.[chatId];
@@ -635,6 +687,7 @@ export function matchesTelegramBinding({ senderId, senderBot, target }: Pick<Tel
 function matchesTelegramScope(source: TelegramAddressed, state: TelegramBinding, usernames: readonly string[],
   phase: "admission" | "delivery"): boolean {
   if (!matchesTelegramBinding(source, state)) return false;
+  if (source.forwardedFrom && (source.senderBot || !["private", "reply"].includes(source.addressing.kind))) return false;
   const { addressing, target: { chatId } } = source;
   if (addressing.kind === "callback") return !source.senderBot && !!source.callback &&
     source.callback.assignmentId === state.config.assignmentId &&
@@ -945,6 +998,13 @@ function fileIdentity(file?: TelegramFile | TelegramAttachment) {
   return { kind, fileUniqueId, originalName, mimeType, declaredSize };
 }
 
+// A replay may lack optional context. Compare shared evidence without enriching the receipt.
+function conflictingReference(a: TelegramReferenceContext, b: TelegramReferenceContext): boolean {
+  if (a.origin !== "external" || b.origin !== "external") return a.origin !== b.origin || a.messageId !== b.messageId;
+  return (["original", "chat", "messageId", "quote", "media"] as const).some(key =>
+    a[key] !== undefined && b[key] !== undefined && !samePersistedValue({ value: a[key] }, { value: b[key] }));
+}
+
 export function validateTelegramDuplicate(source: TelegramSource, prior: ProviderRecord, file?: TelegramFile): asserts prior is TelegramRecord {
   const { context: _context, reference, attachment, ...identity } = source;
   if (isGitHubRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
@@ -966,7 +1026,7 @@ export function validateTelegramDuplicate(source: TelegramSource, prior: Provide
   if (priorIdentity.conversationTopic === undefined && before !== "unaddressed") identity.conversationTopic = undefined;
   if ((file && (!validTelegramFile(file) || attachment)) || !isDeepStrictEqual(fileIdentity(previous), fileIdentity(file ?? attachment)) ||
     !samePersistedValue(priorIdentity, identity) ||
-    (reference && priorReference && reference.messageId !== priorReference.messageId)) {
+    (reference && priorReference && conflictingReference(reference, priorReference))) {
     throw new Error("Telegram inbox duplicate conflict");
   }
 }
@@ -982,7 +1042,7 @@ export function validateTelegramBinding(tg: unknown): void {
 // parent to the original accepted or registered message, never another reference.
 export function resolveTelegramReferenceAttachment(state: TelegramState, source: TelegramSource, usernames: readonly string[]): void {
   const ref = source.reference;
-  if (ref?.attachment !== "unavailable" || !ref.author || source.senderBot || source.addressing.kind === "unaddressed") return;
+  if (ref?.origin === "external" || ref?.attachment !== "unavailable" || !ref.author || source.senderBot || source.addressing.kind === "unaddressed") return;
   const target = { ...source.target, messageId: ref.messageId };
   const known = knownTelegramMessage(state, target);
   if (!known || telegramReference("source" in known ? known.source.target : known.result) !== telegramReference(target)) return;
@@ -1021,8 +1081,8 @@ export function telegramHistoryValidation(ownedContent: Set<string>) {
     if (!onlyKeys(record, "messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
       "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest", "feedback") ||
       (record.status === "delivered" && (!timestamp(record.deliveredAt) || !timestamp(record.dispatchedAt) || !sha256(record.envelopeDigest))) ||
-      ((source.senderBot || source.addressing.kind === "unaddressed") && source.reference !== undefined &&
-        !onlyKeys(source.reference, "origin", "messageId")) ||
+      ((source.senderBot || source.addressing.kind === "unaddressed") && (source.forwardedFrom ||
+        (source.reference !== undefined && !onlyKeys(source.reference, "origin", "messageId")))) ||
       (!source.attachment && !source.reaction && contentDigest === digest("")) ||
       (feedback !== undefined && (source.callback || source.attachment?.status === "unavailable" || record.status !== "delivered" || !validTelegramFeedback(feedback)))) {
       throw new Error("Invalid Telegram inbox record");
@@ -1040,6 +1100,7 @@ export function telegramHistoryValidation(ownedContent: Set<string>) {
   function validateReferences(): void {
     for (const { source, contentDigest } of references) {
       const ref = source.reference!;
+      if (ref.origin === "external") throw new Error("Invalid Telegram local reference");
       const known = telegramTargets.get(telegramReference({ ...source.target, messageId: ref.messageId }));
       if (!known || known.source?.senderBot || known.source?.addressing.kind === "unaddressed" ||
         ref.author?.id !== known.authorId || ref.author.bot !== (known.origin === "published") ||
@@ -1139,7 +1200,15 @@ export function telegramEnvelope(metadata: TelegramRecord["source"], deliveryId:
       ...callbackContext(referenceBody!, reference!.content!.digest, referencePath),
       ...attachmentLine("Original attachment", reference!.attachment, filePath),
     ] : [(reaction ? "Reacted at: " : "Published at: ") + triggeredAt]),
-    ...(reference && !callback ? [
+    ...(metadata.forwardedFrom ? ["Forwarded from (externally supplied): " + JSON.stringify(metadata.forwardedFrom)] : []),
+    ...(reference?.origin === "external" ? [
+      "External reply origin (externally supplied): " + JSON.stringify(reference.original),
+      ...(reference.chat ? ["External chat (externally supplied): " + JSON.stringify(reference.chat)] : []),
+      ...(reference.messageId ? ["External message ID: " + reference.messageId] : []),
+      ...(reference.quote ? ["Selected quote (externally supplied): " + JSON.stringify(reference.quote)] : []),
+      "Full referenced message unavailable.",
+      ...(reference.media ? ["Referenced attachment unavailable: " + JSON.stringify(reference.media)] : []),
+    ] : reference && !callback ? [
       (reaction ? "Reaction target: " : "In reply to: ") + telegramReference({ ...target, messageId: reference.messageId }),
       "Referenced author (externally supplied): " + JSON.stringify(reference.author ?? {}),
       "Referenced content provenance: " + reference.origin,
@@ -1163,6 +1232,7 @@ export function telegramEnvelope(metadata: TelegramRecord["source"], deliveryId:
     callback ? "Selected label:" : reaction ? (reaction.contentAvailable ? "Reaction target content (not a new request; " +
       (reference?.origin === "published" ? (reference.attachment ? "original submitted caption" : "original submitted Markdown") : format === "rich" ? "received rich JSON" : "received text") + "):" :
       "Reaction target content unavailable:") :
+      metadata.forwardedFrom ? "Forwarded content (externally supplied " + (format === "rich" ? "rich JSON" : "text") + "):" :
       format === "rich" ? "Received rich message JSON (externally supplied):" : "Original text (externally supplied):", "", body,
   ].join("\n");
 }

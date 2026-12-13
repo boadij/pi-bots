@@ -497,6 +497,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   const request = await admit();
   if (!request?.attachment) return;
   fence();
+  // Acquire only the receiving message's primary file. External media is metadata, never a download request.
   const outcome = await operation.client.acquire(request.attachment, !!request.protectedContent, signal);
   fence();
   const retry = "reason" in outcome ? outcome.retryAfter : undefined;

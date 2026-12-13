@@ -874,6 +874,90 @@ void test("native context and topic observations do not turn service activity in
   assert.equal(renamed.observation.topic?.name, "Review");
 });
 
+void test("forwards preserve native origins and payloads, not inherited controls or addressing", async () => {
+  const channel = { id: -555, type: "channel", title: "News" };
+  const origins = [
+    { type: "user", sender_user: bot }, { type: "hidden_user", sender_user_name: "Hidden" },
+    { type: "chat", sender_chat: chat, author_signature: "Writer" }, { type: "channel", chat: channel, message_id: 600 },
+  ].map(value => ({ ...value, date: 1 }));
+  const text = "/allow_conversation@alias";
+  const command = { ...base, text, entities: [entity("bot_command", 0, text.length)] };
+  const rich = { blocks: [{ type: "paragraph", text: [{ type: "mention", text: "@Alias", username: "Alias" }] }] };
+  const forwarded = { ...base, forward_origin: origins[0], caption: "@alias", caption_entities: [entity("mention", 0, 6)], document: nativeFile };
+  const values = await receive([
+    ...origins.map(forward_origin => ({ ...command, forward_origin })),
+    { ...base, rich_message: rich, forward_origin: origins[1] }, forwarded,
+    { ...forwarded, reply_to_message: { ...base, message_id: 40, from: bot, text: "bot" } },
+    { ...command, reply_to_message: { ...forwarded, message_id: 40 } },
+    { ...forwarded, is_automatic_forward: true }, { ...forwarded, forward_origin: { ...origins[3], message_id: 0 } },
+    { ...forwarded, poll: {} },
+    { ...base, text: "hello", reply_to_message: { ...forwarded, from: bot, message_id: 40, document: {} } },
+  ].map((message, index) => update(index + 1, message)));
+  const sources = values.map(value => value.kind === "message" ? normalizeTelegramMessage(identity, value.message) : undefined);
+  assert.deepEqual(sources.slice(0, 4).map(s => s?.forwardedFrom?.kind), origins.map(o => o.type));
+  for (const value of values.slice(0, 4)) {
+    assert.ok(value.kind === "message");
+    assert.equal(telegramConversationConsent(identity, value.message), undefined);
+  }
+  assert.ok(sources.slice(0, 6).every(s => s?.addressing.kind === "unaddressed" && s.senderId === "42"));
+  assert.deepEqual(sources[0]?.entities, command.entities);
+  assert.equal(sources[4]?.body, JSON.stringify(rich));
+  assert.equal(sources[5]?.attachment?.fileUniqueId, "unique");
+  assert.equal(sources[6]?.addressing.kind, "reply");
+  assert.equal(sources[7]?.reference?.author?.id, "42");
+  assert.equal(sources[7]?.addressing.kind, "username");
+  assert.deepEqual(values.slice(8, 11).map(v => v.kind), ["ignored", "ignored", "unsupported"]);
+  assert.equal(sources[11]?.addressing.kind, "unaddressed");
+  assert.equal(sources[11]?.reference, undefined);
+});
+
+void test("external replies never imply a local parent, bot address or downloadable file", async () => {
+  const original = { type: "channel", date: 1, chat: { id: -500, type: "channel" }, message_id: 800 };
+  const message = { ...base, text: "current", reply_to_message: { ...base, message_id: 20, from: bot, text: "local" },
+    quote: { text: "@alias", position: 0, entities: [entity("mention", 0, 6)] } };
+  const values = await receive([
+    { origin: original, message_id: 800, document: { ...nativeFile, file_name: "file.txt" } },
+    { origin: original, chat: original.chat, poll: {} }, { origin: original },
+  ].map((external_reply, i) => update(i + 1, { ...message, external_reply })));
+  const refs = values.map(value => {
+    assert.ok(value.kind === "message");
+    const source = normalizeTelegramMessage(identity, value.message)!;
+    assert.equal(source.body, "current");
+    assert.equal(source.addressing.kind, "unaddressed");
+    assert.equal(source.referenceBody, undefined);
+    assert.equal(source.attachment, undefined);
+    return source.reference;
+  });
+  const [file, poll, partial] = refs;
+  assert.ok(file?.origin === "external" && poll?.origin === "external");
+  assert.deepEqual(file.media, { kind: "document", originalName: "file.txt" });
+  assert.equal(file.quote?.text, "@alias");
+  assert.equal(file.chat, undefined);
+  assert.equal(poll.media, "unsupported");
+  assert.equal(poll.chat?.id, "-500");
+  assert.equal(partial?.messageId, undefined);
+  const invalid = await receive([
+    {}, { origin: {} }, { origin: original, message_id: 0 }, { origin: original, chat: { id: 1, type: "private" } },
+    { origin: original, chat: original.chat, message_id: 799 },
+  ].map((external_reply, i) => update(i + 1, { ...message, text: "@alias", entities: [entity("mention", 0, 6)], external_reply })));
+  assert.ok(invalid.every(value => value.kind === "ignored"));
+
+  const [optional, malformedEntity] = await receive([
+    { text: "broken", position: -1 }, { text: "broken", position: 0, entities: [entity("", 0, 1)] },
+  ].map((quote, i) => update(i + 1, { ...message, text: "@alias", entities: [entity("mention", 0, 6)],
+    external_reply: { origin: original, document: {} }, quote })));
+  assert.ok(malformedEntity.kind === "message" && malformedEntity.message.reference?.origin === "external");
+  assert.equal(malformedEntity.message.reference.quote, undefined);
+  assert.ok(optional.kind === "message");
+  const request = normalizeTelegramMessage(identity, optional.message);
+  assert.equal(request?.body, "@alias");
+  assert.equal(request?.addressing.kind, "username");
+  assert.ok(request?.reference?.origin === "external");
+  assert.equal(request.reference.original.kind, "channel");
+  assert.equal(request.reference.quote, undefined);
+  assert.equal(request.reference.media, "unsupported");
+});
+
 void test("native reply snapshots and quotes do not address or replace the incoming request", async () => {
   const parent = { ...base, message_id: 30, from: bot, text: "First proposal 🚀\r\n" };
   const rich = { blocks: [{ type: "paragraph", text: ["First ", { type: "bold", text: "proposal" }] }] };
