@@ -4083,8 +4083,12 @@ test("Telegram profile and authorized relationships enrich natural turns without
   config.senders["43"] = initial.telegram.activatedAt!;
   config.metadata = { chats: {}, senders: { "42": { name: "Human", username: "human_dev", observedAt: initial.telegram.activatedAt! } } };
   await s.inbox.saveState(initial);
-  const notice = async () => {
-    const result = await s.promptContext();
+  const notice = async (refresh = false) => {
+    // The state file can be visible before the coordinator applies the refreshed profile.
+    const result = refresh ? await waitFor(async () => {
+      const turn = await s.promptContext();
+      return turn.message && turn;
+    }) : await s.promptContext();
     assert.ok(result.message);
     const content = String(result.message.content);
     s.projectedMessages.push(result.message);
@@ -4101,7 +4105,7 @@ test("Telegram profile and authorized relationships enrich natural turns without
     assert.equal((await s.promptContext()).message, undefined);
     release.release();
     await waitFor(async () => (await profile())?.shortDescription === "Reviewer");
-    const complete = await notice();
+    const complete = await notice(true);
     assert.equal(complete.binding.profile.description, description);
     assert.doesNotMatch(complete.content, /<\/pi_bots>|synthetic_telegram_token/);
     assert.deepEqual(complete.sections, before.sections);
@@ -4122,7 +4126,7 @@ test("Telegram profile and authorized relationships enrich natural turns without
     phase = "updated";
     await s.command("bot");
     await waitFor(async () => (await profile())?.shortDescription === "Architect");
-    const changed = await notice();
+    const changed = await notice(true);
     assert.equal(changed.binding.profile.description, undefined);
     assert.equal(changed.binding.profile.shortDescription, "Architect");
     assert.equal((await s.promptContext()).message, undefined);
