@@ -6,8 +6,8 @@ import { telegramReference } from "../telegram/model.ts";
 import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
 const attachment = Type.Object({
-  path: Type.String({ minLength: 1 }),
-  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")])),
+  path: Type.String({ minLength: 1, description: "Authorized readable local file outside Pi profile/session storage, or exact verified received attachment path." }),
+  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")], { description: "Document by default; photo only for JPEG/PNG." })),
 }, { additionalProperties: false });
 export type AttachmentInput = Static<typeof attachment>;
 const buttons = Type.Array(
@@ -15,8 +15,8 @@ const buttons = Type.Array(
   { minItems: 1, maxItems: 8, description: "Telegram only: up to 16 distinct labels total, each 1–64 Unicode code points." },
 );
 export const sendParameters = Type.Object({
-  destination: Type.String({ minLength: 1 }),
-  body: Type.Optional(Type.String()),
+  destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or Telegram reply or conversation reference." }),
+  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless sending an attachment; attachment captions are plain text (up to 1024 UTF-16 units)." })),
   attachment: Type.Optional(attachment),
   buttons: Type.Optional(buttons),
 }, { additionalProperties: false });
