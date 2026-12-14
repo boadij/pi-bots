@@ -4402,7 +4402,7 @@ test("Telegram acknowledges an accepted retired command replay without widening 
   assert.equal(await s.inbox.acceptTelegram(state, { provider: "telegram", id: telegramEventId(target), target, senderId: "42",
     triggeredAt: new Date(date * 1000).toISOString(), format: "text", addressing: { kind: "unaddressed" }, conversationTopic: "1",
     entities, body: text }, ["old_bot"]), "accepted");
-  delete state.telegram.config.conversationReception[target.chatId].senders;
+  delete config.conversationReception[target.chatId].senders;
   await s.inbox.saveState(state);
   s.setIdle(false);
   await s.start();
