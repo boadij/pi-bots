@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 import {
   isMessageTarget, matchesTelegramStandaloneRoute, validTelegramDestination, type TelegramDestination,
   addedTelegramReactions, matchesTelegramReplyThread, telegramEventId, validTelegramFile, type TelegramFile, type TelegramIncoming, type TelegramTarget,
@@ -1048,7 +1048,7 @@ export async function waitTelegramRetry(signal: AbortSignal, failures: number, e
   const wait = retry === undefined ? Math.min(30_000, 500 * 2 ** Math.min(failures, 6)) : retry * 1000;
   // Node's timers clamp huge delays to 1ms; honor server cooldown in chunks.
   for (let remaining = wait; remaining > 0 && !signal.aborted; remaining -= 60_000) {
-    await delay(Math.min(remaining, 60_000), undefined, { signal }).catch(() => undefined);
+    await timers.setTimeout(Math.min(remaining, 60_000), undefined, { signal }).catch(() => undefined);
   }
 }
 
