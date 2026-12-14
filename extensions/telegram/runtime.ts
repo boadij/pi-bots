@@ -436,7 +436,6 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
     fence();
     const state = b.state;
     if (!hasTelegram(state) || state.telegram.config.botId !== operation.identity.botId) throw new TelegramError("conflict");
-    if (!state.telegram.active) return;
     const saveAuthorization = async (config: TelegramConfig) => {
       if (!await commitTelegramPolicy(b, authority, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
       fence();
@@ -461,6 +460,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
       b.coordinator.schedulePump(b);
       return;
     }
+    if (!state.telegram.active) return;
     if (update.kind === "migration") {
       const config = migrateTelegramChat(state.telegram, update);
       if (config === state.telegram.config) return;
@@ -1097,12 +1097,25 @@ function freshTelegramScope(config: TelegramConfig, at: string): TelegramConfig 
   const floor = (value: string) => Date.parse(value) > Date.parse(at) ? value : at;
   const floors = (entries: Record<string, string>) => Object.fromEntries(Object.entries(entries).map(([id, value]) => [id, floor(value)]));
   const { conversationReception, peerReception } = config;
+  // Preserve the last membership decision independently of the fresh message
+  // cutoff. Older paired groups may have only the original chat grant.
+  const membershipEvents = { ...config.membershipEvents };
+  for (const [id, since] of Object.entries(config.chats)) {
+    if (id.startsWith("-")) membershipEvents[id] ??= { at: since };
+  }
   return { ...config, senders: floors(config.senders), chats: floors(config.chats),
+    membershipEvents: Object.keys(membershipEvents).length ? membershipEvents : undefined,
     peerReception: peerReception && { since: peerReception.since && floor(peerReception.since), chats: peerReception.chats && Object.fromEntries(
       Object.entries(peerReception.chats).map(([id, value]) => [id, value === false ? false as const : floor(value)])) },
-    conversationReception: conversationReception && Object.fromEntries(Object.entries(conversationReception).map(([id, policy]) =>
-      [id, { ...policy, ...(policy.allSince && { allSince: floor(policy.allSince) }), topics: floors(policy.topics),
-        ...(policy.senders && { senders: floors(policy.senders) }) }])) };
+    conversationReception: conversationReception && Object.fromEntries(Object.entries(conversationReception).map(([id, policy]) => {
+      const allSince = policy.allSince && floor(policy.allSince);
+      const topics = floors(policy.topics);
+      // Only exceptions strictly earlier than the all-topics cutoff are meaningful.
+      if (allSince) for (const [topic, since] of Object.entries(topics)) {
+        if (Date.parse(since) === Date.parse(allSince)) delete topics[topic];
+      }
+      return [id, { ...policy, allSince, topics, ...(policy.senders && { senders: floors(policy.senders) }) }];
+    })) };
 }
 
 export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, signal: AbortSignal,
@@ -1243,6 +1256,8 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
                 const at = new Date().toISOString();
                 let config = authorizeTelegramChat(latest.telegram.config, senderId, chatId, at);
                 if (kind === "group" && !Object.hasOwn(latest.telegram.config.chats, chatId)) {
+                  const prior = config.membershipEvents?.[chatId];
+                  if (!prior || Date.parse(at) > Date.parse(prior.at)) config.membershipEvents = { ...config.membershipEvents, [chatId]: { at } };
                   config.conversationReception = { ...config.conversationReception, [chatId]: { allSince: at, topics: {},
                     ...(senderId === config.operatorId && { senders: { [senderId]: at } }) } };
                 }

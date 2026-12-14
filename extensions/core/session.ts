@@ -233,8 +233,17 @@ export class SessionCoordinator {
       b.state = restored;
       if (hasTelegram(b.state)) {
         try {
-          if (this.ownsTelegram(b, this.registry(), b.state.telegram.config.botId)) await restoreTelegram(b, b.state);
-          else if (!observeTelegramMove(b)) {
+          const accounts = this.registry();
+          const { botId } = b.state.telegram.config;
+          const reservation = accounts.reservation(botId);
+          const owner = telegramOwner(b);
+          if (matchesTelegramOwner(reservation, owner)) {
+            // A legacy writer could persist the first transcript before reopening the reservation.
+            if (!reservation?.sessionFile && b.state.sessionFile && b.writer && !b.state.telegram.policyRevision) {
+              accounts.reserve(botId, owner, { existingOnly: true });
+            }
+            await restoreTelegram(b, b.state);
+          } else if (!observeTelegramMove(b)) {
             b.telegram.problem = { kind: "blocked", detail: "Telegram bot was moved or disconnected. Choose a bot in /bot-config." };
           }
         } catch (error) { telegramError(b, error); }

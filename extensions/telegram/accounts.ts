@@ -326,14 +326,16 @@ export class TelegramAccounts {
     });
   }
 
-  reserve(botId: string, owner: TelegramOwner): void {
+  reserve(botId: string, owner: TelegramOwner, { existingOnly = false } = {}): void {
     const expected = ownerOf(owner);
     this.#mutate(() => {
       if (this.#credential(botId)?.role !== 'agent') throw new Error('Telegram agent account is not registered.');
       const actual = this.reservation(botId);
       const name = 'owner-' + botId;
-      if (!actual) this.#write(name, expected);
-      else if (!matchesTelegramOwner(actual, expected)) throw new Error('Telegram account is reserved by another session.');
+      if (!actual) {
+        if (existingOnly) throw new TelegramOwnershipError('Telegram reservation owner changed.');
+        this.#write(name, expected);
+      } else if (!matchesTelegramOwner(actual, expected)) throw new Error('Telegram account is reserved by another session.');
       else if (!actual.sessionFile && expected.sessionFile) this.#write(name, expected, true);
     });
   }

@@ -663,7 +663,7 @@ export function disconnectTelegramChat<T extends TelegramConfig | TelegramBotPol
   const policies = { ...config.conversationReception };
   const prior = config.membershipEvents?.[chatId];
   const fence = new Date(Math.max(Date.parse(at), prior ? Date.parse(prior.at) : 0,
-    chats[chatId] ? Date.parse(chats[chatId]) : 0)).toISOString();
+    updateId === undefined && chats[chatId] ? Date.parse(chats[chatId]) : 0)).toISOString();
   delete chats[chatId];
   delete policies[chatId];
   const peerChats = { ...config.peerReception?.chats };
@@ -680,17 +680,24 @@ export function disconnectTelegramChat<T extends TelegramConfig | TelegramBotPol
 export function applyTelegramMembership(state: TelegramBinding, event: TelegramMembershipEvent): TelegramConfig {
   const { config } = state;
   const { botId, chatId, actorId, triggeredAt, updateId, present, context } = event;
-  if (!state.active || state.activatedAt === undefined || botId !== config.botId || !telegramChatId(chatId) ||
-      !chatId.startsWith("-") || !timestamp(triggeredAt) || !positiveInteger(updateId) ||
-      Date.parse(triggeredAt) < Date.parse(state.activatedAt)) return config;
+  if (botId !== config.botId || !telegramChatId(chatId) ||
+      !chatId.startsWith("-") || !timestamp(triggeredAt) || !positiveInteger(updateId)) return config;
   const prior = config.membershipEvents?.[chatId];
   const current = config.chats[chatId];
   const time = Date.parse(triggeredAt);
-  if (current && time < Date.parse(current)) return config;
   if (prior) {
     const delta = time - Date.parse(prior.at);
-    if (delta < 0 || (delta === 0 && (prior.updateId === undefined || updateId <= prior.updateId))) return config;
+    // A local time fence alone cannot prove a same-second removal is stale.
+    if (delta < 0 || (delta === 0 && (prior.updateId === undefined ? present || !current : updateId <= prior.updateId))) return config;
   }
+  // A queued removal or new membership invalidates retained access, but an
+  // addition before activation can never authorize the new assignment.
+  const activation = state.activatedAt ? Date.parse(state.activatedAt) : Infinity;
+  if (!state.active || time < activation) {
+    if (!current || (time < Date.parse(current) && (!prior || Date.parse(current) > activation))) return config;
+    return disconnectTelegramChat(config, chatId, triggeredAt, updateId);
+  }
+  if (current && time < Date.parse(current)) return config;
   if (!present) return current || prior ? disconnectTelegramChat(config, chatId, triggeredAt, updateId) : config;
   // A fresh absent-to-present event proves a new membership, even if its removal was missed.
   // Never preserve the previous authorization or other humans' reception across that boundary.
@@ -791,8 +798,9 @@ export function migrateTelegramChat(state: TelegramBinding, migration: {
   delete policies[fromChatId];
   const disconnected = disconnectTelegramChat(config, fromChatId, triggeredAt);
   const peerReception = disconnected.peerReception;
-  const transferMute = !Object.hasOwn(config.chats, toChatId) && Object.hasOwn(chats, toChatId) &&
-    config.peerReception?.chats?.[fromChatId] === false;
+  const transferred = !Object.hasOwn(config.chats, toChatId) && Object.hasOwn(chats, toChatId);
+  const transferMute = transferred && config.peerReception?.chats?.[fromChatId] === false;
+  if (transferred) disconnected.membershipEvents![toChatId] = { at: triggeredAt };
   const next = { ...disconnected, chats,
     peerReception: transferMute && peerReception ? { ...peerReception, chats: { ...peerReception.chats, [toChatId]: false as const } } : peerReception,
     conversationReception: Object.keys(policies).length ? policies : undefined };

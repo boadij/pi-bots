@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram/accounts.ts';
+import { Github } from '../extensions/github/github.ts';
 import { Inbox } from '../extensions/core/inbox.ts';
 import { projectTelegramConfig, validTelegramBotConfiguration } from '../extensions/telegram/model.ts';
-import type { SessionRuntime } from '../extensions/core/session.ts';
+import { SessionCoordinator, type SessionRuntime } from '../extensions/core/session.ts';
 import { telegramSettings } from '../extensions/telegram/settings.ts';
 import { pollTelegram, type TelegramUpdate } from '../extensions/telegram/telegram.ts';
 
@@ -361,14 +362,31 @@ test('only the exact legacy owner seeds policy; interrupted initialization resum
   config.assignmentId = owner.assignmentId;
   await inbox.saveState({ ...state, telegram: { ...state.telegram, policyRevision: owner.assignmentId } });
   await assert.rejects(accounts.previewBinding('100'), /original Telegram assignment/);
-  await inbox.saveState(state);
-  const { configuration } = await accounts.previewBinding('100');
+  // The old runtime persisted the first transcript before reopening the reservation.
+  const sessionFile = join(dir, 'session.jsonl');
+  const persisted = new Inbox(dir, owner.sessionId, sessionFile);
+  await persisted.saveState(state);
+  await assert.rejects(accounts.previewBinding('100'), /different Pi session/);
+  const coordinator = new SessionCoordinator({} as SessionCoordinator['pi'], () => dir, () => new Github(dir));
+  const ctx = { sessionManager: { getSessionId: () => owner.sessionId, getSessionFile: () => sessionFile },
+    ui: { setStatus() {}, notify() {} } } as unknown as SessionRuntime['ctx'];
+  const competing = await persisted.claimWriter();
+  try {
+    await coordinator.start(ctx);
+    assert.ok(coordinator.current?.writerBusy);
+    assert.deepEqual(accounts.reservation('100'), owner);
+  } finally { await competing.close(); }
+  await coordinator.start(ctx);
+  await coordinator.shutdown(ctx);
+  assert.deepEqual(accounts.reservation('100'), { ...owner, sessionFile });
+  const { configuration } = accounts.bindingSnapshot('100');
+  assert.equal((await persisted.peekState())?.telegram?.policyRevision, configuration.revision);
   assert.deepEqual(projectTelegramConfig(configuration, owner.assignmentId), config);
   assert.equal(projectTelegramConfig(configuration, otherOwner.assignmentId).uploadsEnabled, undefined);
   assert.equal(JSON.parse(readFileSync(credential, 'utf8')).policyInitialized, true);
   writeFileSync(credential, JSON.stringify(legacy)); // durable config, interrupted marker
   config.writesEnabled = true;
-  await inbox.saveState(state);
+  await persisted.saveState(state);
   assert.deepEqual((await accounts.previewBinding('100')).configuration, configuration);
   rmSync(file);
   await assert.rejects(accounts.previewBinding('100'), /storage/);
