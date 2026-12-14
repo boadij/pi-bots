@@ -351,6 +351,7 @@ test('only the exact legacy owner seeds policy; interrupted initialization resum
   const file = join(root, 'config-100');
   const legacy = JSON.parse(readFileSync(credential, 'utf8'));
   delete legacy.policyInitialized;
+  delete legacy.avatarSetupPending;
   writeFileSync(credential, JSON.stringify(legacy));
   rmSync(file);
   const inbox = new Inbox(dir, owner.sessionId, undefined);

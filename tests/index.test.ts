@@ -3750,7 +3750,8 @@ async function untilAborted(signal: AbortSignal): Promise<never> {
   throw signal.reason;
 }
 
-for (const accepted of [false, true]) test("managed Telegram creation " + (accepted ? "enrolls a group without private pairing" : "cancellation leaves only a registration"), async t => {
+for (const mode of ["cancelled", "empty", "lookup_failed", "upload_failed"] as const) test("managed Telegram creation: " + mode, async t => {
+  const accepted = mode !== "cancelled";
   const managerToken = "720:synthetic_manager_token";
   const managerBot = { ...telegramBot, id: 720, username: "Manager_bot", can_manage_bots: true };
   let registered = false;
@@ -3766,11 +3767,14 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
       old_chat_member: { user: telegramBot, status: "left" }, new_chat_member: { user: telegramBot, status: "member" } } }]);
   }, undefined, (method, body) => {
     assert.ok(accepted);
-    if (method === "getUserProfilePhotos") { avatarLookups++; return telegramOk({ total_count: 0, photos: [] }); }
+    if (method === "getUserProfilePhotos") {
+      avatarLookups++;
+      return telegramOk(mode === "lookup_failed" ? { total_count: 0, photos: [[{}]] } : { total_count: 0, photos: [] });
+    }
     assert.equal(method, "setMyProfilePhoto");
     assert.ok(body.avatar instanceof File);
     avatarUploads++;
-    return telegramOk(true);
+    return mode === "upload_failed" ? Response.json({ ok: false, error_code: 503 }, { status: 503 }) : telegramOk(true);
   });
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -3810,8 +3814,11 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
     assert.equal(avatarLookups, 0);
     return;
   }
-  await waitFor(() => avatarUploads === 1);
-  assert.equal(avatarLookups, 1);
+  await waitFor(() => avatarLookups === 1);
+  if (mode === "lookup_failed") await waitFor(() => s.notifications.some(message => message.includes("avatar setup skipped")));
+  else if (mode === "upload_failed") await waitFor(() => s.notifications.some(message => message.includes("avatar update unconfirmed")));
+  else await waitFor(() => avatarUploads === 1);
+  assert.equal(avatarUploads, mode === "lookup_failed" ? 0 : 1);
   const saved = await waitFor(async () => {
     const state = await s.inbox.peekState();
     return hasTelegram(state) && state.telegram.config.chats["-1001"] ? state : undefined;
@@ -3968,6 +3975,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.equal(avatarUploads, 0, "automatic setup must preserve an existing photo");
   phase = "listen";
   await waitFor(() => activePolls === 1);
+  s.selections.push("Telegram", 0, "Set Pi Bots avatar");
+  s.confirmations.push(true);
+  await s.command("bot-config");
+  assert.equal(avatarUploads, 1);
+  assert.equal(activePolls, 1, "manual avatar must not restart the live listener");
   await s.command("bot-stop");
   phase = "group";
   queued = false;
@@ -3985,11 +3997,11 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   s.selections.push("Telegram", 0, "Set Pi Bots avatar");
   s.confirmations.push(false);
   await s.command("bot-config");
-  assert.equal(avatarUploads, 0);
+  assert.equal(avatarUploads, 1);
   s.selections.push("Telegram", 0, "Set Pi Bots avatar");
   s.confirmations.push(true);
   await s.command("bot-config");
-  assert.equal(avatarUploads, 1);
+  assert.equal(avatarUploads, 2);
   assert.equal(avatarLookups, 1, "resume must not repeat initial setup");
   assert.equal((await s.inbox.peekState())?.telegram?.active, false);
   phase = "topic";
@@ -4128,6 +4140,7 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   const credential = join(registry, "account-710");
   const legacy = JSON.parse(await readFile(credential, "utf8"));
   delete legacy.policyInitialized;
+  delete legacy.avatarSetupPending;
   await writeFile(credential, JSON.stringify(legacy));
   await rm(join(registry, "config-710"));
   accounts.reserve("710", { sessionId, sessionFile, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" });

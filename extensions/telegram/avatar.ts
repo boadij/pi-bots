@@ -87,7 +87,7 @@ export function generateAvatar(handle: string): Buffer {
     }
     for(let c=0;c<3;c++) raw[(y*size+x)*4+c]=Math.round(sum[c]/4);
   }
-  return Buffer.from(jpeg.encode({ data: raw, width: size, height: size }, 95).data);
+  return jpeg.encode({ data: raw, width: size, height: size }, 95).data;
 }
 
 if (import.meta.main) {
