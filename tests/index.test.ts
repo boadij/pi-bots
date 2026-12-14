@@ -254,6 +254,7 @@ test("model guidance stays static and appends only meaningful configuration to p
   await s.start();
   assert.ok(h.reply.promptSnippet);
   assert.ok(h.reply.promptGuidelines?.some(rule => rule.includes("uncertain")));
+  assert.ok(h.reply.promptGuidelines?.every(rule => rule.includes("bot_send")), "Pi flattens tool guidelines without a tool name prefix");
   const initial = await s.promptContext();
   assert.equal(initial.message, undefined);
   assert.equal(initial.sections.other, "preserved");
