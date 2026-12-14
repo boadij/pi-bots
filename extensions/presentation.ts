@@ -385,7 +385,10 @@ export function renderStatus(b: SessionRuntime) {
     parts.push(render("TG", username ? "@" + username : "#" + botId, operational.telegram));
   }
   if (operational.sharedAttention) parts.push(render("Bots", undefined, { readiness: "not verified", label: "attention required" }));
-  b.ctx.ui.setStatus("bot", parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0]);
+  const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
+  if (b.lastStatus === (status ?? null)) return;
+  b.ctx.ui.setStatus("bot", status);
+  b.lastStatus = status ?? null;
 }
 
 export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Telegram message", details => {

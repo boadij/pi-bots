@@ -28,15 +28,6 @@ function hasPersistedTranscript(file: string | undefined): boolean {
   }
 }
 
-function receiptText(entry: unknown, customType: string): string | undefined {
-  const value = entry as { type?: string; customType?: string; content?: unknown; message?: { role?: string; content?: unknown } } | null;
-  if (value?.type === "custom_message") {
-    return value.customType === customType && typeof value.content === "string" ? value.content : undefined;
-  }
-  if (value?.type !== "message" || value.message?.role !== "user") return;
-  return userEnvelopeText(value.message.content);
-}
-
 export function userEnvelopeText(content: unknown): string | undefined {
   if (typeof content === "string") return content;
   if (Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && typeof content[0].text === "string") {
@@ -44,11 +35,24 @@ export function userEnvelopeText(content: unknown): string | undefined {
   }
 }
 
-function receiptDigests(entries: Iterable<unknown>, customType: string): Set<string> {
-  const found = new Set<string>();
+function receiptDigests(entries: Iterable<unknown>, outstanding: ProviderRecord[]) {
+  const wanted = { github: new Set<string>(), telegram: new Set<string>() };
+  const found = { github: new Set<string>(), telegram: new Set<string>() };
+  for (const r of outstanding) if (r.envelopeDigest) wanted[r.source.provider].add(r.envelopeDigest);
   for (const entry of entries) {
-    const body = receiptText(entry, customType);
-    if (body !== undefined) found.add(digest(body));
+    const value = entry as { type?: string; customType?: string; content?: unknown; message?: { role?: string; content?: unknown } } | null;
+    if (value?.type === "custom_message" && typeof value.content === "string") {
+      const provider = value.customType === githubMessageType ? "github" : value.customType === telegramMessageType ? "telegram" : undefined;
+      if (!provider || !wanted[provider].size) continue;
+      const hash = digest(value.content);
+      if (wanted[provider].has(hash)) found[provider].add(hash);
+    } else if (value?.type === "message" && value.message?.role === "user") {
+      const body = userEnvelopeText(value.message.content);
+      if (body === undefined) continue;
+      const hash = digest(body);
+      if (wanted.github.has(hash)) found.github.add(hash);
+      if (wanted.telegram.has(hash)) found.telegram.add(hash);
+    }
   }
   return found;
 }
@@ -61,7 +65,7 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   if (!s || b.blocked || !b.coordinator.bound(b)) return;
   const outstanding = Object.values(s.messages).filter(r => r.status === "dispatching" || r.status === "uncertain");
   if (!outstanding.length) return;
-  const receipts = (entries: Iterable<unknown>) => ({ github: receiptDigests(entries, githubMessageType), telegram: receiptDigests(entries, telegramMessageType) });
+  const receipts = (entries: Iterable<unknown>) => receiptDigests(entries, outstanding);
   const has = (evidence: ReturnType<typeof receipts>, r: ProviderRecord) => r.envelopeDigest && evidence[r.source.provider].has(r.envelopeDigest);
   const native = receipts(b.ctx.sessionManager.getEntries());
   const file = b.ctx.sessionManager.getSessionFile();
@@ -106,6 +110,13 @@ export function patchRecord(b: SessionRuntime, record: ProviderRecord) {
 
 export function schedulePump(b: SessionRuntime, delay = 0) {
   if (!b.coordinator.bound(b) || b.blocked || (b.pumpTimer && delay)) return;
+  if (!b.pumpTimer && !Object.values(b.state?.messages ?? {}).some(r =>
+    r.status === "pending" || r.status === "dispatching" || r.status === "uncertain" ||
+    (!isGitHubRecord(r) && r.status === "delivered" && r.feedback && r.feedback.status !== "applied"))) {
+    // Status also observes Telegram reassignment; skipping delivery must not skip that observation.
+    b.coordinator.status(b);
+    return;
+  }
   clearTimeout(b.pumpTimer);
   b.pumpTimer = setTimeout(() => {
     b.pumpTimer = undefined;
@@ -138,12 +149,14 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   if (!s || !canSubmit()) return;
   const poll = b.github.poll;
   const authEpoch = b.github.authEpoch;
-  const ordered = Object.values(s.messages).sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
-  const outstanding = ordered.filter(r => r.status === "dispatching");
+  const records = Object.values(s.messages);
+  const outstanding = records.filter(r => r.status === "dispatching");
   if (startup) {
     // An existing trigger may fan in; unrelated native startup may carry only passive peers.
     if (outstanding.length && (outstanding.length !== 1 || !matchesStartup(outstanding[0], startup))) return;
   } else if (outstanding.length) return;
+  const ordered = records.filter(r => r.status === "pending").sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
+  if (!ordered.length) return;
   const ownStartup = !!startup && outstanding.length === 1;
   const persistedSession = hasPersistedTranscript(b.file);
   const selected: { record: ProviderRecord; attempt: ProviderRecord; text: string; bodyStart: number }[] = [];

@@ -26,6 +26,7 @@ export type SessionRuntime = {
   unsupportedInbox?: boolean;
   life: AbortController;
   pumpTimer?: ReturnType<typeof setTimeout>;
+  lastStatus?: string | null;
   command?: AbortController & { settled: Promise<void>; operation: BotOperation; provider?: "github" | "telegram" };
   blocked: boolean;
   problem?: string;
@@ -218,13 +219,11 @@ export class SessionCoordinator {
     b.writerBusy = undefined;
     b.unsupportedInbox = false;
     try {
-      let snapshot = await b.inbox.peekState();
+      const snapshot = await b.inbox.peekState();
       if (!this.bound(b)) return;
       if (snapshot) {
         b.state = snapshot; // read-only until session ownership is established
         if (!await this.claimWriter(b)) return;
-        snapshot = await b.inbox.peekState();
-        if (!this.bound(b)) return;
       }
       b.blocked = false;
       b.problem = undefined;

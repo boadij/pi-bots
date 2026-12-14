@@ -3033,19 +3033,17 @@ test("a delayed reply credential rejection cannot pause a recovered listener", a
   assert.equal((await s.state())!.github.active, true);
 });
 
-test("ordinary scan stops admitting messages after a concurrent reply fences its credential", async t => {
+test("ordinary scan batches messages and does not commit after a concurrent reply fences its credential", async t => {
   const firstWrite = gate<void>();
   const resumeWrite = gate<void>();
   const fenced = gate<void>();
   const accepted: string[] = [];
-  const accept = Inbox.prototype.acceptGitHub;
-  t.mock.method(Inbox.prototype, "acceptGitHub", async function (this: Inbox, saved: GitHubState, message: IncomingMessage) {
-    accepted.push(message.id);
-    if (accepted.length === 1) {
-      firstWrite.release();
-      await resumeWrite.promise;
-    }
-    return accept.call(this, saved, message);
+  const accept = Inbox.prototype.acceptGitHubBatch;
+  t.mock.method(Inbox.prototype, "acceptGitHubBatch", async function (this: Inbox, ...args: Parameters<Inbox["acceptGitHubBatch"]>) {
+    accepted.push(...args[1].map(message => message.id));
+    firstWrite.release();
+    await resumeWrite.promise;
+    return accept.apply(this, args);
   });
   let credential = "initial";
   let rotateOnIdentity = false;
@@ -3072,8 +3070,8 @@ test("ordinary scan stops admitting messages after a concurrent reply fences its
   } finally { resumeWrite.release(); }
   assert.deepEqual((await reply).structuredContent, { status: "failed", reason: "authority_changed" });
   const saved = (await s.state())!;
-  assert.deepEqual(accepted, ["first"]);
-  assert.deepEqual(Object.keys(saved.messages), ["first"]);
+  assert.deepEqual(accepted, ["first", "second"]);
+  assert.deepEqual(Object.keys(saved.messages), []);
   assert.deepEqual(saved.github.checkpoints, {});
   assert.deepEqual(saved.replies, {});
 });

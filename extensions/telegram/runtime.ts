@@ -863,7 +863,7 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
   const operation = run!.operation!;
   const now = Date.now();
   const records = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
-    r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined);
+    r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined && r.feedback.status !== "applied");
   const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
     ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);
   const eligibleRecords = records.filter(r => r.source.attachment?.status !== "unavailable" && matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));

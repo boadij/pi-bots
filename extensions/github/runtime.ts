@@ -370,9 +370,13 @@ export function startPoll(b: SessionRuntime) {
     return target && matchesScope(target, config) ? target : undefined;
   }
 
+  let syncedTargets: GitHubState["reactionTargets"] | undefined;
   function syncReactionQueue() {
+    const targets = githubState(b)!.reactionTargets;
+    if (targets === syncedTargets) return;
+    syncedTargets = targets;
     const now = Date.now();
-    for (const [id, target] of Object.entries(githubState(b)!.reactionTargets)) {
+    for (const [id, target] of Object.entries(targets)) {
       if (!queue.has(id) && matchesScope(target, config)) {
         queue.set(id, { due: target.checkpointAt ? Date.parse(target.checkpointAt) + primary : now });
       }
@@ -556,14 +560,9 @@ export function startPoll(b: SessionRuntime) {
       await recheck();
       if (!authorized()) return false;
       try {
-        if (groups.length || acquisitions.size) {
-          await b.inbox.acceptGitHubBatch(githubState(b)!, messages, groups, () => {
-            if (!authorized()) throw new Error("GitHub admission fenced");
-          }, acquisitions);
-        } else for (const message of messages) {
-          if (!authorized()) return false;
-          await b.inbox.acceptGitHub(githubState(b)!, message);
-        }
+        if (messages.length) await b.inbox.acceptGitHubBatch(githubState(b)!, messages, groups, () => {
+          if (!authorized()) throw new Error("GitHub admission fenced");
+        }, acquisitions);
       } catch {
         if (authorized()) b.coordinator.failStorage(b);
         return false;
@@ -949,7 +948,7 @@ export function startPoll(b: SessionRuntime) {
             if (nested && !discovered.length) return true;
             return b.coordinator.commit(b, { ...state,
               github: { ...state.github, checkpoints: nested ? state.github.checkpoints : { ...state.github.checkpoints, [key]: result.checkpointAt ?? new Date(started).toISOString() } },
-              reactionTargets: { ...state.reactionTargets, ...Object.fromEntries(discovered.map(target => [target.contentId, target])) },
+              reactionTargets: discovered.length ? { ...state.reactionTargets, ...Object.fromEntries(discovered.map(target => [target.contentId, target])) } : state.reactionTargets,
             });
           }, result.contextHints);
           if (!checkTurn() || !committed) return;
