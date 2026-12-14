@@ -741,7 +741,7 @@ export class TelegramAccounts {
     return manager;
   }
 
-  managedBotLink(operation: TelegramOperation, suggestedUsername = 'pi_agent_' + randomBytes(6).toString('hex') + '_bot', name = 'Pi Agent'): string {
+  managedBotLink(operation: TelegramOperation, suggestedUsername = 'pi_bots_' + randomBytes(6).toString('hex') + '_bot', name = 'Pi Bots'): string {
     this.#manager(operation);
     if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
     // Telegram's web redirect can fail without prefilled registration details.
