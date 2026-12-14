@@ -163,7 +163,7 @@ async function download(response: Response, expected: number | undefined, signal
 
 export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
 type Method = "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
-  "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription";
+  "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
   if (body.length > 1024 || unpairedSurrogate.test(body) || !bytes.length || safeFileName(fileName) !== fileName) {
@@ -298,6 +298,22 @@ export class TelegramClient {
       canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
       hasTopicsEnabled: me.has_topics_enabled === undefined ? false : boolean(me.has_topics_enabled),
       canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
+  }
+
+  async hasProfilePhoto(signal?: AbortSignal): Promise<boolean> {
+    const result = object(await this.#call("getUserProfilePhotos", { user_id: Number(this.#botId), limit: 1 }, signal, AbortSignal.timeout(5_000)));
+    const count = integer(result.total_count, 0);
+    const photos = array(result.photos);
+    if ((count === 0 && photos.length !== 0) || (count > 0 && photos.length === 0)) invalid();
+    return count > 0;
+  }
+
+  async setProfilePhoto(bytes: Buffer, signal?: AbortSignal): Promise<void> {
+    if (!bytes.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex")) || bytes.length > photoLimit) throw new TelegramError("invalid_request", true);
+    const form = new FormData();
+    form.set("photo", JSON.stringify({ type: "static", photo: "attach://avatar" }));
+    form.set("avatar", new Blob([Uint8Array.from(bytes)], { type: "image/jpeg" }), "avatar.jpg");
+    if (await this.#call("setMyProfilePhoto", form, signal, AbortSignal.timeout(10_000)) !== true) invalid();
   }
 
   async getProfileDescriptions(signal?: AbortSignal): Promise<Pick<TelegramProfile, "description" | "shortDescription"> & { retryAfter?: number }> {

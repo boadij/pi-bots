@@ -116,6 +116,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
     if (method === "getWebhookInfo") return ok({ url: "" });
     if (method === "getMyDescription") return ok({ description: "Native acceptance bot" });
     if (method === "getMyShortDescription") return ok({ short_description: "Fixture agent" });
+    if (method === "getUserProfilePhotos") return ok({ total_count: 1, photos: [[{}]] });
     if (method === "getChat") return ok({ id: Number(groupId), type: "group", title: "Native group", description: "Fixture group" });
     if (method === "getChatMemberCount") return ok(3);
     if (method === "getChatMember") return ok({ status: "member", user: { id: 710, is_bot: true, first_name: "Fixture" } });

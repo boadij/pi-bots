@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import timers from "node:timers/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { registerManaged, startTelegram, telegramWrite } from "../extensions/telegram/runtime.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
+import { generateAvatar } from "../extensions/telegram/avatar.ts";
+import jpeg from "jpeg-js";
 
 const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };
@@ -35,6 +41,53 @@ function fixture(fn: (method: string, body: unknown) => Response | Promise<Respo
     return fn(url.pathname.split("/")[2], typeof init?.body === "string" ? JSON.parse(init.body) as unknown : init?.body);
   });
 }
+
+test("avatar module loads without an installed JPEG encoder", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-avatar-"));
+  try {
+    const path = join(dir, "avatar.mts");
+    await copyFile(new URL("../extensions/telegram/avatar.ts", import.meta.url), path);
+    const isolated: typeof import("../extensions/telegram/avatar.ts") = await import(pathToFileURL(path).href);
+    assert.throws(() => isolated.generateAvatar("review_bot"), { code: "MODULE_NOT_FOUND" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("avatar is a deterministic handle-based JPEG", () => {
+  const image = generateAvatar("@Review_bot");
+  assert.deepEqual(image, generateAvatar("review_bot"));
+  assert.notDeepEqual(image, generateAvatar("developer_bot"));
+  assert.throws(() => generateAvatar("not a handle"));
+  const decoded = jpeg.decode(image);
+  assert.equal(decoded.width, 512);
+  assert.equal(decoded.height, 512);
+});
+
+test("profile photo lookup fails closed; update sends a native JPEG attachment", async () => {
+  for (const [result, present] of [
+    [{ total_count: 0, photos: [] }, false],
+    [{ total_count: 1, photos: [[{ file_id: "photo" }]] }, true],
+  ] as const) {
+    assert.equal(await fixture((method, body) => {
+      assert.equal(method, "getUserProfilePhotos");
+      assert.deepEqual(body, { user_id: 123, limit: 1 });
+      return ok(result);
+    }).hasProfilePhoto(), present);
+  }
+  for (const result of [{}, { total_count: 0, photos: [[{}]] }, { total_count: 1, photos: [] }]) {
+    await assert.rejects(fixture(() => ok(result)).hasProfilePhoto(), TelegramError);
+  }
+  const bytes = generateAvatar("review_bot");
+  await fixture(async (method, body) => {
+    assert.equal(method, "setMyProfilePhoto");
+    assert.ok(body instanceof FormData);
+    assert.deepEqual(JSON.parse(String(body.get("photo"))), { type: "static", photo: "attach://avatar" });
+    const file = body.get("avatar");
+    assert.ok(file instanceof File);
+    assert.equal(file.type, "image/jpeg");
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), bytes);
+    return ok(true);
+  }).setProfilePhoto(bytes);
+});
 
 async function receive(values: unknown[]): Promise<TelegramUpdate[]> {
   const received: TelegramUpdate[] = [];

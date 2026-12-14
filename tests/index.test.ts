@@ -3714,7 +3714,8 @@ const privateChat = { id: 42, type: "private" };
 const forum = { id: -1001, type: "supergroup", title: "Pi Bots", is_forum: true };
 const telegramOk = (result: unknown) => Response.json({ ok: true, result });
 
-function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook: () => Response | Promise<Response> = () => telegramOk({ url: "" })): typeof fetch {
+function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook: () => Response | Promise<Response> = () => telegramOk({ url: "" }),
+  profile?: (method: string, body: Record<string, unknown>) => Response | Promise<Response>): typeof fetch {
   return async (input, init) => {
     const url = new URL(String(input));
     assert.equal(url.origin, "https://api.telegram.org");
@@ -3728,6 +3729,11 @@ function telegramFixture(handle: (method: string, body: Record<string, unknown>,
     if (method === "getWebhookInfo") return webhook();
     if (method === "getMyDescription") return telegramOk({ description: "" });
     if (method === "getMyShortDescription") return telegramOk({ short_description: "" });
+    if (method === "getUserProfilePhotos" || method === "setMyProfilePhoto") {
+      if (profile) return profile(method, init?.body instanceof FormData ? Object.fromEntries(init.body) : JSON.parse(String(init?.body)));
+      assert.equal(method, "getUserProfilePhotos");
+      return telegramOk({ total_count: 1, photos: [[{}]] });
+    }
     if (method === "setMySettings") {
       assert.deepEqual(JSON.parse(String(init?.body)), { can_communicate_with_bots: true });
       return telegramOk(true);
@@ -3744,11 +3750,13 @@ async function untilAborted(signal: AbortSignal): Promise<never> {
   throw signal.reason;
 }
 
-for (const accepted of [false, true]) test("managed Telegram creation " + (accepted ? "enrolls a group without private pairing" : "cancellation leaves only a registration"), async t => {
+for (const mode of ["cancelled", "empty", "lookup_failed", "upload_failed"] as const) test("managed Telegram creation: " + mode, async t => {
+  const accepted = mode !== "cancelled";
   const managerToken = "720:synthetic_manager_token";
   const managerBot = { ...telegramBot, id: 720, username: "Manager_bot", can_manage_bots: true };
   let registered = false;
   let membership = false;
+  let avatarLookups = 0, avatarUploads = 0;
   const agentFetch = telegramFixture(async (method, body, signal) => {
     assert.equal(method, "getUpdates");
     assert.ok(accepted, "cancelled creation must not start a listener");
@@ -3757,6 +3765,16 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
     membership = true;
     return telegramOk([{ update_id: 1, my_chat_member: { chat: forum, from: telegramHuman, date: Math.ceil(Date.now() / 1000) + 1,
       old_chat_member: { user: telegramBot, status: "left" }, new_chat_member: { user: telegramBot, status: "member" } } }]);
+  }, undefined, (method, body) => {
+    assert.ok(accepted);
+    if (method === "getUserProfilePhotos") {
+      avatarLookups++;
+      return telegramOk(mode === "lookup_failed" ? { total_count: 0, photos: [[{}]] } : { total_count: 0, photos: [] });
+    }
+    assert.equal(method, "setMyProfilePhoto");
+    assert.ok(body.avatar instanceof File);
+    avatarUploads++;
+    return mode === "upload_failed" ? Response.json({ ok: false, error_code: 503 }, { status: 503 }) : telegramOk(true);
   });
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -3793,8 +3811,14 @@ for (const accepted of [false, true]) test("managed Telegram creation " + (accep
   if (!accepted) {
     assert.equal(accounts.reservation("710"), undefined);
     assert.ok(!hasTelegram(await s.inbox.peekState()));
+    assert.equal(avatarLookups, 0);
     return;
   }
+  await waitFor(() => avatarLookups === 1);
+  if (mode === "lookup_failed") await waitFor(() => s.notifications.some(message => message.includes("avatar setup skipped")));
+  else if (mode === "upload_failed") await waitFor(() => s.notifications.some(message => message.includes("avatar update unconfirmed")));
+  else await waitFor(() => avatarUploads === 1);
+  assert.equal(avatarUploads, mode === "lookup_failed" ? 0 : 1);
   const saved = await waitFor(async () => {
     const state = await s.inbox.peekState();
     return hasTelegram(state) && state.telegram.config.chats["-1001"] ? state : undefined;
@@ -3855,6 +3879,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   let sends = 0;
   let reactions = 0;
   let polls = 0;
+  let avatarLookups = 0, avatarUploads = 0;
   const mutationEntered = gate<void>();
   const mutationAborted = gate<void>();
   const mutationSettled = gate<void>();
@@ -3924,6 +3949,12 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
     }
     return telegramOk({ ...groupLocation, date: now(), message_id: 89 + sends, from: telegramBot, rich_message: { blocks: [] },
       reply_to_message: { ...groupLocation, date: now(), message_id: 9 } });
+  }, undefined, (method, body) => {
+    if (method === "getUserProfilePhotos") { avatarLookups++; return telegramOk({ total_count: 1, photos: [[{}]] }); }
+    assert.equal(method, "setMyProfilePhoto");
+    assert.ok(body.avatar instanceof File);
+    avatarUploads++;
+    return telegramOk(true);
   });
   const h = await telegramHarness(t, fakeFetch);
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
@@ -3940,8 +3971,15 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.match(s.confirmationMessages.at(-1)!, /Your private chat shows typing when this Pi session is working, including work started elsewhere\./);
   assert.deepEqual(Object.keys(paired.telegram.config.chats), ["42"]);
   assert.equal(h.sent.length, 0);
+  await waitFor(() => avatarLookups === 1);
+  assert.equal(avatarUploads, 0, "automatic setup must preserve an existing photo");
   phase = "listen";
   await waitFor(() => activePolls === 1);
+  s.selections.push("Telegram", 0, "Set Pi Bots avatar");
+  s.confirmations.push(true);
+  await s.command("bot-config");
+  assert.equal(avatarUploads, 1);
+  assert.equal(activePolls, 1, "manual avatar must not restart the live listener");
   await s.command("bot-stop");
   phase = "group";
   queued = false;
@@ -3956,6 +3994,16 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   assert.ok(hasTelegram(paused) && !paused.telegram.active && paused.telegram.activatedAt);
   assert.deepEqual(paused.telegram.config.conversationReception, { "-22": { allSince: paused.telegram.config.chats["-22"], topics: {}, senders: { "42": paused.telegram.config.chats["-22"] } } });
   assert.equal(s.statuses.at(-1), "○ TG · paused @Review_bot");
+  s.selections.push("Telegram", 0, "Set Pi Bots avatar");
+  s.confirmations.push(false);
+  await s.command("bot-config");
+  assert.equal(avatarUploads, 1);
+  s.selections.push("Telegram", 0, "Set Pi Bots avatar");
+  s.confirmations.push(true);
+  await s.command("bot-config");
+  assert.equal(avatarUploads, 2);
+  assert.equal(avatarLookups, 1, "resume must not repeat initial setup");
+  assert.equal((await s.inbox.peekState())?.telegram?.active, false);
   phase = "topic";
   queued = false;
   s.setIdle(false);
@@ -4092,6 +4140,7 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   const credential = join(registry, "account-710");
   const legacy = JSON.parse(await readFile(credential, "utf8"));
   delete legacy.policyInitialized;
+  delete legacy.avatarSetupPending;
   await writeFile(credential, JSON.stringify(legacy));
   await rm(join(registry, "config-710"));
   accounts.reserve("710", { sessionId, sessionFile, assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41" });

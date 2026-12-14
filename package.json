@@ -46,6 +46,9 @@
       "./extensions/index.ts"
     ]
   },
+  "dependencies": {
+    "jpeg-js": "0.4.4"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*",

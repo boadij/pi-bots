@@ -22,7 +22,7 @@ export type TelegramPolicyAuthority = {
   read(): TelegramBotConfiguration;
   save(expectedRevision: string, next: TelegramBotPolicy): TelegramBotConfiguration;
 };
-type Credential = TelegramAccount & { policyInitialized?: true; token: string; generation: string; managedBy?: string; managedUpdateId?: number };
+type Credential = TelegramAccount & { avatarSetupPending?: true; policyInitialized?: true; token: string; generation: string; managedBy?: string; managedUpdateId?: number };
 export type TelegramLockInfo = { name: string; nonce: string; pid: number };
 export type TelegramOperation = {
   readonly identity: TelegramIdentity;
@@ -178,14 +178,15 @@ export class TelegramAccounts {
     if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
     const value = read(join(this.#root, 'account-' + botId));
     if (!value) return undefined;
-    const { token, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized } = value;
+    const { token, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending } = value;
     if (value.botId !== botId || !username(value.username) || !validToken(token) || !nonce(generation) ||
       (role !== 'agent' && role !== 'manager') || (managerCreatorId !== undefined && !positiveId(managerCreatorId)) ||
       (policyInitialized !== undefined && (role !== 'agent' || policyInitialized !== true)) ||
+      (avatarSetupPending !== undefined && (role !== 'agent' || avatarSetupPending !== true)) ||
       (managedBy !== undefined && !positiveId(managedBy)) ||
       (managedUpdateId !== undefined && (typeof managedUpdateId !== 'number' || !Number.isSafeInteger(managedUpdateId) || managedUpdateId < 0)) ||
       (needsAttention !== undefined && typeof needsAttention !== 'boolean')) throw storageError();
-    return { botId, username: value.username, role, token, generation, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized };
+    return { botId, username: value.username, role, token, generation, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending };
   }
 
   #configuration(account: Credential): TelegramBotConfiguration | undefined {
@@ -214,6 +215,7 @@ export class TelegramAccounts {
         // Never adopt an orphan left by interrupted registration or deletion.
         this.#write('config-' + botId, this.#defaults(botId), true);
         account.policyInitialized = true;
+        account.avatarSetupPending = true;
       }
     } else if (current.role === 'agent' && !account.needsAttention && this.#configuration(current)) account.policyInitialized = true;
     this.#write('account-' + botId, account, !!current);
@@ -321,6 +323,7 @@ export class TelegramAccounts {
       const credential: Credential = {
         botId: identity.botId, username: identity.username, role, token, generation: randomUUID(),
         managerCreatorId: previous?.managerCreatorId, managedBy: previous?.managedBy, managedUpdateId: previous?.managedUpdateId,
+        avatarSetupPending: previous?.avatarSetupPending,
       };
       this.#register(credential, current);
       return publicAccount(credential);
@@ -672,6 +675,20 @@ export class TelegramAccounts {
     const state = this.#operations.get(operation);
     if (!state || state.role !== role || !operation.fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
     return state;
+  }
+
+  /** Consume the one-shot first-connection opportunity before any remote mutation. */
+  async takeAvatarSetup(operation: TelegramOperation, signal: AbortSignal): Promise<boolean> {
+    const { identity } = this.#operation(operation, 'agent');
+    if (!this.#credential(identity.botId)?.avatarSetupPending) return false;
+    return this.#mutateRuntime(() => {
+      this.#operation(operation, 'agent');
+      const current = this.#agent(identity.botId);
+      if (!current.avatarSetupPending) return false;
+      delete current.avatarSetupPending;
+      this.#write('account-' + identity.botId, current, true);
+      return true;
+    }, signal);
   }
 
   setManagerCreator(operation: TelegramOperation, creatorId: string): void {
