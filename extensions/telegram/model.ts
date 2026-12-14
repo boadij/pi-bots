@@ -165,7 +165,8 @@ export type TelegramReply = {
   attachment?: SubmittedAttachment;
   startedAt: string;
 } & (
-  | { status: "publishing" | "failed" | "uncertain" }
+  | { status: "publishing" | "failed" }
+  | { status: "uncertain"; reviewedAt?: string }
   | { status: "published"; result: TelegramTarget; publishedAt: string }
 );
 export type TelegramConversationReception = { allSince?: string; topics: Record<string, string>; senders?: Record<string, string> };
@@ -595,7 +596,8 @@ export function validTelegramReply(v: unknown, id: string): v is TelegramReply {
     validTelegramTarget(v.result) && (isMessageTarget(v.target)
       ? v.result.botId === v.target.botId && v.result.chatId === v.target.chatId && v.result.messageId !== v.target.messageId
       : matchesTelegramStandaloneRoute(v.target, v.result));
-  return onlyKeys(v, ...base) && (v.status === "publishing" || v.status === "failed" || v.status === "uncertain");
+  if (v.status === "uncertain") return onlyKeys(v, ...base, "reviewedAt") && (v.reviewedAt === undefined || timestamp(v.reviewedAt));
+  return onlyKeys(v, ...base) && (v.status === "publishing" || v.status === "failed");
 }
 
 export function conversationSince(policy: TelegramConversationReception | undefined, topic?: string): string | undefined {

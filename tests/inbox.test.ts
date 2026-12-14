@@ -813,13 +813,22 @@ test("current feedback ownership and interrupted publication recovery remain dur
   const reply = publishedReply();
   const { contentId, url: _url, publishedAt: _published, ...intent } = reply;
   state.replies[reply.id] = { ...intent, status: "publishing" };
+  const reviewed = { ...intent, status: "uncertain" as const, reviewedAt: cutoff };
+  const review = { ...state, replies: { [reply.id]: reviewed } };
+  await assert.rejects(inbox.saveState(review), /reviewed reply intent/);
   await inbox.saveState(state);
+  await assert.rejects(inbox.saveState(review), /replace reply intent/);
   const recovered = await readGitHub(inbox);
   assert.deepEqual(recovered, { ...state, replies: { [reply.id]: { ...intent, status: "uncertain" } } });
   assert.equal(await inbox.readArtifact(recovered.messages[message.id]), message.body);
   assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), recovered);
   await assert.rejects(inbox.saveState({ ...recovered, reactionTargets: { [contentId]: { contentId, repository: reply.repository,
     thread: reply.thread, source: message.source } }, replies: { [reply.id]: reply } }), /Cannot replace reply intent/);
+  await inbox.saveState(review);
+  assert.deepEqual(await readGitHub(inbox), review);
+  await assert.rejects(inbox.saveState(recovered), /replace reply intent/);
+  await assert.rejects(inbox.saveState({ ...state, replies: { [reply.id]: { ...reviewed, reviewedAt: "2031-02-01T00:00:00.000Z" } } }), /replace reply intent/);
+  recovered.replies[reply.id] = reviewed;
   reply.id = "separate-publication";
   const target = { contentId, repository: reply.repository, thread: reply.thread, source: message.source };
   const registered = { ...recovered, reactionTargets: { [contentId]: target }, replies: { ...recovered.replies, [reply.id]: reply } };

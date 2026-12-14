@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram/accounts.ts';
+import type { SessionRuntime } from '../extensions/core/session.ts';
+import { telegramSettings } from '../extensions/telegram/settings.ts';
 import { pollTelegram, type TelegramUpdate } from '../extensions/telegram/telegram.ts';
 
 const token = '100:fixture_agent';
@@ -47,6 +49,29 @@ function fixture(t: TestContext, updates?: Updates) {
     rotate: () => { managedToken = '100:fixture_rotated'; }, wrongIdentity: () => { managedToken = '101:fixture_wrong'; },
     activeWebhook: () => { webhook = true; } };
 }
+
+test('managed creation offers a fallback on failure but not when permission is declined', async t => {
+  const f = fixture(t);
+  await f.accounts.importToken(managerToken, { role: 'manager' });
+  const operation = await f.accounts.open('200');
+  f.accounts.setManagerCreator(operation, '21');
+  await operation.close();
+  const b = {
+    coordinator: { registry: () => f.accounts, bound: () => true },
+    ctx: { ui: { confirm: () => false, notify() {} } },
+  } as unknown as SessionRuntime;
+  const create = async () => {
+    const menus: string[][] = [];
+    await telegramSettings(async (_ctx, _signal, _title, rows) => {
+      menus.push(rows.map(row => row.id));
+      return menus.length === 1 ? 'create' : undefined;
+    }, b, new AbortController().signal);
+    return menus[1];
+  };
+  assert.ok((await create()).includes('create'));
+  f.activeWebhook();
+  assert.deepEqual(await create(), ['managed', 'manual']);
+});
 
 async function reserved(t: TestContext, updates?: Updates) {
   const f = fixture(t, updates);

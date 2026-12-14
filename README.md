@@ -71,9 +71,10 @@ On Telegram, use a separate bot per session. Use Pi Bots independently or alongs
 | --- | --- |
 | `/bot [handle]` | Resume listeners, or configure GitHub |
 | `/bot-config` | Configure or remove bots |
-| `/bot-status` | Inspect status and diagnostics |
-| `/bot-inbox` | Inspect and manage the inbox |
+| `/bot-status` | Check listeners, inspect the inbox and [review uncertain deliveries and sends](docs/behavior.md#inbox-and-recovery) |
 | `/bot-stop` | Pause communication |
+
+In `/bot-config`, [GitHub](docs/github.md#configuration-and-reception-windows) saves edits when you leave its settings. [Telegram](docs/telegram.md#setup-and-controls) applies changes immediately.
 
 ## Documentation
 

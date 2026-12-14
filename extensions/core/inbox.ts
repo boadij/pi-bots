@@ -408,7 +408,9 @@ export class Inbox {
         !samePersistedValue(next.source, prior.source)) throw new Error("Cannot replace accepted inbox history");
     }
     for (const [id, reply] of Object.entries(state.replies)) {
-      if (reply.provider !== "telegram" || (stored && Object.hasOwn(stored.replies, id))) continue;
+      if (stored && Object.hasOwn(stored.replies, id)) continue;
+      if (reply.status === "uncertain" && reply.reviewedAt !== undefined) throw new Error("Cannot insert reviewed reply intent");
+      if (reply.provider !== "telegram") continue;
       if (reply.status !== "publishing" || !stored?.telegram || !state.telegram ||
         !stored.telegram.config.writesEnabled || !state.telegram.config.writesEnabled ||
         (reply.keyboard && (reply.keyboard.assignmentId !== stored.telegram.config.assignmentId ||
@@ -420,7 +422,10 @@ export class Inbox {
     }
     for (const [id, prior] of Object.entries(stored?.replies ?? {})) {
       const next = Object.hasOwn(state.replies, id) ? state.replies[id] : undefined;
-      if (!next || !sameReplyRequest(prior, next) || prior.startedAt !== next.startedAt ||
+      if (prior.status === "uncertain" && next?.status === "uncertain" && prior.reviewedAt === undefined &&
+        next.reviewedAt !== undefined && samePersistedValue(prior, { ...next, reviewedAt: undefined })) continue;
+      if (!next || (prior.status === "publishing" && next.status === "uncertain" && next.reviewedAt !== undefined) ||
+        !sameReplyRequest(prior, next) || prior.startedAt !== next.startedAt ||
         (prior.provider === "telegram" && next.provider === "telegram" && prior.bodyStored !== next.bodyStored) ||
         (prior.status !== "publishing" && !samePersistedValue(prior, next))) throw new Error("Cannot replace reply intent");
     }

@@ -56,7 +56,8 @@ type ReplyIntentBase = {
   startedAt: string;
 };
 export type ReplyIntent = ReplyIntentBase & (
-  | { status: "publishing" | "failed" | "uncertain"; contentId?: never; url?: never; publishedAt?: never }
+  | { status: "publishing" | "failed"; contentId?: never; url?: never; publishedAt?: never }
+  | { status: "uncertain"; reviewedAt?: string; contentId?: never; url?: never; publishedAt?: never }
   | { status: "published"; contentId: string; url: string; publishedAt: string }
 );
 export type FeedbackAction =
@@ -391,7 +392,8 @@ function validReply(v: unknown, id: string): v is GitHubReply {
   const base = ["id", "accountId", "handle", "repository", "thread", "destinationId", "bodyDigest", "startedAt", "status", "provider"];
   if (v.status === "published") return canonicalId(v.contentId) && v.contentId !== v.destinationId &&
     nonempty(v.url) && timestamp(v.publishedAt) && onlyKeys(v, ...base, "contentId", "url", "publishedAt");
-  return (v.status === "publishing" || v.status === "failed" || v.status === "uncertain") && onlyKeys(v, ...base);
+  if (v.status === "uncertain") return onlyKeys(v, ...base, "reviewedAt") && (v.reviewedAt === undefined || timestamp(v.reviewedAt));
+  return (v.status === "publishing" || v.status === "failed") && onlyKeys(v, ...base);
 }
 
 function sourceThread(source: unknown): ThreadFilter["kind"] {

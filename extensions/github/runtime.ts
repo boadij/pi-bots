@@ -1,13 +1,13 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   downloadGitHubAttachment, type GitHubAttachmentBudget,
-  Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets,
+  Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets, parseConversationRoot,
   validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest,
   type ReactionPageResult, type ScanGroup, type ScanResult, type ContextBudget,
 } from "./github.ts";
 import {
   SOURCE_KINDS, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
-  matchesThreadScope, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
+  matchesThreadScope, sameThread, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
   sameContextScope, validAccountLogin, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
   isGitHubContext, matchesReception, sameConversation, contextId, snapshotMaterial,
   githubAttachmentBytes, githubAttachmentReferences, type GitHubAttachment,
@@ -68,14 +68,12 @@ async function resolveConfig(gh: Github, draft: SettingsDraft, signal: AbortSign
   catch { throw new ConfigError("Invalid receipt label suffix: the full label must be at most 50 characters and contain no control characters."); }
   const repositories: BotConfig["repositories"] = [];
   const coverage = new Map<string, string>();
-  const repositoryIds = new Map<string, string>();
   const requested = draft.repositoryNames === undefined ? draft.repositories : csv(draft.repositoryNames).map(nameWithOwner => ({ nameWithOwner, id: undefined }));
   for (const saved of requested) {
     signal.throwIfAborted();
     const checked = await gh.repository(saved.nameWithOwner, signal);
     if (saved.id !== undefined && checked.id !== saved.id) throw new ConfigError("Repository identity changed. Explicitly reselect the repository in /bot-config.");
     const { id, nameWithOwner } = saved.id === undefined ? checked : saved;
-    repositoryIds.set(saved.nameWithOwner, id);
     if (!repositories.some(repo => repo.id === id)) repositories.push({ id, nameWithOwner });
     if (!checked.discussionsEnabled && sources.some(kind => kind === "discussion" || kind === "discussion_comment")) {
       coverage.set(id + ":discussions", nameWithOwner + ": Discussions disabled");
@@ -92,16 +90,14 @@ async function resolveConfig(gh: Github, draft: SettingsDraft, signal: AbortSign
   if (draft.threadEdit?.kind === "clear") threads = undefined;
   if (draft.threadEdit?.kind === "replace") {
     threads = [];
-    for (const group of draft.threadEdit.groups) {
-      const repositoryId = repositoryIds.get(group.repository);
-      if (!repositoryId) throw new ConfigError("Thread filters must use a configured repository.");
-      for (const value of csv(group.numbers)) {
-        const number = Number(value);
-        if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(number)) throw new ConfigError("Invalid thread number.");
-        if (!threads.some(t => t.repositoryId === repositoryId && t.kind === group.kind && t.number === number)) {
-          threads.push({ repositoryId, kind: group.kind, number });
-        }
-      }
+    for (const url of draft.threadEdit.urls) {
+      const { name, kind, number } = parseConversationRoot(url);
+      const repository = repositories.find(repo => repo.nameWithOwner.toLowerCase() === name.toLowerCase());
+      if (!repository) throw new ConfigError("Conversation URLs must use an allowed repository.");
+      const thread = { repositoryId: repository.id, kind, number };
+      if (threads.some(t => sameThread(t, thread))) continue;
+      if (!draft.threads?.some(t => sameThread(t, thread))) await gh.verifyThread(repository, thread, signal);
+      threads.push(thread);
     }
     if (!threads.length) throw new ConfigError("Specify a thread or explicitly clear the filters.");
   }
@@ -141,7 +137,7 @@ export type GitHubRuntime = {
   verification: Verification;
   initialVerificationPending: boolean;
   authEpoch: number;
-  problem?: string;
+  problem?: { kind: "retrying" | "blocked"; detail: string; label?: string };
   coverage: Map<string, string>;
   reactionCoverage?: { degraded: boolean; detail: string };
   feedbackProblem?: string;
@@ -249,6 +245,7 @@ export function stopPoll(b: SessionRuntime) {
   b.github.reactionCoverage = undefined;
   b.github.poll?.abort();
   b.github.poll = undefined;
+  if (b.github.problem?.kind === "retrying") b.github.problem = undefined;
   clearTimeout(b.github.pollTimer);
   b.github.pollTimer = undefined;
   b.github.wakeFeedback = undefined;
@@ -269,7 +266,7 @@ export async function publishGitHub(authority: NonNullable<ReturnType<typeof cap
   };
   const { destination: url, body } = params;
   try { validateReplyBody(body, config.handle); }
-  catch { return reject("invalid_request"); }
+  catch (error) { return reject("invalid_request", error instanceof GithubWriteRejected ? error.message : undefined); }
   const bodyDigest = digest(body);
   let gh: Github;
   let destination: ReplyDestination;
@@ -281,7 +278,9 @@ export async function publishGitHub(authority: NonNullable<ReturnType<typeof cap
   } catch (error) {
     // Pin/account errors already went through the credential checks; fence a pinned lookup 401 here.
     await authority.rejectAuthentication(error);
-    return reject(preparationFailure(error));
+    const reason = preparationFailure(error);
+    return reject(reason, reason === "destination_rejected"
+      ? "Use a GitHub URL for an allowed issue, pull request or discussion in a configured repository." : undefined);
   }
   const { id, nameWithOwner } = destination.repository;
   const intent: ReplyIntent & { provider: "github" } = { provider: "github", id: toolCallId, accountId: account.id, handle: config.handle, repository: { id, nameWithOwner },
@@ -322,8 +321,9 @@ function pauseAuth(b: SessionRuntime, keepCommand?: AbortController) {
   if (b.command?.provider === "github" && b.command !== keepCommand) b.command.abort();
   return b.coordinator.serialized(async () => {
     if (hasGitHub(b.state) && await b.coordinator.commit(b, { ...b.state, github: { ...b.state.github, active: false } }) && b.coordinator.bound(b)) {
-      b.github.problem = "GitHub authentication changed or expired. Use /bot to revalidate, or /bot-config to select an account.";
-      b.ctx.ui.notify(b.github.problem, "warning");
+      const detail = "GitHub authentication changed or expired. Use /bot to revalidate, or /bot-config to select an account.";
+      b.github.problem = { kind: "blocked", label: "authentication required", detail };
+      b.ctx.ui.notify(detail, "warning");
       b.coordinator.status(b);
     }
   });
@@ -982,7 +982,9 @@ export function startPoll(b: SessionRuntime) {
         await pauseAuth(b);
         return;
       }
-      b.github.problem = rateLimited ? "GitHub rate limit; waiting to retry." : "GitHub polling failed; incomplete scans will retry from their checkpoint.";
+      b.github.problem = rateLimited
+        ? { kind: "retrying", label: "waiting to retry", detail: "GitHub rate limit; waiting to retry." }
+        : { kind: "retrying", detail: "GitHub polling failed; incomplete scans will retry from their checkpoint." };
       const retryAt = error instanceof GithubError ? error.retryAt : undefined;
       cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0, context.retryAt ?? 0);
     }

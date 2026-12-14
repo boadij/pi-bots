@@ -43,7 +43,8 @@ export type TelegramRuntime = {
   verificationPending?: boolean;
   movedAssignment?: string;
   movingAssignment?: string;
-  problem?: string;
+  problem?: { kind: "retrying" | "blocked" | "degraded"; detail: string; label?: string };
+  visibilityWarnings?: { assignmentId: string; group?: boolean; peer?: boolean };
 };
 
 type TelegramRun = {
@@ -288,16 +289,18 @@ export async function settleTelegram(b: SessionRuntime) {
 }
 
 /** An observed replacement assignment is normal detachment, not a receiver failure. */
-export function observeTelegramMove(b: SessionRuntime): boolean {
+export function observeTelegramMove(b: SessionRuntime, { projection = false } = {}): boolean {
   const state = b.state?.telegram;
-  if (!state || b.blocked || !b.coordinator.bound(b)) return false;
+  if (!state || (b.blocked && !projection) || !b.coordinator.bound(b)) return false;
   const { botId, assignmentId, metadata } = state.config;
   if (b.telegram.movedAssignment === assignmentId) return true;
   try {
     const accounts = b.coordinator.registry();
-    const owner = accounts.reservation(botId);
+    const owner = accounts.reservation(botId, { readOnly: b.blocked });
     if (!owner || matchesTelegramOwner(owner, telegramOwner(b))) return false;
     b.telegram.movedAssignment = assignmentId;
+    if (b.blocked) return true;
+    b.telegram.visibilityWarnings = undefined;
     b.telegram.problem = undefined;
     b.telegram.verificationPending = false;
     stopTelegram(b);
@@ -309,14 +312,17 @@ export function observeTelegramMove(b: SessionRuntime): boolean {
   } catch { return false; }
 }
 
-export function telegramError(b: SessionRuntime, error: unknown) {
+export function telegramError(b: SessionRuntime, error: unknown, kind: "blocked" | "retrying" | "degraded" = "blocked") {
   if (observeTelegramMove(b) && (error instanceof TelegramOwnershipError || error instanceof TelegramError && error.kind === "conflict")) {
     b.coordinator.status(b);
     return;
   }
-  b.telegram.problem = error instanceof TelegramLockCleanupError || error instanceof TelegramOwnershipError ? error.message : error instanceof TelegramError ? error.message + "." :
+  if (kind === "degraded" && b.telegram.problem && b.telegram.problem.kind !== "degraded") return;
+  const detail = error instanceof TelegramLockCleanupError || error instanceof TelegramOwnershipError ? error.message : error instanceof TelegramError ? error.message + "." :
     error instanceof Error && error.message === "Telegram webhook is active; polling was not started." ? error.message :
       "Telegram operation stopped; check account credentials, reservation and local runtime locks.";
+  b.telegram.problem = { kind, detail,
+    ...(kind === "retrying" && error instanceof TelegramError && error.kind === "rate_limited" && { label: "waiting to retry" }) };
   b.coordinator.status(b);
 }
 
@@ -571,7 +577,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   fence();
   if (retry) {
     const error = new TelegramError("rate_limited", false, retry);
-    telegramError(b, error);
+    telegramError(b, error, run?.operation === operation ? "retrying" : "degraded");
     await waitTelegramRetry(signal, 0, error);
     fence();
   }
@@ -586,6 +592,16 @@ async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => 
       observed.telegram.config.assignmentId !== telegramOwner(b).assignmentId ||
       !samePersistedValue(observed, state)) throw new TelegramError("conflict");
   return state;
+}
+
+// Finite setup polls can end without a receiver. Never promise background retries.
+function setupDiagnostics(b: SessionRuntime) {
+  return {
+    onError: (error: TelegramError) => telegramError(b, error, "degraded"),
+    onContact() {
+      if (b.telegram.problem?.kind === "degraded") { b.telegram.problem = undefined; b.coordinator.status(b); }
+    },
+  };
 }
 
 export function startTelegram(b: SessionRuntime) {
@@ -628,7 +644,7 @@ export function startTelegram(b: SessionRuntime) {
         catch (error) {
           signal.throwIfAborted();
           if (!(error instanceof TelegramError) || !["unavailable", "rate_limited", "invalid_response"].includes(error.kind)) throw error;
-          telegramError(b, error);
+          telegramError(b, error, "retrying");
           await waitTelegramRetry(signal, failures, error);
         }
       }
@@ -638,23 +654,38 @@ export function startTelegram(b: SessionRuntime) {
         if (!telegramOwns(b, run) || !b.state?.telegram?.active || b.state.telegram.config.botId !== botId ||
             b.state.telegram.config.assignmentId !== state?.telegram?.config.assignmentId) throw new TelegramError("conflict");
       };
+      fence();
+      const { assignmentId } = telegramOwner(b);
+      if (b.telegram.visibilityWarnings?.assignmentId !== assignmentId) b.telegram.visibilityWarnings = { assignmentId };
+      const warnings = b.telegram.visibilityWarnings;
+      if (operation.identity.canReadAllGroupMessages) warnings.group = false;
       run.groupVisibility = operation.identity.canReadAllGroupMessages ? "account setting verified" : "not verified";
       const groupContext = !!config?.operatorId || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
       if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages && groupContext) {
-        try { await accounts.setGroupReception(operation, signal); run.groupVisibility = "account setting verified; re-add if needed"; }
-        catch {
+        try {
+          await accounts.setGroupReception(operation, signal);
+          fence();
+          warnings.group = false;
+          run.groupVisibility = "account setting verified; re-add if needed";
+        } catch {
           run.groupVisibility = "verification failed";
           fence();
-          b.ctx.ui.notify("Telegram full group visibility could not be verified. Private communication remains available; check BotFather and re-add the bot if needed.", "warning");
+          if (!warnings.group) b.ctx.ui.notify("Telegram full group visibility could not be verified. Private communication remains available; check BotFather and re-add the bot if needed.", "warning");
+          warnings.group = true;
         }
       }
       fence();
       if (groupContext && operation.identity.canJoinGroups) {
-        try { await accounts.enablePeerReception(operation, signal); run.peerVisibility = "requested; coverage unverified"; }
-        catch {
+        try {
+          await accounts.enablePeerReception(operation, signal);
+          fence();
+          warnings.peer = false;
+          run.peerVisibility = "requested; coverage unverified";
+        } catch {
           run.peerVisibility = "enable request failed";
           fence();
-          b.ctx.ui.notify("Telegram bot-to-bot visibility could not be enabled. Check BotFather; human communication remains available.", "warning");
+          if (!warnings.peer) b.ctx.ui.notify("Telegram bot-to-bot visibility could not be enabled. Check BotFather; human communication remains available.", "warning");
+          warnings.peer = true;
         }
       }
       fence();
@@ -685,9 +716,13 @@ export function startTelegram(b: SessionRuntime) {
             b.telegram.movingAssignment = undefined;
             b.ctx.ui.notify("Telegram: @" + operation.identity.username + " connected.", "info");
           }
-          if (b.telegram.problem) { b.telegram.problem = undefined; b.coordinator.status(b); }
+          if (b.telegram.problem?.kind === "retrying") { b.telegram.problem = undefined; b.coordinator.status(b); }
         },
-        onError: error => { deferTyping(b, run, error); telegramError(b, error); },
+        onError: error => {
+          deferTyping(b, run, error);
+          // Terminal poll failures propagate to the receiver catch below.
+          if (!["credential", "conflict", "invalid_request", "rejected"].includes(error.kind)) telegramError(b, error, "retrying");
+        },
       });
     } catch (error) {
       if (error instanceof TelegramLockCleanupError && signal.aborted) b.ctx.ui.notify(error.message, "warning");
@@ -699,7 +734,7 @@ export function startTelegram(b: SessionRuntime) {
       try { await run.operation?.close(); }
       catch (error) {
         const detail = error instanceof TelegramLockCleanupError ? error.message : new TelegramLockCleanupError().message;
-        if (b.coordinator.bound(b)) { b.telegram.problem = detail; b.coordinator.status(b); }
+        if (b.coordinator.bound(b)) { b.telegram.problem = { kind: "blocked", detail }; b.coordinator.status(b); }
         b.ctx.ui.notify(detail, "warning");
       }
       if (b.telegram.run === run) b.telegram.run = undefined;
@@ -749,7 +784,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
   if (!target) return reject("destination_rejected");
   const { uploadsEnabled, ctx } = telegram;
   const cwd = ctx.cwd;
-  if (attachment && uploadsEnabled !== true) return reject("not_authorized");
+  if (attachment && uploadsEnabled !== true) return reject("not_authorized", "This session lacks permission to send local files to Telegram.");
   if (attachment && run.uploading) {
     // Let a duplicate see the earlier reservation without allocating a second buffer.
     if (run.uploading.id === toolCallId) return run.uploading.reserved.then(() => reject("verification_failed"));
@@ -757,7 +792,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
   }
   let mode: ReturnType<typeof selectTelegramPublication> | undefined;
   try { if (!attachment) mode = selectTelegramPublication(body); }
-  catch { return reject("invalid_request"); }
+  catch { return reject("invalid_request", "Telegram text must be nonblank valid Unicode up to 256 KiB in UTF-8."); }
   const prepFailure = (error: unknown) => error instanceof WritePreparationError ? error.reason : "verification_failed";
   const handleFailure = (error: TelegramError) => {
     deferTyping(b, run, error);
@@ -786,8 +821,12 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
         if (group) {
           const chat = await operation.client.getGroupChat(target.chatId, signal);
           check();
-          if (chat.type !== intendedType || !!chat.isForum !== (target.topicId !== undefined)) return reject("destination_rejected");
-        } else if (operation.identity.hasTopicsEnabled) return reject("destination_rejected");
+          if (chat.type !== intendedType || !!chat.isForum !== (target.topicId !== undefined)) {
+            return reject("destination_rejected", "The Telegram group type or topic mode no longer matches the destination.");
+          }
+        } else if (operation.identity.hasTopicsEnabled) {
+          return reject("destination_rejected", "Standalone private messages are unavailable for Telegram bots with topics enabled.");
+        }
       } catch (error) {
         if (error instanceof TelegramError) handleFailure(error);
         try { check(); }
@@ -809,7 +848,9 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
       } catch (error) {
         if (b.blocked) return reject("storage_failed");
         try { check(); } catch (changed) { return reject(prepFailure(changed)); }
-        return reject(error instanceof TelegramError ? "invalid_request" : prepFailure(error));
+        if (error instanceof TelegramError) return reject("invalid_request", attachment.presentation === "photo"
+          ? "Telegram photos must be JPEG or PNG up to 10 MB." : "Telegram documents must be nonempty and at most 50 MB.");
+        return reject(prepFailure(error));
       }
     }
     const existing = await reserve(b, intent, check, prepFailure, body, upload?.bytes);
@@ -1087,7 +1128,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
         const check = () => { signal.throwIfAborted(); fence(); };
         await pollTelegram(operation.client, { signal, fence: check,
           retryInitialConflict: !manager && b.telegram.movingAssignment === state?.telegram?.config.assignmentId, allowedUpdates: manager ? ["message"] : ["message", "message_reaction", "my_chat_member", "callback_query"],
-          shouldStop: () => saved, onError: error => telegramError(b, error),
+          shouldStop: () => saved, ...setupDiagnostics(b),
           handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
             const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
             if (!await b.ctx.ui.confirm(initial ? "Connect @" + account.username + "?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
@@ -1136,8 +1177,10 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
       if (saved && b.coordinator.bound(b)) b.ctx.ui.notify(manager ? "Bot creation account connected." :
         "Telegram chat connected." + (b.state?.telegram?.active ? " Listening starts after verification." : " This bot remains paused."), "info");
       else if (expired && b.coordinator.bound(b)) {
+        if (manager) throw new ConfigError("Creation account verification expired.");
         b.ctx.ui.notify("Telegram pairing expired. Open the bot to try again.", "warning");
       }
+      return saved;
     } finally { await operation.close(); }
   } finally { if (!manager && !commandSignal.aborted && b.state?.telegram?.active) startTelegram(b); }
 }
@@ -1160,7 +1203,7 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
       "\nFinish registration in Telegram or recover an existing registration.", async signal => {
       const check = () => { signal.throwIfAborted(); fence(); };
       await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: ["managed_bot"], shouldStop: () => !!registered,
-        onError: error => telegramError(b, error), handle: async update => {
+        ...setupDiagnostics(b), handle: async update => {
           check();
           const account = await accounts.registerManaged(operation, update, signal);
           if (!account) return;
@@ -1169,7 +1212,7 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
         },
       });
     });
-    if (!registered && expired && b.coordinator.bound(b)) b.ctx.ui.notify("Telegram registration expired. Create again or import the bot token.", "warning");
+    if (!registered && expired && b.coordinator.bound(b)) throw new ConfigError("Telegram registration expired. If you already created a bot, import its token.");
     return registered;
   } finally { await operation.close(); }
 }
@@ -1236,7 +1279,7 @@ export async function removeTelegram(b: SessionRuntime, botId: string, observed:
   } catch (error) {
     if (detached) throw new ConfigError("Session disconnected; registry cleanup failed. Select the bot again to finish removal.");
     if (local && b.coordinator.bound(b) && !b.blocked) {
-      b.telegram.problem = "Removal did not complete; check the assignment and retry.";
+      b.telegram.problem = { kind: "blocked", detail: "Removal did not complete; check the assignment and retry." };
       b.coordinator.status(b);
     }
     throw error;

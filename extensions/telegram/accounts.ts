@@ -50,9 +50,11 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function directory(path: string, privateDirectory: boolean) {
-  try { mkdirSync(path, { mode: 0o700 }); syncDirectory(dirname(path)); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw storageError();
+function directory(path: string, privateDirectory: boolean, readOnly: boolean) {
+  if (!readOnly) {
+    try { mkdirSync(path, { mode: 0o700 }); syncDirectory(dirname(path)); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw storageError();
+    }
   }
   protect(lstatSync(path, { bigint: true }), true, privateDirectory ? 0o077n : 0o022n);
 }
@@ -133,9 +135,9 @@ export class TelegramAccounts {
     this.#fetcher = fetcher;
   }
 
-  #ensure() {
-    directory(this.#base, false);
-    directory(this.#root, true);
+  #ensure(readOnly = false) {
+    directory(this.#base, false, readOnly);
+    directory(this.#root, true, readOnly);
   }
 
   #write(name: string, value: object, replace = false) {
@@ -231,9 +233,9 @@ export class TelegramAccounts {
     });
   }
 
-  reservation(botId: string): TelegramOwner | undefined {
+  reservation(botId: string, { readOnly = false } = {}): TelegramOwner | undefined {
     if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
-    this.#ensure();
+    this.#ensure(readOnly);
     const value = read(join(this.#root, 'owner-' + botId));
     return value && ownerOf(value);
   }

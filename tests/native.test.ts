@@ -301,6 +301,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   assert.deepEqual(lifecycle, initial);
   release();
   await until(() => modelInputs.length === 2, "queued continuation");
+  assert.ok(modelInputs[1].includes("Continue"), "hidden custom messages reach the model");
   const continued = [...initial, "end", ["start", false], "Continue"];
   assert.deepEqual(lifecycle, continued);
   await until(() => actions.length, "private request typing during continuation");
@@ -330,6 +331,8 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   enqueue(b, a, c, d, e);
   const reopened = SessionManager.open(sessionFile, sessions);
   assert.equal(reopened.getSessionId(), sessionId);
+  assert.ok(reopened.buildSessionProjection().messages.some(message => message.role === "custom" &&
+    message.customType === "fixture" && message.content === "Continue" && !message.display));
   const resumed = await open(reopened);
   const received = await delivered(5);
   await resumed.waitForIdle();

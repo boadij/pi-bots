@@ -324,74 +324,56 @@ test("Conversation context is a per-bot draft choice independent of GitHub write
   }
 });
 
-test("editing one GitHub thread filter preserves the other configured filters", async () => {
+test("GitHub conversation URLs preserve saved filters and deduplicate repository case", async () => {
+  const issue = "https://github.com/owner/repo/issues/7";
+  const pull = "https://github.com/Owner/Repo/pull/9";
   const { ctx, draft, controller } = fixture([
-    keys(down, down, down, enter), // Allowed conversations
-    keys(down, enter), // Pull requests for owner/repo
-    keys("9", enter),
-    keys(esc), // Back to GitHub settings
-    keys(esc), // Save and return
+    keys(down, down, down, enter), keys(enter),
+    component => {
+      assert.ok(stripVTControlCharacters(component.render(90).join("\n")).includes(issue));
+      keys(...(", " + pull + " " + issue.replace("owner", "OWNER")), enter)(component);
+    }, keys(esc),
   ]);
   draft.threads = [{ repositoryId: "R_1", kind: "issue", number: 7 }];
-  let saves = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => assert.fail("thread editing needs no account enumeration"),
-    save: async candidate => {
-      saves++;
-      assert.deepEqual(candidate.threadEdit, { kind: "replace", groups: [
-        { repository: "owner/repo", kind: "issue", numbers: "7" },
-        { repository: "owner/repo", kind: "pull_request", numbers: "9" },
-      ] });
-      candidate.botDirty = false;
-      return undefined;
-    },
+    save: async candidate => { candidate.botDirty = false; return undefined; },
   });
-  assert.equal(saves, 1);
+  assert.deepEqual(draft.threadEdit, { kind: "replace", urls: [issue.replace("owner", "OWNER"), pull] });
 });
 
-
-test("Unrestricted GitHub conversations show All and restricting requires confirmation", async () => {
+test("GitHub conversation selection works before repository discovery", async () => {
+  const url = "https://github.com/owner/repo/discussions/42";
   const { ctx, draft, controller } = fixture([
-    keys(down, down, down, enter),
+    keys(down, down, down, enter), keys(down, enter), keys(...url, enter), keys(esc),
+  ]);
+  draft.repositories = [];
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => [],
+    save: async candidate => { candidate.botDirty = false; return undefined; },
+  });
+  assert.deepEqual(draft.threadEdit, { kind: "replace", urls: [url] });
+  assert.equal(draft.repositoryNames, undefined);
+});
+
+test("Only explicit All can remove a saved GitHub conversation restriction", async () => {
+  const { ctx, draft, controller } = fixture([
+    keys(down, down, down, enter), keys(enter), keys("\x15", enter),
+    keys(enter), keys(enter), keys(..."#issuecomment-1", enter),
+    keys(enter), keys(enter), keys(esc),
+    keys(enter), keys(up, enter),
     component => {
-      const screen = stripVTControlCharacters(component.render(90).join("\n"));
-      assert.match(screen, /All allowed/);
-      assert.match(screen, /owner\/repo · Issues\s+All/);
-      assert.match(screen, /owner\/repo · Pull requests\s+All/);
-      assert.match(screen, /owner\/repo · Discussions\s+All/);
-      assert.doesNotMatch(screen, /None allowed|Allow all conversations/);
-      keys(down, enter)(component);
-    },
-    keys("9", enter),
-    component => {
-      assert.match(stripVTControlCharacters(component.render(90).join("\n")), /All allowed/);
       assert.equal(draft.threadEdit, undefined);
       keys(enter)(component);
     },
-    keys("9", enter),
-    component => {
-      const screen = stripVTControlCharacters(component.render(90).join("\n"));
-      assert.match(screen, /Only selected allowed/);
-      assert.match(screen, /owner\/repo · Issues\s+None allowed/);
-      assert.match(screen, /owner\/repo · Pull requests\s+9/);
-      assert.match(screen, /Allow all conversations/);
-      keys(esc)(component);
-    },
-    keys(esc),
+    keys(up, enter), keys(esc),
   ], [false, true]);
-  let saves = 0;
+  draft.threads = [{ repositoryId: "R_1", kind: "issue", number: 7 }];
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => [],
-    save: async candidate => {
-      saves++;
-      assert.deepEqual(candidate.threadEdit, { kind: "replace", groups: [
-        { repository: "owner/repo", kind: "pull_request", numbers: "9" },
-      ] });
-      candidate.botDirty = false;
-      return undefined;
-    },
+    save: async candidate => { candidate.botDirty = false; return undefined; },
   });
-  assert.equal(saves, 1);
+  assert.deepEqual(draft.threadEdit, { kind: "clear" });
 });
 
 test("Request sources can be cancelled or applied to the draft before saving", async () => {

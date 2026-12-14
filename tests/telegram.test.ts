@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import timers from "node:timers/promises";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
+import type { SessionRuntime } from "../extensions/core/session.ts";
+import { startTelegram } from "../extensions/telegram/runtime.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
@@ -139,6 +141,44 @@ void test("unsafe callback IDs hold the offset; cancelled or invalid answers nev
     { signal: AbortSignal.timeout(2000), fence() {}, allowedUpdates: ["callback_query"], handle() { assert.fail(); }, onError(error) { throw error; } }),
     { kind: "invalid_response" });
   assert.deepEqual(calls, ["answerCallbackQuery", "getUpdates"]);
+});
+
+void test("receiver retries opening but reports terminal failure and warns once per assignment and visibility outage", async t => {
+  const config = { botId: identity.botId, assignmentId: "first", operatorId: "42" };
+  let opening = true;
+  let privacy = true;
+  const notices: string[] = [];
+  const accounts = {
+    reservation: () => ({ sessionId: "session", assignmentId: config.assignmentId }),
+    async open() {
+      if (opening) { opening = false; throw new TelegramError("unavailable"); }
+      return { identity, fence: () => true, close() {} };
+    },
+    setGroupReception() { if (privacy) throw new TelegramError("rejected"); },
+    enablePeerReception() { throw new TelegramError("rejected"); },
+  };
+  const b = {
+    id: "session", telegram: {}, state: { telegram: { active: true, config } },
+    ctx: { ui: { notify: (message: string) => notices.push(message) } },
+    coordinator: { bound: () => true, status() {}, registry: () => accounts,
+      serialized() { throw new TelegramError("unavailable"); } },
+  } as unknown as SessionRuntime;
+  function start() {
+    startTelegram(b);
+    return b.telegram.run!.task!;
+  }
+  await retryOnce(t, start(), 500, () => assert.equal(b.telegram.problem?.kind, "retrying"));
+  assert.equal(b.telegram.problem?.kind, "blocked");
+  await start();
+  assert.equal(notices.length, 2);
+  privacy = false;
+  await start();
+  privacy = true;
+  await start();
+  assert.deepEqual(notices.slice(2), [notices[0]]);
+  config.assignmentId = "replacement";
+  await start();
+  assert.deepEqual(notices.slice(3), notices.slice(0, 2));
 });
 
 async function retryOnce(t: TestContext, poll: Promise<void>, ms: number, beforeRetry: () => void) {
