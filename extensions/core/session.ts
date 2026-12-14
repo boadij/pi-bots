@@ -6,7 +6,7 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
-  startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram,
+  startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup,
 } from "../telegram/runtime.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
@@ -244,7 +244,7 @@ export class SessionCoordinator {
             }
             await restoreTelegram(b, b.state);
           } else if (!observeTelegramMove(b)) {
-            b.telegram.problem = { kind: "blocked", detail: "Telegram bot was moved or disconnected. Choose a bot in /bot-config." };
+            b.telegram.problem = { kind: "blocked", detail: interruptedTelegramSetup(b, accounts) };
           }
         } catch (error) { telegramError(b, error); }
       }

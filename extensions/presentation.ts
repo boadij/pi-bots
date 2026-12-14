@@ -336,7 +336,7 @@ export function statusDetails(b: SessionRuntime): string {
     if (state.telegram.config.botId) {
       try {
         const accounts = b.coordinator.registry();
-        if (!operational.tgMoved && !b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "moved or disconnected";
+        if (!operational.tgMoved && !b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "not connected";
         const account = accounts.list().find(a => a.botId === state.telegram.config.botId);
         if (account) name = "@" + account.username;
       } catch { connection = "ownership/credential unavailable"; }

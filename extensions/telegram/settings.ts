@@ -115,18 +115,26 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (!telegramReady(current)) await pairTelegram(b, account, "private", signal);
       return telegramReady(currentBinding(account.botId));
     }
-    const previous = b.state;
-    const replaces = hasTelegram(previous) && matchesTelegramOwner(accounts.reservation(previous.telegram.config.botId), telegramOwner(b)) ?
-      accounts.bindingSnapshot(previous.telegram.config.botId) : undefined;
+    const prior = structuredClone(b.state?.telegram);
+    const file = b.file;
+    const old = prior && accounts.reservation(prior.config.botId);
+    let replace;
+    if (prior && old && matchesTelegramOwner(old, telegramOwner(b))) {
+      const registered = accounts.bindingSnapshot(prior.config.botId);
+      if (registered.configuration.revision !== prior.policyRevision) throw new ConfigError("Telegram settings changed. Reopen this session.");
+      replace = { botId: prior.config.botId, owner: old, generation: registered.generation, revision: prior.policyRevision };
+    }
     const name = "@" + account.username;
     const policy = snapshot.configuration.policy;
     const ready = Object.keys(policy.chats).length && Object.keys(policy.senders).length;
-    const replacement = replaces ? "\nDisconnect the current bot and keep its settings and history." : "";
-    const transition = replacement + (observed || replaces ? " Already-submitted requests may still complete." : "");
+    const previousName = prior?.config.metadata?.self?.username;
+    const replacement = replace ? "\nDisconnect " + (previousName ? "@" + previousName + " (" + replace.botId + ")" : "bot " + replace.botId) +
+      " and keep its settings and history." + (ready || setup ? "" : " Cancelling pairing leaves " + name + " assigned but not listening.") : "";
+    const transition = replacement + (observed || replace ? " Already-submitted requests may still complete." : "");
     const identity = "Telegram bot ID: " + account.botId;
     if (setup) {
       if (!await confirm("Connect " + name + " to this session?", "Your Telegram user: " + setup.creatorId + "\n" + telegramDisclosure +
-        "\n" + identity + transition + "\n\nExisting settings before pairing:\n" + scope(snapshot))) return;
+        "\n" + identity + transition + " Start listening with a fresh reception cutoff.\n\nExisting settings before pairing:\n" + scope(snapshot))) return;
     } else if (!await confirm(sameSession(observed) ? "Finish setup for " + name + "?" :
       (observed ? "Move " : "Connect ") + name + " to this session?", identity +
       (observed ? "\nPrevious assignment: " + oneLine(observed.sessionFile ?? observed.sessionId) +
@@ -134,15 +142,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       "\n" + scope(snapshot) + "\n\n" + (ready ? "Start listening with a fresh reception cutoff. " : "Connect a private chat to start listening. ") +
       telegramReceptionDisclosure)) return;
     const upgrade = policy.uploadGrant?.scope === "assignment" && await allowUploads(name, true);
-    if (replaces) {
-      if (!isDeepStrictEqual(snapshot, accounts.bindingSnapshot(account.botId)) || (setup &&
-          (setup.generation !== snapshot.generation || accounts.removalSnapshot(setup.managerId).generation !== setup.managerGeneration))) {
-        throw new ConfigError("Selected bot changed. Reopen settings.");
-      }
-      if (!await unbindTelegram(b, signal, replaces)) throw new ConfigError("Could not disconnect the current bot. Reopen settings and retry.");
-    }
     guard();
-    if (await linkTelegram(b, account, signal, snapshot, setup, upgrade)) {
+    if (await linkTelegram(b, account, signal, { prior, file, replace }, snapshot, setup, upgrade)) {
       const assigned = currentBinding(account.botId);
       if (assigned && !telegramReady(assigned)) await pairTelegram(b, account, "private", signal);
       return telegramReady(currentBinding(account.botId));
@@ -248,10 +249,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         await accounts.saveUnassigned(botId, snapshot, change(configuration.policy), signal);
         return;
       }
-      try {
-        if (!await editTelegramPolicy(b, snapshot, change, signal)) throw new ConfigError("Access changed or could not be saved. Reopen settings.");
-        b.coordinator.schedulePump(b);
-      } finally { if (!signal.aborted && b.state?.telegram?.active) startTelegram(b); }
+      if (!await editTelegramPolicy(b, snapshot, change, signal)) throw new ConfigError("Access changed or could not be saved. Reopen settings.");
     };
     return { config, saveAccess, assigned: !!state };
   };
