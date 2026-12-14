@@ -169,7 +169,13 @@ export type TelegramReply = {
   | { status: "uncertain"; reviewedAt?: string }
   | { status: "published"; result: TelegramTarget; publishedAt: string }
 );
-export type TelegramConversationReception = { allSince?: string; topics: Record<string, string>; senders?: Record<string, string> };
+export type TelegramConversationReception = {
+  allSince?: string;
+  topics: Record<string, string>;
+  senders?: Record<string, string>;
+  /** Earlier continuous grant boundary for verified withdrawals only, never message admission. */
+  withdrawalSince?: Record<string, string>;
+};
 type TelegramMembershipDecision = { at: string; updateId?: number };
 export type TelegramMembershipEvent = {
   botId: string; chatId: string; actorId?: string; triggeredAt: string; updateId: number;
@@ -352,10 +358,12 @@ function validTelegramMetadata(v: unknown, senders: object, chats: object): bool
           (topic.state === undefined ? topic.stateMessageId === undefined : ["closed", "open", "hidden", "visible"].includes(String(topic.state)) && positiveInteger(topic.stateMessageId))))));
 }
 function validReception(v: unknown): v is TelegramConversationReception {
-  if (!object(v) || !onlyKeys(v, "topics", "allSince", "senders") || !object(v.topics)) return false;
-  const { allSince, topics } = v;
-  return (v.senders === undefined || (object(v.senders) && Object.keys(v.senders).length > 0 &&
-    Object.entries(v.senders).every(([id, at]) => telegramId(id) && timestamp(at)))) &&
+  if (!object(v) || !onlyKeys(v, "topics", "allSince", "senders", "withdrawalSince") || !object(v.topics)) return false;
+  const { allSince, topics, senders, withdrawalSince } = v;
+  return (senders === undefined || (object(senders) && Object.keys(senders).length > 0 &&
+    Object.entries(senders).every(([id, at]) => telegramId(id) && timestamp(at)))) &&
+    (withdrawalSince === undefined || (object(senders) && object(withdrawalSince) && Object.keys(withdrawalSince).length > 0 &&
+      Object.entries(withdrawalSince).every(([id, at]) => Object.hasOwn(senders, id) && timestamp(at) && Date.parse(at as string) < Date.parse(senders[id] as string)))) &&
     (allSince === undefined ? Object.keys(topics).length > 0 : timestamp(allSince)) &&
     Object.entries(topics).every(([id, at]) => telegramId(id) && timestamp(at) &&
       (allSince === undefined || Date.parse(at as string) < Date.parse(allSince as string)));
@@ -645,7 +653,7 @@ export function updateConversationReception(previous: TelegramConversationRecept
   }
   if (selection.kind !== "topics" || !selection.topics.every(telegramId)) throw new Error("Invalid Telegram topic selection");
   if (selection.topics.length) return { topics: Object.fromEntries(selection.topics.map(id => [id, conversationSince(previous, id) ?? cutoff])),
-    ...(previous?.senders && { senders: previous.senders }) };
+    ...(previous?.senders && { senders: previous.senders }), ...(previous?.withdrawalSince && { withdrawalSince: previous.withdrawalSince }) };
 }
 
 /** Keep cutoff timestamps for continuously followed senders; a new selection never backfills. */
@@ -654,6 +662,11 @@ export function updateConversationSenders(policy: TelegramConversationReception,
   const next = { ...policy };
   if (selected.length) next.senders = Object.fromEntries(selected.map(id => [id, policy.senders?.[id] ?? at]));
   else delete next.senders;
+  if (policy.withdrawalSince) {
+    const retained = Object.entries(policy.withdrawalSince).filter(([id]) => next.senders?.[id]);
+    if (retained.length) next.withdrawalSince = Object.fromEntries(retained);
+    else delete next.withdrawalSince;
+  }
   return next;
 }
 

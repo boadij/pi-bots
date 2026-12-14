@@ -55,7 +55,7 @@ New ordinary messages must be strictly later than their follow cutoff and within
 
 On upgrade from the former consent protocol, existing affirmative grants within covered conversations become followed-sender permissions. Withdrawn or missing grants never become access. Same-second historical messages without sufficient timestamp evidence may be excluded; accepted records and history are preserved. To enable your own ordinary messages in an existing group with no followed sender, use its follow setting.
 
-For existing users who were told to use the former withdrawal command, exact verified `/revoke_conversation@reviewer_bot` still stops following that sender in that group when observed and saved. The former `/allow_conversation@reviewer_bot` no longer grants access. Neither control starts an agent run. Offline updates can expire; tell participants how to contact the operator for withdrawal or deletion. Retire this compatibility path only after the withdrawal promise is replaced.
+For existing users who were told to use the former withdrawal command, exact verified `/revoke_conversation@reviewer_bot` still stops following that sender in that group when observed and saved. A queued withdrawal can end a continuous follow after reconnecting, but cannot undo a later regrant or admit older messages. The former `/allow_conversation@reviewer_bot` no longer grants access. Neither control starts an agent run. Offline updates can expire; tell participants how to contact the operator for withdrawal or deletion. Retire this compatibility path only after the withdrawal promise is replaced.
 
 ### Forums and group migration
 

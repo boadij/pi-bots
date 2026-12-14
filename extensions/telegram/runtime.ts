@@ -533,11 +533,13 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         // Retired opt-ins never grant access or start inference. Keep the existing
         // withdrawal promise: a verified, current withdrawal only narrows reception.
         if (source && !Object.hasOwn(state.messages, telegramEventId(source.target))) {
-          if (!legacy && matchesTelegramReception(source, state.telegram, operation.identity.usernames)) {
+          if (!legacy && matchesTelegramBinding(source, state.telegram)) {
             const { chatId } = source.target;
             const policy = state.telegram.config.conversationReception?.[chatId];
             const since = policy?.senders?.[source.senderId];
-            if (policy && since && Date.parse(source.triggeredAt) >= Date.parse(since)) {
+            const continuous = policy?.withdrawalSince?.[source.senderId];
+            if (policy && since && Date.parse(source.triggeredAt) >= Date.parse(continuous ?? since) &&
+                (continuous || matchesTelegramReception(source, state.telegram, operation.identity.usernames))) {
               const config = { ...state.telegram.config, conversationReception: {
                 ...state.telegram.config.conversationReception,
                 [chatId]: updateConversationSenders(policy, Object.keys(policy.senders ?? {}).filter(id => id !== source.senderId), source.triggeredAt),
@@ -1114,7 +1116,15 @@ function freshTelegramScope(config: TelegramConfig, at: string): TelegramConfig 
       if (allSince) for (const [topic, since] of Object.entries(topics)) {
         if (Date.parse(since) === Date.parse(allSince)) delete topics[topic];
       }
-      return [id, { ...policy, allSince, topics, ...(policy.senders && { senders: floors(policy.senders) }) }];
+      // Only a continuous grant can be withdrawn by an older, queued command.
+      // Keep its original authorization boundary across repeated assignments.
+      const withdrawalSince = { ...policy.withdrawalSince };
+      for (const [sender, since] of Object.entries(policy.senders ?? {})) {
+        const grant = Math.max(Date.parse(since), Date.parse(config.chats[id]), Date.parse(config.senders[sender]));
+        if (grant < Date.parse(at)) withdrawalSince[sender] ??= new Date(grant).toISOString();
+      }
+      return [id, { ...policy, allSince, topics, ...(policy.senders && { senders: floors(policy.senders) }),
+        ...(Object.keys(withdrawalSince).length && { withdrawalSince }) }];
     })) };
 }
 

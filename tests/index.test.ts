@@ -4425,6 +4425,64 @@ test("Telegram acknowledges an accepted retired command replay without widening 
   assert.equal(saved.telegram.config.conversationReception?.[target.chatId]?.senders, undefined);
 });
 
+test("Telegram reconnect honors queued withdrawal without admitting history or revoking a later follow", async t => {
+  const id = "telegram-queued-withdrawal";
+  const revoke = "/revoke_conversation@Review_bot";
+  let acknowledged = false;
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (body.offset === 4) {
+      acknowledged = true;
+      return telegramOk([]);
+    }
+    if (acknowledged) return untilAborted(signal);
+    return telegramOk(["Historical discussion", revoke, revoke].map((text, i) => ({
+      update_id: i + 1, message: { chat: forum, message_id: i + 1, date, from: { ...telegramHuman, id: i === 2 ? 43 : 42 }, text,
+        ...(text === revoke && { entities: [{ type: "bot_command", offset: 0, length: text.length }] }) },
+    })));
+  });
+  const h = await telegramHarness(t, fakeFetch);
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const initial = await seedTelegram(s.inbox, id, s.file, accounts);
+  const at = initial.telegram.activatedAt!;
+  const date = Date.parse(at) / 1000 + 1;
+  const later = new Date((date + 1) * 1000).toISOString();
+  const config = initial.telegram.config;
+  config.senders["43"] = at;
+  config.chats["-1001"] = at;
+  config.conversationReception = { "-1001": { allSince: at, topics: {}, senders: { "42": at, "43": later } } };
+  await s.inbox.saveState({ ...initial, telegram: { ...initial.telegram, active: false } });
+  await s.start();
+  s.selections.push("Telegram", 0, "Disconnect from session");
+  await s.command("bot-config");
+  assert.equal(accounts.reservation("710"), undefined);
+  s.selections.push("Telegram", 0, "Connect to this session");
+  await s.command("bot-config");
+  await waitFor(() => acknowledged);
+  const saved = await s.inbox.peekState();
+  assert.ok(hasTelegram(saved) && saved.telegram.active && Date.parse(saved.telegram.activatedAt) > date * 1000);
+  const canonical = accounts.bindingSnapshot("710").configuration;
+  assert.equal(saved.telegram.policyRevision, canonical.revision);
+  assert.deepEqual(Object.keys(canonical.policy.conversationReception?.["-1001"].senders ?? {}), ["43"]);
+  assert.deepEqual(saved.telegram.config.conversationReception, canonical.policy.conversationReception);
+  assert.deepEqual(saved.messages, {});
+
+  // Re-follow after the withdrawal, then replay the same old command on a new assignment.
+  s.selections.push("Telegram", 0, "Disconnect from session");
+  await s.command("bot-config");
+  s.selections.push("Telegram", 0, "Connected chats", "Group -1001", "Follow ordinary messages from", 0, "Apply selection");
+  await s.command("bot-config");
+  assert.ok(accounts.bindingSnapshot("710").configuration.policy.conversationReception?.["-1001"].senders?.["42"]);
+  acknowledged = false;
+  s.selections.push("Telegram", 0, "Connect to this session");
+  await s.command("bot-config");
+  await waitFor(() => acknowledged);
+  const reconnected = await s.inbox.peekState();
+  assert.ok(reconnected?.telegram?.config.conversationReception?.["-1001"].senders?.["42"]);
+  assert.deepEqual(reconnected.messages, {});
+});
+
 test("retired Telegram opt-in cannot grant access; verified withdrawal stops following the sender", async t => {
   const id = "telegram-retired-controls";
   const group = "-1001";
@@ -5774,10 +5832,11 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.ok(moved.telegram.activatedAt! > original.telegram.activatedAt!);
   assert.deepEqual(Object.keys(moved.telegram.config.chats), ["42", "-1001", "-1002", "-1003"]);
   const floor = moved.telegram.activatedAt;
+  const followed = { senders: { "42": floor }, withdrawalSince: { "42": at } };
   assert.deepEqual(moved.telegram.config.conversationReception, {
-    "-1001": { topics: { "13": floor }, senders: { "42": floor } },
-    "-1002": { allSince: floor, topics: {}, senders: { "42": floor } },
-    "-1003": { allSince: later, topics: { "13": floor }, senders: { "42": floor } },
+    "-1001": { topics: { "13": floor }, ...followed },
+    "-1002": { allSince: floor, topics: {}, ...followed },
+    "-1003": { allSince: later, topics: { "13": floor }, ...followed },
   });
   assert.deepEqual(accounts.bindingSnapshot("710").configuration.policy.conversationReception, moved.telegram.config.conversationReception);
   assert.equal(moved.telegram.config.operatorId, "42");
