@@ -4547,7 +4547,7 @@ test("Telegram activity settlement cancels synchronously and a late credential f
 for (const fence of ["permission revocation", "session replacement"]) {
   test("Telegram activity cancels in-flight on " + fence, async t => {
     const actions: AbortSignal[] = [];
-    const { h, s, scheduled, advance } = await activitySession(t, (_, signal) => {
+    const { h, s, polls, waits, scheduled, advance } = await activitySession(t, (_, signal) => {
       actions.push(signal);
       return untilAborted(signal);
     });
@@ -4566,13 +4566,18 @@ for (const fence of ["permission revocation", "session replacement"]) {
     assert.notEqual(actions[0].reason.name, "TimeoutError");
     if (fence === "permission revocation") {
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, false);
+      const previousPolls = polls.length;
       await toggleWrites();
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, true);
+      await waitFor(() => polls.length > previousPolls && !polls.at(-1)!.aborted);
+      const scheduledBefore = waits.mock.callCount();
       await s.agentStart(); // continuation must not acquire the reopened run
+      assert.equal(waits.mock.callCount(), scheduledBefore);
       advance(1100);
+      await nextTurn();
+      assert.equal(actions.length, 1);
       s.setIdle(true);
       await s.settled();
-      assert.equal(actions.length, 1);
       s.setIdle(false);
       await s.agentStart();
       await scheduled(1000);
