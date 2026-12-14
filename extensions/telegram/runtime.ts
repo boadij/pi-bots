@@ -575,12 +575,17 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   if (!request?.attachment) return;
   fence();
   // Acquire only the receiving message's primary file. External media is metadata, never a download request.
-  const outcome = await operation.client.acquire(request.attachment, !!request.protectedContent, signal);
+  const outcome = await operation.client.acquire(request.attachment, !!request.protectedContent, signal, () => {
+    fence();
+    const binding = b.state?.telegram;
+    return !b.telegram.policyApplying && !!binding?.active && matchesTelegramReception(request, binding, operation.identity.usernames);
+  });
   fence();
-  const retry = "reason" in outcome ? outcome.retryAfter : undefined;
+  const retry = outcome && "reason" in outcome ? outcome.retryAfter : undefined;
   const run = b.telegram.run;
   if (retry && run?.operation === operation) run.metadataCooldown = Math.max(run.metadataCooldown ?? 0, Date.now() + retry * 1000);
-  await admit(outcome);
+  // A skipped download repeats preflight. Hold for retry only if the file is still eligible.
+  if (await admit(outcome)) throw new TelegramError("held");
   fence();
   if (retry) {
     const error = new TelegramError("rate_limited", false, retry);
@@ -1171,8 +1176,11 @@ export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, 
   const validate = async () => {
     const stored = await b.inbox.peekState();
     signal.throwIfAborted();
+    const current = b.state?.telegram;
     if (!b.coordinator.bound(b) || !b.writer || b.blocked || b.file !== file ||
-        !samePersistedValue(prior ?? {}, b.state?.telegram ?? {}) ||
+        prior?.active !== current?.active || prior?.activatedAt !== current?.activatedAt ||
+        prior?.policyRevision !== current?.policyRevision ||
+        (prior && current && !sameTelegramAuthorization(prior.config, current.config)) ||
         (stored ? !b.state || !samePersistedValue(stored, b.state) : !!b.state)) {
       throw new ConfigError("Saved session changed; reopen it before assigning the bot.");
     }

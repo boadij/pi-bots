@@ -242,7 +242,7 @@ export class TelegramClient {
     return invalid();
   }
 
-  async acquire(file: TelegramFile, protectedContent: boolean, signal?: AbortSignal): Promise<TelegramAcquisition> {
+  async acquire(file: TelegramFile, protectedContent: boolean, signal?: AbortSignal, canDownload?: () => boolean): Promise<TelegramAcquisition | undefined> {
     if (signal?.aborted) throw new TelegramError("cancelled", true);
     if (protectedContent) return { reason: "protected" };
     if (file.declaredSize !== undefined && file.declaredSize > inboundLimit) return { reason: "too_large" };
@@ -260,6 +260,7 @@ export class TelegramClient {
       const segments = string(result.file_path).split("/");
       if (segments.some(s => !s.trim() || s === "." || s === ".." || /[\p{Cc}\\?#%:]/u.test(s))) invalid();
       if (this.#fence && !this.#fence()) throw new TelegramError("conflict", true);
+      if (canDownload && !canDownload()) return;
       const response = await this.#fetch("https://api.telegram.org/file/bot" + this.#token + "/" +
         segments.map(encodeURIComponent).join("/"), { redirect: "error", signal: combined });
       if (response.redirected || response.status !== 200 || combined.aborted) {
