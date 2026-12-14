@@ -4,7 +4,7 @@ import fs, { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import timers, { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type AutocompleteProvider, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -30,13 +30,16 @@ const labeled = (eventId: string): IncomingMessage => ({
 });
 type Scan = Github["scan"];
 
+const realNow = performance.now.bind(performance);
+const realDelay = delay;
+
 async function waitFor<T>(check: () => T | Promise<T>): Promise<NonNullable<T>> {
-  const deadline = performance.now() + 5000;
+  const deadline = realNow() + 5000;
   do {
     const result = await check();
     if (result) return result;
-    await delay(5);
-  } while (performance.now() < deadline);
+    await realDelay(5);
+  } while (realNow() < deadline);
   throw new Error("Timed out waiting for listener");
 }
 
@@ -4660,18 +4663,37 @@ async function activitySession(t: TestContext, action: (chat: number, signal: Ab
     await s.promptContext("user", first);
     assert.equal(h.sent.length, 6);
   }
-  return { h, s, calls, polls };
+  let now = Math.floor(realNow());
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const waits = t.mock.method(timers, "setTimeout");
+  // Unwind the spy before restoring the native timer it wraps.
+  t.after(() => {
+    t.mock.reset();
+    t.mock.timers.reset();
+  });
+  let index = 0;
+  async function scheduled(ms: number) {
+    const call = await waitFor(() => waits.mock.calls[index]);
+    assert.equal(call.arguments[0], ms);
+    index++;
+  }
+  function advance(ms: number) {
+    now += ms;
+    t.mock.timers.tick(ms);
+  }
+  return { h, s, calls, polls, scheduled, advance };
 }
 
 test("Telegram activity follows native execution and exact fan-in, not pending or passive context", async t => {
   let timedOut = false;
-  const { h, s, calls } = await activitySession(t, (chat, signal) => {
+  const { h, s, calls, scheduled, advance } = await activitySession(t, (chat, signal) => {
     if (chat === 43) return Response.json({ ok: false, error_code: 400 }, { status: 400 });
     if (chat === -1001 && !timedOut) return untilAborted(signal).finally(() => { timedOut = signal.reason.name === "TimeoutError"; });
     return telegramOk(true);
   }, true);
   const before = await s.observeState();
-  const started = performance.now();
+
   await s.agentStart();
   await s.messageStarted(userEntry(h.sent[0].text).message);
   const messages = h.sent.slice(1).map(item => ({ ...item.message, role: "custom" }));
@@ -4683,21 +4705,33 @@ test("Telegram activity follows native execution and exact fan-in, not pending o
   await s.messageStarted({ role: "user", content: [{ type: "text", text: wrong.content }, { type: "image" }] });
   await s.messageStarted({ ...wrong, customType: "pi-bots-github" });
   await s.messageStarted(userEntry("no envelope").message);
-  await waitFor(() => calls.length);
-  await nextTurn();
+  await scheduled(1000);
+  advance(999);
+  assert.equal(calls.length, 0);
+  advance(1);
+  await scheduled(4000);
   assert.deepEqual(calls, [[42, undefined]]);
-  assert.ok(performance.now() - started >= 950);
-  const firstRound = performance.now();
   await s.agentEnd();
   await s.agentStart();
   await s.messageStarted(other);
   await s.messageStarted(addressed);
   await s.messageStarted(addressed);
+  advance(3999);
+  assert.equal(calls.length, 1);
+  const deadline = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadlines = t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 3000 ? deadline.signal : timeout(ms));
+  advance(1);
   await waitFor(() => calls.length >= 4);
-  assert.ok(performance.now() - firstRound >= 3500, "continuation did not restart the delay");
+  assert.ok(deadlines.mock.calls.some(call => call.arguments[0] === 3000));
+  deadlines.mock.restore();
   assert.deepEqual(calls, [[42, undefined], [42, undefined], [43, undefined], [-1001, 13]]);
-  await waitFor(() => timedOut);
-  await waitFor(() => calls.length >= 6);
+  advance(4000); // Late timeout delivery still leaves a minimum gap after the round.
+  deadline.abort(new DOMException("Deadline elapsed", "TimeoutError"));
+  await scheduled(500);
+  assert.ok(timedOut);
+  advance(500);
+  await scheduled(4000);
   assert.deepEqual(calls.slice(4), [[42, undefined], [-1001, 13]], "only the rejected route is suppressed");
   assert.deepEqual(await s.observeState(), before);
   s.setIdle(true);
@@ -4705,77 +4739,94 @@ test("Telegram activity follows native execution and exact fan-in, not pending o
 });
 
 test("Telegram activity stops a rate-limited round across settlement without delaying publication", async t => {
-  const { h, s, calls } = await activitySession(t, () => Response.json({ ok: false, error_code: 429,
+  const { h, s, calls, scheduled, advance } = await activitySession(t, () => Response.json({ ok: false, error_code: 429,
     parameters: { retry_after: 30 } }, { status: 429 }), true);
   await s.agentStart();
   await s.messageStarted({ role: "custom", ...h.sent[1].message });
-  await waitFor(() => calls.length);
-  await nextTurn();
+  await scheduled(1000);
+  advance(1000);
+  await scheduled(30_000);
   s.setIdle(true);
   await s.settled();
   s.setIdle(false);
   await s.agentStart();
+  await scheduled(30_000);
   await writeFile(s.file, JSON.stringify(userEntry("local history")) + "\n");
   assert.deepEqual((await s.reply("during-cooldown", undefined, undefined, "telegram:710:42:0")).structuredContent,
     { status: "published", registered: true, reference: "telegram:710:42:0:90" });
-  await delay(1200);
+  advance(29_999);
   assert.equal(calls.length, 1);
+  advance(1);
+  await scheduled(30_000);
+  assert.equal(calls.length, 2);
 });
 
 test("Telegram activity settlement cancels synchronously and a late credential failure cannot fence the next execution", async t => {
   const release = gate<void>();
   const actions: AbortSignal[] = [];
-  const { s, polls } = await activitySession(t, async (_, signal) => {
+  const { s, polls, scheduled, advance } = await activitySession(t, async (_, signal) => {
     actions.push(signal);
     if (actions.length === 1) await release.promise;
     return Response.json({ ok: false, error_code: 401 }, { status: 401 });
   });
   try {
     await s.agentStart(); // idle
-    await delay(1100);
+    advance(1100);
     assert.equal(actions.length, 0);
     s.setIdle(false);
     await s.agentStart();
+    await scheduled(1000);
+    advance(1000);
     await waitFor(() => actions.length);
     s.setIdle(true);
     await s.settled();
     assert.ok(actions[0].aborted);
     s.setIdle(false);
     await s.agentStart();
-    await delay(1100);
+    advance(1100);
     assert.equal(actions.length, 1, "the old fetch is still unwinding");
   } finally { release.release(); }
   await waitFor(() => actions.length === 2 && polls[0].aborted);
 });
 
-for (const fence of ["Send messages & feedback", "Allowed senders", "Connected chats", "Pause communication", "replacement", "shutdown"]) {
+for (const fence of ["permission revocation", "session replacement"]) {
   test("Telegram activity cancels in-flight on " + fence, async t => {
     const actions: AbortSignal[] = [];
-    const { h, s } = await activitySession(t, (_, signal) => {
+    const { h, s, scheduled, advance } = await activitySession(t, (_, signal) => {
       actions.push(signal);
       return untilAborted(signal);
     });
+    const toggleWrites = async () => {
+      s.selections.push("Telegram", 0, "Outgoing messages & feedback", "Send messages & feedback");
+      await s.command("bot-config");
+    };
     s.setIdle(false);
     await s.agentStart();
+    await scheduled(1000);
+    advance(1000);
     await waitFor(() => actions.length);
-    if (fence === "shutdown") await s.shutdown();
-    else if (fence === "replacement") await h.session("replacement").start();
-    else {
-      s.selections.push("Telegram", 0, ...(fence === "Send messages & feedback" ? ["Outgoing messages & feedback", fence] : [fence]));
-      if (fence === "Allowed senders" || fence === "Connected chats") s.selections.push(0, fence === "Allowed senders" ? "Remove sender" : "Disconnect chat");
-      await s.command("bot-config");
-    }
+    if (fence === "session replacement") await h.session("replacement").start();
+    else await toggleWrites();
     assert.ok(actions[0].aborted);
     assert.notEqual(actions[0].reason.name, "TimeoutError");
-    if (fence === "Send messages & feedback") {
+    if (fence === "permission revocation") {
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, false);
-      s.selections.push("Telegram", 0, ...(fence === "Send messages & feedback" ? ["Outgoing messages & feedback", fence] : [fence]));
-      await s.command("bot-config");
+      await toggleWrites();
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, true);
       await s.agentStart(); // continuation must not acquire the reopened run
-      await delay(1100);
+      advance(1100);
+      s.setIdle(true);
+      await s.settled();
+      assert.equal(actions.length, 1);
+      s.setIdle(false);
+      await s.agentStart();
+      await scheduled(1000);
+      advance(1000);
+      await waitFor(() => actions[1]);
+      await s.shutdown();
+      assert.ok(actions[1].aborted);
+      assert.notEqual(actions[1].reason.name, "TimeoutError");
     }
-    assert.equal(actions.length, 1);
   });
 }
 

@@ -1,4 +1,4 @@
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -212,7 +212,7 @@ async function refreshTyping(b: SessionRuntime, a: Activity) {
   while (activityState(b, a) && hasCandidate(a)) {
     const wait = Math.max(next - performance.now(), cooldown());
     if (wait > 0) {
-      await delay(Math.min(Math.ceil(wait), 2_000_000_000), undefined, { signal, ref: false });
+      await timers.setTimeout(Math.min(Math.ceil(wait), 2_000_000_000), undefined, { signal, ref: false });
       continue;
     }
     next = performance.now() + 4_000;
