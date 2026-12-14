@@ -29,6 +29,7 @@ import {
   type TelegramTypingRoute, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
+import { generateAvatar } from "./avatar.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
 import { published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
 import { peerLabel, telegramChatLabel } from "../presentation.ts";
@@ -58,6 +59,7 @@ type TelegramRun = {
   ready?: boolean;
   feedback?: boolean;
   metadataRefresh?: Promise<void>;
+  avatarTask?: Promise<void>;
   metadataDue?: Map<string, number>;
   metadataCooldown?: number;
   groupVisibility?: string;
@@ -277,6 +279,78 @@ function trackTelegram<T>(run: TelegramRun, work: Promise<T>, publicationId?: st
   const done = () => { run.writes.delete(work); };
   void work.then(done, done);
   return work;
+}
+
+function trackAvatar(run: TelegramRun, work: Promise<void>): Promise<void> {
+  run.avatarTask = trackTelegram(run, work);
+  const done = () => { if (run.avatarTask === work) run.avatarTask = undefined; };
+  void work.then(done, done);
+  return work;
+}
+
+async function applyAvatar(operation: TelegramOperation, handle: string, fence: () => void, signal: AbortSignal) {
+  fence();
+  const bytes = generateAvatar(handle);
+  fence();
+  try { await operation.client.setProfilePhoto(bytes, signal); }
+  catch (error) {
+    if (error instanceof TelegramError && error.definitive) throw error;
+    throw new ConfigError("Telegram avatar update unconfirmed. Check the profile before retrying.");
+  }
+}
+
+function initialAvatar(b: SessionRuntime, accounts: TelegramAccounts, run: TelegramRun, operation: TelegramOperation, fence: () => void) {
+  const signal = run.controller.signal;
+  void trackAvatar(run, (async () => {
+    try {
+      fence();
+      if (!await accounts.takeAvatarSetup(operation, signal)) return;
+      fence();
+      if (!await operation.client.hasProfilePhoto(signal)) {
+        await applyAvatar(operation, operation.identity.username, fence, signal);
+      }
+    } catch (error) {
+      if (!signal.aborted && b.coordinator.bound(b) && operation.fence()) {
+        b.ctx.ui.notify(error instanceof ConfigError ? error.message :
+          "Telegram avatar setup skipped. Use Set Pi Bots avatar to try manually.", "warning");
+      }
+    }
+  })());
+}
+
+export async function setTelegramAvatar(b: SessionRuntime, expected: BindingSnapshot, signal: AbortSignal) {
+  const accounts = b.coordinator.registry();
+  const botId = expected.configuration.policy.botId;
+  const active = b.state?.telegram?.active;
+  const run = b.telegram.run;
+  const check = () => {
+    if (signal.aborted || !b.coordinator.bound(b) || b.blocked || !b.writer || !hasTelegram(b.state) ||
+        b.state.telegram.config.botId !== botId || !b.state.telegram.activatedAt || b.state.telegram.active !== active ||
+        !matchesTelegramOwner(expected.reservation, telegramOwner(b))) throw new TelegramError("conflict", true);
+    const current = accounts.bindingSnapshot(botId);
+    if (current.generation !== expected.generation || !matchesTelegramOwner(current.reservation, telegramOwner(b)) ||
+        (run ? !telegramLive(b, run) : !!b.telegram.run)) throw new TelegramError("conflict", true);
+  };
+  check();
+  const apply = async (operation: TelegramOperation, cancel: AbortSignal) => {
+    const fence = () => {
+      check();
+      if (cancel.aborted || !operation.fence()) throw new TelegramError("conflict", true);
+    };
+    fence();
+    const identity = await operation.client.getMe(cancel);
+    if (identity.botId !== botId) throw new TelegramError("credential", true);
+    await applyAvatar(operation, identity.username, fence, cancel);
+  };
+  if (run) {
+    if (run.avatarTask) throw new ConfigError("Avatar update in progress. Try again shortly.");
+    await trackAvatar(run, apply(run.operation!, AbortSignal.any([signal, run.controller.signal])));
+  } else {
+    if (active) throw new ConfigError("Wait for Telegram verification or pause communication first.");
+    const operation = await accounts.open(botId, telegramOwner(b), signal);
+    try { await apply(operation, signal); }
+    finally { await operation.close(); }
+  }
 }
 
 export function stopTelegram(b: SessionRuntime) {
@@ -716,6 +790,7 @@ export function startTelegram(b: SessionRuntime) {
       b.coordinator.status(b);
       b.coordinator.schedulePump(b);
       maybeStartTyping(b);
+      initialAvatar(b, accounts, run, operation, fence);
       await pollTelegram(operation.client, {
         signal, fence, retryInitialConflict: moving, allowedUpdates: ["message", "message_reaction", "my_chat_member", "callback_query"], handle: update => admitTelegram(b, operation, update, fence, signal),
         onContact: () => {

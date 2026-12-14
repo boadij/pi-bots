@@ -14,7 +14,7 @@ import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramPolicy, telegramReady, assignedTelegram,
   linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
-  activateTelegram,
+  activateTelegram, setTelegramAvatar,
 } from "./runtime.ts";
 import {
   oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
@@ -514,6 +514,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (state.telegram.active && !b.telegram.run && telegramReady(state)) rows.push({ id: "retry", label: "Retry connection" });
           if (state.telegram.active || telegramReady(state)) rows.push({ id: "lifecycle", label: state.telegram.active ? "Pause communication" : "Resume communication", description: "Control receiving and sending through this bot; keep configuration and history." });
         }
+        if (snapshot && state.telegram.activatedAt) rows.push({ id: "avatar", label: "Set Pi Bots avatar", description: "Generate a profile picture from this bot’s handle." });
         if (!lock) rows.push({ id: "replace", label: "Replace bot token", description: "Verify a new token for this same Telegram bot." });
         if (snapshot) rows.push({ id: "disconnect", label: "Disconnect from session", description: "Stop listening; keep the registered bot and history." });
         rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Disconnect and remove the local token and settings, not the Telegram bot or history." });
@@ -592,6 +593,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
               (config.uploadsEnabled ? "\nSaved local file permission becomes active." : ""))) continue;
             await saveAccess(latest => ({ ...latest, writesEnabled: enable }));
           }
+        }
+        if (action === "avatar" && snapshot && await confirm("Set avatar for " + name + "?", "Replaces the current Telegram profile picture, if any.")) {
+          await setTelegramAvatar(b, snapshot, signal);
+          guard();
+          ctx.ui.notify("Telegram profile picture set.", "info");
         }
         if (action === "replace" && account && await importAccount("agent", account)) {
           if (currentBinding(botId)?.telegram.active) startTelegram(b);

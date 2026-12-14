@@ -16,6 +16,12 @@ Cancel/Escape ends waiting without deleting a registered bot or completed assign
 
 **Pause communication** or `/bot-stop` stops receiving and sending while preserving assignment and history. **Disconnect from session** releases the assignment but keeps the bot's token and settings in this Pi profile. Replacing an idle bot's token preserves settings and requires the same verified bot ID and role. **Remove from Pi Bots** forgets the local registration and settings after confirmation, not the Telegram bot or session history. Importing it again starts fresh.
 
+### Bot profile picture
+
+On the first verified connection of a newly registered bot, Pi Bots makes one best-effort attempt to set a generated π-shaped avatar if Telegram confirms that no profile photo exists. Creation accounts, existing photos and registrations from before this feature are left untouched. Restarting, moving or resuming a bot does not regenerate its avatar. A failure does not interrupt communication.
+
+Choose **Set Pi Bots avatar** in the connected or paused bot's details to apply or restore its generated avatar after confirming replacement. The normalized primary Telegram handle determines the appearance; renaming alone never changes a photo. Generate a JPEG offline from the package directory with `node extensions/telegram/avatar.ts @example_bot avatar.jpg` (Node.js 24). No credentials are needed.
+
 ### Reuse a bot in a different session
 
 Each registered agent bot keeps its own connected chats, allowed senders, verified operator, group/topic coverage, followed senders, peer context and mutes, outgoing permissions and typing recipient. Switching A → B → A restores A's settings, not B's. When a bot is unassigned and idle, you can change outgoing preferences, choose an already authorized private typing recipient or narrow access without starting communication. Connect for new pairing or enrollment. Settings for a bot assigned elsewhere are read-only here.
