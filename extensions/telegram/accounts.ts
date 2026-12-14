@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, unlinkSync, writeFileSync,
@@ -32,6 +32,12 @@ export type TelegramOperation = {
 };
 
 const positiveId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
+const managedBotNames = [
+  'Atlas', 'Nova', 'Orbit', 'Pixel', 'Echo', 'Cosmo', 'Comet', 'Pico',
+  'Nimbus', 'Sparky', 'Byte', 'Rocket', 'Zephyr', 'Pebble', 'Astro', 'Quark',
+  'Flux', 'Pulsar', 'Nexus', 'Scout', 'Milo', 'Ziggy', 'Pip', 'Tango',
+  'Bit', 'Hex', 'Cherry', 'Apple', 'Berry', 'Prime', 'Vector', 'Arc', 'Axis', 'Tau', 'Ion',
+];
 const username = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value);
 const validToken = (value: unknown): value is string => typeof value === 'string' && /^\d{1,16}:[A-Za-z0-9_-]{1,128}$/.test(value);
 const nonce = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
@@ -743,9 +749,12 @@ export class TelegramAccounts {
 
   managedBotLink(operation: TelegramOperation, suggestedUsername?: string, name?: string): string {
     this.#manager(operation);
-    if (suggestedUsername !== undefined && !username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
-    const url = new URL('https://t.me/newbot/' + operation.identity.username + (suggestedUsername ? '/' + suggestedUsername : ''));
-    if (name) url.searchParams.set('name', name);
+    const nickname = managedBotNames[randomInt(managedBotNames.length)];
+    suggestedUsername ??= 'pi_bots_' + nickname.toLowerCase() + '_' + randomInt(36 ** 5).toString(36).padStart(5, '0') + '_bot';
+    if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
+    // Telegram's web redirect can fail without prefilled registration details.
+    const url = new URL('https://t.me/newbot/' + operation.identity.username + '/' + suggestedUsername);
+    url.searchParams.set('name', name ?? 'Pi Bots ' + nickname);
     return url.href;
   }
 
