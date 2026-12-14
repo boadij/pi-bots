@@ -92,8 +92,8 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     rate_limited: "Telegram rate limited verification before submission.",
     write_rejected: "Telegram definitively rejected the message.",
   };
-  const failed = (reason: ReplyFailureReason) => sendResult({ status: "failed", reason },
-    (telegramBinding ? telegramProblems[reason] : undefined) ?? replyFailureMessages[reason]);
+  const failed = (reason: ReplyFailureReason, detail?: string) => sendResult({ status: "failed", reason },
+    detail ?? (telegramBinding ? telegramProblems[reason] : undefined) ?? replyFailureMessages[reason]);
   const uncertain = () => sendResult({ status: "uncertain" },
     "The message may have been published. Inspect the external conversation before issuing a new call; this call will not repost.");
   const candidate = coordinator.current;
@@ -103,14 +103,24 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     const replies = binding?.state?.replies;
     return replies && Object.hasOwn(replies, toolCallId) ? replies[toolCallId] : undefined;
   };
-  const withoutFingerprint = (reason: ReplyFailureReason) => {
+  const withoutFingerprint = (reason: ReplyFailureReason, detail?: string) => {
     const prior = previous();
     // Without a verified match, don't disclose a previous publication reference
     // or imply that a possibly published operation definitively failed.
-    return prior && prior.status !== "failed" ? uncertain() : failed(reason);
+    return prior && prior.status !== "failed" ? uncertain() : failed(reason, detail);
   };
   // Wait for earlier intent commits before concluding that there was no prior publication.
-  const reject = (reason: ReplyFailureReason) => coordinator.serialized(async () => withoutFingerprint(reason));
+  const reject = (reason: ReplyFailureReason, detail?: string) => {
+    if (reason === "not_authorized" && !detail) {
+      const telegram = telegramBinding ? binding?.state?.telegram?.config : undefined;
+      if (telegram && binding?.telegram.movedAssignment === telegram.assignmentId) {
+        detail = "This Telegram connection was moved or replaced.";
+      } else if ((telegramBinding ? telegram : binding?.state?.github?.config)?.writesEnabled === false) {
+        detail = (telegramBinding ? "Telegram" : "GitHub") + " outgoing messages are disabled for this session.";
+      }
+    }
+    return coordinator.serialized(async () => withoutFingerprint(reason, detail));
+  };
   const reserve = async (b: SessionRuntime, intent: ProviderReply, assertLive: () => void, failure: (error: unknown) => ReplyFailureReason,
     telegramBody?: string, attachmentBytes?: Buffer) => b.coordinator.serialized(async () => {
     try { assertLive(); }

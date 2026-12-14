@@ -82,21 +82,26 @@ Rationale: [outgoing intents](https://github.com/boadij/pi-bots/blob/main/docs/a
 
 ## Inbox and recovery
 
-Use `/bot-inbox` to inspect held messages, discard them or explicitly resolve uncertain deliveries. Retrying may execute work that already ran. For uncertain publications, inspect the remote conversation before sending again.
+Use `/bot-status` to check both listeners. When there’s work to inspect, choose an incoming message or an uncertain outgoing send from the same list, or select **Details** for diagnostics. With nothing to inspect, without an interactive UI or while another command is active, status reports diagnostics without opening a menu.
+
+Viewing a message or its context ends the interaction; edits are ignored. Messages being delivered are read-only. Discard, retry and review require the session writer and working storage. Status never takes over a lock.
 
 | Condition | Action |
 | --- | --- |
-| Pending or held | Check current provider authorization, artifact integrity and size. Restore eligibility or discard intentionally. |
-| Uncertain delivery | Inspect history and use explicit retry only if duplicate execution is acceptable. |
-| Uncertain publication | Inspect the external conversation; never repost merely to repair registration. |
+| Pending | Normally queued for delivery; no intervention needed. |
+| Held | Check current provider authorization, artifact integrity and size. Restore eligibility or discard intentionally. |
+| Uncertain delivery | Inspect Pi history and choose **Retry delivery** only if duplicate execution is acceptable. |
+| Uncertain publication | Check the original destination on the platform. Pi Bots does not store the outgoing GitHub text in the publication record. Never repost merely to repair registration. |
 | Storage failure | Check saved state and reload; do not reset storage to bypass an error. |
-| Session writer locked | Stop the owning runtime, then explicitly confirm recovery of the observed lock in settings. |
+| Session writer locked | Stop the owning runtime, then open `/bot-config`. Confirm recovery only if its lock remains. Configuration continues after successful recovery. |
+
+**Mark as reviewed** removes a send from the review list, even if the bot has moved or disconnected. It records only the review time. The outcome remains uncertain in history; review neither registers nor resends the message, and repeating the same tool call still cannot repost it.
 
 Lock age and PID alone do not prove abandonment. If the lock directory is invalid or empty, inspect it only after stopping all runtimes for that session. Normal shutdown releases the lock. This does not prevent other applications from modifying the Pi transcript.
 
 ### Upgrades and incompatible state
 
-Stop older runtimes before upgrading. Pi Bots accepts inbox version 6 only; older or unknown formats fail closed without modifying or deleting saved state or artifacts. Do not downgrade after writing newer state. See the [release notes](https://github.com/boadij/pi-bots/releases) for version-specific changes.
+Stop older runtimes before upgrading. Pi Bots accepts inbox version 6 only; older or unknown formats fail closed without modifying or deleting saved state or artifacts. Existing v6 uncertain sends without a review timestamp start unreviewed. **Do not downgrade** after writing newer state: older versions can reject reviewed sends even within v6. See the [release notes](https://github.com/boadij/pi-bots/releases) for version-specific changes.
 
 For integrations upgrading from `bot_reply`, update callers and explicit tool allowlists (including Code Mode/Herdsman policies) to `bot_send`: `thread` becomes `destination`, and `reference` replaces `url`/`contentId`. There is no alias.
 
@@ -108,7 +113,7 @@ To start fresh within the existing session:
 
 A matching readable Telegram reservation is released using normal recovery checks; locked/unreadable assignments are not forcibly removed. Repair them via Telegram settings. Fresh bindings require pairing again. For an incompatible Telegram registry, stop all profile runtimes and archive the registry separately before importing accounts. GitHub does not depend on successful Telegram cleanup.
 
-A legacy workspace upload grant is revoked, not broadened; see [file uploads](telegram.md#telegram-file-uploads). Do not reopen sessions with older binaries after saving newer v6 fields, including standalone Telegram intents, attachments, upload grants, inline buttons and newer GitHub context/attachment or Telegram provenance records. Older readers may reject these records. Existing envelopes and receipts are not rewritten; GitHub attachment outcomes are not backfilled.
+A legacy workspace upload grant is revoked, not broadened; see [file uploads](telegram.md#telegram-file-uploads). Other forward-only v6 changes include standalone Telegram intents, attachments, upload grants, inline buttons and newer GitHub context/attachment or Telegram provenance records. Existing envelopes and receipts are not rewritten; GitHub attachment outcomes are not backfilled.
 
 ## Status and troubleshooting
 
@@ -119,6 +124,7 @@ Use `/bot-status` for applied identity, scope, coverage, pending items, feedback
 | Active | No currently reported problem; not proof of complete coverage. |
 | Connecting / not verified | Activation or readiness verification incomplete. |
 | Pending | Requests queued or dispatching. |
+| Sends to review | Unreviewed uncertain publications, not a listener failure. See [recovery](#inbox-and-recovery). |
 | Degraded / feedback issue / attention required | Incomplete coverage, rejected or uncertain operations, or held work; inspect status. |
 | Paused | Receiving and sending paused. |
 

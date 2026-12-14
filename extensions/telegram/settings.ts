@@ -44,8 +44,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       error instanceof ConfigError || error instanceof TelegramError || error instanceof TelegramOwnershipError || error instanceof TelegramLockCleanupError ? error.message :
         "Telegram operation failed. Check the token, authorization and local ownership, then retry.", "warning");
   };
-  const importAccount = async (role: TelegramAccount["role"], replacement?: TelegramAccount) => {
-    const token = await promptSecret(ctx, signal, replacement ? "New token for @" + replacement.username : "Telegram bot token");
+  const importAccount = async (role: TelegramAccount["role"], replacement?: TelegramAccount, title = "Telegram bot token") => {
+    const token = await promptSecret(ctx, signal, replacement ? "New token for @" + replacement.username : title);
     if (!token) return;
     guard();
     const account = await accounts.importToken(token, { signal, replaceBotId: replacement?.botId, role });
@@ -137,10 +137,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   };
   const managerStatus = (manager: TelegramAccount) => manager.needsAttention ? "Token needs verification" :
     manager.managerCreatorId ? "Verified" : "Not verified";
-  const addCreationAccount = async () => {
-    if (!await confirm("Set up automatic bot creation?", "Create a separate bot with https://t.me/BotFather and copy its token. It can obtain tokens for bots you create through it; it does not relay messages.")) return;
-    return importAccount("manager");
-  };
+  const addCreationAccount = () => importAccount("manager", undefined,
+    "Create a separate bot with https://t.me/BotFather using /newbot. It can obtain tokens for bots you create through it; it does not relay messages.\nPaste the creation account token:");
   const creationAccounts = async () => {
     let selected: string | undefined;
     for (;;) {
@@ -171,39 +169,48 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     }
   };
   const createBot = async (): Promise<RegisteredTelegramAccount | undefined> => {
-    const managers = accounts.list().filter(account => account.role === "manager");
-    if (!managers.length) {
-      const method = await choose("Telegram › Create new bot", [
-        { id: "managed", label: "Create directly in Telegram", description: "Requires initial setup of a reusable bot creation account." },
-        { id: "manual", label: "Create with BotFather", description: "Create with BotFather and paste the token." },
-      ]);
-      if (method === "manual") {
-        if (await confirm("Create a bot with BotFather", "Open https://t.me/BotFather, use /newbot and copy the new token. Continue to import it.")) return importAccount("agent");
+    const manual = { id: "manual", label: "Create with BotFather", description: "Create a bot and paste its token." };
+    const botFather = () => importAccount("agent", undefined, "Open https://t.me/BotFather and use /newbot.\nPaste the new bot token:");
+    let retry = false;
+    for (;;) {
+      const managers = accounts.list().filter(account => account.role === "manager");
+      const verified = managers.filter(account => account.managerCreatorId && !account.needsAttention);
+      if (retry || !verified.length) {
+        const method = await choose(retry ? "Telegram › Bot creation failed" : "Telegram › Create new bot", [
+          { id: "managed", label: retry ? "Retry in Telegram" : "Create directly in Telegram",
+            description: managers.length ? "Verify or repair a bot creation account." : "Set up a reusable bot creation account." },
+          manual,
+        ]);
+        if (method === "manual") return botFather();
+        if (method !== "managed") return;
       }
-      if (method !== "managed") return;
+      let manager: TelegramAccount | undefined = verified[0] ?? managers[0];
+      if (managers.length > 1) {
+        const id = await choose("Select bot creation account", managers.map(account => ({ id: account.botId, label: "@" + account.username,
+          value: managerStatus(account) })), manager.botId);
+        manager = managers.find(account => account.botId === id);
+        if (!manager) return;
+      }
+      try {
+        if (!manager) manager = await addCreationAccount();
+        else if (manager.needsAttention) manager = await importAccount("manager", manager);
+        if (!manager) return;
+        if (!manager.managerCreatorId) {
+          const managerId = manager.botId;
+          if (!await pairTelegram(b, manager, "private", signal)) return;
+          manager = accounts.list().find(account => account.botId === managerId && account.role === "manager");
+          if (!manager?.managerCreatorId) throw new ConfigError("Creation account changed. Verify ownership again.");
+        }
+        const registered = await registerManaged(b, manager, signal);
+        // A recovered event still requires approval of the exact account and creator in useBot.
+        return registered?.managedSetup && !registered.needsAttention ? registered : undefined;
+      } catch (error) {
+        if (error instanceof TelegramLockCleanupError) throw error;
+        guard();
+        report(error);
+        retry = true;
+      }
     }
-    let manager: TelegramAccount | undefined = managers[0];
-    if (managers.length > 1) {
-      const id = await choose("Select bot creation account", managers.map(account => ({ id: account.botId, label: "@" + account.username,
-        value: managerStatus(account) })));
-      manager = managers.find(account => account.botId === id);
-    }
-    if (!managers.length) manager = await addCreationAccount();
-    if (!manager) return;
-    if (manager.needsAttention) {
-      manager = await importAccount("manager", manager);
-      if (!manager) return;
-    }
-    if (!manager.managerCreatorId) {
-      const managerId = manager.botId;
-      await pairTelegram(b, manager, "private", signal);
-      manager = accounts.list().find(account => account.botId === managerId);
-    }
-    if (!manager?.managerCreatorId) return;
-    const registered = await registerManaged(b, manager, signal);
-    // A recovered event is not correlated with this creation request. The
-    // exact account and creator must be explicitly approved before claiming.
-    return registered?.managedSetup && !registered.needsAttention ? registered : undefined;
   };
   const pair = async (account: TelegramAccount, kind: "private" | "group") => {
     const state = currentBinding(account.botId);
@@ -442,11 +449,13 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         const config = state.telegram.config;
         rows.push(
           { id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(config.writesEnabled),
-            description: "Allow new messages, replies, 👀 delivery reactions and typing. Receiving requests is unchanged." },
+            description: config.writesEnabled ? "Block messages, replies, 👀 reactions, typing and uploads. Keep receiving requests and retain typing and file settings." :
+              "Allow messages, replies, 👀 delivery reactions and typing. Receiving requests is unchanged." },
           { id: "activity", label: "Typing indicator scope", value: typingScopeLabel(config),
             description: "Show typing for direct requests, optionally also for the entire session in one private chat. Requires outgoing messages & feedback." },
           { id: "uploads", label: "Send local files", value: fileSendingLabel(config),
-            description: "Permit sending readable local files, including outside the workspace. Requires outgoing messages & feedback." },
+            description: config.uploadsEnabled ? "Revoke file sending only. Text messages, replies and feedback do not change." :
+              "Permit sending readable local files, including outside the workspace. Requires outgoing messages & feedback." },
         );
       } else if (blocked && state && account && !account.needsAttention) {
         rows.push({ id: "retry-held", label: state.telegram.activatedAt ? "Retry connection" : "Finish setup",
@@ -509,11 +518,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         if (action === "uploads" && state) {
           const { assignmentId, uploadsEnabled } = state.telegram.config;
           const enable = !uploadsEnabled;
-          if (await confirm((enable ? "Enable" : "Disable") + " sending local files for " + name + "?", enable ?
+          if (!enable || await confirm("Enable sending local files for " + name + "?",
             "Allow bot_send to read local files with process permissions and send raw bytes to Telegram, including files outside the workspace. " +
             "Pi profile and session data are excluded except for verified attachments received in this session.\n" +
-            "Restrictions on Pi’s read tool do not apply. Enable only if host policy explicitly permits these reads and uploads." :
-            "Revoke file access for bot_send. Text messages, replies and feedback do not change.")) {
+            "Restrictions on Pi’s read tool do not apply. Enable only if host policy explicitly permits these reads and uploads.")) {
             await saveAccess(latest => {
               if (latest.botId !== botId || latest.assignmentId !== assignmentId || latest.uploadsEnabled !== uploadsEnabled) {
                 throw new ConfigError("Telegram binding changed; reopen settings.");
@@ -527,7 +535,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         }
         if (action === "writes" && state) {
           const writesEnabled = !state.telegram.config.writesEnabled;
-          if (await confirm((writesEnabled ? "Enable" : "Disable") + " outgoing messages & feedback?", "Controls new messages, replies, 👀 delivery reactions and typing. Local file sending also requires this permission. Receiving requests does not change; typing scope and file permission are retained.")) {
+          if (!writesEnabled || await confirm("Enable outgoing messages & feedback?", "Controls new messages, replies, 👀 delivery reactions and typing. Local file sending also requires this permission. Receiving requests does not change; typing scope and file permission are retained.")) {
             try { await editTelegramBinding(b, latest => ({ ...latest, telegram: { ...latest.telegram, config: { ...latest.telegram.config, writesEnabled } } }), signal); }
             finally { if (!signal.aborted && b.state?.telegram?.active) startTelegram(b); }
           }
@@ -582,7 +590,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         return { id: botId, label: account ? "@" + account.username : "Bot " + botId,
           value: accountStatus(account, reservation, state, held) + " ›" };
       });
-      const action = await choose("Pi Bots settings › Telegram", [
+      const action = await choose("Pi Bots settings › Telegram · Changes apply immediately", [
         ...rows, { id: "create", label: "Create new bot" },
         { id: "import", label: "Import existing bot", description: "Register a bot using its token, then connect it to this session." },
         { id: "creation-accounts", label: "Bot creation accounts", value: "›", description: "Manage accounts used to create bots, not to send agent messages." },

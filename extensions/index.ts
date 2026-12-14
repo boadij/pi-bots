@@ -5,7 +5,7 @@ import { editSettings, selectSettingsAction } from "./settings.ts";
 import { SessionCoordinator } from "./core/session.ts";
 import { captureWrite, publishGitHub } from "./github/runtime.ts";
 import { validTelegramButtons } from "./telegram/model.ts";
-import { beginTelegramActivity, observeTelegramActivity, endTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
+import { observeTelegramMove, beginTelegramActivity, observeTelegramActivity, endTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
 import { githubMessageType, telegramMessageType, userEnvelopeText, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
@@ -45,12 +45,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       }
       const { destination, body = "", attachment, buttons } = params;
       if ("buttons" in params && (!telegram || !Object.hasOwn(params, "buttons") || !validTelegramButtons(buttons))) {
-        return reject("invalid_request");
+        return reject("invalid_request", "Buttons require a Telegram destination and valid rows of plain-text labels.");
       }
       if (attachment) {
         if (!telegram || !Object.hasOwn(params, "attachment") || !Object.hasOwn(attachment, "path") || !attachment.path.trim() ||
-            /[\0\p{Cs}]/u.test(attachment.path) || body.length > 1024 || /\p{Cs}/u.test(body)) return reject("invalid_request");
-      } else if (!body.trim()) return reject("invalid_request");
+            /[\0\p{Cs}]/u.test(attachment.path) || body.length > 1024 || /\p{Cs}/u.test(body)) {
+          return reject("invalid_request", "Attachments require a Telegram destination, a valid local path and a caption of at most 1024 UTF-16 units if provided.");
+        }
+      } else if (!body.trim()) return reject("invalid_request", "A message without an attachment needs a nonblank body.");
       if (telegram) return publishTelegram(telegram, toolCallId,
         { destination, body, ...(buttons && { buttons: structuredClone(buttons) }) }, transaction, attachment);
       if (!authority) return reject("not_authorized");
@@ -82,6 +84,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       await coordinator.serialized(() => deliver(b, startup));
     }
     if (!coordinator.bound(b)) return;
+    if (b.state?.telegram && b.telegram.movedAssignment !== b.state.telegram.config.assignmentId &&
+        observeTelegramMove(b, { projection: true })) coordinator.status(b);
     return configurationNotice(b, ctx, startup && (r => matchesStartup(r, startup)));
   });
 

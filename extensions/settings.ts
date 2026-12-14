@@ -1,12 +1,13 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Spacer, Text, decodePrintableKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
-import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type ThreadFilter, type GlobalSettings } from "./github/model.ts";
+import { parseConversationRoot } from "./github/github.ts";
+import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type GlobalSettings } from "./github/model.ts";
 
 import { sourceLabels, outgoingPermissionLabel, deliveryLabel } from "./presentation.ts";
 
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
-type ThreadGroup = { repository: string; kind: ThreadFilter["kind"]; numbers: string };
+
 export type SettingsDraft = {
   botDirty: boolean;
   globalDirty: boolean;
@@ -21,7 +22,7 @@ export type SettingsDraft = {
   defaultSenderPending?: boolean;
   sources: BotConfig["sources"];
   threads?: BotConfig["threads"];
-  threadEdit?: { kind: "clear" } | { kind: "replace"; groups: ThreadGroup[] };
+  threadEdit?: { kind: "clear" } | { kind: "replace"; urls: string[] };
   pollIntervalSeconds: string;
   writesEnabled: boolean;
   contextEnabled: boolean;
@@ -219,7 +220,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
     });
   });
   const draftTitle = (title: string) => title + (draft.botDirty || draft.globalDirty ? " · Unsaved changes" : " · Draft");
-  const threadCount = () => draft.threadEdit?.kind === "replace" ? draft.threadEdit.groups.reduce((count, group) => count + csv(group.numbers).length, 0)
+  const threadCount = () => draft.threadEdit?.kind === "replace" ? draft.threadEdit.urls.length
     : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
   async function accountField(global: boolean) {
     let logins: readonly string[] = [];
@@ -320,44 +321,35 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         }
       }
       case "threads": {
-        let focused: string | undefined;
-        for (;;) {
-          const names = csv(repoNames());
-          if (!names.length) throw new Error("Specify repositories before editing thread filters.");
-          const groups = names.flatMap(repository => {
-            const id = draft.repositories.find(repo => repo.nameWithOwner.toLowerCase() === repository.toLowerCase())?.id;
-            return (["issue", "pull_request", "discussion"] as const).map(kind => ({
-              repository, kind, numbers: draft.threadEdit?.kind === "replace"
-                ? draft.threadEdit.groups.find(group => group.repository === repository && group.kind === kind)?.numbers ?? ""
-                : draft.threadEdit?.kind === "clear" ? "" : draft.threads?.filter(thread => thread.repositoryId === id && thread.kind === kind).map(thread => thread.number).join(", ") ?? "",
-            }));
-          });
-          const unrestricted = threadCount() === undefined;
-          const choice = await selectSettingsAction(ctx, signal, draftTitle("GitHub › Allowed conversations") + (unrestricted ? " · All allowed" : " · Only selected allowed"), [
-            ...groups.map((group, index) => ({ id: String(index), label: group.repository + " · " + ({ issue: "Issues", pull_request: "Pull requests", discussion: "Discussions" })[group.kind],
-              value: unrestricted ? "All" : group.numbers || "None allowed",
-              description: "Enter conversation numbers to restrict both incoming requests and outgoing messages." })),
-            ...(!unrestricted ? [{ id: "clear", label: "Allow all conversations", description: "Remove conversation restrictions in every allowed repository." }] : []),
-          ], focused);
-          if (choice === "clear") { draft.threadEdit = { kind: "clear" }; updateDirty(); continue; }
-          if (choice === undefined) return;
-          focused = choice;
-          const group = groups[Number(choice)];
-          if (!group) return;
-          const numbers = await input(display(group.repository) + ": " + ({ issue: "issue", pull_request: "PR", discussion: "discussion" })[group.kind] + " numbers (comma-separated)", group.numbers);
-          if (numbers === undefined || isDeepStrictEqual(csv(numbers), csv(group.numbers))) continue;
-          group.numbers = numbers;
-          const next = groups.filter(entry => csv(entry.numbers).length);
-          if (next.length) {
-            if (unrestricted && !await ctx.ui.confirm("Restrict to selected conversations?", "After saving, all other conversations in allowed repositories are excluded from incoming requests and outgoing messages.", { signal })) continue;
-            signal.throwIfAborted();
-            draft.threadEdit = { kind: "replace", groups: next };
-          } else if (await ctx.ui.confirm("Allow all conversations?", "Saving removes conversation restrictions for incoming requests and outgoing messages in all allowed repositories.", { signal })) {
-            signal.throwIfAborted();
-            draft.threadEdit = { kind: "clear" };
-          }
-          updateDirty();
+        const selected = threadCount() !== undefined;
+        const choice = await selectSettingsAction(ctx, signal, draftTitle("GitHub › Allowed conversations"), [
+          { id: "all", label: "All conversations", value: selected ? "" : "Current",
+            description: "Allow incoming requests and outgoing messages in all conversations in allowed repositories." },
+          { id: "selected", label: "Selected conversations", value: selected ? threadCount() + " selected" : "",
+            description: "Only allow incoming requests and outgoing messages in the listed issues, PRs and discussions." },
+        ], selected ? "selected" : "all");
+        if (choice === "all" && selected && await ctx.ui.confirm("Allow all conversations?", "Saving removes conversation restrictions for incoming requests and outgoing messages in all allowed repositories.", { signal })) {
+          signal.throwIfAborted();
+          draft.threadEdit = draft.threads ? { kind: "clear" } : undefined;
         }
+        if (choice !== "selected") return;
+        const current = draft.threadEdit?.kind === "replace" ? draft.threadEdit.urls : !selected ? [] : draft.threads?.map(thread => {
+          const repo = draft.repositories.find(repository => repository.id === thread.repositoryId);
+          if (!repo) throw new Error("Conversation repository is missing.");
+          const path = { issue: "issues", pull_request: "pull", discussion: "discussions" }[thread.kind];
+          return `https://github.com/${repo.nameWithOwner}/${path}/${thread.number}`;
+        }) ?? [];
+        const value = await input("GitHub conversation URLs (separate with commas or spaces)", current.join(", "));
+        if (value === undefined) return;
+        const urls = new Map<string, string>();
+        for (const url of value.split(/[,\s]+/).filter(Boolean)) {
+          parseConversationRoot(url);
+          urls.set(url.toLowerCase(), url);
+        }
+        if (!urls.size) throw new Error("Enter a conversation URL or choose All conversations.");
+        if (current.length === urls.size && current.every(url => urls.has(url.toLowerCase()))) return;
+        draft.threadEdit = { kind: "replace", urls: [...urls.values()] };
+        return;
       }
     }
   }

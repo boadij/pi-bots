@@ -564,6 +564,11 @@ function parseThreadUrl(value: unknown, ErrorType = GithubError) {
   }
   return { name, kind, number, anchor, child };
 }
+export function parseConversationRoot(url: string) {
+  const { name, kind, number, child } = parseThreadUrl(url);
+  if (child) throw new GithubError("Use a GitHub conversation URL without a comment or review anchor.");
+  return { name, kind, number };
+}
 function samePermalink(actual: unknown, expected: ReturnType<typeof parseThreadUrl>) {
   const url = parseThreadUrl(actual);
   return url.name.toLowerCase() === expected.name.toLowerCase() && url.kind === expected.kind && url.number === expected.number && url.anchor === expected.anchor;
@@ -859,11 +864,7 @@ export class Github {
     return found;
   }
 
-  async resolveReply(url: string, repositories: readonly Repository[], knownTargets: readonly KnownTarget[] = [], signal?: AbortSignal): Promise<ReplyDestination> {
-    const expected = parseThreadUrl(url, GithubDestinationRejected);
-    const configured = repositories.find(repo => repo.nameWithOwner.toLowerCase() === expected.name.toLowerCase());
-    if (!configured) throw new GithubDestinationRejected("GitHub conversation repository is not configured");
-    const repository = await this.#verify(configured, signal);
+  async verifyThread(repository: Repository, expected: Pick<ThreadFilter, "kind" | "number">, signal?: AbortSignal) {
     const [owner, repo] = nameParts(repository.nameWithOwner);
     const source = expected.kind;
     const type = sourceFields[source][0];
@@ -880,6 +881,17 @@ export class Github {
     if (remote.id !== repository.id || obj(root.repository)?.id !== repository.id || root.__typename !== type || root.number !== thread.number || !str(root.id)) {
       throw new GithubError("GitHub conversation identity did not verify");
     }
+    return { id: root.id, thread };
+  }
+
+  async resolveReply(url: string, repositories: readonly Repository[], knownTargets: readonly KnownTarget[] = [], signal?: AbortSignal): Promise<ReplyDestination> {
+    const expected = parseThreadUrl(url, GithubDestinationRejected);
+    const configured = repositories.find(repo => repo.nameWithOwner.toLowerCase() === expected.name.toLowerCase());
+    if (!configured) throw new GithubDestinationRejected("GitHub conversation repository is not configured");
+    const repository = await this.#verify(configured, signal);
+    const root = await this.verifyThread(repository, expected, signal);
+    const { thread } = root;
+    const source = expected.kind;
     let destinationId = root.id;
     const child = expected.child;
     if (child) {

@@ -11,7 +11,7 @@ import {
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
 
-export type BotOperation = "activate" | "config" | "inbox" | "status" | "stop";
+export type BotOperation = "activate" | "config" | "status" | "stop";
 export type SessionRuntime = {
   ctx: ExtensionContext;
   id: string;
@@ -159,6 +159,7 @@ export class SessionCoordinator {
       b.github.unverifiedPublications.clear();
     } else {
       b.telegram.problem = undefined;
+      b.telegram.visibilityWarnings = undefined;
       b.telegram.feedbackProblems = undefined;
       b.telegram.unsupported = undefined;
       b.telegram.contact = undefined;
@@ -234,7 +235,7 @@ export class SessionCoordinator {
       if (restored?.telegram) {
         try {
           if (!this.ownsTelegram(b, this.registry(), restored.telegram.config.botId) && !observeTelegramMove(b)) {
-            b.telegram.problem = "Telegram bot was moved or disconnected. Choose a bot in /bot-config.";
+            b.telegram.problem = { kind: "blocked", detail: "Telegram bot was moved or disconnected. Choose a bot in /bot-config." };
           }
         } catch (error) { telegramError(b, error); }
       }

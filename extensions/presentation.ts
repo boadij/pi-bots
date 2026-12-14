@@ -210,13 +210,14 @@ export function operationalStatus(b: SessionRuntime) {
   const s = b.state;
   const inbox = { pending: 0, dispatching: 0, delivered: 0, uncertain: 0, discarded: 0 };
   const pending = { github: 0, telegram: 0 };
-  const attention = { github: false, telegram: false };
+  const deliveries = { github: 0, telegram: 0 };
+  const sends = { github: 0, telegram: 0 };
   const gh = s?.github;
   let held = 0;
   for (const record of Object.values(s?.messages ?? {})) {
     inbox[record.status]++;
     if (record.status === "pending" || record.status === "dispatching") pending[record.source.provider]++;
-    if (record.status === "uncertain" || b.holds.has(record.messageId)) attention[record.source.provider] = true;
+    if (record.status === "uncertain" || b.holds.has(record.messageId)) deliveries[record.source.provider]++;
     if (gh && isGitHubRecord(record) && record.feedback) {
       for (const action of [record.feedback.eyes, record.feedback.label]) {
         if (action?.status === "attempted" && action.accountId !== gh.account.id) held++;
@@ -224,12 +225,15 @@ export function operationalStatus(b: SessionRuntime) {
     }
   }
   const replies = { published: 0, publishing: 0, failed: 0, uncertain: 0 };
+  let unreviewed = 0;
   const uncertainReplies = { github: 0, telegram: 0 };
   for (const reply of Object.values(s?.replies ?? {})) {
     replies[reply.status]++;
     if (reply.status === "uncertain") {
       uncertainReplies[reply.provider]++;
-      attention[reply.provider] = true;
+      if (reply.reviewedAt !== undefined) continue;
+      unreviewed++;
+      sends[reply.provider]++;
     }
   }
   const tg = s?.telegram;
@@ -245,36 +249,53 @@ export function operationalStatus(b: SessionRuntime) {
   const tgReadiness = !tg ? "not configured" : tgMoved ? "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
     b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
     !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : "listening";
-  const provider = (name: "github" | "telegram", readiness: string, problem: boolean, condition?: string) => {
-    const issue = problem || attention[name] ? "attention required" : condition;
-    const label = issue === "attention required" ? issue : readiness === "not configured" ? undefined :
-      readiness === "paused" || readiness === "connecting…" || readiness === "finish setup" ? readiness :
-      issue ?? (readiness !== "listening" ? readiness : pending[name] ? pending[name] + " pending" : undefined);
-    return { readiness, label };
+  const visibility = b.telegram.visibilityWarnings;
+  const limited = visibility && visibility.assignmentId === tg?.config.assignmentId && (visibility.group || visibility.peer);
+  const provider = (name: "github" | "telegram", readiness: string, problem: SessionRuntime["telegram"]["problem"], fallback?: string) => {
+    const reconnecting = problem?.kind === "retrying" && readiness !== "paused";
+    if (reconnecting) readiness = "reconnecting";
+    const condition = problem?.label ?? (reconnecting ? undefined : problem?.kind ?? fallback);
+    const review = [deliveries[name] && deliveries[name] + (deliveries[name] === 1 ? " delivery" : " deliveries"),
+      sends[name] && sends[name] + (sends[name] === 1 ? " send" : " sends")].filter(Boolean).join(", ");
+    const history = review ? review + " to review" : undefined;
+    const indicator = readiness === "listening" ? undefined : readiness;
+    const label = [indicator, condition, history || (!indicator && !condition && pending[name] && pending[name] + " pending")]
+      .filter(Boolean).join(" · ") || undefined;
+    return { readiness, condition, history, label };
   };
+  const github = provider("github", ghReadiness, b.github.problem, degraded ? "degraded" : undefined);
+  const telegram = provider("telegram", tgReadiness, b.telegram.problem, feedbackIssue ? "feedback issue" : limited ? "limited visibility" : undefined);
   return {
-    github: provider("github", ghReadiness, !!b.github.problem, degraded ? "degraded" : undefined),
-    telegram: provider("telegram", tgReadiness, !!b.telegram.problem, feedbackIssue ? "feedback issue" : undefined),
-    sharedAttention: !!b.problem || (!gh && attention.github) || ((!tg || tgMoved) && attention.telegram) || (tgMoved && !!b.telegram.problem),
+    github, telegram,
+    sharedBlocked: !!b.problem || (tgMoved && b.telegram.problem?.kind === "blocked"),
+    sharedHistory: [!gh && github.history, (!tg || tgMoved) && telegram.history].filter(Boolean).join(" · "),
     tgMoved,
-    inbox, replies, uncertainReplies, held,
+    inbox, replies, uncertainReplies, unreviewed, held,
   };
 }
 
-export function settingsStatus(b: SessionRuntime, provider: "github" | "telegram") {
-  const { readiness, label } = operationalStatus(b)[provider];
-  const text = readiness + (label && label !== readiness ? " · " + label : "");
+function readinessLabel({ readiness, condition, history }: ReturnType<typeof operationalStatus>["github"]) {
+  const text = [readiness, condition, history].filter(Boolean).join(" · ");
   return text[0].toUpperCase() + text.slice(1);
 }
 
-function historyDetails({ inbox, replies, uncertainReplies }: ReturnType<typeof operationalStatus>) {
+export function settingsStatus(b: SessionRuntime, provider: "github" | "telegram") {
+  return readinessLabel(operationalStatus(b)[provider]);
+}
+
+export function statusSummary(b: SessionRuntime, { github, telegram, inbox } = operationalStatus(b)) {
+  return "GitHub: " + readinessLabel(github) + " · Telegram: " + readinessLabel(telegram) +
+    (inbox.pending ? " · " + inbox.pending + " pending" : "") + (inbox.dispatching ? " · " + inbox.dispatching + " dispatching" : "");
+}
+
+function historyDetails({ inbox, replies, uncertainReplies, unreviewed }: ReturnType<typeof operationalStatus>) {
   return "\nInbox: " + inbox.pending + " pending, " + inbox.dispatching + " dispatching, " +
     inbox.delivered + " delivered, " + inbox.uncertain + " uncertain" +
     "\nReplies (session history): " + replies.published + " published, " + replies.publishing + " publishing, " +
     replies.failed + " failed, " + replies.uncertain + " uncertain" +
     (replies.uncertain ? "\nUncertain replies: GitHub " + uncertainReplies.github + ", Telegram " + uncertainReplies.telegram +
-      ". Inspect the external conversation before issuing another reply." : "") +
-    (inbox.uncertain ? "\nInspect uncertain deliveries in /bot-inbox; retries may execute them again." : "");
+      "; " + unreviewed + " to review. Inspect the external conversation before issuing another reply." : "") +
+    (inbox.uncertain ? "\nInspect uncertain deliveries in /bot-status; retries may execute them again." : "");
 }
 
 export function statusDetails(b: SessionRuntime): string {
@@ -303,12 +324,11 @@ export function statusDetails(b: SessionRuntime): string {
       "\nScope window starts " + state.github.activatedAt + " (unchanged scope keeps its earlier window)" +
       (rejected ? "\nMatching candidates rejected for action provenance in latest scans: " + rejected : "") +
       (unverified ? "\nMatching inline comments awaiting verified publication in latest scans: " + unverified : "") +
-      [...b.github.coverage.values(), b.github.problem].filter(Boolean).map(item => "\n" + item).join("");
+      [...b.github.coverage.values(), b.github.problem?.detail].filter(Boolean).map(item => "\n" + item).join("");
   };
   const operational = operationalStatus(b);
-  const runtimeLabel = (view: typeof operational.github) => view.label ?? (view.readiness === "listening" ? "active" : view.readiness);
   const parts: string[] = [];
-  if (s) parts.push("Runtime status: " + runtimeLabel(operational.github) + "\n" + describe(s, operational));
+  if (s) parts.push(describe(s, operational));
   if (hasTelegram(b.state)) {
     const state = b.state;
     let connection: string = operational.telegram.readiness;
@@ -324,7 +344,7 @@ export function statusDetails(b: SessionRuntime): string {
     const unconfirmed = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
       r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted");
     const retryable = unconfirmed.filter(r => telegramFeedbackRetryAt(r.feedback) !== undefined).length;
-    parts.push("Runtime status: " + runtimeLabel(operational.telegram) + "\nTelegram: " + connection + " · " + name +
+    parts.push("Telegram: " + connection + " · " + name +
       "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
       "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
       Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
@@ -344,15 +364,18 @@ export function statusDetails(b: SessionRuntime): string {
         "\n" + telegramChatLabel(state.telegram.config, id) + ": " + problem).join("") +
       "\nUnconfirmed delivery reactions: " + unconfirmed.length +
       " (" + retryable + " retryable, " + (unconfirmed.length - retryable) + " unresolved)" +
-      (b.telegram.problem ? "\n" + b.telegram.problem : ""));
+      (b.telegram.problem ? "\n" + b.telegram.problem.detail : ""));
   }
-  if (!parts.length) parts.push(b.problem ?? (operational.github.readiness === "connecting…" ?
-    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure."));
-  if (b.problem && !parts.includes(b.problem)) parts.push(b.problem);
+  if (b.problem) parts.unshift(b.problem);
+  else if (!parts.length) parts.push(operational.github.readiness === "connecting…" ?
+    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure.");
   if (b.state) parts.push(historyDetails(operational).trimStart());
   if (b.holds.size) parts.push([...new Set(b.holds.values())].join("\n"));
-  if (operational.sharedAttention) parts.push("Session history/storage: attention required");
-  return parts.join("\n");
+  if (!b.blocked) {
+    if (operational.tgMoved || operational.telegram.readiness === "finish setup") parts.unshift("Use /bot-config to connect Telegram.");
+    if (operational.github.readiness === "paused" || operational.telegram.readiness === "paused") parts.unshift("Use /bot to resume paused listeners.");
+  }
+  return [statusSummary(b, operational), ...parts].join("\n");
 }
 
 export function renderStatus(b: SessionRuntime) {
@@ -361,7 +384,7 @@ export function renderStatus(b: SessionRuntime) {
   const operational = operationalStatus(b);
   const fg = (color: Parameters<ExtensionContext["ui"]["theme"]["fg"]>[0], value: string) =>
     b.ctx.mode === "tui" ? b.ctx.ui.theme.fg(color, value) : value;
-  const render = (provider: string, handle: string | undefined, { label, readiness }: typeof operational.github) => {
+  const render = (provider: string, handle: string | undefined, { label, readiness }: Pick<typeof operational.github, "label" | "readiness">) => {
     const tone = label === "attention required" ? "error" : label === "paused" ? "dim" :
       label === "connecting…" ? "muted" : label && !label.endsWith(" pending") ? "warning" : "success";
     return fg(tone, readiness === "paused" ? "○" : "●") + " " + fg("accent", provider) +
@@ -378,7 +401,8 @@ export function renderStatus(b: SessionRuntime) {
     }
     parts.push(render("TG", username ? "@" + username : "#" + botId, operational.telegram));
   }
-  if (operational.sharedAttention) parts.push(render("Bots", undefined, { readiness: "not verified", label: "attention required" }));
+  if (operational.sharedBlocked || operational.sharedHistory) parts.push(render("Bots", undefined, { readiness: "not verified",
+    label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
   const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
   if (b.lastStatus === (status ?? null)) return;
   b.ctx.ui.setStatus("bot", status);
@@ -388,6 +412,10 @@ export function renderStatus(b: SessionRuntime) {
 export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Telegram message", details => {
   const source = details?.source;
   if (source?.provider !== "telegram" || typeof source.senderId !== "string" || typeof source.target?.chatId !== "string") return;
+  return telegramMessageSummary(source);
+});
+
+export function telegramMessageSummary(source: TelegramSource) {
   const context = source.context;
   const topic = typeof context?.topicName === "string" ? oneLine(context.topicName).replace(/\p{Bidi_Control}/gu, "") : "";
   const file = source.attachment ?? source.reference?.attachment;
@@ -402,7 +430,7 @@ export const renderTelegramMessage = messageRenderer<TelegramMessageDetails>("Te
         value?.type === "emoji" && typeof value.emoji === "string" ? value.emoji : "custom emoji").join(" ") :
       source.reference ? " · reply" : "") + (indicator ? " · " + indicator : "")),
     title: file ? "(no caption)" : "", plainText: !!source.callback };
-});
+}
 
 function telegramDestinations(config: TelegramConfig) {
   return Object.keys(config.chats).sort().map(chatId => {
@@ -437,7 +465,7 @@ function telegramDestinations(config: TelegramConfig) {
 
 export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, matchesTrigger?: (r: ProviderRecord) => boolean) {
   const gh = b.state?.github;
-  const tg = b.state?.telegram;
+  const tg = b.state?.telegram?.config.assignmentId === b.telegram.movedAssignment ? undefined : b.state?.telegram;
   const config = [
     ...(gh ? [{
       platform: "GitHub", handle: gh.config.handle, account: gh.account.login,
@@ -479,5 +507,20 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
     .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");
   const content = configMessagePrefix + data;
   if (previous?.role === "custom" && previous.content === content) return;
+  // Only observations within the same group may change silently. Compare every binding,
+  // not just the counts shown by the collapsed renderer.
+  if (conversation && previous?.role === "custom" && typeof previous.content === "string" && previous.content.startsWith(configMessagePrefix)) {
+    try {
+      const prior = JSON.parse(previous.content.slice(configMessagePrefix.length));
+      const group = prior?.telegramConversation;
+      if (group && JSON.stringify(prior.bindings) === JSON.stringify(config)) {
+        const observations = ["nativeFactsAsOf", "observedParticipants", "memberCount", "knownAdministrators", "description"];
+        const stable = (key: string, value: unknown) => observations.includes(key) ? undefined : value;
+        if (JSON.stringify(group, stable) === JSON.stringify(conversation, stable)) {
+          return { message: { customType: configMessageType, content, display: false } };
+        }
+      }
+    } catch { /* Restore an unreadable prior notice visibly. */ }
+  }
   return { message: { customType: configMessageType, content, display: true } };
 }

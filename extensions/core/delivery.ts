@@ -98,7 +98,7 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   }
   if (messages && await b.coordinator.commit(b, { ...s, messages }) && b.coordinator.bound(b)) {
     if (queuedGitHubFeedback) b.github.wakeFeedback?.();
-    if (newlyUncertain) b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-inbox; it will not be replayed automatically.", "warning");
+    if (newlyUncertain) b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-status; it will not be replayed automatically.", "warning");
   }
 }
 
