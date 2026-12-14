@@ -47,7 +47,7 @@ The bot listens for authorized requests in your repository. See [GitHub setup an
 
 Open `/bot-config` → **Telegram**. Create, select or import a bot, follow [setup](docs/telegram.md#setup-and-controls), then message it in Telegram.
 
-Add it to groups, forward messages, exchange [files](docs/telegram.md#files), or tap [buttons](docs/telegram.md#telegram-inline-buttons) such as **Minimal fix** or **Refactor** to answer your agent.
+Add it to groups and chat naturally without mentioning the bot. Forward messages, exchange [files](docs/telegram.md#files), or tap [buttons](docs/telegram.md#telegram-inline-buttons) such as **Minimal fix** or **Refactor** to answer your agent.
 
 Keep Pi running. Both providers can use the same session and model context; they are not separate privacy boundaries.
 

@@ -12,7 +12,7 @@ import { validFileName, semanticStem, errorCode, readRegular, sameFile, atomicWr
 import {
   type TelegramCallbackInput, resolveTelegramCallback, isTelegramInteraction,
   type TelegramTopic, type TelegramReactionInput, type TelegramReferenceContext, type TelegramIncoming, type TelegramRecord,
-  type TelegramConsentControl, validateTelegramConsent, applyTelegramConsent, telegramReactionEventId, addedTelegramReactions,
+  migrateLegacyTelegramReception, telegramReactionEventId, addedTelegramReactions,
   telegramEnvelope, telegramReference, validTelegramSource, validTelegramReply, validateTelegramIncoming, validateTelegramDuplicate,
   matchesTelegramReception, observeTelegram, knownTelegramMessage, resolveTelegramDestination, validateTelegramBinding,
   telegramHistoryValidation, telegramFiles, validTelegramFile, resolveTelegramReferenceAttachment, type TelegramSource,
@@ -343,6 +343,7 @@ export class Inbox {
     catch { throw new Error("Malformed inbox state"); }
     if (object(state) && state.version === 6 && object(state.telegram) && object(state.telegram.config)) {
       const config = state.telegram.config;
+      migrateLegacyTelegramReception(config);
       // A scoped grant never authorizes unrestricted local uploads.
       if (Object.hasOwn(config, "uploadRoot")) {
         const root = config.uploadRoot;
@@ -533,18 +534,6 @@ export class Inbox {
     return accepted;
   }
 
-  async acceptTelegramConsent(state: TelegramState, control: TelegramConsentControl): Promise<"accepted" | "irrelevant"> {
-    const { telegram } = state;
-    validateTelegramConsent(control);
-    const stored = await this.peekState();
-    if (!stored || !samePersistedValue(stored, state)) throw new Error("Reload inbox before writing state");
-    const next = applyTelegramConsent(telegram, control);
-    if (!next) return "irrelevant";
-    await this.writeState({ ...state, telegram: next });
-    state.telegram = next;
-    return "accepted";
-  }
-
   async acceptTelegramCallback(state: TelegramState, input: TelegramCallbackInput, usernames: readonly string[],
     current?: () => boolean): Promise<"accepted" | "duplicate" | "irrelevant"> {
     const selection = resolveTelegramCallback(state, input);
@@ -606,7 +595,7 @@ export class Inbox {
     if (!telegram.active || telegram.activatedAt === undefined || source.target.botId !== telegram.config.botId) {
       throw new Error("Telegram inbox binding is not active");
     }
-    // Conversational consent and peer authorization never cover external context.
+    // Ordinary and peer reception never cover external context.
     if ((source.senderBot || source.addressing.kind === "unaddressed") && source.reference?.origin === "external") {
       delete source.reference;
     }
@@ -662,7 +651,7 @@ export class Inbox {
       const known = next.telegram.config.metadata?.chats[target.chatId]?.topics?.[target.topicId];
       if (known?.name && known.messageId <= target.messageId) source.context = { ...source.context, topicName: known.name };
     }
-    // Peer authorization and conversational consent do not cover the embedded parent or quote.
+    // Ordinary and peer reception do not cover the embedded parent or quote.
     if ((source.senderBot || addressing.kind === "unaddressed") && source.reference && source.reference.origin !== "external") {
       source.reference = { origin: source.reference.origin, messageId: source.reference.messageId };
     } else {

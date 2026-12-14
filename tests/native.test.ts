@@ -230,8 +230,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
       senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff, [groupId]: cutoff },
-      conversationReception: { [groupId]: { allSince: cutoff, topics: {} } },
-      conversationConsent: { [groupId]: { [chatId]: { allowed: true, decidedAt: new Date((b.message.date - 1) * 1000).toISOString(), messageId: 1 } } } } } };
+      conversationReception: { [groupId]: { allSince: cutoff, topics: {}, senders: { [chatId]: new Date((b.message.date - 1) * 1000).toISOString() } } } } } };
   await inbox.saveState(state);
   // Observe atomically replaced state snapshots without taking ownership or
   // running validation concurrently with the writer (particularly on Windows).

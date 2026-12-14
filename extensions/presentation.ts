@@ -32,8 +32,8 @@ export function receptionLabel(config: TelegramConfig, id: string, detailed = fa
   const ids = Object.keys(policy.topics);
   return detailed ? "Direct + ordinary · Selected topics: " + ids.join(", ") : "Direct + ordinary: " + ids.length + (ids.length === 1 ? " topic" : " topics");
 }
-export function consentingSenders(config: TelegramConfig, id: string) {
-  return Object.values(config.conversationConsent?.[id] ?? {}).filter(decision => decision.allowed).length;
+export function followedSendersLabel(config: TelegramConfig, id: string) {
+  return Object.keys(config.conversationReception?.[id]?.senders ?? {}).map(sender => telegramSenderLabel(config, sender)).join(", ") || "None";
 }
 export function telegramScopeLabel(config: TelegramState["telegram"]["config"], chats: boolean) {
   return Object.keys(chats ? config.chats : config.senders)
@@ -328,7 +328,7 @@ export function statusDetails(b: SessionRuntime): string {
       "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
       "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
       Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
-        return "\nConsent to ordinary messages in " + telegramChatLabel(state.telegram.config, id) + ": " + consentingSenders(state.telegram.config, id) + " opted in" +
+        return "\nFollowing ordinary messages in " + telegramChatLabel(state.telegram.config, id) + ": " + followedSendersLabel(state.telegram.config, id) +
           "; messages from other bots: " + peerMessagesLabel(state.telegram.config, id) +
           (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
       }).join("") +
@@ -449,7 +449,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
       platform: "Telegram", botId: tg.config.botId,
       destinations: telegramDestinations(tg.config), authorizedSenders: Object.keys(tg.config.senders).sort(),
       groupReception: Object.keys(tg.config.chats).filter(id => id.startsWith("-")).sort().map(chatId => ({
-        chatId, mode: receptionLabel(tg.config, chatId, true), hasConsent: consentingSenders(tg.config, chatId) > 0,
+        chatId, mode: receptionLabel(tg.config, chatId, true), followedSenders: Object.keys(tg.config.conversationReception?.[chatId]?.senders ?? {}).sort(),
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
       })),
       receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled,

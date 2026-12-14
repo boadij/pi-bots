@@ -1,6 +1,6 @@
 # 0019: Passive peer context
 
-**Status:** Accepted
+**Status:** Accepted; human consent protocol superseded by [0029](0029-operator-managed-telegram-reception.md).
 
 ## Context
 

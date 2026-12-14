@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
+import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
@@ -372,7 +372,7 @@ void test("conversation controls require an exact native command for this bot fr
     { ...grant, chat: { id: 42, type: "private" }, message_thread_id: undefined, is_topic_message: undefined },
     { ...grant, from: bot }, { ...grant, sender_chat: chat }, { ...grant, forward_origin: {} },
   ].map((message, index) => update(index + 1, message)));
-  const controls = updates.map(v => v.kind === "message" ? telegramConversationConsent(identity, v.message) : undefined);
+  const controls = updates.map(v => v.kind === "message" ? telegramLegacyConversationControl(identity, v.message) : undefined);
   assert.deepEqual(controls, [true, false, ...Array(updates.length - 2).fill(undefined)]);
 });
 
@@ -410,7 +410,7 @@ void test("peer authorship is native evidence, never private access or human con
   assert.equal(values[3].kind, "ignored");
   if (values[0].kind !== "message" || values[1].kind !== "message" || values[2].kind !== "message") assert.fail("peer decode");
   assert.equal(normalizeTelegramMessage(identity, values[0].message)?.senderBot, true);
-  assert.equal(telegramConversationConsent(identity, values[1].message), undefined);
+  assert.equal(telegramLegacyConversationControl(identity, values[1].message), undefined);
   const addressed = normalizeTelegramMessage(identity, { ...values[1].message, conversationTopic: "13", topicId: 13 });
   assert.equal(addressed?.addressing.kind, "username");
   assert.equal(addressed?.conversationTopic, "13");
@@ -706,7 +706,7 @@ void test("decode one primary file, retaining caption entities but not granting 
   })));
   for (const [i, item] of items.entries()) {
     assert.equal(item.kind, "message");
-    assert.equal(telegramConversationConsent(identity, item.message), undefined);
+    assert.equal(telegramLegacyConversationControl(identity, item.message), undefined);
     const request = normalizeTelegramMessage(identity, item.message)!;
     assert.equal(request.attachment?.kind, kinds[i]);
     assert.equal(request.attachment?.fileId, i === 1 ? "selected" : "file");
@@ -925,7 +925,7 @@ void test("forwards preserve native origins and payloads, not inherited controls
   assert.deepEqual(sources.slice(0, 4).map(s => s?.forwardedFrom?.kind), origins.map(o => o.type));
   for (const value of values.slice(0, 4)) {
     assert.ok(value.kind === "message");
-    assert.equal(telegramConversationConsent(identity, value.message), undefined);
+    assert.equal(telegramLegacyConversationControl(identity, value.message), undefined);
   }
   assert.ok(sources.slice(0, 6).every(s => s?.addressing.kind === "unaddressed" && s.senderId === "42"));
   assert.deepEqual(sources[0]?.entities, command.entities);

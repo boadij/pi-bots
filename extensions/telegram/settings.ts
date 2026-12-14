@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { hasTelegram, type BoundTelegramState, ConfigError } from "../core/model.ts";
 import {
-  conversationSince, disconnectTelegramChat, eligibleActivityChat, revokeConversationConsent, telegramPeerSince,
+  conversationSince, disconnectTelegramChat, eligibleActivityChat, telegramPeerSince, updateConversationSenders,
   updateConversationReception, type TelegramConfig, type TelegramReceptionSelection, pruneTelegramMetadata,
 } from "./model.ts";
 import {
@@ -13,11 +13,11 @@ import { promptSecret, selectSettingsAction, type SettingsRow } from "../setting
 import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramBinding, telegramReady, assignedTelegram,
-  linkTelegram, telegramDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
+  linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
   activateTelegram,
 } from "./runtime.ts";
 import {
-  oneLine, peerLabel, receptionLabel, consentingSenders, telegramScopeLabel, telegramChatLabel,
+  oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
   telegramSenderLabel, settingsStatus, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel,
 } from "../presentation.ts";
 
@@ -110,7 +110,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         if (method === "reuse") reuse = saved;
       }
       const scope = reuse ? "\nAuthorized chats: " + telegramScopeLabel(reuse.telegram.config, true) +
-        "\nConversational consent must be granted again for this session." +
+        Object.keys(reuse.telegram.config.conversationReception ?? {}).map(id => "\nFollowing in " + telegramChatLabel(reuse!.telegram.config, id) + ": " + followedSendersLabel(reuse!.telegram.config, id)).join("") +
+        "\n" + telegramReceptionDisclosure +
         "\nPassive peer context uses fresh cutoffs and preserves existing mutes." +
         "\nAuthorized senders: " + telegramScopeLabel(reuse.telegram.config, false) +
         "\nOutgoing messages & feedback: " + outgoingPermissionLabel(reuse.telegram.config.writesEnabled) : "\nConnect and confirm a private chat again.";
@@ -224,7 +225,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     const previous = config.conversationReception?.[id];
     const mode = await choose(title + " › Group message scope", [
       { id: "addressed", label: "Direct requests only", description: "Mentions, commands, replies, supported reactions and button selections." },
-      { id: "all", label: chat?.isForum ? "Direct + ordinary messages in all topics" : "Direct + ordinary messages", description: "Ordinary messages from allowed people who opted in; direct requests still work." },
+      { id: "all", label: chat?.isForum ? "Direct + ordinary messages in all topics" : "Direct + ordinary messages", description: "Follow selected people and include peer bot context in covered conversations; direct requests still work." },
       ...(chat?.isForum ? [{ id: "topics", label: "Direct + ordinary messages in selected topics", description: "Direct requests still work in other topics. Mention the bot in a missing topic to discover it." }] : []),
     ], !previous ? "addressed" : previous.allSince ? "all" : "topics");
     let selection: TelegramReceptionSelection;
@@ -249,46 +250,56 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     if (isDeepStrictEqual(previous, updateConversationReception(previous, selection, new Date().toISOString()))) return;
     const expansion = selection.kind === "all" ? !previous?.allSince :
       selection.kind === "topics" && selection.topics.some(topic => !conversationSince(previous, topic));
+    const operator = !previous && config.operatorId;
     if (expansion && !await confirm("Receive more group messages?", title +
-      ": messages from allowed, consenting humans may start AI runs; other bots provide passive context unless muted. Share consent instructions and your privacy policy first.")) return;
+      (operator ? ": follow ordinary messages from " + telegramSenderLabel(config, operator) + ". " : ": ") +
+      telegramReceptionDisclosure)) return;
     await saveAccess(latest => {
       const policies = { ...latest.conversationReception };
-      const policy = updateConversationReception(policies[id], selection, new Date().toISOString());
-      if (policy) policies[id] = policy;
+      if (latest.assignmentId !== config.assignmentId || latest.chats[id] !== config.chats[id] ||
+          !isDeepStrictEqual(policies[id], previous) || (operator && latest.senders[operator] !== config.senders[operator])) {
+        throw new ConfigError("Group reception changed; reopen settings.");
+      }
+      const at = new Date().toISOString();
+      const policy = updateConversationReception(policies[id], selection, at);
+      if (policy) policies[id] = operator ? updateConversationSenders(policy, [operator], at) : policy;
       else delete policies[id];
       return { ...latest, conversationReception: Object.keys(policies).length ? policies : undefined };
     });
   };
-  const consent = async (account: TelegramAccount, config: TelegramConfig, id: string) => {
-    const decisions = config.conversationConsent?.[id];
-    const sender = await choose(telegramChatLabel(config, id) + " › Consent to ordinary messages", [
-      { id: "disclosure", label: "How to request consent", value: "›", description: "Share before requesting consent, with your privacy policy and contact details." },
-      ...Object.keys(config.senders).map(sender => ({ id: sender,
-        label: (decisions?.[sender]?.allowed ? "Withdraw consent: " : "View consent: ") + telegramSenderLabel(config, sender),
-        value: decisions?.[sender]?.allowed ? "Opted in" : decisions?.[sender] ? "Withdrawn" : "Not opted in",
-        description: decisions?.[sender]?.allowed ? "Withdraw permission for ordinary messages; direct requests and history remain." : "Show consent status. Only the person can opt in." })),
-    ]);
-    if (sender === "disclosure") {
-      const bot = "@" + (b.telegram.run?.operation?.identity.username ?? account.username);
-      const body = "If you consent, " + bot + " may process your ordinary messages in this group even without a mention. " +
-        "The configured Pi model provider may receive their content. Messages may be retained in the Pi session and durable inbox. " +
-        "A message may start an AI run, incur inference costs and receive a public reply or delivery feedback. Addressed requests are separate.\n\n" +
-        "To opt in, send /allow_conversation" + bot + " in this group. To withdraw, send /revoke_conversation" + bot +
-        ". Withdrawal takes effect when the bot receives and saves it; it does not delete history. Contact me privately about existing data.";
-      // Pi's editor has no abort signal. Edits are never applied; cancellation must not block setup.
-      let cancel!: () => void;
-      const cancelled = new Promise<void>(resolve => { cancel = resolve; });
-      signal.addEventListener("abort", cancel, { once: true });
-      try { await Promise.race([ctx.ui.editor("Copy and share with your privacy policy (edits ignored)", body), cancelled]); }
-      finally { signal.removeEventListener("abort", cancel); }
-    } else if (sender) {
-      if (decisions?.[sender]?.allowed) {
-        if (await confirm("Withdraw consent to ordinary messages?", telegramSenderLabel(config, sender) + " in " + telegramChatLabel(config, id) + ". Addressed requests and existing history are unaffected.")) {
-          await saveAccess(latest => revokeConversationConsent(latest, id, sender, new Date().toISOString()));
-        }
-      } else ctx.ui.notify(telegramSenderLabel(config, sender) + (decisions?.[sender] ? " has withdrawn consent." : " has not opted in.") +
-        " Only they can opt in. See How to request consent.", "info");
+  const following = async (config: TelegramConfig, id: string) => {
+    const previous = config.conversationReception?.[id];
+    if (!previous) return;
+    const people = Object.keys(config.senders);
+    const selected = new Set(Object.keys(previous.senders ?? {}));
+    if (people.length === 1) {
+      if (!selected.delete(people[0])) selected.add(people[0]);
+    } else {
+      let cursor: string | undefined;
+      for (;;) {
+        cursor = await choose(telegramChatLabel(config, id) + " › Follow ordinary messages from", [
+          ...people.map(sender => ({ id: sender, label: telegramSenderLabel(config, sender), value: selected.has(sender) ? "[x]" : "[ ]" })),
+          { id: "apply", label: "Apply selection", description: "Direct requests remain available to all allowed senders." },
+        ], cursor);
+        if (!cursor) return;
+        if (cursor === "apply") break;
+        if (!selected.delete(cursor)) selected.add(cursor);
+      }
     }
+    const ids = [...selected];
+    if (ids.length === Object.keys(previous.senders ?? {}).length && ids.every(sender => previous.senders?.[sender])) return;
+    const added = ids.filter(sender => !previous.senders?.[sender]);
+    if (added.length && !await confirm("Follow ordinary messages?", telegramChatLabel(config, id) +
+      ": follow " + added.map(sender => telegramSenderLabel(config, sender)).join(", ") + ". " + telegramReceptionDisclosure)) return;
+    await saveAccess(latest => {
+      if (latest.assignmentId !== config.assignmentId || latest.chats[id] !== config.chats[id] ||
+          !isDeepStrictEqual(latest.conversationReception?.[id], previous) ||
+          ids.some(sender => latest.senders[sender] !== config.senders[sender])) {
+        throw new ConfigError("Group reception changed; reopen settings.");
+      }
+      return { ...latest, conversationReception: { ...latest.conversationReception,
+        [id]: updateConversationSenders(previous, ids, new Date().toISOString()) } };
+    });
   };
   const typingScope = async (config: TelegramConfig) => {
     const { botId, assignmentId, activityChatId } = config;
@@ -311,22 +322,16 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   };
   const removeAccess = async (config: TelegramConfig, item: string, chats: boolean) => {
     if (!await confirm(chats ? "Disconnect chat?" : "Remove access for this person?", (chats ? telegramChatLabel(config, item) : telegramSenderLabel(config, item)) +
-        (chats ? ". Stop receiving from and sending to this chat. The person’s sender authorization (if any) and history remain." : ". Revoke incoming request access and group consent. Connected chats and history remain."))) return false;
+        (chats ? ". Stop receiving from and sending to this chat. The person’s sender authorization (if any) and history remain." : ". Revoke incoming request access and ordinary reception. Connected chats and history remain."))) return false;
     await saveAccess(latest => {
       if (chats) return disconnectTelegramChat(latest, item, new Date().toISOString());
       const config = { ...latest, senders: { ...latest.senders } };
       delete config.senders[item];
       if (config.activityChatId === item) delete config.activityChatId;
-      const informed = { ...config.groupEnrollment };
-      delete informed[item];
-      config.groupEnrollment = Object.keys(informed).length ? informed : undefined;
-      const decisions = { ...config.conversationConsent };
-      for (const [chat, group] of Object.entries(decisions)) {
-        decisions[chat] = { ...group };
-        delete decisions[chat][item];
-        if (!Object.keys(decisions[chat]).length) delete decisions[chat];
-      }
-      config.conversationConsent = Object.keys(decisions).length ? decisions : undefined;
+      if (config.operatorId === item) delete config.operatorId;
+      if (config.conversationReception) config.conversationReception = Object.fromEntries(
+        Object.entries(config.conversationReception).map(([id, policy]) => [id, policy.senders?.[item] ?
+          updateConversationSenders(policy, Object.keys(policy.senders).filter(sender => sender !== item), new Date().toISOString()) : policy]));
       config.metadata = pruneTelegramMetadata(config);
       return config;
     });
@@ -377,17 +382,26 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         if (!config || !Object.hasOwn(chats ? config.chats : config.senders, item)) break;
         const action = await choose(title + " › " + label(config, item), [
           ...(group ? [
-            { id: "reception", label: "Group message scope", value: receptionLabel(config, item), description: "Direct requests always work for allowed senders. Ordinary messages require individual consent." },
+            { id: "reception", label: "Group message scope", value: receptionLabel(config, item), description: "Direct requests always work for allowed senders. Covers followed people and passive peer context." },
+            ...(config.conversationReception?.[item] && Object.keys(config.senders).length ? [
+              Object.keys(config.senders).length === 1 ? {
+                id: "follow", label: "Follow ordinary messages from " + telegramSenderLabel(config, Object.keys(config.senders)[0], false),
+                value: config.conversationReception[item].senders?.[Object.keys(config.senders)[0]] ? "Yes" : "No",
+                description: "Follow or stop following this person’s ordinary messages. Direct requests remain available.",
+              } : {
+                id: "follow", label: "Follow ordinary messages from", value: followedSendersLabel(config, item) + " ›",
+                description: "Choose which allowed people the bot follows in this group.",
+              },
+            ] : []),
             { id: "peers", label: "Messages from other bots", value: peerMessagesLabel(config, item), description: "Include context in covered conversations; other bots never start an AI run on their own." },
-            { id: "consent", label: "Consent to ordinary messages", value: consentingSenders(config, item) + " opted in ›", description: "See who has opted in, how to request consent, or withdraw consent." },
           ] : []),
           { id: "remove", label: chats ? "Disconnect chat" : "Remove sender",
-            description: (chats ? "Stop receiving from and sending to this chat; sender authorization and history remain." : "Revoke incoming requests and group consent; connected chats and history remain.") + " Telegram ID: " + item },
+            description: (chats ? "Stop receiving from and sending to this chat; sender authorization and history remain." : "Revoke incoming requests and ordinary reception; connected chats and history remain.") + " Telegram ID: " + item },
         ], focused);
         if (!action) break;
         focused = action;
         if (action === "reception") await reception(config, item);
-        if (action === "consent") await consent(account, config, item);
+        if (action === "follow") await following(config, item);
         if (action === "peers") {
           const enable = telegramPeerSince(config, item) === undefined;
           await saveAccess(latest => {
