@@ -62,11 +62,13 @@ See [prefix-safe context](https://github.com/boadij/pi-bots/blob/main/docs/adr/0
 
 ## Publishing messages
 
-The agent normally responds to private Telegram messages and explicitly addressed external requests in their originating conversation through `bot_send({destination, body})`, including ordinary answers, questions and results. Local assistant text is not forwarded. Unaddressed group participation remains discretionary; passive context does not require a reply. Explicit standalone publications can target other authorized conversations. This is model guidance, not guaranteed automatic forwarding.
+The agent responds to private human Telegram messages and explicitly addressed external requests as in normal conversation. Unaddressed group participation remains discretionary; passive context is not an independent request. Every intended external response, including answers, questions, progress, results and failure reports, uses `bot_send({destination, body})` in the relevant originating conversation unless the request or established task calls for another authorized destination. Local assistant text is not forwarded; handle each conversation independently.
+
+The agent checks publication outcomes before claiming delivery. If publication cannot be confirmed, it reports the actual outcome locally without bypassing restrictions or automatically resending ambiguous writes. This is model guidance, not guaranteed automatic forwarding.
 
 Text requires a nonblank body; Telegram also supports one [attachment](telegram.md#telegram-file-uploads) with an optional caption, and [inline buttons](telegram.md#telegram-inline-buttons). GitHub publication is text-only.
 
-Copy an exact [GitHub URL](github.md#github-destinations) or [Telegram reference](telegram.md#telegram-destinations) from the current configuration notice, accepted envelope or registered result. Never guess a destination or disclose unrelated private context.
+Copy the exact incoming [GitHub URL](github.md#github-destinations) or [Telegram reply reference](telegram.md#telegram-destinations) when replying. For standalone publications, use an exact supplied destination from the current configuration notice, accepted envelope or registered result. Never guess a destination or disclose unrelated private context.
 
 Publication requires an active saved session, verified authority, enabled provider writes and Pi tool permission. The tool remains registered when inactive or read-only, but execution enforces live authority. Native direct calls and Code Mode use the same permission checks; restricted roles must explicitly allow the tool. No Bash access or Herdsman integration is required.
 
