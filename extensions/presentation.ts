@@ -388,21 +388,27 @@ export function renderStatus(b: SessionRuntime) {
     const tone = label === "attention required" ? "error" : label === "paused" ? "dim" :
       label === "connecting…" ? "muted" : label && !label.endsWith(" pending") ? "warning" : "success";
     return fg(tone, readiness === "paused" ? "○" : "●") + " " + fg("accent", provider) +
-      (handle ? " " + oneLine(handle) : "") + (label ? fg(tone, " · " + label) : "");
+      (label ? fg(tone, " · " + label) : "") + (handle ? " " + oneLine(handle) : "");
   };
   const parts: string[] = [];
-  if (s?.github || operational.github.readiness === "connecting…") parts.push(render("GH", s?.github?.config.handle, operational.github));
+  const github = !!s?.github || operational.github.readiness === "connecting…";
+  const telegram = !!s?.telegram && !operational.tgMoved;
+  const shared = !!operational.sharedBlocked || !!operational.sharedHistory;
+  // Pi truncates the entire extension status to a single line. Put conditions first
+  // and omit identities when multiple statuses compete for the same space.
+  const compact = Number(github) + Number(telegram) + Number(shared) > 1;
+  if (shared) parts.push(render("Bots", undefined, { readiness: "not verified",
+    label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
+  if (github) parts.push(render("GH", compact ? undefined : s?.github?.config.handle, operational.github));
   if (s?.telegram && !operational.tgMoved) {
     let username = b.telegram.run?.operation?.identity.username;
     const botId = s.telegram.config.botId;
-    if (!username) {
+    if (!compact && !username) {
       try { username = b.coordinator.registry().list().find(account => account.botId === botId)?.username; }
       catch { /* Missing credentials must not prevent status rendering. */ }
     }
-    parts.push(render("TG", username ? "@" + username : "#" + botId, operational.telegram));
+    parts.push(render("TG", compact ? undefined : username ? "@" + username : "#" + botId, operational.telegram));
   }
-  if (operational.sharedBlocked || operational.sharedHistory) parts.push(render("Bots", undefined, { readiness: "not verified",
-    label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
   const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
   if (b.lastStatus === (status ?? null)) return;
   b.ctx.ui.setStatus("bot", status);

@@ -16,7 +16,7 @@ const up = esc + "[A";
 const enter = String.fromCharCode(13);
 const keys = (...data: string[]) => (component: Component) => data.forEach(key => component.handleInput?.(key));
 
-function fixture(views: ((component: Component) => void)[], answers: boolean[] = []) {
+function fixture(views: ((component: Component) => void)[], answers: boolean[] = [], terminalRows = 24) {
   const draft: SettingsDraft = {
     botDirty: false, globalDirty: false, defaults: {}, account: { kind: "cli" }, accountEdited: false,
     handle: "@bot", sources: ["issue"], pollIntervalSeconds: "30", writesEnabled: true, contextEnabled: false,
@@ -30,7 +30,7 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
       const interact = views.shift();
       assert.ok(interact, "unexpected custom view");
       const results: T[] = [];
-      const component = factory({ terminal: { rows: 24 }, requestRender() {} }, theme, keybindings, result => {
+      const component = factory({ terminal: { rows: terminalRows }, requestRender() {} }, theme, keybindings, result => {
         results.push(result);
         completions.push(result);
       });
@@ -355,8 +355,20 @@ test("Escape preserves unresolved GitHub defaults; accepting blank overrides the
 });
 
 test("provider chooser returns the selected ID and Escape cancels", async () => {
-  const { ctx, controller } = fixture([keys(enter), keys(esc)]);
-  const rows = [{ id: "github", label: "GitHub", value: "Not configured" }, { id: "telegram", label: "Telegram", value: "Current · paused" }];
+  const { ctx, controller } = fixture([component => {
+    // An unrelated long label must not consume the selected row's value column.
+    for (const width of [90, 40, 60]) {
+      const lines = component.render(width);
+      assert.ok(lines.length <= 15);
+      const screen = stripVTControlCharacters(lines.join("\n"));
+      assert.match(screen, /Telegram · Current · paused/);
+    }
+    keys(up)(component);
+    assert.match(stripVTControlCharacters(component.render(40).join("\n")), /Not configured/);
+    keys(down, enter)(component);
+  }, keys(esc)], [], 15);
+  const rows = [{ id: "github", label: "GitHub with a very long descriptive label", value: "Not configured" },
+    { id: "telegram", label: "Telegram", value: "Current · paused" }];
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows, "telegram"), "telegram");
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows), undefined);
 });

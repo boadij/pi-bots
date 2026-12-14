@@ -117,7 +117,7 @@ A legacy workspace upload grant is revoked, not broadened; see [file uploads](te
 
 ## Status and troubleshooting
 
-Use `/bot-status` for applied identity, scope, coverage, pending items, feedback and publication diagnostics (including detached history). The native footer shows GitHub then Telegram independently, e.g. `● GH @reviewer │ ○ TG @reviewer_bot · paused`. Shared storage problems appear separately.
+Use `/bot-status` for applied identity, scope, coverage, pending items, feedback and publication diagnostics (including detached history). The native footer prioritizes operational conditions before bot identities. With multiple statuses it omits bot identities, e.g. `● GH │ ○ TG · paused`; shared storage problems take priority. Full identities and diagnostics remain available in `/bot-status`.
 
 | Indicator | Meaning |
 | --- | --- |
