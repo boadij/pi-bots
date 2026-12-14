@@ -293,8 +293,13 @@ export class TelegramAccounts {
     });
   }
 
-  /** New assignment (or explicit move), held until the caller persists its new binding. */
-  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, observed: TelegramOwner | undefined, signal?: AbortSignal, setup?: ManagedTelegramSetup) {
+  bindingSnapshot(botId: string) {
+    return { ...this.removalSnapshot(botId), lock: this.#lockInfo('runtime-' + botId) };
+  }
+
+  /** New assignment or explicitly confirmed move, including a held operation. */
+  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, snapshot: ReturnType<TelegramAccounts['bindingSnapshot']>, signal?: AbortSignal, setup?: ManagedTelegramSetup) {
+    const observed = snapshot.reservation;
     const next = ownerOf({ ...destination, assignmentId: randomUUID() });
     return this.#mutateRuntime(() => {
       const account = this.#credential(botId);
@@ -314,11 +319,17 @@ export class TelegramAccounts {
       if (this.reservations().some(r => r.botId !== botId && r.reservation.sessionId === next.sessionId)) {
         throw new TelegramOwnershipError('This session already has another bot assignment. Disconnect or repair it first.');
       }
-      this.#idle(botId, 'agent');
+      if (account.generation !== snapshot.generation || account.role !== snapshot.role) {
+        throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
+      }
+      const held = this.#lockInfo('runtime-' + botId);
+      if (held && (!observed || held.nonce !== snapshot.lock?.nonce)) {
+        throw new TelegramOwnershipError('Telegram operation changed. Select the bot again.');
+      }
+      // Revoke the assignment before replacing the observed lock. Interruption
+      // leaves an inert assignment recoverable through the normal setup flow.
       this.#write('owner-' + botId, next, !!actual);
-      // The registry lock prevents a competing move between replacing the
-      // assignment and acquiring its operation lock. An interrupted write
-      // leaves an inert assignment, never authority for an older binding.
+      if (held) this.#delete(held.name);
       const lock = this.#bindingLock(botId, next);
       return { owner: next, close: lock.close, fence: () => lock.fence() && verifiedSetup() };
     }, signal);
@@ -391,16 +402,27 @@ export class TelegramAccounts {
       .flatMap(name => this.#lockInfo(name) ?? []);
   }
 
-  /** Caller must verify the old operation stopped; for registry recovery stop all profile writers first. */
-  recoverLock(observed: TelegramLockInfo): void {
+  /** Verify the old operation stopped, or hold the matching session writer for reconnect. Registry recovery requires all profile writers stopped. */
+  recoverLock(observed: TelegramLockInfo, owner?: TelegramOwner): void {
     const { name, nonce: key } = observed;
     const recover = () => {
-      if (this.#lockInfo(name)?.nonce !== key) throw new Error('Telegram lock changed; inspect it again.');
+      if (owner && (!name.startsWith('runtime-') || !matchesTelegramOwner(this.reservation(name.slice(8)), owner))) {
+        throw new TelegramOwnershipError('Telegram assignment changed. Select the bot again.');
+      }
+      if (this.#lockInfo(name)?.nonce !== key) throw new TelegramOwnershipError('Telegram lock changed; inspect it again.');
       this.#delete(name);
     };
     if (name === 'registry.lock') { this.#ensure(); recover(); }
     else if (/^(management\.lock|runtime-[1-9]\d*)$/.test(name)) this.#mutate(recover);
     else throw new Error('Invalid Telegram lock name.');
+  }
+
+  /** Serialize authority-dependent local writes against explicit reassignment. No network waits here. */
+  withAuthority<T>(authority: { fence(): boolean }, action: () => T | Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.#mutateRuntime(() => {
+      if (!authority.fence()) throw new TelegramOwnershipError('Telegram operation lost local authority.');
+      return action();
+    }, signal);
   }
 
   #operationLock(name: string, stillOwned: () => boolean = () => true) {
@@ -417,7 +439,7 @@ export class TelegramAccounts {
       close: async () => {
         closed = true;
         // Serialize the ownership check and unlink with recovery and reacquisition.
-        try { await this.#mutateRuntime(lock.release); }
+        try { if (lock.owns()) await this.#mutateRuntime(lock.release); }
         catch { throw new TelegramLockCleanupError(); }
       },
     };
@@ -452,12 +474,12 @@ export class TelegramAccounts {
       } catch { return false; }
     };
     try {
-      if (!fence()) throw new Error('Telegram account operation lost local authority.');
-      const client = new TelegramClient(credential.token, this.#fetcher);
+      if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
+      const client = new TelegramClient(credential.token, this.#fetcher, fence);
       const identity = await client.getMe(signal);
       if (identity.botId !== botId) throw new Error('Telegram credential does not match the registered bot ID.');
       if ((await client.getWebhookInfo(signal)).active) throw new Error('Telegram webhook is active; polling was not started.');
-      if (!fence()) throw new Error('Telegram account operation lost local authority.');
+      if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const state = { identity, role: credential.role };
       const operation = { get identity() { return state.identity; }, client, fence, close };
       this.#operations.set(operation, state);
@@ -467,7 +489,7 @@ export class TelegramAccounts {
 
   #operation(operation: TelegramOperation, role: TelegramAccount['role']) {
     const state = this.#operations.get(operation);
-    if (!state || state.role !== role || !operation.fence()) throw new Error('Telegram account operation lost local authority.');
+    if (!state || state.role !== role || !operation.fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
     return state;
   }
 

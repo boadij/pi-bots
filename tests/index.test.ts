@@ -5763,14 +5763,16 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   const oldLock = await accounts.lockBinding("710", originalOwner);
   await b.start();
   try {
-    b.selections.push("Telegram", 0, "Move to this session");
+    b.selections.push("Telegram", 0, "Move to this session", "Keep previous chats & senders");
+    b.confirmations.push(false);
     await b.command("bot-config");
     assert.deepEqual(accounts.reservation("710"), originalOwner);
     assert.equal(await b.inbox.peekState(), undefined);
+    b.selections.push("Telegram", 0, "Move to this session", "Keep previous chats & senders");
+    await b.command("bot-config");
+    await waitFor(() => polls === 1);
+    assert.equal(oldLock.fence(), false);
   } finally { await oldLock.close(); }
-  b.selections.push("Telegram", 0, "Move to this session", "Keep previous chats & senders");
-  await b.command("bot-config");
-  await waitFor(() => polls === 1);
   const moved = await b.inbox.peekState();
   assert.ok(hasTelegram(moved) && moved.telegram.active && moved.telegram.config.assignmentId);
   assert.ok(moved.telegram.activatedAt! > original.telegram.activatedAt!);
@@ -5787,8 +5789,10 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.equal(bOwner.assignmentId, moved.telegram.config.assignmentId);
 
   await a.start(); // closes B's receiver; A still holds only a stale saved binding
-  assert.ok(a.statuses.some(status => status?.includes("attention required")));
+  assert.equal(a.statuses.at(-1), undefined);
+  assert.equal(a.notifications.filter(message => message.includes("moved to another session")).length, 1);
   await a.command("bot");
+  assert.equal(a.notifications.filter(message => message.includes("moved to another session")).length, 1);
   assert.equal(polls, 1);
   assert.deepEqual(accounts.reservation("710"), bOwner);
   a.selections.push("Telegram", 0, "Move to this session", "Keep previous chats & senders");
@@ -5801,6 +5805,35 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.equal(restored.telegram.config.activityChatId, undefined);
   assert.equal(accounts.reservation("710")?.sessionId, "move-a");
   assert.deepEqual(await b.inbox.peekState(), moved);
+});
+
+test("an active Telegram session observes reassignment without an error or another poll", async t => {
+  const release = gate<void>();
+  t.after(() => release.release());
+  let polls = 0;
+  const fakeFetch = telegramFixture(async (method, _body, signal) => {
+    assert.equal(method, "getUpdates");
+    polls++;
+    if (polls === 1) { await release.promise; return telegramOk([]); }
+    return untilAborted(signal);
+  });
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session("active-move");
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await seedTelegram(s.inbox, "active-move", s.file, accounts);
+  await s.start();
+  try {
+    await waitFor(() => polls === 1);
+    const claim = await accounts.claimBinding("710", { sessionId: "destination" }, accounts.bindingSnapshot("710"));
+    await claim.close();
+    release.release();
+    await waitFor(() => s.notifications.some(message => message.includes("moved to another session")) && s.statuses.at(-1) === undefined);
+    await s.command("bot");
+    assert.equal(polls, 1);
+    assert.equal(s.notifications.filter(message => message.includes("moved to another session")).length, 1);
+    assert.ok(!s.statuses.some(status => status?.includes("attention required")));
+    assert.equal(accounts.reservation("710")?.sessionId, "destination");
+  } finally { release.release(); }
 });
 
 test("GitHub removal cancels cleanly, preserves history, and does not restore authority on reload", async t => {

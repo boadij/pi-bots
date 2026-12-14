@@ -239,6 +239,7 @@ export function operationalStatus(b: SessionRuntime) {
   const held = hasGitHub(s) ? heldFeedback(s) : 0;
   const gh = s?.github;
   const tg = s?.telegram;
+  const tgMoved = !!tg && b.telegram.movedAssignment === tg.config.assignmentId;
   const degraded = gh && (b.github.feedbackProblem || held || b.github.reactionCoverage?.degraded ||
     [...b.github.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
     [...b.github.rejected.values(), ...b.github.unverifiedPublications.values()].some(Boolean));
@@ -247,7 +248,7 @@ export function operationalStatus(b: SessionRuntime) {
   const ghReadiness = b.github.activation && !b.github.activation.signal.aborted ? "connecting…" :
     !gh ? "not configured" : !gh.active ? "paused" : b.github.initialVerificationPending ? "connecting…" :
     !b.github.poll || b.github.poll.signal.aborted || b.github.verification === "unverified" ? "not verified" : "listening";
-  const tgReadiness = !tg ? "not configured" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
+  const tgReadiness = !tg ? "not configured" : tgMoved ? "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
     b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
     !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : "listening";
   const provider = (name: "github" | "telegram", readiness: string, problem: boolean, condition?: string) => {
@@ -260,7 +261,8 @@ export function operationalStatus(b: SessionRuntime) {
   return {
     github: provider("github", ghReadiness, !!b.github.problem, degraded ? "degraded" : undefined),
     telegram: provider("telegram", tgReadiness, !!b.telegram.problem, feedbackIssue ? "feedback issue" : undefined),
-    sharedAttention: !!b.problem || (!gh && attention.github) || (!tg && attention.telegram),
+    sharedAttention: !!b.problem || (!gh && attention.github) || ((!tg || tgMoved) && attention.telegram) || (tgMoved && !!b.telegram.problem),
+    tgMoved,
     inbox, replies, uncertainReplies, held,
   };
 }
@@ -320,7 +322,7 @@ export function statusDetails(b: SessionRuntime): string {
     if (state.telegram.config.botId) {
       try {
         const accounts = b.coordinator.registry();
-        if (!b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "moved or disconnected";
+        if (!operational.tgMoved && !b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "moved or disconnected";
         const account = accounts.list().find(a => a.botId === state.telegram.config.botId);
         if (account) name = "@" + account.username;
       } catch { connection = "ownership/credential unavailable"; }
@@ -373,7 +375,7 @@ export function renderStatus(b: SessionRuntime) {
   };
   const parts: string[] = [];
   if (s?.github || operational.github.readiness === "connecting…") parts.push(render("GH", s?.github?.config.handle, operational.github));
-  if (s?.telegram) {
+  if (s?.telegram && !operational.tgMoved) {
     let username = b.telegram.run?.operation?.identity.username;
     const botId = s.telegram.config.botId;
     if (!username) {
