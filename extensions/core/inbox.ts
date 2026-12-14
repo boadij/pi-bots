@@ -395,6 +395,7 @@ export class Inbox {
     const replies = Object.fromEntries(Object.entries(state.replies).map(([id, reply]): [string, ProviderReply] =>
       [id, reply.status === "publishing" ? { ...reply, status: "uncertain" } : reply]));
     const next = { ...state, replies };
+    this.validate(next);
     await this.writeState(next);
     return next;
   }
@@ -433,8 +434,8 @@ export class Inbox {
     if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
   }
 
+  // Callers validate the proposed snapshot before publication.
   private async writeState(state: ProviderState, sessionFile = state.sessionFile, fence?: () => void): Promise<void> {
-    this.validate(state);
     await this.directoriesReady(true);
     await atomicWrite(this.statePath, JSON.stringify({ ...state, sessionFile }), (temp, path) => {
       fence?.();
@@ -685,11 +686,12 @@ export class Inbox {
         messageId: source.id, deliveryId: randomUUID(), artifactPath, fileName, contentDigest,
         status: "pending", receivedAt: new Date().toISOString(),
       };
-      // All provider variants start with the same base and no feedback. writeState validates the complete union.
+      // All provider variants start with the same base and no feedback.
       staged.set(source.id, { ...base, source } as ProviderRecord);
     }
     const next = { ...state, messages: { ...state.messages, ...Object.fromEntries(staged) } };
     this.checkHistory(next, stored);
+    this.validate(next);
     await this.writeState(next, this.sessionFile, fence);
     if (this.sessionFile !== undefined) next.sessionFile = this.sessionFile;
     Object.assign(state, next);

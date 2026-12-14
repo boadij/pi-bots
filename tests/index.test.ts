@@ -1670,6 +1670,40 @@ function pollClock(t: TestContext) {
   };
 }
 
+test("ordinary GitHub discovery commits a message burst in one admission and skips empty admission", async t => {
+  const clock = pollClock(t);
+  const messages = Array.from({ length: 20 }, (_, i) => original("batch-" + i));
+  let scans = 0;
+  const h = await harness(t, async () => ({ ...noMessages, messages: scans++ === 0 ? messages : [] }));
+  const id = "batch-admission";
+  const s = h.session(id);
+  s.setIdle(false);
+  await s.inbox.saveState(state(id, s.file, true));
+  const statePath = join(h.dir, "pi-bots", "sessions", id, "state.json");
+  const realRename = fs.rename;
+  let writes = 0;
+  const rename = t.mock.method(fs, "rename", async (...args: Parameters<typeof realRename>) => {
+    await realRename(...args);
+    if (args[1] === statePath) writes++;
+  });
+  syncBuiltinESMExports();
+  try {
+    await s.start();
+    await clock.scheduled();
+    assert.deepEqual(Object.keys((await s.state())!.messages), messages.map(message => message.id));
+    assert.equal(writes, 2, "one admission and one discovery checkpoint");
+    const statuses = s.statuses.length;
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(writes, 3, "empty scan only advances its checkpoint");
+    assert.equal(s.statuses.length, statuses, "unchanged footer is not republished");
+  } finally {
+    await s.shutdown();
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 const githubFile = "https://github.com/user-attachments/files/123/example.pdf";
 
 test("GitHub attachments share a poll budget across independent scans and reactions without context", async t => {
@@ -3033,19 +3067,17 @@ test("a delayed reply credential rejection cannot pause a recovered listener", a
   assert.equal((await s.state())!.github.active, true);
 });
 
-test("ordinary scan stops admitting messages after a concurrent reply fences its credential", async t => {
+test("ordinary scan batches messages and does not commit after a concurrent reply fences its credential", async t => {
   const firstWrite = gate<void>();
   const resumeWrite = gate<void>();
   const fenced = gate<void>();
   const accepted: string[] = [];
-  const accept = Inbox.prototype.acceptGitHub;
-  t.mock.method(Inbox.prototype, "acceptGitHub", async function (this: Inbox, saved: GitHubState, message: IncomingMessage) {
-    accepted.push(message.id);
-    if (accepted.length === 1) {
-      firstWrite.release();
-      await resumeWrite.promise;
-    }
-    return accept.call(this, saved, message);
+  const accept = Inbox.prototype.acceptGitHubBatch;
+  t.mock.method(Inbox.prototype, "acceptGitHubBatch", async function (this: Inbox, ...args: Parameters<Inbox["acceptGitHubBatch"]>) {
+    accepted.push(...args[1].map(message => message.id));
+    firstWrite.release();
+    await resumeWrite.promise;
+    return accept.apply(this, args);
   });
   let credential = "initial";
   let rotateOnIdentity = false;
@@ -3072,8 +3104,8 @@ test("ordinary scan stops admitting messages after a concurrent reply fences its
   } finally { resumeWrite.release(); }
   assert.deepEqual((await reply).structuredContent, { status: "failed", reason: "authority_changed" });
   const saved = (await s.state())!;
-  assert.deepEqual(accepted, ["first"]);
-  assert.deepEqual(Object.keys(saved.messages), ["first"]);
+  assert.deepEqual(accepted, ["first", "second"]);
+  assert.deepEqual(Object.keys(saved.messages), []);
   assert.deepEqual(saved.github.checkpoints, {});
   assert.deepEqual(saved.replies, {});
 });
