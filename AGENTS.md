@@ -109,8 +109,8 @@ git diff --check
 
 `npm run check` requires TypeScript, warning-free Oxlint and all tests to pass. CI and npm publishing reuse it. No formatter is enforced.
 
-- Add regression tests only when existing coverage cannot establish a meaningful behavior change.
-- Test at the lowest authoritative layer. Use integration tests for wiring and boundaries, not duplicate test matrices.
+Prefer deleting redundant tests or updating existing coverage over adding another scenario. Each test should establish a meaningful application contract at the lowest authoritative layer. Reserve integration tests for wiring and boundaries. Avoid testing native component mechanics, incidental presentation details and equivalent paths. Synchronize asynchronous tests with observed completion or controlled time, not fixed sleeps.
+
 - Where fixtures cannot establish native behavior, use focused real Pi acceptance with isolated simulated models or providers.
 - Use live verification only when necessary, explicitly authorized and with isolated credentials and state. Do not expose credentials or private content.
 - Do not add test harnesses or dependencies without demonstrated need.

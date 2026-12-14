@@ -3,8 +3,8 @@ import test from "node:test";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { stripVTControlCharacters } from "node:util";
-import { getSettingsListTheme, initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, KeybindingsManager, TUI_KEYBINDINGS, isFocusable, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager, TUI_KEYBINDINGS, isFocusable, type Component } from "@earendil-works/pi-tui";
 import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
@@ -33,7 +33,6 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
         results.push(result);
         completions.push(result);
       });
-      assert.ok(component.render(30).every(line => visibleWidth(line) <= 30), "narrow screen must fit");
       interact(component);
       assert.equal(results.length, 1, "scripted keys should close each component exactly once");
       return Promise.resolve(results[0]);
@@ -56,11 +55,10 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
     withAuthority: (_authority: unknown, work: () => unknown) => work(),
   };
   const prompts: string[] = [];
-  const notifications: string[] = [];
   const saved: unknown[] = [];
   const b = {
     id: owner.sessionId, telegram: {}, github: {}, state: { telegram: { active: false, activatedAt: new Date().toISOString(), config } },
-    ctx: { ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; }, notify: (message: string) => notifications.push(message) } },
+    ctx: { ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; }, notify() {} } },
     inbox: { peekState: () => b.state },
     coordinator: {
       registry: () => registry, bound: () => true, serialized: (work: () => Promise<boolean>) => work(), reconcile() {}, schedulePump() {},
@@ -71,7 +69,7 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
       },
     },
   } as unknown as SessionRuntime;
-  return { b, config, prompts, saved, notifications };
+  return { b, config, prompts, saved };
 }
 
 test("Typing indicator scope requires disclosure, can be cleared and ends with sender access", async () => {
@@ -160,9 +158,7 @@ test("secret prompt masks typed and pasted input and returns only the accepted v
       paste("invalid\nsecond-line"), paste(esc + "]52;c;ignored\x07"), "\x15", "\x19", esc + "[D")(component);
     for (const width of [1, 12, 72]) {
       const lines = component.render(width);
-      assert.ok(lines.every(line => visibleWidth(line) <= width));
       assert.doesNotMatch(lines.join(" "), /fixture:|masked-token|invalid|second-line|\]52/);
-      assert.ok(lines.some(line => line.includes(CURSOR_MARKER)));
     }
     assert.ok(component.render(72).some(line => line.startsWith("*".repeat(secret.length))));
     keys(enter, "stale", enter)(component);
@@ -192,9 +188,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
   const views = [keys(down, enter), keys(esc), keys(enter), keys(enter), keys(esc),
     (component: Component) => {
       const screen = component.render(90).join(" ");
-      assert.match(screen, /Unsaved changes/);
       assert.match(screen, /Credentials unavailable/);
-      assert.match(screen, /Discard changes/);
       keys(up, up, enter)(component);
     }];
   const answers = [true];
@@ -274,91 +268,41 @@ test("aborting a dirty settings view closes it without saving and ignores stale 
   }), { name: "AbortError" });
 });
 
-test("pending sender default is presentation only, and explicit input (even blank) overrides it", async () => {
-  for (const [authorLogins, expected] of [
-    [undefined, "Current CLI user, if verified"],
-    ["explicit-sender", "explicit-sender"],
-    ["", "None"],
-  ] as const) {
-    const { ctx, draft, controller } = fixture([
-      component => {
-        const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Allowed senders"));
-        assert.equal(row?.trim().split(/ {2,}/).at(-1), expected);
-        draft.defaultSenderPending = false;
-        keys(enter)(component);
-      }, keys(esc), keys(esc),
-    ]);
-    draft.defaultSenderPending = true;
-    draft.authorLogins = authorLogins;
-    await editSettings(ctx, draft, {
-      signal: controller.signal,
-      listAccounts: () => assert.fail("no account lookup for sender presentation"),
-      save: () => assert.fail("presentation changes must not dirty the draft"),
-    });
-    assert.equal(draft.botDirty, false);
-  }
-});
-
-test("unresolved handle is labeled automatic, and Esc preserves it while Enter can set explicit blank", async () => {
+test("Escape preserves unresolved GitHub defaults; accepting blank overrides them on save", async () => {
   const { ctx, draft, controller } = fixture([
+    keys(enter), keys(esc), // Bot handle
+    keys(down, down, down, down, enter), keys(esc), // Allowed senders
     component => {
-      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Bot handle"));
-      assert.ok(row?.includes("Automatic (GitHub login)"));
+      assert.equal(draft.handle, undefined);
+      assert.equal(draft.authorLogins, undefined);
+      assert.equal(draft.botDirty, false);
       keys(enter)(component);
     },
-    keys(esc),
-    component => {
-      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Bot handle"));
-      assert.ok(row?.includes("Automatic (GitHub login)"));
-      keys(enter)(component);
-    },
-    keys(enter),
-    component => {
-      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Bot handle"));
-      assert.doesNotMatch(row ?? "", /Automatic/);
-      keys(esc)(component);
-    },
+    keys(enter), keys(up, up, up, up, enter), keys(enter), keys(esc),
   ]);
   draft.handle = undefined;
+  draft.defaultSenderPending = true;
+  draft.authors = [];
+  let saves = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: () => assert.fail("opening settings must not query accounts"),
-    save: candidate => {
+    save: async candidate => {
       assert.equal(candidate.handle, "");
+      assert.equal(candidate.authorLogins, "");
       candidate.botDirty = false;
-      return Promise.resolve(undefined);
+      saves++;
+      return undefined;
     },
   });
-  assert.equal(draft.handle, "");
-  assert.equal(draft.botDirty, false);
+  assert.equal(saves, 1);
 });
 
-test("the provider chooser displays both providers, selects the current provider and cancels without mutation", async () => {
-  const { ctx, controller } = fixture([component => {
-    const lines = component.render(60).map(stripVTControlCharacters);
-    assert.equal(lines[0], "─".repeat(60));
-    assert.equal(lines.at(-1), "─".repeat(60));
-    assert.equal(lines[1].trimEnd(), "Pi Bots settings");
-    assert.equal(lines[2].trim(), "");
-    assert.match(lines[3], /^>/);
-    assert.match(lines.join("\n"), /GitHub.*Not configured/);
-    assert.match(lines.join("\n"), /Telegram.*Current/);
-    keys(enter)(component);
-  }, keys(esc)]);
+test("provider chooser returns the selected ID and Escape cancels", async () => {
+  const { ctx, controller } = fixture([keys(enter), keys(esc)]);
   const rows = [{ id: "github", label: "GitHub", value: "Not configured" }, { id: "telegram", label: "Telegram", value: "Current · paused" }];
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows, "telegram"), "telegram");
   assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows), undefined);
 });
-
-test("native immediate settings rows return stable IDs and Escape cancels", async () => {
-  const rows = [{ id: "account", label: "Account", value: "@reviewer_bot" }, { id: "chats", label: "Chats", value: "1 authorized" }];
-  const { ctx, controller } = fixture([component => {
-    assert.match(component.render(72).map(stripVTControlCharacters).join(" "), /@reviewer_bot/);
-    keys(down, enter)(component);
-  }, keys(esc)]);
-  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), "chats");
-  assert.equal(await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · Telegram", rows), undefined);
-});
-
 
 test("Conversation context is a per-bot draft choice independent of GitHub writes", async () => {
   for (const enabled of [false, true]) {
@@ -450,15 +394,9 @@ test("Unrestricted GitHub conversations show All and restricting requires confir
   assert.equal(saves, 1);
 });
 
-test("Request source selection keeps the cursor and can cancel or apply independently of saving", async () => {
+test("Request sources can be cancelled or applied to the draft before saving", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(up, up, up, enter), keys(enter), keys(down, enter),
-    component => {
-      const row = component.render(90).map(stripVTControlCharacters).find(line => line.includes("Issue comments"));
-      assert.ok(row?.startsWith(stripVTControlCharacters(getSettingsListTheme().cursor)));
-      assert.match(row ?? "", /\[x\]/);
-      keys(esc)(component);
-    },
+    keys(up, up, up, enter), keys(enter), keys(down, enter), keys(esc),
     component => {
       assert.deepEqual(draft.sources, ["issue"]);
       keys(enter)(component);
@@ -466,7 +404,8 @@ test("Request source selection keeps the cursor and can cancel or apply independ
     keys(down, enter), keys(up, up, enter),
     component => {
       assert.deepEqual(draft.sources, ["issue", "issue_comment"]);
-      assert.match(stripVTControlCharacters(component.render(90).join("\n")), /Unsaved changes/);
+      assert.equal(draft.botDirty, true);
+      assert.equal(saves, 0);
       keys(esc)(component);
     },
     keys(esc),
@@ -484,33 +423,28 @@ test("Request source selection keeps the cursor and can cancel or apply independ
   assert.equal(saves, 1);
 });
 
-test("Telegram navigation presents chat and sender objects before actions", async () => {
+test("Browsing Telegram access and reselecting the current scope do not change permissions", async () => {
   const at = new Date().toISOString();
   const { b, config, saved, prompts } = telegramAccess({ "22": at, "-24": at }, { "22": at });
   Object.assign(config, { metadata: { chats: { "22": { name: "Jeff", type: "private" }, "-24": { name: "Pi Bots", type: "supergroup", isForum: true, topics: {} } },
     senders: { "22": { name: "Jeff" } } } });
   const actions = [config.botId, "chats", "22", undefined, "connect", undefined, "-24", "reception", "addressed", undefined, undefined, "senders", "22"];
-  await telegramSettings(async (_ctx, _signal, title, rows) => {
-    if (title.startsWith("Telegram › @Review_bot") && !title.includes(" › Connected chats") && !title.includes(" › Allowed senders")) {
-      assert.equal(rows.find(row => row.id === "outgoing")?.value, "›");
-      assert.ok(!rows.some(row => row.id === "link" || row.id === "group-link"));
-    } else if (title.endsWith(" › Connected chats")) {
-      assert.deepEqual(rows.map(({ label, value }) => [label, value]), [["Jeff", "Private chat ›"], ["Pi Bots", "Forum ›"], ["Connect new chat", "›"]]);
-      assert.match(rows[0].description ?? "", /Telegram ID: 22/);
-    } else if (title.endsWith(" › Connected chats › Jeff")) {
-      assert.deepEqual(rows.map(row => row.label), ["Disconnect chat"]);
-    } else if (title.endsWith(" › Connect new chat")) {
-      assert.deepEqual(rows.map(row => row.label), ["Connect private chat & sender", "Reconnect existing group"]);
-      assert.match(rows[0].description ?? "", /https:\/\/t\.me\/Review_bot/);
-    } else if (title.endsWith(" › Connected chats › Pi Bots")) {
-      assert.deepEqual(rows.map(row => row.id), ["reception", "peers", "remove"]);
-    } else if (title.endsWith(" › Allowed senders")) {
-      assert.deepEqual(rows.map(({ label, value }) => [label, value]), [["Jeff", "›"], ["Connect private chat & sender", undefined]]);
-    } else if (title.endsWith(" › Allowed senders › Jeff")) {
-      assert.deepEqual(rows.map(row => row.label), ["Remove sender"]);
+  await telegramSettings(async (_ctx, _signal, _title, rows) => {
+    const action = actions.shift();
+    if (action) {
+      const row = rows.find(item => item.id === action);
+      assert.ok(row, "missing action: " + action);
+      if (action === "22") {
+        assert.equal(row.label, "Jeff");
+        assert.match(row.description ?? "", /Telegram ID: 22/);
+      }
+      if (action === "-24") assert.match(row.value ?? "", /Forum/);
+    } else if (rows.some(row => row.id === "group")) {
+      assert.ok(rows.find(row => row.id === "private")?.description?.includes("https://t.me/Review_bot"));
     }
-    return actions.shift();
+    return action;
   }, b, new AbortController().signal);
+  assert.equal(actions.length, 0);
   assert.deepEqual(saved, [], "browsing and unchanged scope must not save");
   assert.deepEqual(prompts, [], "browsing an object must not initiate removal");
 });
@@ -547,30 +481,20 @@ test("Chat and sender removal remain separate, explicitly confirmed actions", as
   }
 });
 
-test("GitHub writes toggle refreshes the draft; Escape saves directly", async () => {
+test("Escape saves GitHub write permissions through save, not the lifecycle action", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(up, up, enter), keys(enter),
+    keys(up, up, up, enter), keys(enter),
     component => {
       assert.match(component.render(90).join(" "), /Send messages & feedback.*Blocked/);
       keys(esc)(component);
     },
-    component => {
-      const screen = component.render(90).join(" ");
-      assert.match(stripVTControlCharacters(screen), /Outgoing messages & feedback\s+›/);
-      assert.doesNotMatch(stripVTControlCharacters(screen), /Outgoing messages & feedback\s+(Allowed|Blocked)/);
-      const lines = component.render(90).map(stripVTControlCharacters);
-      assert.equal(lines[3].trim(), "");
-      assert.ok(lines.find(line => line.includes("Outgoing messages & feedback"))?.startsWith(stripVTControlCharacters(getSettingsListTheme().cursor)),
-        "The outgoing category remains selected after editing");
-      assert.match(screen, /Esc Save & back/);
-      assert.doesNotMatch(screen, /Save changes/);
-      assert.match(screen, /Discard changes/);
-      keys(esc)(component);
-    },
+    keys(esc),
   ]);
   let saves = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
+    lifecycle: { label: () => "Start communication", status: () => "Not configured", saveStarts: () => true,
+      run: async () => assert.fail("save must use the save callback") },
     save: async candidate => {
       assert.equal(candidate.writesEnabled, false);
       assert.equal(candidate.botDirty, true);
@@ -593,28 +517,6 @@ test("GitHub clean exit does not save; explicit discard abandons a dirty draft",
       save: async () => assert.fail("clean exit or explicit discard must not save"),
     });
   }
-});
-
-test("first GitHub configuration explains activation before saving on Escape", async () => {
-  const { ctx, draft, controller } = fixture([
-    keys(down, down, down, down, down, down, enter), keys(enter), keys(esc),
-    component => {
-      assert.match(component.render(90).join(" "), /Esc Save & start communication/);
-      keys(esc)(component);
-    },
-  ]);
-  let saves = 0;
-  await editSettings(ctx, draft, {
-    signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
-    lifecycle: { label: () => "Start communication", status: () => "Not configured", saveStarts: () => true,
-      run: async () => assert.fail("save must use the save callback") },
-    save: async candidate => {
-      saves++;
-      candidate.botDirty = false;
-      return undefined;
-    },
-  });
-  assert.equal(saves, 1);
 });
 
 test("failed profile save retains only pending changes after editing and retrying", async () => {
@@ -658,13 +560,7 @@ test("failed profile save retains only pending changes after editing and retryin
 });
 
 test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
-  const { ctx, draft, controller } = fixture([
-    component => {
-      assert.match(component.render(90).join(" "), /Disconnect from session/);
-      keys(up, enter)(component);
-    },
-    keys(enter),
-  ]);
+  const { ctx, draft, controller } = fixture([keys(up, enter), keys(enter)]);
   let removes = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),

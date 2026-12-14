@@ -90,22 +90,18 @@ test("only a final 200 plain text document qualifies, not HTML or direct text", 
 });
 
 test("only the verified raw PNG redirect for this asset is requested", async () => {
-  for (const location of [target.replace("https:", "http:"), target.replace(storage, storage + ".example"),
+  const locations = [target.replace("https:", "http:"), target.replace(storage, storage + ".example"),
     target.replace("//", "//user@"), target.replace(storage, storage + ":444"), target + "#", target.split("?")[0],
     target.replace("/123", "/x/../123"), target.replace("/123", "/0"), target.replace("456-", "01-"),
-    target.replace(id, id.toUpperCase()), target.replace(".png", ".jpg"), target.replace("/456", "%2F456")]) {
+    target.replace(id, id.toUpperCase()), target.replace(".png", ".jpg"), target.replace("/456", "%2F456")];
+  for (const response of [...locations.map(location => redirect(location)), redirect(target, 307)]) {
     let calls = 0;
     const result = await downloadGitHubAttachment(asset, { attempts: 1, bytes: 100 }, 100, signal, async () => {
       calls++;
-      return redirect(location);
+      return response;
     });
     assert.deepEqual(result, failed("unavailable"));
     assert.equal(calls, 1);
-  }
-  for (const [url, status] of [[asset, 307], ["https://github.com/user-attachments/files/123/file.png", 302]] as const) {
-    const result = await downloadGitHubAttachment(url, { attempts: 1, bytes: 100 }, 100, signal,
-      async input => input === url ? redirect(target, status) : new Response(png, { headers: image }));
-    assert.deepEqual(result, failed("unavailable"));
   }
 });
 
