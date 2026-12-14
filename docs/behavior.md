@@ -76,7 +76,7 @@ Publication requires an active saved session, verified authority, enabled provid
 
 The tool sets Pi's `isError` on failed/uncertain results and on published results with failed local registration. See the [runtime input/output schemas and failure reasons](../extensions/core/publication.ts), including `attachment_rejected`. Do not parse human-readable output or treat failure reasons as automatic retry instructions.
 
-Pi Bots persists a session-wide intent keyed by the exact native tool-call ID and request fingerprint before submission. Repeated IDs cannot automatically repost; conflicting reuse is rejected. Account changes do not transfer old write ownership. Interrupted in-flight submissions become uncertain on reload. Only locally registered publications establish ownership. These safeguards are not remote idempotency.
+Pi Bots persists a session-wide intent keyed by the exact native tool-call ID and request fingerprint before submission. Repeated IDs cannot automatically repost; conflicting reuse is rejected. Account changes do not transfer old write ownership. Changing permissions or switching accounts cannot recall a submitted request. Its result belongs to the original intent, not the new authority. Interrupted in-flight submissions become uncertain on reload. Only locally registered publications establish ownership. These safeguards are not remote idempotency.
 
 Rationale: [outgoing intents](https://github.com/boadij/pi-bots/blob/main/docs/adr/0008-durable-outgoing-write-intents.md), [independent write authority](https://github.com/boadij/pi-bots/blob/main/docs/adr/0009-independent-reception-and-write-authority.md), [unified publication](https://github.com/boadij/pi-bots/blob/main/docs/adr/0021-unified-conversation-publication.md).
 

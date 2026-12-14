@@ -4387,6 +4387,32 @@ for (const failure of ["registry rename", "inbox apply"]) test("Telegram recover
   assert.equal(polls, 2);
 });
 
+test("Telegram rejects an old disconnect confirmation after native group re-enrollment", async t => {
+  const updates = gate<void>();
+  const confirm = gate<boolean>();
+  const at = "2026-01-01T00:00:00.000Z"; // Same second as the original chat grant.
+  const { s, readyAgain } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (body.offset) return untilAborted(signal);
+    await Promise.race([updates.promise, untilAborted(signal)]);
+    return telegramOk([{ update_id: 1, my_chat_member: { chat: forum, date: Date.parse(at) / 1000, from: telegramHuman,
+      old_chat_member: { user: telegramBot, status: "left" }, new_chat_member: { user: telegramBot, status: "member" } } }]);
+  }));
+  s.selections.push("Telegram", 0, "Connected chats", "Pi Bots", "Disconnect chat");
+  s.confirmations.push(confirm.promise);
+  const edit = s.command("bot-config");
+  try {
+    await waitFor(() => s.confirmationTitles.length);
+    updates.release();
+    await readyAgain();
+  } finally { confirm.release(true); }
+  await edit;
+  const config = (await s.observeState())?.telegram?.config;
+  assert.equal(config?.membershipEvents?.["-1001"]?.updateId, 1);
+  assert.equal(config?.chats["-1001"], at);
+  assert.ok(s.notifications.some(note => note.includes("Telegram settings changed")));
+});
+
 test("Telegram acknowledges an accepted retired command replay without widening reception", async t => {
   const id = "telegram-alias-replay";
   const target = { botId: "710", chatId: "-1001", messageId: 50 };
@@ -4747,12 +4773,13 @@ for (const fence of ["permission revocation", "session replacement"]) {
     assert.notEqual(actions[0].reason.name, "TimeoutError");
     if (fence === "permission revocation") {
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, false);
-      const previousPolls = polls.length;
+      assert.equal(polls.length, 1);
       await toggleWrites("Allowed");
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, true);
-      await waitFor(() => polls.length > previousPolls && !polls.at(-1)!.aborted);
+      assert.equal(polls.length, 1);
+      assert.equal(polls[0].aborted, false);
       const scheduledBefore = waits.mock.callCount();
-      await s.agentStart(); // continuation must not acquire the reopened run
+      await s.agentStart(); // continuation must not acquire the new grant
       assert.equal(waits.mock.callCount(), scheduledBefore);
       advance(1100);
       await nextTurn();
@@ -4905,6 +4932,80 @@ test("Telegram acquires eligible files once per message, preserves failed outcom
     { status: "failed", reason: "attachment_rejected" });
 });
 
+test("Telegram feedback retries from fresh authority after revoke and regrant during artifact verification", async t => {
+  const clock = pollClock(t);
+  const entered = gate<void>();
+  const resume = gate<void>();
+  let reactions = 0;
+  const { h, s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") return body.offset ? untilAborted(signal) : telegramOk([{ update_id: 1, message: fileMessage(7) }]);
+    if (method === "getFile") return telegramOk({ ...telegramDocument, file_path: "files/report.bin" });
+    if (method === "download") return new Response("bytes");
+    assert.equal(method, "setMessageReaction");
+    reactions++;
+    return telegramOk(true);
+  }));
+  const delivered = await waitFor(() => h.sent[0]);
+  const entry = delivered.message ? customEntry(delivered.text, "pi-bots-telegram") : userEntry(delivered.text);
+  const read = Inbox.prototype.readFileArtifact;
+  t.mock.method(Inbox.prototype, "readFileArtifact", async function (this: Inbox, ...args: Parameters<Inbox["readFileArtifact"]>) {
+    const bytes = await read.call(this, ...args);
+    const record = (await s.observeState())?.messages["telegram:710:42:7"];
+    if (record && !isGitHubRecord(record) && record.feedback?.status === "attempted") {
+      entered.release();
+      await resume.promise;
+    }
+    return bytes;
+  });
+  s.entries.push(entry);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  s.setIdle(false);
+  await s.settled();
+  try {
+    await entered.promise;
+    for (const enabled of [false, true]) {
+      s.selections.push("Telegram", 0, "Outgoing messages & feedback", "Send messages & feedback", enabled ? "Allowed" : "Blocked");
+      await s.command("bot-config");
+      assert.equal((await s.observeState())?.telegram?.config.writesEnabled, enabled);
+    }
+  } finally { resume.release(); }
+  await clock.scheduled();
+  assert.equal(reactions, 0);
+  await clock.tick();
+  await waitFor(() => reactions === 1);
+  assert.equal(h.sent.length, 1);
+});
+
+for (const stage of ["getFile", "download"]) test("Telegram rechecks sender access after " + stage + " before continuing file reception", async t => {
+  const blocked = gate<void>();
+  let downloads = 0;
+  const finish = gate<void>();
+  let offset: unknown;
+  const { s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
+    if (method === "getUpdates") {
+      offset = body.offset;
+      return offset ? untilAborted(signal) : telegramOk([{ update_id: 1, message: fileMessage(7) }]);
+    }
+    if (method === stage) {
+      blocked.release();
+      await Promise.race([finish.promise, untilAborted(signal)]);
+    }
+    if (method === "getFile") return telegramOk({ ...telegramDocument, file_path: "files/report.bin" });
+    assert.equal(method, "download");
+    downloads++;
+    return new Response("bytes");
+  }));
+  await blocked.promise;
+  try {
+    s.selections.push("Telegram", 0, "Allowed senders", "Sender 42", "Remove sender");
+    await s.command("bot-config");
+    assert.deepEqual((await s.observeState())?.telegram?.config.senders, {});
+  } finally { finish.release(); }
+  await waitFor(() => offset === 2);
+  assert.equal(downloads, stage === "getFile" ? 0 : 1);
+  assert.deepEqual((await s.observeState())?.messages, {});
+});
+
 for (const failure of ["pause", "storage"]) test("Telegram holds an attachment update on " + failure, async t => {
   if (failure === "storage") t.mock.method(Inbox.prototype, "storeFile", async () => { throw new Error("disk full"); });
   let downloading = false;
@@ -4998,10 +5099,15 @@ test("Telegram binds a file intent to the authorized snapshot, not the mutable l
     await waitFor(() => uploads.length);
     assert.deepEqual(await publish(), { status: "uncertain" });
     assert.partialDeepStrictEqual((await s.upload("concurrent", attachment)).structuredContent, { status: "failed" });
+    s.selections.push("Telegram", 0, "Outgoing messages & feedback", "Send local files", "Not allowed");
+    await s.command("bot-config");
+    assert.equal((await s.observeState())?.telegram?.config.uploadsEnabled, undefined);
   } finally { complete.release(); }
   const result = await first;
   assert.deepEqual(result, { status: "published", registered: true, reference: "telegram:710:42:0:81" });
   assert.deepEqual(Buffer.from(await uploads[0].arrayBuffer()), bytes);
+  s.selections.push("Telegram", 0, "Outgoing messages & feedback", "Send local files", "Allowed");
+  await s.command("bot-config");
   s.setCwd(root);
   assert.deepEqual(await publish(), { status: "uncertain" });
   await writeFile(path, bytes);
@@ -5080,6 +5186,47 @@ test("bot_send discovers authorized conversations and publishes from a local tur
   await s.command("bot-stop");
   assert.deepEqual((await s.reply("paused", undefined, undefined, "telegram:710:-22:0")).structuredContent,
     { status: "failed", reason: "not_authorized" });
+});
+
+for (const permission of ["Send messages & feedback", "Send local files"]) test("Telegram fences preparation across revoke and regrant: " + permission, async t => {
+  const entered = gate<void>();
+  const resume = gate<void>();
+  let sends = 0;
+  const calls: string[] = [];
+  const transport = telegramFixture(async (method, _body, signal) => {
+    if (method === "getUpdates") return untilAborted(signal);
+    if (method === "getChat") {
+      entered.release();
+      await Promise.race([resume.promise, untilAborted(signal)]);
+      return telegramOk(forum);
+    }
+    sends++;
+    return telegramOk({});
+  });
+  const { h, s } = await standaloneSession(t, (input, init) => {
+    calls.push(String(input).split("/").at(-1)!);
+    return transport(input, init);
+  }, true, true);
+  calls.length = 0;
+  const lock = new TelegramAccounts(h.dir).staleLocks();
+  const upload = permission === "Send local files";
+  const path = join(await uploadDirectory(t), "report.txt");
+  await writeFile(path, "report");
+  const work = s.execute({ destination: "telegram:710:-1001:1", body: "report", ...(upload && { attachment: { path } }) });
+  try {
+    await entered.promise;
+    for (const enabled of [false, true]) {
+      s.selections.push("Telegram", 0, "Outgoing messages & feedback", permission, enabled ? "Allowed" : upload ? "Not allowed" : "Blocked");
+      await s.command("bot-config");
+      const config = (await s.observeState())!.telegram!.config;
+      assert.equal(upload ? !!config.uploadsEnabled : config.writesEnabled, enabled);
+    }
+    assert.deepEqual(new TelegramAccounts(h.dir).staleLocks(), lock);
+    assert.deepEqual(calls.filter(m => ["getMe", "getWebhookInfo", "getUpdates"].includes(m)), []);
+  } finally { resume.release(); }
+  assert.deepEqual((await work).structuredContent, { status: "failed", reason: "authority_changed" });
+  assert.deepEqual((await s.observeState())?.replies, {});
+  assert.equal(sends, 0);
 });
 
 for (const change of ["rename", "close", "remove"] as const) test("Telegram rechecks the observed route after getChat: " + change, async t => {
@@ -6008,19 +6155,34 @@ for (const pairing of [false, true]) test("Telegram reconnect applies queued rev
   assert.deepEqual(saved.messages, {});
 });
 
-test("switching Telegram bots preserves each bot’s own permissions", async t => {
+for (const interruption of [undefined, "owner", "runtime", "inbox"]) test("Telegram replacement: " +
+  (interruption ? "recover after failed " + interruption + " write" : "preflight preserves the listener; switching preserves each bot’s own permissions"), async t => {
   const otherToken = "711:synthetic_second_token";
+  let webhook = false;
   let polls = 0;
-  const firstFetch = telegramFixture(async (method, _body, signal) => {
+  const polling = gate<AbortSignal>();
+  const membership = gate<void>();
+  const message = gate<void>();
+  const firstFetch = telegramFixture(async (method, _, signal) => {
     assert.equal(method, "getUpdates");
     polls++;
+    polling.release(signal);
+    if (!interruption && polls === 1) {
+      await Promise.race([membership.promise, untilAborted(signal)]);
+      return telegramOk([{ update_id: 1, my_chat_member: { chat: forum, date: 1_800_000_000, from: telegramHuman,
+        old_chat_member: { user: telegramBot, status: "left" }, new_chat_member: { user: telegramBot, status: "member" } } }]);
+    }
+    if (!interruption && polls === 2) {
+      await Promise.race([message.promise, untilAborted(signal)]);
+      return telegramOk([{ update_id: 2, message: { chat: privateChat, date: 1_800_000_001, message_id: 7, from: telegramHuman, text: "Hello" } }]);
+    }
     return untilAborted(signal);
   });
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     if (url.pathname.split("/")[1] === "bot" + otherToken) {
       const method = url.pathname.split("/")[2];
-      if (method === "getWebhookInfo") return telegramOk({ url: "" });
+      if (method === "getWebhookInfo") return telegramOk({ url: webhook ? "https://fixture.invalid/" : "" });
       assert.equal(method, "getMe");
       return telegramOk({ ...telegramBot, id: 711, username: "Second_bot" });
     }
@@ -6033,13 +6195,78 @@ test("switching Telegram bots preserves each bot’s own permissions", async t =
   const first = await seedTelegram(s.inbox, id, s.file, accounts);
   first.telegram.config.activityChatId = "42";
   first.telegram.config.metadata = { self: { name: "Old identity", username: "Review_bot", usernames: ["review_bot"] }, senders: {}, chats: {} };
-  await s.inbox.saveState({ ...first, telegram: { ...first.telegram, active: false, config: { ...first.telegram.config, writesEnabled: false } } });
+  first.telegram.config.writesEnabled = false;
+  await s.inbox.saveState(first);
   await accounts.importToken(otherToken);
   await s.start();
-  s.selections.push("Telegram", "@Second_bot", "Connect to this session");
-  s.confirmations.push(true); // replace, then cancel initial pairing
+  const signal = await polling.promise;
+  const original = accounts.bindingSnapshot("710");
+  const connect = async (label = "Connect to this session", confirmation: boolean | Promise<boolean> = true) => {
+    s.selections.push("Telegram", "@Second_bot", label);
+    s.confirmations.push(confirmation);
+    await s.command("bot-config");
+  };
+  const connectDuring = async (update: ReturnType<typeof gate<void>>, nextPoll: number) => {
+    const confirm = gate<boolean>();
+    const confirmations = s.confirmationTitles.length;
+    const attempt = connect(undefined, confirm.promise);
+    try {
+      await waitFor(() => s.confirmationTitles.length > confirmations);
+      update.release();
+      await waitFor(() => polls === nextPoll);
+      return (await s.observeState())!.telegram!;
+    } finally {
+      confirm.release(true);
+      await attempt;
+    }
+  };
+  if (!interruption) {
+    webhook = true;
+    await connect();
+    assert.ok(s.notifications.some(message => message.includes("webhook is active")));
+    assert.deepEqual(accounts.bindingSnapshot("710"), original);
+    assert.equal(signal.aborted, false);
+    assert.equal(accounts.reservation("711"), undefined);
+    webhook = false;
+    await connectDuring(membership, 2);
+    assert.equal(accounts.reservation("711"), undefined);
+    assert.notEqual((await s.observeState())?.telegram?.policyRevision, original.configuration.revision);
+  } else {
+    if (interruption === "inbox") {
+      const save = Inbox.prototype.saveState;
+      const fault = t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState) {
+        if (next.telegram?.config.botId === "711") throw new Error("interrupted");
+        await save.call(this, next);
+      });
+      try { await connect(); } finally { fault.mock.restore(); }
+      assert.ok(s.notifications.some(message => message.includes("Inbox storage failed")));
+    } else {
+      const link = fsSync.linkSync;
+      const fault = t.mock.method(fsSync, "linkSync", (...args: Parameters<typeof link>) => {
+        if (args[1] === join(h.dir, "pi-bots", "telegram", interruption + "-711")) throw new Error("interrupted");
+        link(...args);
+      });
+      syncBuiltinESMExports();
+      try { await connect(); } finally { fault.mock.restore(); syncBuiltinESMExports(); }
+    }
+    assert.equal(signal.aborted, true);
+    assert.equal(accounts.reservation("710"), undefined);
+    assert.equal(accounts.reservation("711")?.sessionId, interruption === "owner" ? undefined : id);
+    assert.equal((await s.inbox.peekState())?.telegram?.config.assignmentId, original.reservation?.assignmentId);
+    await s.start();
+    await s.reportStatus();
+    assert.match(s.notifications.at(-1)!, interruption === "owner" ? /reconnect in/ : /Finish setup/);
+    assert.ok(!s.notifications.some(message => message.includes("moved to another session")));
+  }
   s.cancelTelegramWaits.push(true);
-  await s.command("bot-config");
+  if (interruption) await connect(interruption !== "owner" ? "Finish setup" : undefined);
+  else {
+    const before = (await s.observeState())!.telegram!;
+    const after = await connectDuring(message, 3);
+    assert.notDeepEqual(after.config.metadata, before.config.metadata);
+    assert.equal(after.policyRevision, before.policyRevision);
+  }
+  assert.equal(signal.aborted, true);
   const current = await s.inbox.peekState();
   assert.ok(hasTelegram(current) && current.telegram.config.botId === "711");
   assert.equal(current.telegram.config.metadata?.self, undefined, "a different bot never inherits profile metadata");
@@ -6047,12 +6274,13 @@ test("switching Telegram bots preserves each bot’s own permissions", async t =
   assert.equal(accounts.bindingSnapshot("710").configuration.policy.writesEnabled, false);
   assert.equal(accounts.reservation("710"), undefined);
   assert.equal(accounts.reservation("711")?.sessionId, id);
+  if (interruption) return;
   s.selections.push("Telegram", "@Review_bot", "Outgoing messages & feedback", "Send local files", "Allowed");
   await s.command("bot-config");
   assert.equal(accounts.bindingSnapshot("710").configuration.policy.uploadGrant?.scope, "profile");
   assert.equal(accounts.reservation("710"), undefined);
-  assert.equal(polls, 0);
-  for (const count of [1, 2]) {
+  assert.equal(polls, 3);
+  for (const count of [4, 5]) {
     s.selections.push("Telegram", "@Review_bot", "Connect to this session");
     await s.command("bot-config");
     await waitFor(() => polls === count);

@@ -26,6 +26,22 @@ there is no remote fencing token, task migration or exactly-once handover.
 A crash during the transfer leaves an inert assignment that can finish setup.
 Registry and creation-account recovery remain separate.
 
+### Replacing a different bot in the destination
+
+Under [bot-owned policy](0031-telegram-bot-policy.md), ordinary policy edits
+can reuse a verified operation. Replacing A with B instead changes ownership.
+Check B's identity and webhook without acquiring its operation or consuming
+updates. Under session serialization then registry authority, validate the
+saved destination, exact owners, credential generations, policy revisions,
+B's observed operation and any managed setup evidence before revoking A.
+Release A before assigning B so the destination never owns both. Settle A's
+captured operation outside both locks, then apply B's own settings under its
+fresh claim. Do not separately clear the session binding or copy A's grants.
+
+These files cannot change atomically. Interruption after revocation requires
+explicit reconnection if no owner was saved, or completion of B's setup if it
+was. Never roll back to A's revoked authority. Verify B again at startup.
+
 ## Consequences
 
 The registry remains profile-local and no new service, persisted schema or
@@ -35,7 +51,9 @@ their existing safeguards. Live transport behavior requires verification.
 
 ## References
 
-[Telegram Bot API getUpdates](https://core.telegram.org/bots/api#getupdates) ·
+[Telegram Bot API getMe](https://core.telegram.org/bots/api#getme) ·
+[getWebhookInfo](https://core.telegram.org/bots/api#getwebhookinfo) ·
+[getUpdates](https://core.telegram.org/bots/api#getupdates) ·
 [Account ownership](../../extensions/telegram/accounts.ts) ·
 [Runtime](../../extensions/telegram/runtime.ts) ·
 [Current behavior](../telegram.md).

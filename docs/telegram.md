@@ -24,7 +24,15 @@ Closing or pausing a session does not release its assignment. Select **Move to t
 
 Each new assignment starts with fresh reception cutoffs, never earlier than existing grants. No history, pending work or execution moves. Old updates may be skipped and [old buttons](#telegram-inline-buttons) cannot authorize new input. The original session can keep running but reopening it cannot reclaim the bot.
 
-Switching bots is not atomic: an interruption can leave the previous bot disconnected and the new one inactive. Settings changes can interrupt listening. If assignment or first pairing was saved but activation was not, select the bot again and **Finish setup** or explicitly resume. See [ownership and recovery](#credentials-ownership-and-recovery).
+When you replace A with B, Pi checks B's identity and webhook without polling it, then rechecks both assignments and settings before disconnecting A. If these checks fail, Pi leaves A alone. B still has to connect after the switch. If B needs pairing, cancelling it leaves B assigned but not listening.
+
+The switch is not atomic. After Pi releases A it cannot automatically restore that connection. If interrupted, check **Telegram** in `/bot-config`: choose **Finish setup** for an incomplete assignment, or connect the intended bot if none is assigned. See [ownership and recovery](#credentials-ownership-and-recovery).
+
+### Changing settings while connected
+
+To keep messages flowing when you change access, group reception, outgoing permissions or typing scope, Pi can reuse a verified listener. If none is ready, Pi applies the change under exclusive access and may restart listening. A paused bot stays paused. Pairing, changing credentials or assignments, pausing and resuming still require exclusive access.
+
+Changing any of these settings stops typing updates for the rest of the current turn. Revoking permission can block pending sends or feedback even if you immediately restore it. New work uses current permissions. [Already-submitted requests](behavior.md#publishing-messages) can still complete.
 
 ### Optional automatic bot creation
 

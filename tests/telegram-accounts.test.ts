@@ -523,6 +523,46 @@ test('moved session cannot detach a newer assignment and claims for one session 
   assert.deepEqual(accounts.reservation('100'), moved.owner);
 });
 
+test('replacement validates both assignments before fencing either live receiver', async t => {
+  const { accounts, calls } = fixture(t);
+  await accounts.importToken(token);
+  await accounts.importToken('101:fixture_agent');
+  accounts.reserve('100', owner);
+  accounts.reserve('101', otherOwner);
+  const first = await accounts.open('100', owner);
+  const second = await accounts.open('101', otherOwner);
+  const snapshot = accounts.bindingSnapshot('101');
+  const replace = { botId: '100', owner, generation: accounts.bindingSnapshot('100').generation,
+    revision: accounts.bindingSnapshot('100').configuration.revision };
+  const transition = { replace, validate: async () => {} };
+  calls.length = 0;
+  await accounts.preflight('101', snapshot, new AbortController().signal);
+  assert.deepEqual(calls, ['getMe', 'getWebhookInfo']);
+  await assert.rejects(accounts.claimBinding('101', owner, snapshot, undefined, undefined, {
+    ...transition, replace: { ...replace, owner: { ...owner, assignmentId: otherOwner.assignmentId } },
+  }), /Current bot changed/);
+  await assert.rejects(accounts.claimBinding('101', owner, { ...snapshot, generation: replace.generation },
+    undefined, undefined, transition), /registration changed/);
+  await assert.rejects(accounts.claimBinding('101', owner, snapshot, undefined, undefined, {
+    replace, validate: async () => { throw new Error('stale session'); },
+  }), /stale session/);
+  await assert.rejects(accounts.claimBinding('101', owner, { ...snapshot, configuration: { ...snapshot.configuration, revision: replace.revision } },
+    undefined, undefined, transition), /settings changed/);
+  const cancellation = new AbortController();
+  await assert.rejects(accounts.claimBinding('101', owner, snapshot, cancellation.signal, undefined, {
+    replace, validate: async () => cancellation.abort(),
+  }), { name: 'AbortError' });
+  assert.ok(first.fence() && second.fence());
+  const claim = await accounts.claimBinding('101', owner, snapshot, undefined, undefined, transition);
+  assert.equal(first.fence(), false);
+  assert.equal(second.fence(), false);
+  await Promise.all([first.close(), second.close()]);
+  assert.equal(claim.fence(), true);
+  assert.equal(accounts.reservation('100'), undefined);
+  assert.deepEqual(accounts.reservation('101'), claim.owner);
+  await claim.close();
+});
+
 test('removal rejects credential changes, active locks and reassignment before detaching', async t => {
   const f = fixture(t);
   await f.accounts.importToken(token);

@@ -11,6 +11,7 @@ import { validTelegramBotConfiguration, type TelegramBotConfiguration, type Tele
 import { dirname, isAbsolute, join } from 'node:path';
 import { TelegramClient, authoredTelegramControl, type TelegramIdentity, type TelegramUpdate } from './telegram.ts';
 
+export type TelegramReplacement = { botId: string; owner: TelegramOwner; generation: string; revision: string };
 export type TelegramOwner = { sessionId: string; sessionFile?: string; assignmentId: string };
 export type TelegramAccount = {
   botId: string; username: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
@@ -425,11 +426,26 @@ export class TelegramAccounts {
     }, signal);
   }
 
+  /** Read-only checks: neither claim the runtime lock nor consume updates. */
+  async preflight(botId: string, snapshot: ReturnType<TelegramAccounts['bindingSnapshot']>, signal: AbortSignal) {
+    const credential = this.#credential(botId);
+    const fence = () => {
+      const current = this.#credential(botId);
+      return !signal.aborted && current?.role === 'agent' && current.role === snapshot.role &&
+        !current.needsAttention && current.generation === snapshot.generation && current.token === credential?.token;
+    };
+    if (!credential || !fence()) throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
+    await this.#verify(botId, new TelegramClient(credential.token, this.#fetcher, fence), signal);
+    signal.throwIfAborted();
+    if (!fence()) throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
+  }
+
   /** New assignment or explicitly confirmed move, including a held operation. */
-  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, snapshot: ReturnType<TelegramAccounts['bindingSnapshot']>, signal?: AbortSignal, setup?: ManagedTelegramSetup) {
+  async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, snapshot: ReturnType<TelegramAccounts['bindingSnapshot']>, signal?: AbortSignal, setup?: ManagedTelegramSetup,
+    transition?: { validate(): Promise<void>; replace?: TelegramReplacement }) {
     const observed = snapshot.reservation;
     const next = ownerOf({ ...destination, assignmentId: randomUUID() });
-    return this.#mutateRuntime(() => {
+    return this.#mutateRuntime(async () => {
       const account = this.#agent(botId);
       const verifiedSetup = () => {
         if (!setup) return true;
@@ -443,7 +459,18 @@ export class TelegramAccounts {
       if (!verifiedSetup()) throw new TelegramOwnershipError('Managed registration changed. Select the bot and pair it again.');
       const actual = this.reservation(botId);
       if (!sameAssignment(actual, observed)) throw new TelegramOwnershipError('Bot assignment changed. Select it again.');
-      if (this.reservations().some(r => r.botId !== botId && r.reservation.sessionId === next.sessionId)) {
+      if (actual?.sessionId === next.sessionId && actual.sessionFile && actual.sessionFile !== next.sessionFile) {
+        throw new TelegramOwnershipError('Bot assignment belongs to another session file. Check ownership before continuing.');
+      }
+      const replace = transition?.replace;
+      const previous = replace && this.bindingSnapshot(replace.botId);
+      if (replace && previous && (replace.botId === botId || actual?.sessionId === next.sessionId || replace.owner.sessionId !== next.sessionId ||
+          (replace.owner.sessionFile && replace.owner.sessionFile !== next.sessionFile) ||
+          !sameAssignment(previous.reservation, replace.owner) || previous.configuration.revision !== replace.revision ||
+          previous.generation !== replace.generation)) {
+        throw new TelegramOwnershipError('Current bot changed. Select it again.');
+      }
+      if (this.reservations().some(r => r.botId !== botId && r.botId !== replace?.botId && r.reservation.sessionId === next.sessionId)) {
         throw new TelegramOwnershipError('This session already has another bot assignment. Disconnect or repair it first.');
       }
       if (account.generation !== snapshot.generation || account.role !== snapshot.role) {
@@ -457,8 +484,12 @@ export class TelegramAccounts {
       if (!account.policyInitialized || !configuration || configuration.revision !== snapshot.configuration.revision) {
         throw new TelegramOwnershipError('Telegram settings changed. Select the bot again.');
       }
-      // Revoke the assignment before replacing the observed lock. Interruption
-      // leaves an inert assignment recoverable through the normal setup flow.
+      // Only local snapshot validation under the session writer and registry lock.
+      if (transition) await transition.validate();
+      signal?.throwIfAborted();
+      // Never give the destination two owners. From here, interruption means
+      // reconnect or finish setup, not rollback to a revoked assignment.
+      if (replace) this.#delete('owner-' + replace.botId);
       this.#write('owner-' + botId, next, !!actual);
       if (held) this.#delete(held.name);
       const lock = this.#bindingLock(botId, next);
@@ -601,6 +632,13 @@ export class TelegramAccounts {
     return this.#mutateRuntime(() => this.#bindingLock(botId, owner), signal);
   }
 
+  async #verify(botId: string, client: TelegramClient, signal?: AbortSignal) {
+    const identity = await client.getMe(signal);
+    if (identity.botId !== botId) throw new TelegramOwnershipError('Telegram credential does not match the registered bot ID.');
+    if ((await client.getWebhookInfo(signal)).active) throw new TelegramOwnershipError('Telegram webhook is active; polling was not started.');
+    return identity;
+  }
+
   async open(botId: string, owner?: TelegramOwner, signal?: AbortSignal): Promise<TelegramOperation> {
     const { credential, fence: ownsLock, close } = await this.#mutateRuntime(() => {
       const saved = this.#credential(botId);
@@ -620,9 +658,7 @@ export class TelegramAccounts {
     try {
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const client = new TelegramClient(credential.token, this.#fetcher, fence);
-      const identity = await client.getMe(signal);
-      if (identity.botId !== botId) throw new Error('Telegram credential does not match the registered bot ID.');
-      if ((await client.getWebhookInfo(signal)).active) throw new Error('Telegram webhook is active; polling was not started.');
+      const identity = await this.#verify(botId, client, signal);
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const state = { identity, role: credential.role };
       const operation = { get identity() { return state.identity; }, client, fence, close };
