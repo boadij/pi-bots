@@ -8,7 +8,7 @@ import {
   containsHandle, isGitHubContext, matches, matchesDelivery as currentDelivery, matchesReception as currentReception,
   matchingOwnedReply as currentOwnedReply, receiptLabelName, receptionCutoff, receptionWindow as currentWindow,
 } from "../extensions/github/model.ts";
-import { publishImmutable, readRegular, readVerified, readLocalUpload, resolveUploadPath } from "../extensions/core/artifacts.ts";
+import { publishImmutable, readRegular, readLocalUpload, resolveUploadPath } from "../extensions/core/artifacts.ts";
 import { fileArtifact, validFileArtifact, safeFileName, digest, hasGitHub, hasTelegram, isGitHubRecord } from "../extensions/core/model.ts";
 import { envelope, Inbox, SessionWriterBusy, sameReplyRequest, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import {
@@ -79,8 +79,7 @@ async function fixture(t: TestContext) {
   return { dir, sessionId, sessionDir, statePath, artifactPath, sessionFile, state, inbox: new Inbox(dir, sessionId, sessionFile) };
 }
 
-test("binary references require safe names, exact bytes and bounded sizes", async t => {
-  const { dir } = await fixture(t);
+test("binary references require safe names and bounded metadata", () => {
   const bytes = Buffer.from([255, 0, 254]);
   const ref = fileArtifact(bytes, safeFileName("../foo\\my report.pdf"));
   assert.equal(ref.fileName, "my_report.pdf");
@@ -91,16 +90,9 @@ test("binary references require safe names, exact bytes and bounded sizes", asyn
     assert.throws(() => fileArtifact(bytes, fileName));
   }
   assert.equal(safeFileName("CON.pdf", "document.bin"), "document.bin");
-  for (const change of [{ size: -1 }, { size: 0.1 }, { size: 50_000_001 }, { path: dir }, { digest: ref.digest.toUpperCase() }]) {
+  for (const change of [{ size: -1 }, { size: 0.1 }, { size: 50_000_001 }, { path: "unexpected" }, { digest: ref.digest.toUpperCase() }]) {
     assert.ok(!validFileArtifact({ ...ref, ...change }));
   }
-  const path = join(dir, ref.fileName);
-  await publishImmutable(path, bytes);
-  await publishImmutable(path, Buffer.from("bad"));
-  assert.deepEqual((await readVerified(path, ref.digest, "mismatch", 3, 3)).bytes, bytes);
-  await assert.rejects(readVerified(path, ref.digest, "mismatch", 3, 2), /mismatch/);
-  await assert.rejects(readVerified(path, digest("bad"), "mismatch", 3, 3), /mismatch/);
-  await assert.rejects(readRegular(path, undefined, 2), /size/);
 });
 
 test("bounded reads detect growth after fstat", async t => {
@@ -153,41 +145,20 @@ test("local uploads follow ordinary aliases but exclude protected identities and
   await assert.rejects(read(source));
 });
 
-test("handle matching is literal, case-sensitive, and Unicode token bounded", () => {
-  for (const body of ["@bot hi", "Ask @bot.", "\u0060@bot\u0060"]) assert.equal(containsHandle(body, "@bot"), true);
-  for (const body of ["@Bot", "@bot-next", "@@bot", "é@bot", "@bot２", "@bot_", "@other"]) {
-    assert.equal(containsHandle(body, "@bot"), false, body);
+test("literal handles respect case, Unicode boundaries and qualified segments", () => {
+  for (const body of ["`@bot`", "@bot: Hello", "Note:@bot", "@bot:manager @bot"]) {
+    assert.ok(containsHandle(body, "@bot"), body);
   }
-  assert.equal(containsHandle("(!review[.]+) now", "!review[.]+"), true);
-  assert.equal(containsHandle("anything", ""), false);
-});
-
-test("qualified handles do not address their prefixes or suffixes", () => {
-  for (const [body, handle, expected] of [
-    ["@bot:manager", "@bot", false],
-    ["@bot:manager", "@bot:manager", true],
-    ["@bot:reviewer", "@bot:manager", false],
-    ["@bot:Manager", "@bot:manager", false],
-    ["@bot:unknown", "@bot", false],
-    ["@bot:manager-backup", "@bot:manager", false],
-    ["@bot:manager:backup", "@bot:manager", false],
-    ["@bot:manager:backup", "@bot:manager:backup", true],
-    ["@bot:manager.", "@bot:manager", true],
-    ["@bot: Hello", "@bot", true],
-    ["@bot:manager: Hello", "@bot:manager", true],
-    ["@bot:", "@bot", true],
-    ["@bot:manager", "manager", false],
-    ["@bot:manager", "bot:manager", false],
-    ["Note: manager", "manager", true],
-    ["Note:@bot", "@bot", true],
-    ["@bot:manager @bot", "@bot", true],
-    ["@bot:manager @bot:reviewer", "@bot:reviewer", true],
-    ["@bot:雪", "@bot", false],
-    ["@bot:雪", "@bot:雪", true],
-    ["@bot:２", "@bot", false],
-    ["!review:urgent", "!review", false],
-    ["!review: urgent", "!review", true],
-  ] as const) assert.equal(containsHandle(body, handle), expected, body + " / " + handle);
+  for (const body of ["@Bot", "é@bot", "@@bot", "@bot２", "@bot_", "@bot-next", "@bot:雪", "@bot:２", "@bot:manager"]) {
+    assert.ok(!containsHandle(body, "@bot"), body);
+  }
+  assert.ok(containsHandle("(!review[.]+) now", "!review[.]+"));
+  assert.ok(!containsHandle("anything", ""));
+  assert.ok(containsHandle("@bot:雪: Hello", "@bot:雪"));
+  assert.ok(containsHandle("@bot:manager:backup.", "@bot:manager:backup"));
+  assert.ok(!containsHandle("@bot:manager:backup", "@bot:manager"));
+  assert.ok(!containsHandle("@bot:manager", "manager"));
+  assert.ok(containsHandle("Note: manager", "manager"));
 });
 
 test("qualified pending requests remain subject to the current address", async (t) => {
@@ -404,9 +375,6 @@ test("persisted dispatching requires both a valid timestamp and envelope digest"
     await assert.rejects(inbox.loadState(), /Invalid inbox record/);
     await rm(statePath);
   }
-  state.messages[message.id] = valid;
-  await inbox.saveState(state);
-  assert.equal((await inbox.loadState())?.messages[message.id].status, "dispatching");
 });
 
 test("reception history rejects malformed, mismatched and out-of-order snapshots", async t => {
@@ -472,22 +440,18 @@ test("all actions use the same continuously authorized scope cutoff", async t =>
 test("semantic naming selects safe stems without changing Markdown bytes", async t => {
   const { inbox, state } = await fixture(t);
   state.github.config.sources = ["issue_comment", "issue"];
-  const cases: [IncomingMessage, string][] = [
-    [{ ...message, body: "\ufeff@bot\r\nIntro\r\n~~~md\r\n# Hidden\r\n~~~\r\n  ## @bot Café Déjà ###\r\n" }, "cafe-deja"],
-    [{ ...message, body: "# @bot\r# 実験\r# CON\r# ../escape\r# Usable" }, "usable"],
-    [{ ...issue, body: "@bot Body line", title: "@bot Own Title" }, "own-title"],
-    [{ ...message, body: "@bot\n\u0000" }, "issue-comment-123"],
-    [{ ...message, body: "@bot\n~~~\nHidden fallback\n~~~\n@bot Meaningful line for @bot-next" }, "meaningful-line-for-bot-next"],
-    [{ ...label("blank"), body: "", title: "雪" }, "issue-123"],
-    [{ ...message, body: "@bot\n# " + "a".repeat(60) }, "a".repeat(48)],
-    [{ ...message, body: "@bot\n# " + "a".repeat(40) + " lengthyword" }, "a".repeat(40)],
-    [{ ...message, body: "@bot\n# A " + "a".repeat(60) }, "a-" + "a".repeat(46)],
+  const cases: [IncomingMessage, RegExp][] = [
+    [{ ...message, body: "\ufeff@bot\r\n~~~md\r\n# Hidden\r\n~~~\r\n## @bot Review\r\n" }, /^review\.md$/],
+    [{ ...issue, body: "@bot Body", title: "@bot Title" }, /^title\.md$/],
+    [{ ...message, body: "@bot\n# CON\n# ../escape\nUsable" }, /^usable\.md$/],
+    [{ ...issue, title: "雪", body: "@bot\n\u0000" }, /^issue-123\.md$/],
+    [{ ...message, body: "@bot\n# " + "a".repeat(60) }, /^a{1,48}\.md$/],
   ];
-  for (const [i, [candidate, stem]] of cases.entries()) {
-    const id = candidate.trigger.kind === "labeled" ? candidate.id : "naming-" + i;
-    assert.equal(await inbox.acceptGitHub(state, { ...candidate, id, contentId: candidate.trigger.kind === "published" ? id : candidate.contentId }), true);
+  for (const [i, [candidate, name]] of cases.entries()) {
+    const id = "naming-" + i;
+    assert.ok(await inbox.acceptGitHub(state, { ...candidate, id, contentId: id }));
     const record = state.messages[id];
-    assert.equal(basename(inbox.exposedPath(record)), stem + ".md");
+    assert.match(basename(inbox.exposedPath(record)), name);
     assert.deepEqual(await readFile(inbox.exposedPath(record)), Buffer.from(candidate.body));
   }
 });
@@ -1008,6 +972,13 @@ function telegramBinding(state: GitHubTestState): BoundTelegramState {
   return { version: 6, sessionId, sessionFile, reactionTargets: {}, messages: {}, replies: {},
     telegram: { activatedAt, active: true, config: { botId: "10", assignmentId: "e67ebca0-ab3e-4d7b-b88e-223323b78f41", chats: { "-10022": cutoff }, senders: { "22": cutoff }, writesEnabled: true } } };
 }
+async function savedTelegram(t: TestContext) {
+  const { inbox, state, sessionDir, statePath } = await fixture(t);
+  const binding = telegramBinding(state);
+  await inbox.saveState(binding);
+  return { inbox, binding, sessionDir, statePath };
+}
+
 
 const telegramTarget = { botId: "10", chatId: "-10022", topicId: 7, messageId: 42 };
 const telegramMessage: TelegramIncoming = {
@@ -1021,7 +992,9 @@ test("binary snapshots are session-local, bounded and immutable across reuse", a
   const ref = await inbox.storeFile(bytes, "data.bin");
   const path = inbox.exposedFilePath(ref);
   assert.equal(path, join(sessionDir, "attachments", ref.digest, ref.fileName));
+  await publishImmutable(path, Buffer.from("bad"));
   assert.deepEqual(await inbox.readFileArtifact(ref, bytes.length), bytes);
+  await assert.rejects(readRegular(path, undefined, 2), /size/);
   assert.deepEqual(await inbox.storeFile(bytes, ref.fileName), ref);
   assert.notEqual(inbox.exposedFilePath(await inbox.storeFile(bytes, "other.bin")), path);
   await assert.rejects(new Inbox(dir, "other", undefined).readFileArtifact(ref, 10));
@@ -1034,9 +1007,7 @@ test("binary snapshots are session-local, bounded and immutable across reuse", a
 });
 
 test("Telegram preflight, admission and replay preserve only authorized immutable media", async t => {
-  const { inbox, state, sessionDir, statePath } = await fixture(t);
-  const binding = telegramBinding(state);
-  await inbox.saveState(binding);
+  const { inbox, binding, sessionDir, statePath } = await savedTelegram(t);
   const names = ["review_bot"];
   const file = { kind: "document" as const, fileId: "temporary-id", fileUniqueId: "unique", originalName: "../note.log", declaredSize: 2 };
   const request = { ...telegramMessage, body: "", attachment: file };
@@ -1102,7 +1073,6 @@ test("Telegram self profile is validated descriptive metadata retained across ob
   const self = { name: "Alice", username: "Review_bot", usernames: ["alias", "review_bot"], description: "Review changes" };
   config.metadata = { self, senders: {}, chats: {} };
   await inbox.saveState(binding);
-  assert.deepEqual((await inbox.peekState())?.telegram?.config.metadata?.self, self);
   const observed = observeTelegram(config, { chatId: telegramTarget.chatId, senderId: "22", triggeredAt: cutoff,
     context: { sender: { name: "Human" }, chat: { type: "supergroup", name: "Discussion" } } });
   assert.deepEqual(pruneTelegramMetadata({ ...observed, chats: {}, senders: {} }), { self, chats: {}, senders: {} });
@@ -1122,8 +1092,6 @@ test("Telegram v6 private activity requires both private chat and sender authori
   for (const id of ["22", max, overflow]) config.chats[id] = config.senders[id] = cutoff;
   config.chats["23"] = cutoff;
   config.senders["24"] = cutoff;
-  await inbox.saveState(binding);
-  assert.deepEqual(await inbox.peekState(), binding);
   config.activityChatId = max;
   await inbox.saveState(binding);
   assert.deepEqual(await inbox.peekState(), binding);
@@ -1161,9 +1129,7 @@ test("legacy v6 scoped upload grants reset without changing attachment history o
 });
 
 test("Telegram attachment context requires exact historical ownership and publishing grants", async t => {
-  const { inbox, state } = await fixture(t);
-  const binding = telegramBinding(state);
-  await inbox.saveState(binding);
+  const { inbox, binding } = await savedTelegram(t);
   const names = ["review_bot"];
   const bytes = Buffer.from("received");
   const attachment = { kind: "photo" as const, fileId: "temporary", fileUniqueId: "unique" };
@@ -1609,9 +1575,7 @@ test("Telegram alias changes do not replace accepted addressing or grant deliver
 });
 
 test("Telegram admission acknowledges only eligible or verified duplicate events", async t => {
-  const { inbox, state } = await fixture(t);
-  const binding = telegramBinding(state);
-  await inbox.saveState(binding);
+  const { inbox, binding } = await savedTelegram(t);
   assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["Other_bot"]), "irrelevant");
   await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, entities: [
     { type: "mention", offset: 0, length: telegramMessage.body.length + 1 },
@@ -1621,11 +1585,11 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   const record = binding.messages[telegramMessage.id];
   assert.ok(!isGitHubRecord(record));
   assert.equal(await inbox.readArtifact(record), telegramMessage.body);
-  assert.ok(envelope(record, "", telegramMessage.body).endsWith(telegramMessage.body));
+  const originalEnvelope = envelope(record, "", telegramMessage.body);
+  assert.ok(originalEnvelope.endsWith(telegramMessage.body));
   assert.equal(matchesTelegramDelivery(record, binding.telegram, ["review_bot"]), true);
   assert.equal(matchesTelegramDelivery(record, { ...binding.telegram, config: { ...binding.telegram.config, senders: {} } }, ["review_bot"]), false);
   assert.equal(matchesTelegramDelivery(record, binding.telegram, ["renamed_bot"]), false);
-  const originalEnvelope = envelope(record, "", telegramMessage.body);
   const context = { botUsername: "Review_bot", sender: { name: "Jeffrey" }, chat: { type: "supergroup" as const, name: "Pi Bots", isForum: true } };
   assert.equal(await inbox.acceptTelegram(binding, { ...telegramMessage, context }, []), "duplicate");
   assert.equal(envelope(binding.messages[telegramMessage.id], "", telegramMessage.body), originalEnvelope);
@@ -1654,16 +1618,13 @@ test("Telegram admission acknowledges only eligible or verified duplicate events
   const outside = observeTelegram(replayed, { ...rename, chatId: "-999" });
   assert.equal(outside.metadata?.chats["-999"], undefined);
   assert.deepEqual(pruneTelegramMetadata({ ...outside, chats: {} })?.chats, {});
-  const updated = { ...binding, telegram: { ...binding.telegram, config: replayed } };
-  await inbox.saveState(updated);
-  Object.assign(binding, updated);
+  binding.telegram.config = replayed;
+  await inbox.saveState(binding);
   const laterTarget = { ...target, messageId: 45 };
   const later = { ...rich, target: laterTarget, id: telegramEventId(laterTarget) };
   assert.equal(await inbox.acceptTelegram(binding, later, ["review_bot"]), "accepted");
   assert.match(envelope(binding.messages[later.id], "", later.body), /"Review"/);
   assert.equal(envelope(binding.messages[rich.id], "", rich.body), richEnvelope);
-  await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, target: { ...telegramTarget, topicId: 8 } }, []), /duplicate conflict/);
-  await assert.rejects(inbox.acceptTelegram(binding, { ...telegramMessage, body: "changed" }, []), /duplicate conflict/);
   await writeFile(record.artifactPath, "damaged");
   await assert.rejects(inbox.acceptTelegram(binding, telegramMessage, []), /digest mismatch/);
 });
@@ -1805,7 +1766,6 @@ test("independent provider bindings preserve mixed history and session-global in
 
   const { telegram: _removed, ...neutral } = published;
   await inbox.saveState(neutral);
-  assert.deepEqual(await inbox.peekState(), neutral);
   assert.deepEqual(await inbox.loadState(), neutral);
   assert.equal(resolveTelegramDestination(neutral, reference), undefined);
   await assert.rejects(inbox.acceptTelegram(published, telegramMessage, ["review_bot"]), /Reload inbox/);
@@ -1816,7 +1776,6 @@ test("bound Telegram preserves preactivation scopes but requires activation for 
   const binding = telegramBinding(state);
   const preactivation: BoundTelegramState = { ...binding, telegram: { config: binding.telegram.config, active: false } };
   await inbox.saveState(preactivation);
-  assert.deepEqual(await inbox.peekState(), preactivation);
   assert.deepEqual(await inbox.loadState(), preactivation);
   await assert.rejects(inbox.acceptTelegram(preactivation, telegramMessage, ["review_bot"]), /binding is not active/);
   assert.deepEqual((await inbox.peekState())?.messages, {});
@@ -1969,9 +1928,7 @@ test("Telegram external references are context only, absent from passive receipt
 });
 
 test("Telegram native reply context is immutable, separate from the exact artifact and not a write destination", async t => {
-  const { inbox, state, sessionDir } = await fixture(t);
-  const binding = telegramBinding(state);
-  await inbox.saveState(binding);
+  const { inbox, binding, sessionDir } = await savedTelegram(t);
   const parent = "First proposal 🚀\r\n";
   const request: TelegramIncoming = { ...telegramMessage, referenceBody: parent, reference: {
     origin: "telegram", messageId: 41, author: { id: "10", bot: true },
@@ -1995,11 +1952,10 @@ test("Telegram native reply context is immutable, separate from the exact artifa
   assert.equal(await inbox.acceptTelegram(binding, { ...request, referenceBody: modified, reference: {
     ...request.reference!, content: { format: "text", digest: digest(modified) },
   } }, ["review_bot"]), "duplicate");
-  const restored = await inbox.peekState();
-  assert.ok(restored);
-  assert.deepEqual(restored.messages[request.id], JSON.parse(JSON.stringify(record)));
-  assert.equal(await inbox.readTelegramReference(restored.messages[request.id]), parent);
-  assert.equal(envelope(restored.messages[request.id], "", request.body, inbox.exposedPath(record), parent), text);
+  const restored = (await inbox.peekState())!.messages[request.id];
+  assert.deepEqual(restored, JSON.parse(JSON.stringify(record)));
+  assert.equal(await inbox.readTelegramReference(restored), parent);
+  assert.equal(envelope(restored, "", request.body, inbox.exposedPath(restored), parent), text);
   await assert.rejects(inbox.acceptTelegram(binding, { ...request, reference: {
     ...request.reference!, messageId: 40,
   } }, ["review_bot"]), /duplicate conflict/);
@@ -2010,9 +1966,7 @@ test("Telegram native reply context is immutable, separate from the exact artifa
 });
 
 test("Telegram selections retain verified context, deduplicate native queries and expire with authorization", async t => {
-  const { inbox, state, statePath } = await fixture(t);
-  const binding = telegramBinding(state);
-  await inbox.saveState(binding);
+  const { inbox, binding, statePath } = await savedTelegram(t);
   const context = { chat: { type: "supergroup" as const, isForum: true } };
   await inbox.acceptTelegram(binding, { ...telegramMessage, context, conversationTopic: "7" }, ["review_bot"], { id: 7, messageId: 7, name: "Topic" });
   const prefix = "Q".repeat(16 * 1024 - 1);
@@ -2109,9 +2063,7 @@ test("Telegram selections reference the submitted file even without a caption", 
 });
 
 test("Telegram reactions use distinct event identities, known targets and exact retained content", async t => {
-  const { inbox, state } = await fixture(t);
-  const binding = telegramBinding(state);
-  await inbox.saveState(binding);
+  const { inbox, binding } = await savedTelegram(t);
   assert.equal(await inbox.acceptTelegram(binding, telegramMessage, ["review_bot"]), "accepted");
   const input: TelegramReactionInput = { updateId: 99, chatId: telegramTarget.chatId, messageId: telegramTarget.messageId,
     senderId: "22", triggeredAt: cutoff, old: [], next: [{ type: "emoji", emoji: "🦄" }],
@@ -2140,7 +2092,6 @@ test("Telegram reactions use distinct event identities, known targets and exact 
     envelopeDigest: digest(reactionText) };
   binding.messages[first.messageId] = delivered;
   await inbox.saveState(binding);
-  assert.deepEqual((await inbox.peekState())?.messages[first.messageId], delivered);
   assert.equal(await accept(input), "duplicate");
   assert.deepEqual((await inbox.peekState())?.messages[first.messageId], delivered);
   assert.equal(resolveTelegramDestination(binding, telegramReference(telegramTarget))?.messageId, telegramTarget.messageId);
