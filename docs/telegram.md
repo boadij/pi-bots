@@ -20,7 +20,7 @@ Cancel/Escape ends waiting without deleting a registered bot or completed assign
 
 On the first verified connection of a newly registered bot, Pi Bots makes one best-effort attempt to set a generated π-shaped avatar if Telegram confirms that no profile photo exists. Creation accounts, existing photos and registrations from before this feature are left untouched. Restarting, moving or resuming a bot does not regenerate its avatar. A failure does not interrupt communication.
 
-Choose **Set Pi Bots avatar** in the connected or paused bot's details to apply or restore its generated avatar after confirming replacement. The normalized primary Telegram handle determines the appearance; renaming alone never changes a photo. Generate a JPEG offline from the package directory with `node extensions/telegram/avatar.ts @example_bot avatar.jpg` (Node.js 24). No credentials are needed. Local source checkouts need `npm ci` for avatar generation only; Pi Bots loads and communicates without the JPEG encoder.
+Choose **Set Pi Bots avatar** in the connected or paused bot's details to apply or restore its generated avatar after confirming replacement. The normalized primary Telegram handle determines the character color, pastel background, expression and tilt. Renaming or upgrading Pi Bots alone never changes an existing photo; use **Set Pi Bots avatar** to apply the current design. Generate a JPEG offline from the package directory with `node extensions/telegram/avatar.ts @example_bot avatar.jpg` (Node.js 24). No credentials are needed. Local source checkouts need `npm ci` for avatar generation only; Pi Bots loads and communicates without the JPEG encoder.
 
 ### Reuse a bot in a different session
 
