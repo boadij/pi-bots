@@ -11,7 +11,7 @@ Before changing behavior, read the [product and design principles](docs/principl
 - Preserve repository/session isolation, authorization, verified provenance, credential/lifecycle fencing, durable delivery and recovery.
 - Delivery confirmation is not task completion. Do not promise exactly-once execution.
 - Fix root causes at the owning boundary. Preserve intentional behavior, justify narrow lint exceptions and avoid unrelated refactors.
-- Extract shared code only when concrete use cases justify it. Inspect affected callers and authoritative upstream contracts.
+- Apply [cross-provider parity](docs/principles.md#product) in design, implementation and review. Assess each capability or behavioral change across all integrations; reuse authoritative shared logic for demonstrated commonality and justify meaningful provider-specific deviations. Inspect affected callers and authoritative upstream contracts; avoid speculative abstractions.
 - Treat open design questions as proposals, not established requirements.
 
 ## Evidence-gated simplification
