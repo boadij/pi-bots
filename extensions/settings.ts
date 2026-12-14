@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Spacer, Text, decodePrintableKey, renderFakeCursor, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, visibleWidth, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { parseConversationRoot } from "./github/github.ts";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type GlobalSettings } from "./github/model.ts";
 
@@ -98,7 +98,6 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
   const container = new Container();
   container.addChild(new Text(theme.fg("accent", title), 0, 0));
   if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
-  container.addChild(new Spacer(1));
   container.addChild(child);
   if (hint) container.addChild(new Text(theme.fg("dim", hint), 0, 0));
   return Object.assign(container, {
@@ -134,14 +133,32 @@ export async function waitForTelegram(ctx: ExtensionContext, parent: AbortSignal
 }
 
 export type SettingsRow = { id: string; label: string; value?: string; description?: string };
+// Native SettingsList reserves a fixed label column. Keep values inline and
+// expose the complete selected row if it does not fit the current width.
+function actionList(items: SettingItem[], height: number, close: () => void) {
+  let width = Infinity;
+  const list = new SettingsList(items.map(item => {
+    const label = display(item.label + (item.currentValue ? " · " + item.currentValue : ""));
+    return {
+      ...item, label, currentValue: "",
+      get description() {
+        return [visibleWidth(label) > width - 2 ? label : undefined, item.description && display(item.description)]
+          .filter(Boolean).join("\n") || undefined;
+      },
+    };
+  }), height, getSettingsListTheme(), () => {}, close, { enableSearch: true });
+  const render = list.render.bind(list);
+  return Object.assign(list, { render(columns: number) { width = columns; return render(columns); } });
+}
+
 // Use the same native list for immediate operations and draft submenus.
 export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortSignal, title: string, rows: readonly SettingsRow[], selected?: string): Promise<string | undefined> {
   if (!rows.length) return undefined;
   return view<string>(ctx, signal, title, (theme, finish, height) => {
-    const list = new SettingsList(rows.map(row => ({
+    const list = actionList(rows.map(row => ({
       id: row.id, label: display(row.label), currentValue: display(row.value ?? ""), description: row.description,
       submenu: () => { finish(row.id); return new Container(); },
-    })), height, getSettingsListTheme(), () => {}, () => finish(), { enableSearch: true });
+    })), height, () => finish());
     if (selected) list.selectItem(selected);
     return panel(theme, display(title), list, "");
   });
@@ -390,7 +407,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
         (lifecycle ? " · " + lifecycle.status() : "") + " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"));
       refresh();
-      const list = new SettingsList(items, rows, getSettingsListTheme(), () => {}, () => finish({ kind: "close" }), { enableSearch: true });
+      const list = actionList(items, rows, () => finish({ kind: "close" }));
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
@@ -398,7 +415,6 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         : draft.botDirty || draft.globalDirty ? "Esc Save & back" : "Esc Back";
       container.addChild(new Text(theme.fg("dim", hint), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
-      container.addChild(new Spacer(1));
       container.addChild(list);
       return Object.assign(container, {
         capturesViewportInput: list.capturesViewportInput,

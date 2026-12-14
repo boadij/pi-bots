@@ -441,7 +441,7 @@ test("restored active sessions remain connecting until their first identity and 
   const s = await h.startGitHub("restored-connecting");
   try {
     await waitFor(() => identityStarted);
-    assert.equal(s.statuses.at(-1), "● GH @bot · connecting…");
+    assert.equal(s.statuses.at(-1), "● GH · connecting… @bot");
     const connectingContext = await s.promptContext();
     assert.match(String(connectingContext.message?.content), /"receptionConfigured":true,"publishingConfigured":true/);
     assert.ok(connectingContext.message);
@@ -636,7 +636,7 @@ test("failed label discovery does not advance its checkpoint while later sources
     await s.command("bot", "@bot");
     assert.match(s.notifications.at(-1) ?? "", /^Activated as @bot/);
     await waitFor(() => laterStarted);
-    assert.equal(s.statuses.at(-1), "● GH @bot · degraded");
+    assert.equal(s.statuses.at(-1), "● GH · degraded @bot");
     laterScan.release();
     const updated = await waitFor(async () => {
       const saved = await s.state();
@@ -672,7 +672,7 @@ for (const interruption of ["stop", "replacement"] as const) {
     const command = s.command("bot", "@bot");
     try {
       await waitFor(() => checking);
-      assert.equal(s.statuses.at(-1), "● GH @bot · connecting…");
+      assert.equal(s.statuses.at(-1), "● GH · connecting… @bot");
       const current = interruption === "replacement" ? h.session("replacement") : s;
       const interrupted = interruption === "replacement" ? current.start() : current.command("bot-stop");
       await nextTurn();
@@ -687,7 +687,7 @@ for (const interruption of ["stop", "replacement"] as const) {
         assert.equal(s.statuses.length, previousStatusCount);
         assert.deepEqual(current.statuses, statuses);
         assert.equal(await current.state(), undefined);
-      } else assert.equal(s.statuses.at(-1), "○ GH @bot · paused");
+      } else assert.equal(s.statuses.at(-1), "○ GH · paused @bot");
     } finally { validation.release(account); await command; }
   });
 }
@@ -1108,7 +1108,7 @@ for (const paused of [false, true]) test(paused ? "status clears the last uncert
     await appendFile(session.file, JSON.stringify(session.entries.at(-1)) + "\n");
     await session.command("bot-status");
     assert.equal((await session.state())!.messages["memory-only"].status, "delivered");
-    assert.match(session.statuses.at(-1) ?? "", /paused$/);
+    assert.match(session.statuses.at(-1) ?? "", /paused(?: @[^ ]+)?$/);
     return;
   }
   assert.deepEqual(Object.values(restored!.messages).map(r => r.status), ["uncertain", "uncertain", "uncertain"]);
@@ -2029,7 +2029,7 @@ test("unresolved reactions retain their checkpoint and history without degrading
       assert.match(mixed, /^GitHub: Listening · degraded\b/);
       assert.match(mixed, /Reaction coverage degraded: 0 unavailable, 1 incomplete, 0 behind polling cadence/);
       assert.match(mixed, /Reaction targets unresolved: 1/);
-      assert.equal(s.statuses.at(-1), "● GH @bot · degraded");
+      assert.equal(s.statuses.at(-1), "● GH · degraded @bot");
     }
     if (turn >= 3) assert.equal(current.reactionTargets.healthy.checkpointAt, new Date(Date.now()).toISOString());
     if (turn === 3) assert.equal(s.statuses.at(-1), "● GH @bot");
@@ -2061,7 +2061,7 @@ test("unresolved reactions retain their checkpoint and history without degrading
   assert.deepEqual(Object.keys(recovered.messages), ["reaction:known", "reaction:new"]);
   assert.deepEqual(recovered.replies, saved.replies);
   assert.doesNotMatch(await status(), /Reaction targets unresolved|Reaction coverage degraded/);
-  assert.equal(s.statuses.at(-1), "● GH @bot · 1 pending");
+  assert.equal(s.statuses.at(-1), "● GH · 1 pending @bot");
 
   recovering = false;
   await clock.tick();
@@ -3037,7 +3037,7 @@ test("bot_send distinguishes rejected and uncertain nested outcomes, never repos
   assert.equal(calls, 2);
   assert.deepEqual((await s.reply("parent/0", "Changed body")).structuredContent, { status: "failed", reason: "call_id_conflict" });
   assert.equal(calls, 2);
-  assert.equal(s.statuses.at(-1), "● GH @bot · 1 send to review");
+  assert.equal(s.statuses.at(-1), "● GH · 1 send to review @bot");
   s.selections.push("Details", 0, "Mark as reviewed");
   await s.command("bot-status");
   assert.ok(s.notifications.some(message => /1 failed, 1 uncertain.*\n.*1 to review/.test(message)));
@@ -3136,7 +3136,7 @@ test("bot_send reports a verified URL if the atomic outcome write fails, without
   assert.equal(result.isError, true);
   assert.match(JSON.stringify(result.content), /Local registration failed/);
   await s.start();
-  await waitFor(() => s.statuses.at(-1) === "● GH @bot · 1 send to review");
+  await waitFor(() => s.statuses.at(-1) === "● GH · 1 send to review @bot");
   await nextTurn();
   assert.deepEqual((await s.reply("parent/0")).structuredContent, { status: "uncertain" });
   assert.equal(calls, 1);
@@ -3955,7 +3955,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   const paused = await s.inbox.peekState();
   assert.ok(hasTelegram(paused) && !paused.telegram.active && paused.telegram.activatedAt);
   assert.deepEqual(paused.telegram.config.conversationReception, { "-22": { allSince: paused.telegram.config.chats["-22"], topics: {}, senders: { "42": paused.telegram.config.chats["-22"] } } });
-  assert.equal(s.statuses.at(-1), "○ TG @Review_bot · paused");
+  assert.equal(s.statuses.at(-1), "○ TG · paused @Review_bot");
   phase = "topic";
   queued = false;
   s.setIdle(false);
@@ -3991,7 +3991,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   // Persisted receipt must be acknowledged even while the agent is busy.
   await waitFor(() => reactions === 1);
   await waitFor(() => s.statuses.some(status => status?.includes("feedback issue")));
-  assert.equal(s.statuses.at(-1), "● TG @Review_bot · feedback issue");
+  assert.equal(s.statuses.at(-1), "● TG · feedback issue @Review_bot");
   s.setIdle(true);
   await s.settled();
   await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
@@ -4249,7 +4249,7 @@ for (const stopDuringResponse of [false, true]) test("Telegram feedback preserve
   assert.ok(Date.parse(failed.retryAt) >= calls[0] + retryAfter * 1000);
   if (stopDuringResponse) {
     await s.command("bot");
-    await waitFor(() => s.statuses.at(-1)?.startsWith("● TG @Review_bot"));
+    await waitFor(() => /^● TG (?:· .* )?@Review_bot$/.test(s.statuses.at(-1) ?? ""));
     assert.deepEqual(await feedback(), failed);
     assert.equal(calls.length, 1, "reopened listener must retain the full cooldown");
   } else {
@@ -5989,9 +5989,10 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.equal(moved.telegram.config.operatorId, "42");
   assert.equal(moved.telegram.config.uploadsEnabled, undefined);
   assert.equal(moved.telegram.config.activityChatId, "42");
-  assert.match(b.confirmationMessages.at(-2) ?? "", /Selected topics: 13/);
+  assert.match(b.confirmationMessages.at(-2) ?? "", /Reuse saved access; listen from now/);
+  assert.match(b.confirmationMessages.at(-2) ?? "", /Typing includes work started elsewhere/);
+  assert.doesNotMatch(b.confirmationMessages.at(-2) ?? "", /Authorized chats:|Selected topics:|Previous assignment:/);
   assert.deepEqual(Object.keys(moved.telegram.config.senders), ["42"]);
-  assert.match(b.confirmationMessages.at(-2) ?? "", /Authorized chats: Private chat 42/);
   assert.deepEqual(await a.inbox.peekState(), original);
   const bOwner = accounts.reservation("710")!;
   assert.equal(bOwner.assignmentId, moved.telegram.config.assignmentId);
@@ -6342,7 +6343,7 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     });
     const both = await s.inbox.peekState();
     assert.ok(both?.github?.active && both.telegram?.active);
-    await waitFor(() => s.statuses.at(-1) === "● GH @bot · 1 pending │ ● TG @Review_bot · 1 pending");
+    await waitFor(() => s.statuses.at(-1) === "● GH · 1 pending │ ● TG · 1 pending");
     const context = await s.promptContext("custom");
     assert.match(String(context.message?.content), /"platform":"GitHub"/);
     assert.match(String(context.message?.content), /"platform":"Telegram"/);
@@ -6359,7 +6360,7 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
     assert.deepEqual((await s.reply("telegram-paused", "Reply", undefined, "telegram:710:42:0:7")).structuredContent,
       { status: "failed", reason: "not_authorized" });
     await s.command("bot");
-    await waitFor(() => polls >= 2 && s.statuses.at(-1)?.includes("● TG @Review_bot · 1 pending"));
+    await waitFor(() => polls >= 2 && s.statuses.at(-1)?.includes("● TG · 1 pending"));
     assert.equal((await s.inbox.peekState())?.replies["github-in-flight"].status, "publishing");
     resume.release();
     assert.equal(((await ghReply).structuredContent as { status: string }).status, "published");

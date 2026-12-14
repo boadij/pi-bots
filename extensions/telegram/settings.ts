@@ -128,19 +128,27 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     const policy = snapshot.configuration.policy;
     const ready = Object.keys(policy.chats).length && Object.keys(policy.senders).length;
     const previousName = prior?.config.metadata?.self?.username;
-    const replacement = replace ? "\nDisconnect " + (previousName ? "@" + previousName + " (" + replace.botId + ")" : "bot " + replace.botId) +
-      " and keep its settings and history." + (ready || setup ? "" : " Cancelling pairing leaves " + name + " assigned but not listening.") : "";
-    const transition = replacement + (observed || replace ? " Already-submitted requests may still complete." : "");
-    const identity = "Telegram bot ID: " + account.botId;
+    const transition = [
+      observed && !sameSession(observed) ? "Previous session loses the bot, keeps history." : "",
+      replace ? "Disconnect " + (previousName ? "@" + previousName : "bot " + replace.botId) + " here; keep its settings and history." : "",
+      observed || replace ? "Submitted requests may finish." : "",
+      replace && !ready && !setup ? "Cancelling pairing leaves the new bot assigned, not listening." : "",
+    ].filter(Boolean);
+    const effects = [
+      !setup && policy.writesEnabled && policy.activityChatId ? "Typing includes work started elsewhere." : "",
+      policy.writesEnabled && policy.uploadGrant?.scope === "profile" ? "Local files stay allowed." : "",
+    ].filter(Boolean);
     if (setup) {
-      if (!await confirm("Connect " + name + " to this session?", "Your Telegram user: " + setup.creatorId + "\n" + telegramDisclosure +
-        "\n" + identity + transition + " Start listening with a fresh reception cutoff.\n\nExisting settings before pairing:\n" + scope(snapshot))) return;
+      if (!await confirm("Connect " + name + " to this session?", [
+        "Your Telegram user: " + setup.creatorId + "\n" + telegramDisclosure,
+        "Telegram bot ID: " + account.botId, ...transition,
+        "Start listening with a fresh reception cutoff.",
+        ...(Object.keys(policy.chats).length || Object.keys(policy.senders).length ? [scope(snapshot)] : effects),
+      ].join("\n"))) return;
     } else if (!await confirm(sameSession(observed) ? "Finish setup for " + name + "?" :
-      (observed ? "Move " : "Connect ") + name + " to this session?", identity +
-      (observed ? "\nPrevious assignment: " + oneLine(observed.sessionFile ?? observed.sessionId) +
-        ". The previous session can continue running; its history stays there." : "") + transition +
-      "\n" + scope(snapshot) + "\n\n" + (ready ? "Start listening with a fresh reception cutoff. " : "Connect a private chat to start listening. ") +
-      telegramReceptionDisclosure)) return;
+      (observed ? "Move " : "Connect ") + name + " here?",
+      [...transition, ready ? "Reuse saved access; listen from now." : "Pair a private chat before listening.",
+        ...effects, ...(ready ? ["Ensure required consent."] : [])].join(" "))) return;
     const upgrade = policy.uploadGrant?.scope === "assignment" && await allowUploads(name, true);
     guard();
     if (await linkTelegram(b, account, signal, { prior, file, replace }, snapshot, setup, upgrade)) {
@@ -523,7 +531,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           { id: "outgoing", label: "Outgoing messages & feedback", value: "›",
             description: "Manage messages, delivery reactions, typing and local file permissions." });
       }
-      if (!outgoing && snapshot && reservation && !state) rows.push({ id: "inspect", label: "View settings", description: "Move to this session to edit." });
+      if (!outgoing && snapshot && !state) rows.push({ id: "inspect", label: "View settings", description: reservation ? "Move here to edit." : "Inspect saved access and permissions." });
       if (!outgoing && reservation && !state) rows.push({ id: "assignment", label: "Show assigned session", value: oneLine(reservation.sessionId), description: "Show the full session path." });
       if (!outgoing && !blocked && (!state || !account || account.needsAttention)) {
         if (account && !lock) rows.push({ id: "replace", label: "Replace bot token" });
@@ -579,9 +587,9 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
               return next;
             });
           } else {
-            if (enable && !await confirm("Enable outgoing messages & feedback?", "Allow new messages, replies, 👀 delivery reactions and typing. Receiving requests does not change. This setting follows the bot to other sessions." +
-              "\nTyping: " + typingScopeLabel({ ...config, writesEnabled: true }) + (config.activityChatId ? " (including non-Telegram work)" : "") +
-              "\nSend local files: " + fileSendingLabel({ ...config, writesEnabled: true }))) continue;
+            if (enable && !await confirm("Enable outgoing messages & feedback?", "Allow sends, replies, 👀 feedback and typing across this bot’s sessions. Receiving is unchanged." +
+              (config.activityChatId ? "\nSaved private chat shows typing for work started elsewhere." : "") +
+              (config.uploadsEnabled ? "\nSaved local file permission becomes active." : ""))) continue;
             await saveAccess(latest => ({ ...latest, writesEnabled: enable }));
           }
         }
@@ -599,7 +607,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           const assignment = removal.reservation;
           const elsewhere = assignment && !sameSession(assignment);
           if (await confirm("Remove " + name + " from Pi Bots?", (elsewhere ?
-            "Disconnect the bot from " + oneLine(assignment.sessionFile ?? assignment.sessionId) + ". " :
+            "Disconnect the bot from its assigned session. " :
             state ? "Stop listening and disconnect from this session. " : "") + "Remove the local token and bot settings; the Telegram bot and history stay intact.")) {
             if (!await removeTelegram(b, botId, removal, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
             ctx.ui.notify("Removed " + name + " from Pi Bots.", "info");

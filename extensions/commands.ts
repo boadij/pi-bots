@@ -60,8 +60,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
       labels.push("Send unconfirmed · " + destination);
     }
     const options = labels.map((label, i) => (i + 1) + ". " + oneLine(label).replace(/\p{Bidi_Control}/gu, ""));
-    const summary = statusSummary(b) +
-      (writable() ? "" : " · Read only · " + (b.problem ?? "Check /bot-config"));
+    const summary = "Bot status" + (writable() ? "" : " · Read only");
     const choice = await ctx.ui.select(summary, [...options, "Details", "Close"], { signal });
     if (!live() || !choice || choice === "Close") return;
     if (choice === "Details") { ctx.ui.notify(statusDetails(b), "info"); continue; }
@@ -75,7 +74,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
       const review = "Mark as reviewed";
       const actions = [...(stored ? [inspect] : []), ...(writable() ? [review] : []), "Back"];
       const action = await ctx.ui.select(choice + " · " + reply.startedAt + (stored ? "" : " · Body not stored") +
-        " · Check the conversation. Review leaves the outcome unknown and does not resend.", actions, { signal });
+        "\nCheck conversation. Review does not resend or confirm delivery.", actions, { signal });
       if (!live()) return;
       if (b.state?.replies[reply.id] !== reply) continue;
       if (action === inspect && stored) {
