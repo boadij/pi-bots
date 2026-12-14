@@ -3800,7 +3800,7 @@ for (const mode of ["cancelled", "empty", "lookup_failed", "upload_failed"] as c
   s.confirmations.push(accepted);
   await s.command("bot-config");
   assert.equal(s.telegramWaits.length, 1);
-  assert.match(s.telegramWaits[0], /https:\/\/t\.me\/newbot\/Manager_bot\/pi_bots_[0-9a-f]{12}_bot\?name=Pi\+Bots\+[A-Z][a-z]+\n/);
+  assert.match(s.telegramWaits[0], /https:\/\/t\.me\/newbot\/Manager_bot\/pi_bots_([a-z]+)_[0-9a-f]{8}_bot\?name=Pi\+Bots\+\1\n/i);
   assert.equal(s.confirmationTitles.length, 1);
   assert.equal(s.confirmationTitles[0], "Connect @Review_bot to this session?");
   assert.match(s.confirmationMessages[0], /Your Telegram user: 42\nWhen you add the bot to a group, it can follow your ordinary messages/);

@@ -746,13 +746,14 @@ export class TelegramAccounts {
     return manager;
   }
 
-  managedBotLink(operation: TelegramOperation, suggestedUsername = 'pi_bots_' + randomBytes(6).toString('hex') + '_bot',
-    name = 'Pi Bots ' + managedBotNames[randomInt(managedBotNames.length)]): string {
+  managedBotLink(operation: TelegramOperation, suggestedUsername?: string, name?: string): string {
     this.#manager(operation);
+    const nickname = managedBotNames[randomInt(managedBotNames.length)];
+    suggestedUsername ??= 'pi_bots_' + nickname.toLowerCase() + '_' + randomBytes(4).toString('hex') + '_bot';
     if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
     // Telegram's web redirect can fail without prefilled registration details.
     const url = new URL('https://t.me/newbot/' + operation.identity.username + '/' + suggestedUsername);
-    url.searchParams.set('name', name);
+    url.searchParams.set('name', name ?? 'Pi Bots ' + nickname);
     return url.href;
   }
 
