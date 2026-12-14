@@ -1,5 +1,5 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
-import { getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
+import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, visibleWidth, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { parseConversationRoot } from "./github/github.ts";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type GlobalSettings } from "./github/model.ts";
@@ -70,11 +70,15 @@ async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
       const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 14)), keys);
+      const frame = new Container();
+      frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
+      frame.addChild(component);
+      frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
       return {
         capturesViewportInput: component.capturesViewportInput,
-        render: width => component.render(width),
-        invalidate: () => component.invalidate(),
-        handleMouse: event => !closed && !signal.aborted ? component.handleMouse?.(event) : undefined,
+        render: width => frame.render(width),
+        invalidate: () => frame.invalidate(),
+        handleMouse: event => !closed && !signal.aborted ? frame.handleMouse(event) : undefined,
         handleInput: data => {
           if (closed || signal.aborted) return;
           component.handleInput?.(data);

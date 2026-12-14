@@ -360,6 +360,8 @@ test("provider chooser returns the selected ID and Escape cancels", async () => 
     for (const width of [90, 40, 60]) {
       const lines = component.render(width);
       assert.ok(lines.length <= 15);
+      assert.equal(stripVTControlCharacters(lines[0]!), "─".repeat(width));
+      assert.equal(stripVTControlCharacters(lines.at(-1)!), "─".repeat(width));
       const screen = stripVTControlCharacters(lines.join("\n"));
       assert.match(screen, /Telegram · Current · paused/);
     }
