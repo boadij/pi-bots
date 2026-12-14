@@ -9,6 +9,7 @@ import {
   type ProviderState, type TelegramState, ConfigError,
 } from "../core/model.ts";
 import {
+  projectTelegramConfig, validTelegramBotConfiguration, validateTelegramBinding, pruneTelegramMetadata, type TelegramBotPolicy, type TelegramBotConfiguration,
   eligibleActivityChat, telegramTypingRoute, applyTelegramMembership, migrateTelegramChat, updateConversationSenders,
   telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, knownTelegramMessage,
@@ -20,7 +21,7 @@ import {
 import {
   TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, createTelegramPairing,
   isTelegramPairingControl, matchesTelegramOwner, type TelegramAccount, type RegisteredTelegramAccount,
-  type ManagedTelegramSetup, type TelegramOperation, type TelegramOwner,
+  type ManagedTelegramSetup, type TelegramOperation, type TelegramOwner, type TelegramPolicyAuthority as PolicyAuthority,
 } from "./accounts.ts";
 import {
   TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource,
@@ -34,6 +35,7 @@ import { peerLabel, telegramChatLabel } from "../presentation.ts";
 
 export type TelegramRuntime = {
   run?: TelegramRun;
+  policyApplying?: boolean;
   activity?: Activity | null;
   typingCooldown?: { botId: string; assignmentId: string; until: number };
   contact?: string;
@@ -76,7 +78,7 @@ function sameTelegramAuthorization(a: TelegramState["telegram"]["config"], b: Te
 
 const telegramOwns = (b: SessionRuntime, run: TelegramRun | undefined) => Boolean(run && b.telegram.run === run && b.coordinator.bound(b) &&
   !b.blocked && !run.controller.signal.aborted && run.operation?.fence());
-export const telegramLive = (b: SessionRuntime, run: TelegramRun | undefined) => !!run?.ready && telegramOwns(b, run);
+export const telegramLive = (b: SessionRuntime, run: TelegramRun | undefined) => !!run?.ready && !b.telegram.policyApplying && !!b.state?.telegram?.policyRevision && telegramOwns(b, run);
 
 type TypingCandidate = {
   route: TelegramTypingRoute;
@@ -94,6 +96,7 @@ type Activity = {
   botId: string;
   assignmentId: string;
   activatedAt: string;
+  policyRevision: string;
   candidates: TypingCandidate[];
   suppressed: Set<string>;
 };
@@ -105,7 +108,7 @@ function sameSession(b: SessionRuntime, ctx: ExtensionContext) {
 function activityState(b: SessionRuntime, a: Activity) {
   const state = b.state;
   if (b.telegram.activity !== a || a.controller.signal.aborted || a.ctx.isIdle() || !sameSession(b, a.ctx) ||
-      !hasTelegram(state) || !state.telegram.active || state.telegram.activatedAt !== a.activatedAt) return;
+      !hasTelegram(state) || !state.telegram.active || state.telegram.activatedAt !== a.activatedAt || state.telegram.policyRevision !== a.policyRevision) return;
   const { config } = state.telegram;
   if (config.writesEnabled && config.botId === a.botId && config.assignmentId === a.assignmentId &&
       telegramLive(b, a.run)) return state;
@@ -117,14 +120,14 @@ export function beginTelegramActivity(b: SessionRuntime, ctx: ExtensionContext) 
   b.telegram.activity = null;
   const run = b.telegram.run;
   const binding = b.state?.telegram;
-  if (!run || run.controller.signal.aborted || !binding?.active || !binding.config.writesEnabled) return;
+  if (!run || run.controller.signal.aborted || !binding?.active || !binding.policyRevision || b.telegram.policyApplying || !binding.config.writesEnabled) return;
   const { botId, assignmentId, activityChatId: chatId, chats, senders } = binding.config;
   const candidates: TypingCandidate[] = [];
   if (chatId && eligibleActivityChat(binding.config, chatId)) {
     candidates.push({ route: { botId, chatId }, senderSince: senders[chatId], chatSince: chats[chatId] });
   }
   b.telegram.activity = { run, ctx, controller: new AbortController(), started: performance.now(), botId, assignmentId,
-    activatedAt: binding.activatedAt, candidates, suppressed: new Set() };
+    activatedAt: binding.activatedAt, policyRevision: binding.policyRevision, candidates, suppressed: new Set() };
   maybeStartTyping(b);
 }
 
@@ -254,13 +257,13 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
       !b.state?.telegram?.active || !b.state.telegram.config.writesEnabled || !telegramLive(b, b.telegram.run)) return;
   const run = b.telegram.run!;
   const operation = run.operation!;
-  const config = b.state.telegram.config;
+  const { config, policyRevision } = b.state.telegram;
   const signal = cancellation ? AbortSignal.any([run.controller.signal, cancellation]) : run.controller.signal;
   const sameSession = () => b.coordinator.bound(b) && !b.blocked;
   const assertLive = (destination: string, target: TelegramDestination) => {
     if (cancellation?.aborted) throw new WritePreparationError("cancelled");
     const state = b.state;
-    if (!telegramLive(b, run) || !state?.telegram?.active || !sameTelegramAuthorization(state.telegram.config, config)) {
+    if (!telegramLive(b, run) || !state?.telegram?.active || state.telegram.policyRevision !== policyRevision || !sameTelegramAuthorization(state.telegram.config, config)) {
       throw new WritePreparationError("authority_changed");
     }
     const resolved = resolveTelegramDestination(state, destination);
@@ -429,18 +432,22 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         reply.provider === "telegram" && reply.status === "publishing" && reply.target.botId === locator.botId &&
         reply.target.chatId === locator.chatId)) await Promise.allSettled(b.telegram.run.writes.keys());
   }
-  const admit = (outcome?: TelegramAcquisition) => b.coordinator.serialized(() => b.coordinator.registry().withAuthority(operation, async () => {
+  const admit = (outcome?: TelegramAcquisition) => b.coordinator.serialized(() => b.coordinator.registry().withAuthority(operation, async authority => {
     fence();
     const state = b.state;
     if (!hasTelegram(state) || state.telegram.config.botId !== operation.identity.botId) throw new TelegramError("conflict");
     if (!state.telegram.active) return;
+    const saveAuthorization = async (config: TelegramConfig) => {
+      if (!await commitTelegramPolicy(b, authority, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
+      fence();
+      authorizationSaved?.(config);
+    };
     if (update.kind === "membership") {
       const config = applyTelegramMembership(state.telegram, update);
       if (config === state.telegram.config) return;
       const connected = Object.hasOwn(config.chats, update.chatId);
       const wasConnected = Object.hasOwn(state.telegram.config.chats, update.chatId);
-      if (!await b.coordinator.commit(b, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
-      authorizationSaved?.(config);
+      await saveAuthorization(config);
       if (connected !== wasConnected) {
         if (!connected) {
           b.telegram.feedbackProblems?.delete(update.chatId);
@@ -458,8 +465,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
       const config = migrateTelegramChat(state.telegram, update);
       if (config === state.telegram.config) return;
       const label = telegramChatLabel(state.telegram.config, update.fromChatId);
-      if (!await b.coordinator.commit(b, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
-      authorizationSaved?.(config);
+      await saveAuthorization(config);
       b.telegram.feedbackProblems?.delete(update.fromChatId);
       b.telegram.unsupported?.delete(update.fromChatId);
       b.telegram.run?.metadataDue?.delete(update.fromChatId);
@@ -536,8 +542,8 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
                 ...state.telegram.config.conversationReception,
                 [chatId]: updateConversationSenders(policy, Object.keys(policy.senders ?? {}).filter(id => id !== source.senderId), source.triggeredAt),
               } };
-              if (!await b.coordinator.commit(b, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
-              authorizationSaved?.(config);
+              fenced = true; // Registry failures are Telegram-only; commit handles actual inbox failures.
+              await saveAuthorization(config);
               b.coordinator.status(b);
               b.coordinator.schedulePump(b);
             }
@@ -596,7 +602,7 @@ async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => 
 export function startTelegram(b: SessionRuntime) {
   const state = b.state;
   const botId = state?.telegram?.active ? state.telegram.config.botId : undefined;
-  if (!botId || b.telegram.run || !b.coordinator.bound(b) || b.blocked || observeTelegramMove(b)) return;
+  if (!botId || !state?.telegram?.policyRevision || b.telegram.policyApplying || b.telegram.run || !b.coordinator.bound(b) || b.blocked || observeTelegramMove(b)) return;
   const moving = b.telegram.movingAssignment === state?.telegram?.config.assignmentId;
   const run: TelegramRun = { controller: new AbortController(), writes: new Map() };
   b.telegram.run = run;
@@ -643,6 +649,12 @@ export function startTelegram(b: SessionRuntime) {
         if (!telegramOwns(b, run) || !b.state?.telegram?.active || b.state.telegram.config.botId !== botId ||
             b.state.telegram.config.assignmentId !== state?.telegram?.config.assignmentId) throw new TelegramError("conflict");
       };
+      fence();
+      await b.coordinator.serialized(() => accounts.withAuthority(operation, authority => {
+        fence();
+        if (!hasTelegram(b.state)) throw new TelegramError("conflict");
+        appliedPolicy(b.state, authority);
+      }, signal));
       fence();
       const { assignmentId } = telegramOwner(b);
       if (b.telegram.visibilityWarnings?.assignmentId !== assignmentId) b.telegram.visibilityWarnings = { assignmentId };
@@ -917,7 +929,7 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
     try {
       const eligible = () => {
         const telegram = b.state?.telegram;
-        return telegramLive(b, run) && !!telegram?.config.writesEnabled &&
+        return telegramLive(b, run) && !!telegram?.config.writesEnabled && telegram.policyRevision === state.telegram.policyRevision &&
           matchesTelegramDelivery(candidate, telegram, operation.identity.usernames);
       };
       const saved = await b.coordinator.serialized(async () => eligible() && b.state?.messages[candidate.messageId] === candidate && b.coordinator.patchRecord(b, attempt));
@@ -963,7 +975,84 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
   })());
 }
 
-export async function editTelegramBinding(b: SessionRuntime, change: (state: BoundTelegramState) => ProviderState, signal?: AbortSignal) {
+type BindingSnapshot = ReturnType<TelegramAccounts["bindingSnapshot"]>;
+
+function appliedPolicy(state: BoundTelegramState, authority: PolicyAuthority) {
+  const record = authority.read();
+  const { config, policyRevision } = state.telegram;
+  if (policyRevision !== record.revision || !sameTelegramAuthorization(config, projectTelegramConfig(record, config.assignmentId))) {
+    throw new TelegramOwnershipError("Telegram settings changed. Reopen this session before continuing.");
+  }
+  return record;
+}
+
+// Only the session queue inside registry authority may advance a bot policy. Ordinary
+// inbox/history commits (including results from a former assignment) never do.
+async function commitTelegramPolicy(b: SessionRuntime, authority: PolicyAuthority, next: ProviderState,
+  transform?: (current: TelegramBotPolicy) => TelegramBotPolicy, claim?: TelegramBotConfiguration) {
+  const current = b.state;
+  if (!b.coordinator.bound(b) || !b.writer || b.blocked) return false;
+  b.telegram.policyApplying = true;
+  try {
+    const record = claim ?? (hasTelegram(current) && appliedPolicy(current, authority));
+    const config = next.telegram?.config ?? current?.telegram?.config;
+    if (!record || !config) throw new TelegramError("conflict");
+    const { assignmentId, uploadsEnabled: _, ...fields } = config;
+    if (fields.botId !== record.policy.botId || (!claim && current?.telegram?.config.assignmentId !== assignmentId)) throw new TelegramError("conflict");
+    const policy = { ...fields, ...(record.policy.uploadGrant && { uploadGrant: record.policy.uploadGrant }) };
+    const proposed = transform ? transform(policy) : policy;
+    if (proposed.botId !== fields.botId || !validTelegramBotConfiguration({ ...record, policy: proposed })) throw new TelegramError("conflict");
+    if (next.telegram) {
+      next = { ...next, telegram: { ...next.telegram, config: projectTelegramConfig({ ...record, policy: proposed }, assignmentId), policyRevision: record.revision } };
+      validateTelegramBinding(next.telegram);
+    }
+    const saved = samePersistedValue(record.policy, proposed) ? record : authority.save(record.revision, proposed);
+    if (next.telegram) next.telegram.policyRevision = saved.revision;
+    if (!await b.coordinator.commit(b, next) || !b.coordinator.bound(b)) return false;
+    b.telegram.policyApplying = false;
+    return true;
+  } finally {
+    if (b.telegram.policyApplying) {
+      stopTelegram(b);
+      b.telegram.problem = { kind: "blocked", detail: "Telegram settings could not be applied. Check local storage and reopen this session." };
+      if (b.coordinator.bound(b)) b.coordinator.status(b);
+    }
+  }
+}
+
+// Recovery runs under the same queue and registry authority as mutation. Never
+// infer activation from saved access, including an interrupted first pairing.
+async function applyRegisteredPolicy(b: SessionRuntime, state: BoundTelegramState, authority: PolicyAuthority) {
+  if (!b.coordinator.bound(b) || b.blocked || b.state !== state) throw new TelegramError("conflict");
+  const { config, policyRevision } = state.telegram;
+  const record = authority.read();
+  const effective = projectTelegramConfig(record, config.assignmentId);
+  if (policyRevision !== record.revision || !sameTelegramAuthorization(config, effective)) {
+    if (policyRevision === record.revision) b.ctx.ui.notify("Telegram session settings were inconsistent. Restoring the registered bot’s settings.", "warning");
+    if (config.metadata) effective.metadata = pruneTelegramMetadata({ ...effective, metadata: config.metadata });
+    state = { ...state, telegram: { ...state.telegram, config: effective, policyRevision: record.revision } };
+    if (!await b.coordinator.commit(b, state) || !b.coordinator.bound(b)) throw new TelegramError("held");
+  }
+  b.telegram.policyApplying = false;
+  return state;
+}
+
+export async function restoreTelegram(b: SessionRuntime, state: BoundTelegramState) {
+  const accounts = b.coordinator.registry();
+  const { botId } = state.telegram.config;
+  await accounts.previewBinding(botId, b.life.signal);
+  const lock = await accounts.lockBinding(botId, telegramOwner(b), b.life.signal);
+  try {
+    await accounts.withAuthority(lock, authority => applyRegisteredPolicy(b, state, authority), b.life.signal);
+  } finally { await lock.close(); }
+}
+
+export function editTelegramPolicy(b: SessionRuntime, snapshot: BindingSnapshot, change: (policy: TelegramBotPolicy) => TelegramBotPolicy, signal: AbortSignal) {
+  return editTelegramBinding(b, state => state, signal, snapshot, change);
+}
+
+export async function editTelegramBinding(b: SessionRuntime, change: (state: BoundTelegramState) => ProviderState, signal?: AbortSignal,
+  expected?: BindingSnapshot, transform?: (current: TelegramBotPolicy) => TelegramBotPolicy) {
   const state = b.state;
   if (!hasTelegram(state)) return false;
   await settleTelegram(b);
@@ -971,7 +1060,7 @@ export async function editTelegramBinding(b: SessionRuntime, change: (state: Bou
   const accounts = b.coordinator.registry();
   const lock = await accounts.lockBinding(state.telegram.config.botId, telegramOwner(b), signal);
   try {
-    return await b.coordinator.serialized(() => accounts.withAuthority(lock, async () => {
+    return await b.coordinator.serialized(() => accounts.withAuthority(lock, async authority => {
       if (!b.coordinator.bound(b) || b.blocked || signal?.aborted || !lock.fence()) return false;
       const observed = await b.inbox.peekState();
       if (!hasTelegram(observed) || observed.telegram.config.botId !== state.telegram.config.botId || observed.telegram.config.assignmentId !== state.telegram.config.assignmentId ||
@@ -979,7 +1068,19 @@ export async function editTelegramBinding(b: SessionRuntime, change: (state: Bou
       if (!b.state || !samePersistedValue(observed, b.state)) return false;
       await b.coordinator.reconcile(b);
       if (b.blocked || !b.coordinator.bound(b) || !lock.fence() || signal?.aborted) return false;
-      return b.coordinator.commit(b, change(b.state as BoundTelegramState));
+      if (!hasTelegram(b.state)) return false;
+      if (expected) {
+        const { botId } = b.state.telegram.config;
+        const registration = accounts.removalSnapshot(botId);
+        if (expected.configuration.policy.botId !== botId || expected.configuration.revision !== b.state.telegram.policyRevision ||
+            registration.generation !== expected.generation || registration.role !== expected.role || !expected.reservation ||
+            !registration.reservation || !samePersistedValue(registration.reservation, expected.reservation)) {
+          throw new ConfigError("Telegram settings changed. Select the bot again.");
+        }
+      }
+      const latest = expected ? b.state : await applyRegisteredPolicy(b, b.state, authority);
+      if (!lock.fence() || signal?.aborted) return false;
+      return commitTelegramPolicy(b, authority, change(latest), transform);
     }, signal));
   } finally { await lock.close(); }
 }
@@ -992,8 +1093,20 @@ export async function assignedTelegram(b: SessionRuntime, botId: string, assignm
   return hasTelegram(saved) && saved.telegram.config.botId === botId && saved.telegram.config.assignmentId === assignment.assignmentId ? saved : undefined;
 }
 
-export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, signal: AbortSignal, writesEnabled: boolean,
-  snapshot: ReturnType<TelegramAccounts["bindingSnapshot"]>, reuse?: BoundTelegramState, setup?: ManagedTelegramSetup) {
+function freshTelegramScope(config: TelegramConfig, at: string): TelegramConfig {
+  const floor = (value: string) => Date.parse(value) > Date.parse(at) ? value : at;
+  const floors = (entries: Record<string, string>) => Object.fromEntries(Object.entries(entries).map(([id, value]) => [id, floor(value)]));
+  const { conversationReception, peerReception } = config;
+  return { ...config, senders: floors(config.senders), chats: floors(config.chats),
+    peerReception: peerReception && { since: peerReception.since && floor(peerReception.since), chats: peerReception.chats && Object.fromEntries(
+      Object.entries(peerReception.chats).map(([id, value]) => [id, value === false ? false as const : floor(value)])) },
+    conversationReception: conversationReception && Object.fromEntries(Object.entries(conversationReception).map(([id, policy]) =>
+      [id, { ...policy, ...(policy.allSince && { allSince: floor(policy.allSince) }), topics: floors(policy.topics),
+        ...(policy.senders && { senders: floors(policy.senders) }) }])) };
+}
+
+export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, signal: AbortSignal,
+  snapshot: BindingSnapshot, setup?: ManagedTelegramSetup, upgradeUploads = false) {
   const accounts = b.coordinator.registry();
   const observed = snapshot.reservation;
   const botId = account.botId;
@@ -1001,19 +1114,23 @@ export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, 
   if (hasTelegram(prior) && matchesTelegramOwner(accounts.reservation(prior.telegram.config.botId), telegramOwner(b))) {
     throw new ConfigError("Disconnect the current Telegram bot first.");
   }
+  if (botId !== snapshot.configuration.policy.botId || !await b.coordinator.serialized(() => b.coordinator.claimWriter(b))) return false;
   const claim = await accounts.claimBinding(botId, { sessionId: b.id, sessionFile: b.file }, snapshot, signal, setup);
   let saved = false;
   try {
-    // Re-read the explicitly approved source scope only after the old
-    // assignment is fenced. A changed/unreadable scope must be paired again.
-    let retained: BoundTelegramState | undefined;
-    if (observed && reuse) {
+    const record = claim.configuration;
+    const retained = projectTelegramConfig(record, claim.owner.assignmentId);
+    // Descriptions may be newer in the former inbox. They never supply authority.
+    if (observed) {
       try {
-        const latest = await assignedTelegram(b, botId, observed);
-        if (latest && sameTelegramAuthorization(latest.telegram.config, reuse.telegram.config) && latest.telegram.activatedAt === reuse.telegram.activatedAt && telegramReady(latest)) retained = latest;
-      } catch { /* No authorization inheritance without verified evidence. */ }
+        const source = await assignedTelegram(b, botId, observed);
+        if (source?.sessionFile === observed.sessionFile && source?.telegram.policyRevision === record.revision && source.telegram.config.metadata &&
+            sameTelegramAuthorization(source.telegram.config, projectTelegramConfig(record, observed.assignmentId))) {
+          retained.metadata = pruneTelegramMetadata({ ...retained, metadata: source.telegram.config.metadata });
+        }
+      } catch { /* Moving a configured bot does not require the former session. */ }
     }
-    await b.coordinator.serialized(() => accounts.withAuthority(claim, async () => {
+    await b.coordinator.serialized(() => accounts.withAuthority(claim, async authority => {
       signal.throwIfAborted();
       if (!b.coordinator.bound(b) || b.blocked || !claim.fence()) throw new ConfigError("Telegram binding changed; reopen settings.");
       const snapshot = await b.inbox.peekState();
@@ -1023,28 +1140,16 @@ export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, 
       await b.coordinator.reconcile(b);
       if (!claim.fence() || signal.aborted || b.blocked || !b.coordinator.bound(b)) return;
       const at = new Date().toISOString();
-      const floors = (entries: Record<string, string>) => Object.fromEntries(Object.keys(entries).map(id => [id, at]));
-      const policies = retained?.telegram.config.conversationReception;
-      const peerReception = retained?.telegram.config.peerReception;
-      let config: TelegramConfig = { botId, assignmentId: claim.owner.assignmentId,
-        peerReception: peerReception && { since: at, chats: peerReception.chats && Object.fromEntries(
-          Object.entries(peerReception.chats).map(([id, value]) => [id, value === false ? false as const : at])) },
-        conversationReception: policies && Object.fromEntries(Object.entries(policies).map(([id, policy]) =>
-          [id, { ...(policy.allSince ? { allSince: at, topics: {} } : { topics: floors(policy.topics) }),
-            ...(policy.senders && { senders: floors(policy.senders) }) }])),
-        operatorId: retained?.telegram.config.operatorId,
-        writesEnabled: writesEnabled && (retained?.telegram.config.writesEnabled ?? true),
-        senders: retained ? floors(retained.telegram.config.senders) : {}, chats: retained ? floors(retained.telegram.config.chats) : {},
-        metadata: retained?.telegram.config.metadata };
+      let config = freshTelegramScope(retained, at);
       if (setup) {
         config = authorizeTelegramChat(config, setup.creatorId, setup.creatorId, at);
         config.operatorId = setup.creatorId;
         config.activityChatId = setup.creatorId;
       }
-      const next: BoundTelegramState = retained || setup
+      const next: BoundTelegramState = Object.keys(config.senders).length && Object.keys(config.chats).length
         ? { ...b.coordinator.sessionHistory(b), telegram: { config, active: true, activatedAt: at } }
         : { ...b.coordinator.sessionHistory(b), telegram: { config, active: false } };
-      if (await b.coordinator.commit(b, next)) {
+      if (await commitTelegramPolicy(b, authority, next, upgradeUploads ? policy => ({ ...policy, uploadGrant: { scope: "profile" } }) : undefined, record)) {
         saved = true;
         b.coordinator.clearProviderDiagnostics(b, "telegram");
         if (observed) b.telegram.movingAssignment = claim.owner.assignmentId;
@@ -1053,9 +1158,6 @@ export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, 
     }, signal));
   } finally { await claim.close(); }
   if (saved && !signal.aborted && b.state?.telegram?.active) startTelegram(b);
-  if (saved && reuse && !(hasTelegram(b.state) && telegramReady(b.state))) {
-    b.ctx.ui.notify("Previous authorization changed or could not be verified. Connect a private chat again.", "warning");
-  }
   return saved;
 }
 
@@ -1083,16 +1185,17 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
     try {
       const fence = () => {
         if (!b.coordinator.bound(b) || signal.aborted || !operation.fence() || (!manager &&
-            (b.blocked || !hasTelegram(b.state) || b.state.telegram.config.botId !== account.botId ||
+            (b.blocked || b.telegram.policyApplying || !hasTelegram(b.state) || b.state.telegram.config.botId !== account.botId ||
               b.state.telegram.config.assignmentId !== state?.telegram?.config.assignmentId ||
               (state?.telegram?.active && !b.state.telegram.active)))) {
           throw new TelegramError("conflict");
         }
       };
-      const refreshed = manager ? undefined : await b.coordinator.serialized(async () => {
+      const refreshed = manager ? undefined : await b.coordinator.serialized(() => accounts.withAuthority(operation, async authority => {
         const latest = await readOwnedTelegram(b, account.botId, fence);
-        return latest;
-      });
+        if (latest.telegram.policyRevision !== state?.telegram?.policyRevision) throw new TelegramError("conflict");
+        return applyRegisteredPolicy(b, latest, authority);
+      }, signal));
       if (refreshed && !refreshed.telegram.active && refreshed.telegram.activatedAt && telegramReady(refreshed)) {
         throw new ConfigError("Resume the paused listener with /bot before pairing, so its authorized backlog is preserved.");
       }
@@ -1110,6 +1213,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
       // Normal updates during finite pairing can durably change authorization, even
       // after another commit has replaced the original state object.
       let expected = refreshed?.telegram.config;
+      let revision = refreshed?.telegram.policyRevision;
       const pair = createTelegramPairing(operation, { kind, authorizedHumans: kind === "group" && refreshed ? Object.keys(refreshed.telegram.config.senders) : [] });
       let saved = false;
       const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram pairing\n" + pair.url +
@@ -1130,10 +1234,10 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
               check();
               if (!pairingFence()) throw new TelegramError("conflict");
               if (manager) accounts.setManagerCreator(operation, senderId);
-              else await accounts.withAuthority(operation, async () => {
+              else await accounts.withAuthority(operation, async authority => {
                 const latest = await readOwnedTelegram(b, account.botId, check);
                 if (!pairingFence() || !refreshed || latest.telegram.active !== refreshed.telegram.active || latest.telegram.activatedAt !== refreshed.telegram.activatedAt ||
-                    !expected || !sameTelegramAuthorization(latest.telegram.config, expected) || (kind === "group" && !Object.hasOwn(latest.telegram.config.senders, senderId))) {
+                    latest.telegram.policyRevision !== revision || !expected || !sameTelegramAuthorization(latest.telegram.config, expected) || (kind === "group" && !Object.hasOwn(latest.telegram.config.senders, senderId))) {
                   throw new TelegramError("conflict");
                 }
                 const at = new Date().toISOString();
@@ -1154,12 +1258,13 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
                 // intentionally paused binding does not acquire a new activation.
                 const next = !latest.telegram.activatedAt && kind === "private"
                   ? { ...configured, telegram: { ...configured.telegram, active: true as const, activatedAt: at } } : configured;
-                if (!await b.coordinator.commit(b, next)) throw new TelegramError("held");
+                if (!await commitTelegramPolicy(b, authority, next)) throw new TelegramError("held");
               }, signal);
               saved = true;
             });
           }, update => manager ? undefined : admitTelegram(b, operation, update, check, signal, config => {
-            if (expected) expected = config;
+            expected = config;
+            revision = b.state?.telegram?.policyRevision;
           })),
         });
       });
@@ -1206,7 +1311,7 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
   } finally { await operation.close(); }
 }
 
-export async function unbindTelegram(b: SessionRuntime, signal: AbortSignal) {
+export async function unbindTelegram(b: SessionRuntime, signal: AbortSignal, expected?: BindingSnapshot) {
   const state = b.state;
   if (!hasTelegram(state)) return false;
   const accounts = b.coordinator.registry();
@@ -1214,7 +1319,7 @@ export async function unbindTelegram(b: SessionRuntime, signal: AbortSignal) {
   const disconnected = (state: ProviderState) => ({ ...state, telegram: undefined });
   let saved: boolean;
   if (matchesTelegramOwner(accounts.reservation(state.telegram.config.botId), former)) {
-    saved = await editTelegramBinding(b, disconnected, signal);
+    saved = await editTelegramBinding(b, disconnected, signal, expected);
     if (saved) accounts.unreserve(state.telegram.config.botId, former);
   } else {
     await settleTelegram(b);
@@ -1287,7 +1392,6 @@ export async function activateTelegram(b: SessionRuntime, signal: AbortSignal) {
     }
     if (state.telegram.activatedAt) return { ...state, telegram: { ...state.telegram, active: true, activatedAt: state.telegram.activatedAt } };
     const at = new Date().toISOString();
-    const floors = (entries: Record<string, string>) => Object.fromEntries(Object.keys(entries).map(id => [id, at]));
-    return { ...state, telegram: { ...state.telegram, active: true, activatedAt: at, config: { ...state.telegram.config, senders: floors(state.telegram.config.senders), chats: floors(state.telegram.config.chats) } } };
+    return { ...state, telegram: { ...state.telegram, active: true, activatedAt: at, config: freshTelegramScope(state.telegram.config, at) } };
   }, signal)) startTelegram(b);
 }

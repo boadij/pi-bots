@@ -1,6 +1,6 @@
 # 0001: Session-scoped communication
 
-**Status:** Accepted (retrospective)
+**Status:** Accepted (retrospective); Telegram configuration ownership superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context
 

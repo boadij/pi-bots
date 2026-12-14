@@ -101,7 +101,7 @@ Lock age and PID alone do not prove abandonment. If the lock directory is invali
 
 ### Upgrades and incompatible state
 
-Stop older runtimes before upgrading. Pi Bots accepts inbox version 6 only; older or unknown formats fail closed without modifying or deleting saved state or artifacts. Existing v6 uncertain sends without a review timestamp start unreviewed. **Do not downgrade** after writing newer state: older versions can reject reviewed sends even within v6. See the [release notes](https://github.com/boadij/pi-bots/releases) for version-specific changes.
+Stop all older runtimes before upgrading. Do not mix versions in one profile. See [Telegram settings upgrade and recovery](telegram.md#settings-upgrade-and-recovery) for the one-way migration of bot settings. Pi Bots accepts inbox version 6 only; older or unknown formats fail closed without modifying or deleting saved state or artifacts. Existing v6 uncertain sends without a review timestamp start unreviewed. **Do not downgrade** after writing newer state: older versions can reject reviewed sends even within v6. See the [release notes](https://github.com/boadij/pi-bots/releases) for version-specific changes.
 
 For integrations upgrading from `bot_reply`, update callers and explicit tool allowlists (including Code Mode/Herdsman policies) to `bot_send`: `thread` becomes `destination`, and `reference` replaces `url`/`contentId`. There is no alias.
 
@@ -111,7 +111,7 @@ To start fresh within the existing session:
 2. Confirm **Start fresh in this Pi session?**. Under exclusive writer ownership, Pi Bots archives incompatible state and canonical artifacts in the session's `archive-<id>/`. Existing public links, transcript, credentials, profile settings and other sessions remain untouched.
 3. Reconfigure the bots. No previous receipts, deduplication or publication intents are imported; inspect old uncertain publications before retrying. If archiving was interrupted, inspect the archive directories before retrying; active state is removed last.
 
-A matching readable Telegram reservation is released using normal recovery checks; locked/unreadable assignments are not forcibly removed. Repair them via Telegram settings. Fresh bindings require pairing again. For an incompatible Telegram registry, stop all profile runtimes and archive the registry separately before importing accounts. GitHub does not depend on successful Telegram cleanup.
+A matching readable Telegram reservation is released using normal recovery checks; locked/unreadable assignments are not forcibly removed. Repair them via Telegram settings. Archiving a session does not erase registered [Telegram bot settings](telegram.md#reuse-a-bot-in-a-different-session). Pair again if no verified access remains. For an incompatible Telegram registry, stop all profile runtimes and archive the registry separately before importing accounts. GitHub does not depend on successful Telegram cleanup.
 
 A legacy workspace upload grant is revoked, not broadened; see [file uploads](telegram.md#telegram-file-uploads). Other forward-only v6 changes include standalone Telegram intents, attachments, upload grants, inline buttons and newer GitHub context/attachment or Telegram provenance records. Existing envelopes and receipts are not rewritten; GitHub attachment outcomes are not backfilled.
 

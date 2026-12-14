@@ -194,7 +194,17 @@ export type TelegramConfig = {
   /** Per-chat lifecycle evidence, including locally removed chats. */
   membershipEvents?: Record<string, TelegramMembershipDecision>;
 };
-export type TelegramBinding = { config: TelegramConfig } & (
+export type TelegramUploadGrant = { scope: "assignment"; assignmentId: string } | { scope: "profile" };
+export type TelegramBotPolicy = Omit<TelegramConfig, "assignmentId" | "uploadsEnabled"> & { uploadGrant?: TelegramUploadGrant };
+export type TelegramBotConfiguration = { revision: string; policy: TelegramBotPolicy };
+
+export function projectTelegramConfig({ policy }: TelegramBotConfiguration, assignmentId: string): TelegramConfig {
+  const { uploadGrant, ...config } = policy;
+  const allowed = uploadGrant?.scope === "profile" || (uploadGrant?.scope === "assignment" && uploadGrant.assignmentId === assignmentId);
+  return { ...config, assignmentId, ...(allowed ? { uploadsEnabled: true } : {}) };
+}
+
+export type TelegramBinding = { config: TelegramConfig; policyRevision?: string } & (
   | { active: false; activatedAt?: never }
   | { active: boolean; activatedAt: string }
 );
@@ -390,12 +400,25 @@ export function eligibleActivityChat(config: { senders: object; chats: object },
   return telegramId(id) && Number(id) < 2 ** 52 && Object.hasOwn(config.senders, id) && Object.hasOwn(config.chats, id);
 }
 
+export function validTelegramBotConfiguration(value: unknown): value is TelegramBotConfiguration {
+  if (!object(value) || !onlyKeys(value, "revision", "policy") || !validAssignment(value.revision) || !object(value.policy)) return false;
+  const { uploadGrant, ...policy } = value.policy;
+  return validTelegramPolicyFields(policy) && (!Object.hasOwn(value.policy, "uploadGrant") ||
+    (object(uploadGrant) && (uploadGrant.scope === "profile" ? onlyKeys(uploadGrant, "scope") :
+      uploadGrant.scope === "assignment" && onlyKeys(uploadGrant, "scope", "assignmentId") && validAssignment(uploadGrant.assignmentId))));
+}
+
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
-  if (!object(v) || !onlyKeys(v, "botId", "assignmentId", "writesEnabled", "uploadsEnabled", "activityChatId", "senders", "chats", "metadata", "conversationReception", "operatorId", "membershipEvents", "peerReception") ||
-    (Object.hasOwn(v, "uploadsEnabled") && v.uploadsEnabled !== true) ||
+  if (!object(v)) return false;
+  const { assignmentId, uploadsEnabled, ...policy } = v;
+  return validAssignment(assignmentId) && (!Object.hasOwn(v, "uploadsEnabled") || uploadsEnabled === true) &&
+    (activatedAt === undefined ? !active : timestamp(activatedAt)) && validTelegramPolicyFields(policy);
+}
+
+function validTelegramPolicyFields(v: Record<string, unknown>): boolean {
+  if (!onlyKeys(v, "botId", "writesEnabled", "activityChatId", "senders", "chats", "metadata", "conversationReception", "operatorId", "membershipEvents", "peerReception") ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
-  return telegramId(v.botId) && validAssignment(v.assignmentId) &&
-    (activatedAt === undefined ? !active : timestamp(activatedAt)) &&
+  return telegramId(v.botId) &&
     Object.entries(v.senders).every(([id, cutoff]) => telegramId(id) && id !== v.botId && timestamp(cutoff)) &&
     Object.entries(v.chats).every(([id, cutoff]) => telegramChatId(id) && timestamp(cutoff)) &&
     (!Object.hasOwn(v, "activityChatId") || (typeof v.activityChatId === "string" &&
@@ -635,7 +658,7 @@ export function updateConversationSenders(policy: TelegramConversationReception,
 }
 
 /** Record local revocation as a timestamp fence; native decisions retain their update order. */
-export function disconnectTelegramChat(config: TelegramConfig, chatId: string, at: string, updateId?: number): TelegramConfig {
+export function disconnectTelegramChat<T extends TelegramConfig | TelegramBotPolicy>(config: T, chatId: string, at: string, updateId?: number): T {
   const chats = { ...config.chats };
   const policies = { ...config.conversationReception };
   const prior = config.membershipEvents?.[chatId];
@@ -778,7 +801,7 @@ export function migrateTelegramChat(state: TelegramBinding, migration: {
 }
 
 /** Descriptions never authorize an identity. Keep only the currently authorized scope. */
-export function pruneTelegramMetadata(config: TelegramConfig): TelegramMetadata | undefined {
+export function pruneTelegramMetadata(config: TelegramConfig | TelegramBotPolicy): TelegramMetadata | undefined {
   const metadata = config.metadata;
   if (!metadata) return;
   return { ...(metadata.self && { self: metadata.self }), senders: Object.fromEntries(Object.entries(metadata.senders).filter(([id]) => Object.hasOwn(config.senders, id))),
@@ -1021,7 +1044,8 @@ export function validateTelegramDuplicate(source: TelegramSource, prior: Provide
 }
 
 export function validateTelegramBinding(tg: unknown): void {
-  if (tg !== undefined && (!object(tg) || !onlyKeys(tg, "config", "active", "activatedAt") ||
+  if (tg !== undefined && (!object(tg) || !onlyKeys(tg, "config", "active", "activatedAt", "policyRevision") ||
+      (Object.hasOwn(tg, "policyRevision") && !validAssignment(tg.policyRevision)) ||
       typeof tg.active !== "boolean" || !validTelegramConfig(tg.config, tg.active, tg.activatedAt))) {
     throw new Error("Invalid Telegram inbox state");
   }

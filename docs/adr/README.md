@@ -8,7 +8,7 @@ Consequential decisions and rationale, not current implementation manuals. The i
 
 | Record | Status |
 | --- | --- |
-| [0001: Session-scoped communication](0001-session-scoped-communication.md) | Accepted |
+| [0001: Session-scoped communication](0001-session-scoped-communication.md) | Accepted; Telegram configuration ownership superseded by 0031 |
 | [0002: Outbound-only, infrastructure-free connectivity](0002-outbound-only-connectivity.md) | Accepted |
 | [0014: Independent provider bindings](0014-independent-provider-bindings.md) | Accepted; single-dispatch rule superseded by 0015, tool by 0021 |
 | [0020: Modular communication core](0020-modular-communication-core.md) | Accepted; tool contract superseded by 0021 |
@@ -40,7 +40,7 @@ Consequential decisions and rationale, not current implementation manuals. The i
 | [0013: Prefix-safe model context](0013-prefix-safe-model-context.md) | Accepted |
 | [0015: Recipient-side fan-in](0015-recipient-side-fan-in.md) | Accepted |
 | [0022: Telegram attachments and binary artifacts](0022-telegram-attachments.md) | Accepted; workspace scope superseded by 0023 |
-| [0023: Local file upload authorization](0023-local-file-upload-authorization.md) | Accepted |
+| [0023: Local file upload authorization](0023-local-file-upload-authorization.md) | Accepted; new grant lifetime superseded by 0031 |
 | [0026: Request-driven GitHub conversation context](0026-github-conversation-context.md) | Accepted |
 | [0028: Native GitHub conversation attachments](0028-github-conversation-attachments.md) | Accepted |
 
@@ -55,8 +55,9 @@ Consequential decisions and rationale, not current implementation manuals. The i
 | [0024: Telegram activity indicators](0024-telegram-activity-indicators.md) | Accepted |
 | [0025: Telegram inline buttons](0025-telegram-inline-buttons.md) | Accepted |
 | [0027: Telegram forwards and external replies](0027-telegram-forwards-and-external-replies.md) | Accepted |
-| [0029: Operator-managed Telegram reception](0029-operator-managed-telegram-reception.md) | Accepted |
-| [0030: Explicit Telegram bot reassignment](0030-explicit-telegram-bot-reassignment.md) | Accepted |
+| [0029: Operator-managed Telegram reception](0029-operator-managed-telegram-reception.md) | Accepted; assignment-based reception policy retention superseded by 0031 |
+| [0030: Explicit Telegram bot reassignment](0030-explicit-telegram-bot-reassignment.md) | Accepted; scope reuse and re-pairing superseded by 0031 |
+| [0031: Telegram bot policy](0031-telegram-bot-policy.md) | Accepted |
 
 ## Superseded
 

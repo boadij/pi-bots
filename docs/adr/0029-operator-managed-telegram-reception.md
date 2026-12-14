@@ -1,6 +1,6 @@
 # 0029: Operator-managed Telegram reception
 
-**Status:** Accepted
+**Status:** Accepted; assignment-based reception policy retention superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context
 

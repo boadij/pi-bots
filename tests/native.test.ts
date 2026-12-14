@@ -241,6 +241,13 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
     telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
       senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff, [groupId]: cutoff },
       conversationReception: { [groupId]: { allSince: cutoff, topics: {}, senders: { [chatId]: new Date((b.message.date - 1) * 1000).toISOString() } } } } } };
+  const lock = await accounts.lockBinding(botId, { sessionId, sessionFile, assignmentId });
+  try {
+    await accounts.withAuthority(lock, policy => {
+      const { assignmentId: _, ...fields } = state.telegram.config;
+      state.telegram.policyRevision = policy.save(policy.read().revision, fields).revision;
+    });
+  } finally { await lock.close(); }
   await inbox.saveState(state);
   // Observe atomically replaced state snapshots without taking ownership or
   // running validation concurrently with the writer (particularly on Windows).
