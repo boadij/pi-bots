@@ -6,7 +6,7 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
-  startTelegram, editTelegramBinding,
+  startTelegram, editTelegramBinding, observeTelegramMove,
 } from "../telegram/runtime.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
@@ -69,6 +69,7 @@ export class SessionCoordinator {
   }
 
   status(b: SessionRuntime) {
+    observeTelegramMove(b);
     renderStatus(b);
   }
 
@@ -179,7 +180,7 @@ export class SessionCoordinator {
         }
       });
     }
-    if (provider !== "github" && hasTelegram(b.state)) {
+    if (provider !== "github" && hasTelegram(b.state) && !observeTelegramMove(b)) {
       if (await editTelegramBinding(b, state => ({ ...state, telegram: { ...state.telegram, active: false } }), signal)) {
         b.telegram.problem = undefined;
         b.ctx.ui.notify("Telegram bot paused; reservation and inbox preserved.", "info");
@@ -233,7 +234,7 @@ export class SessionCoordinator {
       if (b.state && b.file && !b.state.sessionFile && !await this.commit(b, { ...b.state })) return;
       if (restored?.telegram) {
         try {
-          if (!this.ownsTelegram(b, this.registry(), restored.telegram.config.botId)) {
+          if (!this.ownsTelegram(b, this.registry(), restored.telegram.config.botId) && !observeTelegramMove(b)) {
             b.telegram.problem = "Telegram bot was moved or disconnected. Choose a bot in /bot-config.";
           }
         } catch (error) { telegramError(b, error); }

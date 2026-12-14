@@ -57,10 +57,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   const sameSession = (assignment: TelegramOwner | undefined) => !!assignment && assignment.sessionId === b.id &&
     (!assignment.sessionFile || assignment.sessionFile === b.file);
   const accountStatus = (account: TelegramAccount | undefined, reservation: TelegramOwner | undefined,
-    state: BoundTelegramState | undefined, held: boolean, moved: boolean) =>
-    held ? "In use" : !account ? "Token missing" : account.needsAttention ? "Token needs verification" :
-      state ? settingsStatus(b, "telegram") : sameSession(reservation) ? "Setup incomplete" :
-        moved ? "Moved to another session" : reservation ? "Assigned elsewhere" : "Available";
+    state: BoundTelegramState | undefined, held: boolean) =>
+    !account ? "Token missing" : account.needsAttention ? "Token needs verification" :
+      state ? held ? "Connection interrupted" : settingsStatus(b, "telegram") : sameSession(reservation) ? "Setup incomplete" :
+        reservation ? "Assigned elsewhere" : held ? "In use" : "Available";
   const groupUrl = (account: TelegramAccount) => telegramLive(b, b.telegram.run) &&
     b.telegram.run?.operation?.identity.canJoinGroups && telegramReady(currentBinding(account.botId)) ?
     "https://t.me/" + account.username + "?startgroup" : undefined;
@@ -78,11 +78,13 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     if (lock.name === "runtime-" + (hasTelegram(b.state) ? b.state.telegram.config.botId : "") && b.telegram.run) {
       throw new ConfigError("Pause this listener before recovering its lock.");
     }
-    if (await confirm("Recover interrupted operation?", "Only continue after confirming the owning operation has stopped (PID " + lock.pid +
+    if (await confirm("Release " + (lock.name === "registry.lock" ? "registry" : lock.name === "management.lock" ? "bot creation" : "bot") + " lock?",
+      "Only continue after confirming the owning operation has stopped (PID " + lock.pid +
       "). For the registry lock, stop all profile writers first. PID or age alone is not proof.")) accounts.recoverLock(lock);
   };
   const useBot = async (account: RegisteredTelegramAccount) => {
-    const observed = accounts.reservation(account.botId);
+    const snapshot = accounts.bindingSnapshot(account.botId);
+    const observed = snapshot.reservation;
     const current = currentBinding(account.botId, observed);
     const setup = account.managedSetup;
     if (setup && observed) throw new ConfigError("This registered bot already has an assignment. Select it from Telegram settings to manage or move it.");
@@ -92,7 +94,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     }
     let reuse: BoundTelegramState | undefined;
     const previous = b.state;
-    const replaces = hasTelegram(previous);
+    const replaces = hasTelegram(previous) && matchesTelegramOwner(accounts.reservation(previous.telegram.config.botId), telegramOwner(b));
     if (setup) {
       if (!await confirm("Connect @" + account.username + "?",
         "Your Telegram user: " + setup.creatorId + "\n\n" + telegramDisclosure +
@@ -115,9 +117,9 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         "\nPassive peer context uses fresh cutoffs and preserves existing mutes." +
         "\nAuthorized senders: " + telegramScopeLabel(reuse.telegram.config, false) +
         "\nOutgoing messages & feedback: " + outgoingPermissionLabel(reuse.telegram.config.writesEnabled) : "\nConnect and confirm a private chat again.";
-      if (!await confirm(sameSession(observed) ? "Finish interrupted setup for @" + account.username + "?" :
+      if (!await confirm(sameSession(observed) ? "Finish setup for @" + account.username + "?" :
         "Move @" + account.username + " to this session?", "Previous assignment: " +
-        oneLine(observed.sessionFile ?? observed.sessionId) + ". Its inbox and history stay there; new requests use a fresh reception cutoff." +
+        oneLine(observed.sessionFile ?? observed.sessionId) + ". Telegram communication will switch to this session. The previous session can continue running; its history stays there. Already-submitted requests may still complete. New requests use a fresh reception cutoff." +
         (replaces ? " This session's previous binding will stop." : "") + scope)) return;
     } else if (replaces && !await confirm("Use @" + account.username + " for this session?",
       "Replace the current binding; its inbox and reply history stay here. Connect a chat to start listening.")) return;
@@ -126,7 +128,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         !await unbindTelegram(b, signal)) throw new ConfigError("Could not disconnect the current bot. Reopen settings and retry.");
     guard();
     // A direct replacement keeps the current write policy; explicit removal clears it.
-    if (await linkTelegram(b, account, signal, previous?.telegram?.config.writesEnabled ?? true, observed, reuse, setup)) {
+    if (await linkTelegram(b, account, signal, previous?.telegram?.config.writesEnabled ?? true, snapshot, reuse, setup)) {
       const assigned = currentBinding(account.botId);
       if (assigned && !telegramReady(assigned)) await pairTelegram(b, account, "private", signal);
       return telegramReady(currentBinding(account.botId));
@@ -430,7 +432,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const lock = accounts.staleLocks().find(l => l.name === "runtime-" + botId);
       const blocked = !!lock && !(state && b.telegram.run);
       const moved = hasTelegram(b.state) && b.state.telegram.config.botId === botId && !state;
-      const title = "Telegram › " + name + " · " + accountStatus(account, reservation, state, blocked, moved);
+      const title = "Telegram › " + name + " · " + accountStatus(account, reservation, state, blocked);
       const rows: SettingsRow[] = [];
       if (outgoing && (blocked || !state?.telegram.activatedAt || !account || account.needsAttention)) {
         outgoing = false;
@@ -446,8 +448,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           { id: "uploads", label: "Send local files", value: fileSendingLabel(config),
             description: "Permit sending readable local files, including outside the workspace. Requires outgoing messages & feedback." },
         );
-      } else if (blocked) {
-        rows.push({ id: "recover", label: "Recover interrupted operation", description: "Only if the owning session has stopped." });
+      } else if (blocked && state && account && !account.needsAttention) {
+        rows.push({ id: "retry-held", label: state.telegram.activatedAt ? "Retry connection" : "Finish setup",
+          description: "Restore communication in this session." });
+      } else if (blocked && (!reservation || !account || account.needsAttention)) {
+        rows.push({ id: "recover", label: "Release bot lock", description: "Only if the owning operation has stopped." });
       } else if (state && account && !account.needsAttention) {
         if (!state.telegram.activatedAt) rows.push({ id: "finish", label: "Finish setup", description: "Connect a private chat and start listening." });
         else {
@@ -482,6 +487,13 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       selected = action;
       try {
         if (action === "recover" && lock) await recoverLock(lock);
+        if (action === "retry-held" && lock && state && account &&
+            await confirm("Restore @" + account.username + " in this session?", "Close the previous connection and retry. Already-submitted requests may still complete.")) {
+          if (!await b.coordinator.claimWriter(b) || b.telegram.run || !currentBinding(botId)) throw new ConfigError("Connection changed. Reopen settings.");
+          accounts.recoverLock(lock, { sessionId: b.id, sessionFile: b.file, assignmentId: state.telegram.config.assignmentId });
+          if (telegramReady(state)) await activateTelegram(b, signal);
+          else await pair(account, "private");
+        }
         if (action === "assignment" && reservation) ctx.ui.notify("Assigned session: " + oneLine(reservation.sessionFile ?? reservation.sessionId), "info");
         if (action === "use" && account && !await useBot(account)) return;
         if (action === "finish" && account) {
@@ -567,16 +579,15 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         const reservation = reservations.find(r => r.botId === botId)?.reservation;
         const state = currentBinding(botId, reservation);
         const held = locks.some(l => l.name === "runtime-" + botId) && !(state && b.telegram.run);
-        const moved = hasTelegram(b.state) && b.state.telegram.config.botId === botId && !state;
         return { id: botId, label: account ? "@" + account.username : "Bot " + botId,
-          value: accountStatus(account, reservation, state, held, moved) + " ›" };
+          value: accountStatus(account, reservation, state, held) + " ›" };
       });
       const action = await choose("Pi Bots settings › Telegram", [
         ...rows, { id: "create", label: "Create new bot" },
         { id: "import", label: "Import existing bot", description: "Register a bot using its token, then connect it to this session." },
         { id: "creation-accounts", label: "Bot creation accounts", value: "›", description: "Manage accounts used to create bots, not to send agent messages." },
         ...locks.filter(l => l.name === "registry.lock" || l.name === "management.lock").map(l => ({
-          id: l.name, label: l.name === "registry.lock" ? "Recover interrupted registry operation" : "Recover interrupted creation operation",
+          id: l.name, label: l.name === "registry.lock" ? "Release registry lock" : "Release bot creation lock",
         })),
       ], selectedBot ?? (hasTelegram(b.state) ? b.state.telegram.config.botId : ids.length ? undefined : "create"));
       if (!action) return;

@@ -53,6 +53,7 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
     list: () => [{ botId: config.botId, username: "Review_bot", role: "agent" }],
     reservations: () => [{ botId: config.botId, reservation: owner }], reservation: () => owner, staleLocks: () => [],
     lockBinding: () => ({ fence: () => true, close() {} }),
+    withAuthority: (_authority: unknown, work: () => unknown) => work(),
   };
   const prompts: string[] = [];
   const notifications: string[] = [];

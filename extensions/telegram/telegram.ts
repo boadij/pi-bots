@@ -189,18 +189,21 @@ export class TelegramClient {
   readonly #token: string;
   readonly #botId: string;
   readonly #fetch: typeof fetch;
+  readonly #fence?: () => boolean;
 
-  constructor(token: string, fetcher: typeof fetch = fetch) {
+  constructor(token: string, fetcher: typeof fetch = fetch, fence?: () => boolean) {
     const id = tokenPattern.exec(token)?.[1];
     if (!id || !decimal(id)) throw new TelegramError("invalid_request", true);
     this.#token = token;
     this.#botId = id;
     this.#fetch = fetcher;
+    this.#fence = fence;
   }
 
   async #call(method: Method, params: ObjectValue | FormData, signal?: AbortSignal,
     deadline = AbortSignal.timeout(method === "getUpdates" ? 40_000 : 25_000)): Promise<unknown> {
     if (signal?.aborted) throw new TelegramError("cancelled", true);
+    if (this.#fence && !this.#fence()) throw new TelegramError("conflict", true);
     const multipart = params instanceof FormData;
     let response: Response;
     try {
@@ -256,6 +259,7 @@ export class TelegramClient {
       if (!result.file_path) return { reason: "unavailable" };
       const segments = string(result.file_path).split("/");
       if (segments.some(s => !s.trim() || s === "." || s === ".." || /[\p{Cc}\\?#%:]/u.test(s))) invalid();
+      if (this.#fence && !this.#fence()) throw new TelegramError("conflict", true);
       const response = await this.#fetch("https://api.telegram.org/file/bot" + this.#token + "/" +
         segments.map(encodeURIComponent).join("/"), { redirect: "error", signal: combined });
       if (response.redirected || response.status !== 200 || combined.aborted) {
@@ -1033,6 +1037,8 @@ export type TelegramPollOptions = {
   onContact?(): void;
   onError?(error: TelegramError): void;
   allowedUpdates?: readonly TelegramUpdateKind[];
+  /** A just-moved bot may briefly overlap the revoked receiver's last poll. */
+  retryInitialConflict?: boolean;
   /** Stop after the handled update, acknowledging only the processed prefix. */
   shouldStop?(): boolean;
 };
@@ -1051,6 +1057,8 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
   let prefix: { id: number; wall: number; monotonic: number } | undefined;
   let hold = false;
   let failures = 0;
+  let contacted = false;
+  const conflictUntil = options.retryInitialConflict ? performance.now() + 40_000 : 0;
   const backoff = (error?: TelegramError) => waitTelegramRetry(signal, error?.retryAfter === undefined ? failures++ : failures, error);
   while (!signal.aborted) {
     await fence();
@@ -1069,6 +1077,11 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
     } catch (error) {
       if (signal.aborted) return;
       const failure = error instanceof TelegramError ? error : new TelegramError("unavailable");
+      await fence();
+      if (failure.kind === "conflict" && !contacted && !completed && performance.now() < conflictUntil) {
+        await waitTelegramRetry(signal, Math.min(failures++, 3));
+        continue;
+      }
       onError?.(failure);
       if (completed) return;
       if (["credential", "conflict", "invalid_request", "rejected"].includes(failure.kind)) throw failure;
@@ -1077,6 +1090,9 @@ export async function pollTelegram(client: TelegramClient, options: TelegramPoll
       continue;
     }
     if (signal.aborted) return;
+    await fence();
+    if (signal.aborted) return;
+    contacted = true;
     onContact?.();
     if (completed) return;
     // ACK a processed prefix promptly even on a hold. Back off before retrying

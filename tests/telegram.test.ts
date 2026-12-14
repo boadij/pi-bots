@@ -545,6 +545,26 @@ void test("a clock gap invalidates the processed offset; an unordered batch neve
   assert.deepEqual(handled, [8]);
 });
 
+void test("only a just-moved receiver retries an initial polling conflict", async () => {
+  for (const moving of [false, true]) {
+    const controller = new AbortController();
+    const errors: string[] = [];
+    let calls = 0;
+    const client = fixture(() => ++calls === 1 ? Response.json({ ok: false, error_code: 409 }, { status: 409 }) : ok([]));
+    const poll = pollTelegram(client, { signal: controller.signal, fence() {}, handle() {},
+      retryInitialConflict: moving, onContact: () => controller.abort(), onError: error => errors.push(error.kind) });
+    if (moving) {
+      await poll;
+      assert.deepEqual(errors, []);
+      assert.equal(calls, 2);
+    } else {
+      await assert.rejects(poll, { kind: "conflict" });
+      assert.deepEqual(errors, ["conflict"]);
+      assert.equal(calls, 1);
+    }
+  }
+});
+
 void test("auth, conflict, rate-limit and cancellation never leak the token or raw diagnostics", async () => {
   for (const [status, kind] of [[401, "credential"], [409, "conflict"], [429, "rate_limited"]] as const) {
     const client = fixture(() => Response.json({ ok: false, error_code: status, description: token,

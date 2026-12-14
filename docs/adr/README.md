@@ -48,7 +48,7 @@ Consequential decisions and rationale, not current implementation manuals. The i
 
 | Record | Status |
 | --- | --- |
-| [0012: Native Telegram communication](0012-native-telegram-communication.md) | Accepted; exclusivity/state superseded by 0014, group reception by 0016, enrollment by 0017, tool by 0021 |
+| [0012: Native Telegram communication](0012-native-telegram-communication.md) | Accepted; exclusivity/state superseded by 0014, group reception by 0016, enrollment by 0017, tool by 0021, idle-only moves by 0030 |
 | [0016: Telegram conversational reception](0016-telegram-conversational-reception.md) | Accepted; enrollment, informed setup and automatic feedback superseded by 0017; consent protocol by 0029 |
 | [0017: Telegram native enrollment](0017-telegram-native-enrollment.md) | Accepted; consent protocol superseded by 0029 |
 | [0019: Passive peer context](0019-passive-peer-context.md) | Accepted; human consent protocol superseded by 0029 |
@@ -56,6 +56,7 @@ Consequential decisions and rationale, not current implementation manuals. The i
 | [0025: Telegram inline buttons](0025-telegram-inline-buttons.md) | Accepted |
 | [0027: Telegram forwards and external replies](0027-telegram-forwards-and-external-replies.md) | Accepted |
 | [0029: Operator-managed Telegram reception](0029-operator-managed-telegram-reception.md) | Accepted |
+| [0030: Explicit Telegram bot reassignment](0030-explicit-telegram-bot-reassignment.md) | Accepted |
 
 ## Superseded
 
