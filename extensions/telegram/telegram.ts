@@ -6,14 +6,12 @@ import {
   type TelegramContext, type TelegramPeer, type TelegramObservation, type TelegramTopic, type TelegramReactionInput,
   type TelegramEmoji, type TelegramOrigin, type TelegramExternalReference, validExternalReference, type TelegramReferenceContext, type TelegramQuote, type TelegramMembershipEvent,
   type TelegramCallbackCandidate, type TelegramKeyboardMarkup, validTelegramCallbackId, validTelegramKeyboardMarkup,
-  type TelegramGroupDetails, type TelegramChat,
+  type TelegramGroupDetails, type TelegramChat, type TelegramProfile,
 } from "./model.ts";
 import { digest, onlyKeys, positiveInteger, safeFileName } from "../core/model.ts";
 
-export type TelegramIdentity = {
+export type TelegramIdentity = Pick<TelegramProfile, "name" | "username" | "usernames"> & {
   botId: string;
-  username: string;
-  usernames: readonly string[];
   canJoinGroups: boolean;
   canReadAllGroupMessages: boolean;
   canManageBots: boolean;
@@ -165,7 +163,7 @@ async function download(response: Response, expected: number | undefined, signal
 
 export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
 type Method = "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
-  "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators";
+  "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
   if (body.length > 1024 || unpairedSurrogate.test(body) || !bytes.length || safeFileName(fileName) !== fileName) {
@@ -291,10 +289,31 @@ export class TelegramClient {
     if (!actor.bot || actor.id !== this.#botId) throw new TelegramError("credential");
     const primary = username(me.username);
     const aliases = me.active_usernames === undefined ? [] : array(me.active_usernames).map(username);
-    return { botId: actor.id, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
+    return { botId: actor.id, name: actor.peer.name, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
       canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
       hasTopicsEnabled: me.has_topics_enabled === undefined ? false : boolean(me.has_topics_enabled),
       canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
+  }
+
+  async getProfileDescriptions(signal?: AbortSignal): Promise<Pick<TelegramProfile, "description" | "shortDescription"> & { retryAfter?: number }> {
+    const result: Pick<TelegramProfile, "description" | "shortDescription"> & { retryAfter?: number } = {};
+    for (const [method, key, field] of [
+      ["getMyDescription", "description", "description"],
+      ["getMyShortDescription", "shortDescription", "short_description"],
+    ] as const) {
+      if (signal?.aborted) break;
+      try {
+        const value = description(object(await this.#call(method, {}, signal, AbortSignal.timeout(5_000)))[field]);
+        // An empty string explicitly clears a description; malformed or failed reads do not.
+        if (value !== undefined) result[key] = value;
+      } catch (error) {
+        if (error instanceof TelegramError) {
+          if (error.kind === "rate_limited") { result.retryAfter = error.retryAfter ?? 60; break; }
+          if (["credential", "conflict", "cancelled"].includes(error.kind)) break;
+        }
+      }
+    }
+    return result;
   }
 
   async getGroupChat(chatId: string, signal?: AbortSignal): Promise<TelegramChat> {

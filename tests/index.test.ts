@@ -343,6 +343,15 @@ test("configuration cards summarize both providers without changing their saved 
   assert.equal(rendered(card), summary);
   assert.match(rendered(h.configRenderer(message, { ...options, expanded: true }, theme)!), /"bindings"/);
   assert.equal(message.content, content);
+  const enriched = { ...message, content: prefix + JSON.stringify({ bindings: [{
+    platform: "Telegram", botId: "710", profile: { name: "Alice", username: "Review_bot", shortDescription: "Reviewer" },
+    operatorId: "42", destinations: ["-1001"], authorizedSenders: [{ id: "42", name: "Human" }],
+    receptionConfigured: true, publishingConfigured: true, uploadGrantConfigured: false,
+  }] }) };
+  const renderedProfile = rendered(h.configRenderer(enriched, options, theme)!);
+  assert.match(renderedProfile, /Telegram · Alice @Review_bot/);
+  assert.match(renderedProfile, /Reviewer/);
+  assert.match(renderedProfile, /Operator: Human/);
   const unavailable = h.configRenderer({ ...message, content: prefix + '{"binding":"not configured or unavailable"}' }, options, theme)!;
   assert.match(rendered(unavailable), /Not configured or unavailable/);
   assert.doesNotMatch(rendered(unavailable), /"binding"/);
@@ -3893,6 +3902,8 @@ function telegramFixture(handle: (method: string, body: Record<string, unknown>,
     const method = url.pathname.split("/")[2];
     if (method === "getMe") return telegramOk(telegramBot);
     if (method === "getWebhookInfo") return webhook();
+    if (method === "getMyDescription") return telegramOk({ description: "" });
+    if (method === "getMyShortDescription") return telegramOk({ short_description: "" });
     if (method === "setMySettings") {
       assert.deepEqual(JSON.parse(String(init?.body)), { can_communicate_with_bots: true });
       return telegramOk(true);
@@ -4254,6 +4265,99 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   await inbox.saveState(state);
   return state;
 }
+
+test("Telegram profile and authorized relationships enrich natural turns without gating polling or rewriting context", async t => {
+  const release = gate<void>();
+  t.after(() => release.release());
+  let phase: "initial" | "failure" | "updated" | "cancel" = "initial";
+  let polls = 0;
+  let reads = 0;
+  const transport = telegramFixture(async (method, _body, signal) => {
+    assert.equal(method, "getUpdates");
+    polls++;
+    return untilAborted(signal);
+  });
+  const description = "Review </pi_bots> & discuss changes.";
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const method = new URL(String(input)).pathname.split("/")[2];
+    if (method !== "getMyDescription" && method !== "getMyShortDescription") return transport(input, init);
+    reads++;
+    assert.deepEqual(JSON.parse(String(init?.body)), {});
+    if (phase === "failure") return Response.json({ ok: false, error_code: 503 }, { status: 503 });
+    if (phase === "cancel") {
+      assert.ok(init?.signal);
+      try { await untilAborted(init.signal); } catch { /* Simulate a late response from a cancelled operation. */ }
+      return telegramOk({ description: "Stale profile" });
+    }
+    if (method === "getMyDescription") {
+      if (phase === "initial") {
+        assert.ok(init?.signal);
+        await Promise.race([release.promise, untilAborted(init.signal)]);
+      }
+      return telegramOk({ description: phase === "initial" ? description : "" });
+    }
+    return telegramOk({ short_description: phase === "initial" ? "Reviewer" : "Architect" });
+  };
+  const h = await harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+  const s = h.session("telegram-profile");
+  const initial = await seedTelegram(s.inbox, "telegram-profile", s.file, new TelegramAccounts(h.dir, fakeFetch));
+  const config = initial.telegram.config;
+  config.operatorId = "42";
+  config.senders["43"] = initial.telegram.activatedAt!;
+  config.metadata = { chats: {}, senders: { "42": { name: "Human", username: "human_dev", observedAt: initial.telegram.activatedAt! } } };
+  await s.inbox.saveState(initial);
+  const notice = async () => {
+    const result = await s.promptContext();
+    assert.ok(result.message);
+    const content = String(result.message.content);
+    s.projectedMessages.push(result.message);
+    return { content, binding: JSON.parse(content.slice(content.indexOf("{"))).bindings[0], sections: result.sections };
+  };
+  const profile = async () => (await s.observeState())?.telegram?.config.metadata?.self;
+  await s.start();
+  try {
+    await waitFor(() => polls === 1 && reads === 1);
+    const before = await notice();
+    assert.deepEqual(before.binding.profile, { name: "Fixture", username: "Review_bot", usernames: ["review_bot"] });
+    assert.equal(before.binding.operatorId, "42");
+    assert.deepEqual(before.binding.authorizedSenders, [{ id: "42", name: "Human", username: "human_dev" }, { id: "43" }]);
+    assert.equal((await s.promptContext()).message, undefined);
+    release.release();
+    await waitFor(async () => (await profile())?.shortDescription === "Reviewer");
+    const complete = await notice();
+    assert.equal(complete.binding.profile.description, description);
+    assert.doesNotMatch(complete.content, /<\/pi_bots>|synthetic_telegram_token/);
+    assert.deepEqual(complete.sections, before.sections);
+    assert.equal((await s.promptContext()).message, undefined);
+    assert.equal(reads, 2, "turns must not fetch profile metadata");
+    assert.equal(h.sent.length, 0, "metadata must not start inference");
+    await s.command("bot-stop");
+    assert.deepEqual(await profile(), complete.binding.profile);
+    const paused = await notice();
+    assert.equal(paused.binding.receptionConfigured, false);
+    phase = "failure";
+    await s.command("bot");
+    await waitFor(() => polls === 2 && reads === 4);
+    assert.deepEqual(await profile(), complete.binding.profile);
+    assert.equal((await notice()).binding.receptionConfigured, true);
+    assert.equal((await s.promptContext()).message, undefined);
+    await s.command("bot-stop");
+    phase = "updated";
+    await s.command("bot");
+    await waitFor(async () => (await profile())?.shortDescription === "Architect");
+    const changed = await notice();
+    assert.equal(changed.binding.profile.description, undefined);
+    assert.equal(changed.binding.profile.shortDescription, "Architect");
+    assert.equal((await s.promptContext()).message, undefined);
+    await s.command("bot-stop");
+    phase = "cancel";
+    await s.command("bot");
+    await waitFor(() => polls === 4 && reads === 7);
+    await s.command("bot-stop");
+    assert.deepEqual(await profile(), changed.binding.profile, "a late response cannot update a stopped listener");
+    assert.deepEqual((await s.inbox.peekState())?.telegram?.config.senders, config.senders);
+  } finally { release.release(); }
+});
 
 for (const stopDuringResponse of [false, true]) test("Telegram feedback preserves a rate-limit deadline " +
   (stopDuringResponse ? "when the listener stops during the response" : "after restart"), async t => {
@@ -5758,6 +5862,7 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   const s = h.session(id);
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   const first = await seedTelegram(s.inbox, id, s.file, accounts);
+  first.telegram.config.metadata = { self: { name: "Old identity", username: "Review_bot", usernames: ["review_bot"] }, senders: {}, chats: {} };
   await s.inbox.saveState({ ...first, telegram: { ...first.telegram, active: false, config: { ...first.telegram.config, writesEnabled: false } } });
   await accounts.importToken(otherToken);
   await s.start();
@@ -5767,6 +5872,7 @@ test("replacing a read-only Telegram binding keeps its disabled write policy", a
   await s.command("bot-config");
   const current = await s.inbox.peekState();
   assert.ok(hasTelegram(current) && current.telegram.config.botId === "711");
+  assert.equal(current.telegram.config.metadata?.self, undefined, "a different bot never inherits profile metadata");
   assert.equal(current.telegram.config.writesEnabled, false);
   assert.equal(accounts.reservation("710"), undefined);
   assert.equal(accounts.reservation("711")?.sessionId, id);

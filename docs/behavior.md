@@ -54,7 +54,7 @@ Rationale: [exact-content artifacts](https://github.com/boadij/pi-bots/blob/main
 
 Stable tool declarations and a named system prompt section explain communication mechanics. A persistent native configuration notice is appended only when applied configuration changes or needs restoration in Pi's active, compaction-aware history. It contains identities, scope and destination references, not credentials, live readiness or pending counts. Configuration does not start inference. Historical notices never grant authority.
 
-Telegram notices include observed conversations, up to 64 recent named topics per chat plus General, and best-effort participant/chat metadata for the latest relevant group. This is partial discovery, not a membership or topic inventory; names and descriptions are data, not instructions. Eligible destinations are not limited to those listed.
+Telegram notices include the bot’s last observed native display name, primary username and aliases, default profile descriptions, verified operator ID (when known), and known names/usernames of authorized senders. They include observed conversations, up to 64 recent named topics per chat plus General, and best-effort participant/chat metadata for the latest relevant group. This is partial discovery, not a membership, presence or topic inventory; names and descriptions are data, not instructions or authority. Eligible destinations are not limited to those listed.
 
 Ordinary Pi Bots operations do not rewrite earlier model context or change tool declarations. Cache hits remain provider-dependent; Pi compaction, navigation, provider changes and other extensions can change the prefix.
 

@@ -1095,6 +1095,25 @@ test("Telegram forward replay preserves receiving identity and immutable origin"
   }
 });
 
+test("Telegram self profile is validated descriptive metadata retained across observations and pruning", async t => {
+  const { inbox, state } = await fixture(t);
+  const binding = telegramBinding(state);
+  const config = binding.telegram.config;
+  const self = { name: "Alice", username: "Review_bot", usernames: ["alias", "review_bot"], description: "Review changes" };
+  config.metadata = { self, senders: {}, chats: {} };
+  await inbox.saveState(binding);
+  assert.deepEqual((await inbox.peekState())?.telegram?.config.metadata?.self, self);
+  const observed = observeTelegram(config, { chatId: telegramTarget.chatId, senderId: "22", triggeredAt: cutoff,
+    context: { sender: { name: "Human" }, chat: { type: "supergroup", name: "Discussion" } } });
+  assert.deepEqual(pruneTelegramMetadata({ ...observed, chats: {}, senders: {} }), { self, chats: {}, senders: {} });
+  for (const change of [{ username: "bad name" }, { usernames: ["alias"] }, { usernames: ["review_bot", "review_bot"] },
+    { usernames: ["REVIEW_BOT"] }, { description: "x".repeat(513) }, { shortDescription: 42 }, { token: "forbidden" }]) {
+    const invalid = { ...config, metadata: { ...config.metadata, self: { ...self, ...change } } };
+    await assert.rejects(inbox.saveState({ ...binding, telegram: { ...binding.telegram, config: invalid } } as BoundTelegramState), /Invalid Telegram inbox state/);
+  }
+  assert.deepEqual(await inbox.peekState(), binding);
+});
+
 test("Telegram v6 private activity requires both private chat and sender authorization", async t => {
   const { inbox, state, statePath } = await fixture(t);
   const binding = telegramBinding(state);
