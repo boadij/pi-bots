@@ -292,6 +292,32 @@ export function telegramError(b: SessionRuntime, error: unknown) {
   b.coordinator.status(b);
 }
 
+// ponytail: descriptions refresh once per owned listener lifecycle, not on every turn or message.
+function refreshTelegramProfile(b: SessionRuntime, run: TelegramRun, operation: TelegramOperation) {
+  const work = (async () => {
+    try {
+      const { retryAfter, ...descriptions } = await operation.client.getProfileDescriptions(run.controller.signal);
+      if (retryAfter !== undefined) run.metadataCooldown = Math.max(run.metadataCooldown ?? 0, Date.now() + retryAfter * 1000);
+      if (!Object.keys(descriptions).length) return;
+      await b.coordinator.serialized(async () => {
+        const latest = b.state;
+        if (!telegramLive(b, run) || !hasTelegram(latest) || latest.telegram.config.botId !== operation.identity.botId) return;
+        const config = latest.telegram.config;
+        const metadata = config.metadata;
+        if (!metadata?.self) return;
+        const self = { ...metadata.self, ...descriptions };
+        if (self.description === "") delete self.description;
+        if (self.shortDescription === "") delete self.shortDescription;
+        if (samePersistedValue(metadata.self, self)) return;
+        await b.coordinator.commit(b, { ...latest, telegram: { ...latest.telegram,
+          config: { ...config, metadata: { ...metadata, self } } } });
+      });
+    } catch { /* Optional metadata does not gate communication. */ }
+  })();
+  run.metadataRefresh = work;
+  void work.then(() => { if (run.metadataRefresh === work) run.metadataRefresh = undefined; });
+}
+
 export function refreshTelegramGroup(b: SessionRuntime, chatId: string) {
   const run = b.telegram.run;
   const state = b.state;
@@ -606,8 +632,14 @@ export function startTelegram(b: SessionRuntime) {
       await b.coordinator.serialized(async () => {
         const latest = await readOwnedTelegram(b, botId, fence);
         if (!latest.telegram.active) throw new TelegramError("conflict");
-        if (b.file && !latest.sessionFile && !await b.coordinator.commit(b, { ...latest })) return;
+        const config = latest.telegram.config;
+        const { name, username, usernames } = operation.identity;
+        const metadata = config.metadata ?? { senders: {}, chats: {} };
+        const self = { ...metadata.self, name, username, usernames: [...usernames].sort() };
+        if ((b.file && !latest.sessionFile || !metadata.self || !samePersistedValue(metadata.self, self)) &&
+            !await b.coordinator.commit(b, { ...latest, telegram: { ...latest.telegram, config: { ...config, metadata: { ...metadata, self } } } })) return;
         run.ready = true;
+        refreshTelegramProfile(b, run, operation);
         await b.coordinator.reconcile(b);
       });
       fence();

@@ -20,7 +20,15 @@ export type TelegramTopic = { id: number; name?: string; messageId: number; stat
 export type TelegramGroupDetails = { description?: string | null; memberCount?: number; selfStatus?: string; administratorIds?: string[] };
 export type TelegramObservation = { chatId: string; senderId?: string; triggeredAt: string; context: TelegramContext; topic?: TelegramTopic };
 type Observed<T> = T & { observedAt: string };
+export type TelegramProfile = {
+  name?: string;
+  username: string;
+  usernames: readonly string[];
+  description?: string;
+  shortDescription?: string;
+};
 export type TelegramMetadata = {
+  self?: TelegramProfile;
   senders: Record<string, Observed<TelegramPeer>>;
   chats: Record<string, Observed<TelegramChat> & {
     topics?: Record<string, Omit<TelegramTopic, "id"> & { stateMessageId?: number }>;
@@ -310,7 +318,13 @@ function validTelegramContext(v: unknown, target: TelegramTarget): boolean {
     (v.topicName === undefined || (target.topicId !== undefined && telegramName(v.topicName)));
 }
 function validTelegramMetadata(v: unknown, senders: object, chats: object): boolean {
-  return object(v) && onlyKeys(v, "senders", "chats") && object(v.senders) && object(v.chats) &&
+  return object(v) && onlyKeys(v, "self", "senders", "chats") && object(v.senders) && object(v.chats) &&
+    (v.self === undefined || (object(v.self) && onlyKeys(v.self, "name", "username", "usernames", "description", "shortDescription") &&
+      validPeerFields(v.self) && typeof v.self.username === "string" && Array.isArray(v.self.usernames) &&
+      v.self.usernames.every(alias => typeof alias === "string" && telegramUsername(alias) && alias === alias.toLowerCase()) &&
+      v.self.usernames.includes(v.self.username.toLowerCase()) && new Set(v.self.usernames).size === v.self.usernames.length &&
+      (v.self.description === undefined || telegramName(v.self.description)) &&
+      (v.self.shortDescription === undefined || telegramName(v.self.shortDescription)))) &&
     Object.entries(v.senders).every(([id, entry]) => Object.hasOwn(senders, id) && object(entry) &&
       onlyKeys(entry, "name", "username", "observedAt") && validPeerFields(entry) && timestamp(entry.observedAt)) &&
     Object.entries(v.chats).every(([id, entry]) => Object.hasOwn(chats, id) && object(entry) &&
@@ -765,7 +779,7 @@ export function migrateTelegramChat(state: TelegramBinding, migration: {
 export function pruneTelegramMetadata(config: TelegramConfig): TelegramMetadata | undefined {
   const metadata = config.metadata;
   if (!metadata) return;
-  return { senders: Object.fromEntries(Object.entries(metadata.senders).filter(([id]) => Object.hasOwn(config.senders, id))),
+  return { ...(metadata.self && { self: metadata.self }), senders: Object.fromEntries(Object.entries(metadata.senders).filter(([id]) => Object.hasOwn(config.senders, id))),
     chats: Object.fromEntries(Object.entries(metadata.chats).filter(([id]) => Object.hasOwn(config.chats, id))) };
 }
 export function observeTelegram<T extends TelegramConfig>(config: T, { chatId, senderId, triggeredAt, context, topic }: TelegramObservation): T {
@@ -819,7 +833,7 @@ export function telegramConversationSnapshot(state: TelegramState, chatId: strin
   }));
   const details = chat?.details;
   return { chatId, name: chat?.name, type: chat?.isForum ? "forum" : chat?.type,
-    receiver: { id: config.botId, username: receiver, membership: details?.selfStatus },
+    receiver: { id: config.botId, username: config.metadata?.self?.username ?? receiver, membership: details?.selfStatus },
     description: details?.description, memberCount: details?.memberCount,
     knownAdministrators: details?.administratorIds?.filter(id => id === config.botId || participants.has(id)),
     observedParticipants: [...participants.values()].sort((a, z) => a.id.localeCompare(z.id)),

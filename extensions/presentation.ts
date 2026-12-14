@@ -167,8 +167,12 @@ function configurationSummary(content: string): string[] | undefined {
         binding.repositories.join(", ") + " · " + threads, capabilities);
     } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
         Array.isArray(destinations) && Array.isArray(binding.authorizedSenders)) {
-      lines.push("Telegram · Bot " + binding.botId,
-        "Authorized chats: " + destinations.length + " · Authorized senders: " + binding.authorizedSenders.length,
+      const profile = binding.profile as TelegramPeer & { shortDescription?: unknown } | undefined;
+      lines.push("Telegram · " + peerLabel(profile, binding.botId, "Bot", false));
+      if (typeof profile?.shortDescription === "string" && profile.shortDescription) lines.push(profile.shortDescription);
+      const operator = binding.authorizedSenders.find(sender => sender && typeof sender === "object" && sender.id === binding.operatorId);
+      if (typeof binding.operatorId === "string") lines.push("Operator: " + peerLabel(operator, binding.operatorId, "Sender", false));
+      lines.push("Authorized chats: " + destinations.length + " · Authorized senders: " + binding.authorizedSenders.length,
         capabilities + (typeof binding.uploadGrantConfigured === "boolean" ? " · Upload grant: " + (binding.uploadGrantConfigured ? "on" : "off") : ""));
     } else return;
   }
@@ -447,7 +451,10 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
     }] : []),
     ...(tg ? [{
       platform: "Telegram", botId: tg.config.botId,
-      destinations: telegramDestinations(tg.config), authorizedSenders: Object.keys(tg.config.senders).sort(),
+      profile: tg.config.metadata?.self, operatorId: tg.config.operatorId,
+      destinations: telegramDestinations(tg.config), authorizedSenders: Object.keys(tg.config.senders).sort().map(id => ({
+        id, name: tg.config.metadata?.senders[id]?.name, username: tg.config.metadata?.senders[id]?.username,
+      })),
       groupReception: Object.keys(tg.config.chats).filter(id => id.startsWith("-")).sort().map(chatId => ({
         chatId, mode: receptionLabel(tg.config, chatId, true), followedSenders: Object.keys(tg.config.conversationReception?.[chatId]?.senders ?? {}).sort(),
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",

@@ -109,6 +109,8 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
     if (method === "getMe") return ok({ id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot",
       can_join_groups: true, can_read_all_group_messages: true });
     if (method === "getWebhookInfo") return ok({ url: "" });
+    if (method === "getMyDescription") return ok({ description: "Native acceptance bot" });
+    if (method === "getMyShortDescription") return ok({ short_description: "Fixture agent" });
     if (method === "getChat") return ok({ id: Number(groupId), type: "group", title: "Native group", description: "Fixture group" });
     if (method === "getChatMemberCount") return ok(3);
     if (method === "getChatMember") return ok({ status: "member", user: { id: 710, is_bot: true, first_name: "Fixture" } });
@@ -276,6 +278,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   await until(() => acknowledgements.includes(3), "human update acknowledged");
   releaseStartup();
   await until(() => modelInputs.length === 1, "first model invocation");
+  assert.equal((await snapshot()).telegram?.config.metadata?.self?.name, "Fixture");
   assert.equal(session.isIdle, false);
   const textA = await exactEnvelope(2, a.message.text);
   const textB = await exactEnvelope(1, b.message.text);

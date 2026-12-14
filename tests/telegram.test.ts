@@ -8,7 +8,7 @@ import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/te
 const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };
 const human = { id: 42, is_bot: false, first_name: "Human" };
-const identity: TelegramIdentity = { botId: "123", username: "Review_bot", usernames: ["review_bot", "alias"],
+const identity: TelegramIdentity = { botId: "123", name: "Bot", username: "Review_bot", usernames: ["review_bot", "alias"],
   canJoinGroups: true, canReadAllGroupMessages: false, canManageBots: true, hasTopicsEnabled: false };
 const chat = { id: -1001, type: "supergroup" };
 const base = { message_id: 50, date: 1_800_000_000, from: human, chat, message_thread_id: 13, is_topic_message: true };
@@ -251,6 +251,24 @@ void test("private topic capability and targeted group preflight use strict nati
   }
   await assert.rejects(fixture(() => Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }))
     .getGroupChat("-1001"), { kind: "rate_limited", retryAfter: 7 });
+});
+
+void test("optional profile reads distinguish empty, malformed and rate-limited descriptions", async () => {
+  const calls: string[] = [];
+  const client = fixture((method, body) => {
+    calls.push(method);
+    assert.deepEqual(body, {});
+    return method === "getMyDescription" ? ok({ description: "" }) : ok({ short_description: "Review agent" });
+  });
+  assert.deepEqual(await client.getProfileDescriptions(), { description: "", shortDescription: "Review agent" });
+  assert.deepEqual(calls, ["getMyDescription", "getMyShortDescription"]);
+  const malformed = fixture(method => method === "getMyDescription" ? ok({ description: "x".repeat(513) }) : ok({ short_description: 42 }));
+  assert.deepEqual(await malformed.getProfileDescriptions(), {});
+  const rateLimited = fixture(method => {
+    assert.equal(method, "getMyDescription");
+    return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }, { status: 429 });
+  });
+  assert.deepEqual(await rateLimited.getProfileDescriptions(), { retryAfter: 7 });
 });
 
 void test("group details verify native chat, count, self membership and administrators", async () => {
