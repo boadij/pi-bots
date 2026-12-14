@@ -7,6 +7,7 @@ Pi Bots connects external conversations to existing Pi sessions. It is not an or
 Before changing behavior, read the [product and design principles](docs/principles.md), relevant [architecture decisions](docs/adr/README.md) and affected behavioral contracts ([shared](docs/behavior.md), [GitHub](docs/github.md), [Telegram](docs/telegram.md)).
 
 - Apply the [seamless experience principle](docs/principles.md#product) across complete human-facing and model-facing workflows in design, implementation and review. Eliminate unnecessary interactions and exposed implementation complexity at their owning boundary rather than adding explanations, options or workarounds. Preserve essential guarantees and informed user control.
+- Apply [adaptive interfaces](docs/principles.md#product) to every user-facing element across providers. Verify affected interfaces at constrained widths and heights, including resizing where relevant; keep essential controls and information accessible without requiring users to enlarge the terminal.
 - Prefer native Pi and platform capabilities, existing code and minimal implementations.
 - Preserve repository/session isolation, authorization, verified provenance, credential/lifecycle fencing, durable delivery and recovery.
 - Delivery confirmation is not task completion. Do not promise exactly-once execution.
