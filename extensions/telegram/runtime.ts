@@ -1471,8 +1471,8 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
     }
     const url = accounts.managedBotLink(operation);
     let registered: RegisteredTelegramAccount | undefined;
-    const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram bot registration\n" + url +
-      "\nFinish registration in Telegram or recover an existing registration.", async signal => {
+    const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram bot registration\n\n" + url +
+      "\n\nFinish registration in Telegram or recover an existing registration.", async signal => {
       const check = () => { signal.throwIfAborted(); fence(); };
       await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: ["managed_bot"], shouldStop: () => !!registered,
         handle: async update => {
