@@ -1,6 +1,6 @@
 # 0017: Telegram native enrollment
 
-**Status:** Accepted
+**Status:** Accepted; consent protocol superseded by [0029](0029-operator-managed-telegram-reception.md).
 
 ## Context
 

@@ -10,7 +10,7 @@ Telegram uses a dedicated bot per session. Before processing user data or enroll
 2. Select **Connect to this session** (import/creation continues automatically). Open the pairing link in Telegram, press Start, and confirm the observed human and chat IDs in Pi. Pairing is single-use, expires in five minutes and does not deliver a request. First confirmation saves authorization and activation together. Managed creation can confirm the verified bot and previously paired creator instead of a second pairing.
 3. Message the bot privately or add it to a group as an authorized human. Initial operator confirmation includes informed group participation and [private activity disclosure](#activity-indicators). Review the group disclosure before adding it. Private communication must be initiated by the operator; it need not precede group enrollment.
 
-**Connected chats → Connect new chat** offers **Connect private chat & sender**, **Add bot to group** and **Reconnect existing group** (for missed enrollment). **Allowed senders** also offers private pairing. Both pairing paths authorize the human and private chat. Manage each chat or sender in its details: disconnecting a chat revokes only chat access; removing a sender revokes their incoming authority and group consent, not chat access. Authorization uses numeric IDs, never names. New/re-added scope starts fresh; continuous authorization retains its cutoff.
+**Connected chats → Connect new chat** offers **Connect private chat & sender**, **Add bot to group** and **Reconnect existing group** (for missed enrollment). **Allowed senders** also offers private pairing. Both pairing paths authorize the human and private chat. Manage each chat or sender in its details: disconnecting a chat revokes only chat access; removing a sender revokes their incoming authority and ordinary-message reception, not chat access. Authorization uses numeric IDs, never names. New/re-added scope starts fresh; continuous authorization retains its cutoff.
 
 Cancel/Escape ends waiting without deleting a registered bot or completed assignment. **Finish setup** resumes incomplete setup. Opening a new configuration command or stopping cancels outstanding setup first. A paused configured bot remains paused; pairing on an activated paused bot with authorized backlog requires explicit resume.
 
@@ -18,55 +18,54 @@ Cancel/Escape ends waiting without deleting a registered bot or completed assign
 
 ### Reuse a bot in a different session
 
-Closing or pausing a session does not release its assignment. From another session select **Move to this session** and confirm; no operation may hold its runtime lock. Choose whether to reuse the displayed verified authorized chat/sender scope or pair again. Changed/unreadable scope requires new pairing. A new assignment has fresh cutoffs; old inbox and reply history stay with the original session. Reused scope retains a previously disabled write policy, not consent or private activity. Old remote updates may be skipped. Opening the old session cannot restore its authority.
+Closing or pausing a session does not release its assignment. From another session select **Move to this session** and confirm; no operation may hold its runtime lock. Choose whether to reuse the displayed verified authorized chat/sender scope or pair again. Changed/unreadable scope requires new pairing. A new assignment has fresh cutoffs; old inbox and reply history stay with the original session. Explicitly reused scope retains the verified operator identity, followed senders and a previously disabled write policy, not private activity. Confirm that the required permission covers the new session and its processing. Old remote updates may be skipped. Opening the old session cannot restore its authority.
 
 If reservation was saved but binding was not, select the bot again to complete the assignment. See [ownership and recovery](#credentials-ownership-and-recovery).
 
 ### Optional automatic bot creation
 
-**Create new bot** uses native managed registration when a creation account exists; first setup offers a creation account or BotFather. Manage creation accounts under **Bot creation accounts**. These credentials never receive or relay agent traffic. Confirm the exact bot, creator and access in Pi; recovered registration does not imply session intent or inherit chat/sender/consent scope. If evidence was lost after cancellation or interruption, pair normally; if registration expired, import the token directly. Existing-account changes require explicit credential revalidation.
+**Create new bot** uses native managed registration when a creation account exists; first setup offers a creation account or BotFather. Manage creation accounts under **Bot creation accounts**. These credentials never receive or relay agent traffic. Confirm the exact bot, creator and access in Pi; recovered registration does not imply session intent or inherit chat/sender/reception scope. If evidence was lost after cancellation or interruption, pair normally; if registration expired, import the token directly. Existing-account changes require explicit credential revalidation.
 
 ## Group conversations
 
-Authorized humans can address the bot across topics without conversational consent. Other ordinary messages require individual affirmative, revocable consent **and** configured coverage.
+Authorized humans can address the bot across topics. Ordinary messages are received from **followed allowed senders** within configured group/topic coverage. Adding your bot to a group after informed self-pairing automatically follows your own ordinary messages there; no extra command or setting is needed.
 
-| Group message scope (Connected chats → group) | Unaddressed messages from authorized, consenting humans |
+| Group message scope (Connected chats → group) | Unaddressed messages from followed allowed senders |
 | --- | --- |
 | Direct + ordinary messages (default for new groups; all topics in forums) | Throughout the group |
 | Direct + ordinary messages in selected topics (verified forums) | Only identified, selected topics |
 | Direct requests only | None |
 
-Visibility is not authorization or consent. Native membership transitions enroll groups when an authorized human adds the bot; removing/banning the bot disconnects the group regardless of actor. A later addition establishes fresh cutoffs, and an unauthorized fresh addition clears stale authorization. Promotion/demotion do not change reception. Missed or expired membership updates require **Connected chats → Connect new chat → Reconnect existing group** or remove/re-add; there is no complete membership inventory. Pi prepares group visibility for informed or previously group-connected listeners; BotFather privacy changes may require re-adding the bot.
+Visibility is not authorization or consent. Native membership transitions enroll groups when an authorized human adds the bot; ordinary human reception initially follows only the verified operator when they add the bot. Removing/banning the bot disconnects the group regardless of actor. A later addition establishes fresh cutoffs, and an unauthorized fresh addition clears stale authorization. A fresh addition replacing a missed removal preserves topic restrictions and does not restore previously excluded people. Pairing another person does not enable ordinary reception in existing groups. Promotion/demotion do not change reception. Missed or expired membership updates require **Connected chats → Connect new chat → Reconnect existing group** or remove/re-add; there is no complete membership inventory. Pi prepares group visibility for informed or previously group-connected listeners; BotFather privacy changes may require re-adding the bot.
 
 ### Disclosure and individual consent
 
 > [!IMPORTANT]
-> Before requesting consent or using conversational reception, share the disclosure under **Connected chats → group → Consent to ordinary messages → How to request consent**, an accessible privacy policy and operator contact details for withdrawal/deletion. Ordinary messages can start a run without mentioning the bot, incur inference costs, reach the model provider, remain in durable storage and prompt a public reply. Review [Telegram developer terms](https://telegram.org/tos/bot-developers#4-3-data-scraping) and applicable law before enabling broader processing. Consent is not permission to scrape public groups or collect AI datasets.
+> Before adding a bot to a group or following more people, the operator must provide an accessible privacy policy and contact details, obtain appropriate individual, explicit, active and revocable consent for the intended use in that conversation, and honor withdrawal and deletion requests. Ordinary messages can start AI runs, incur inference costs, reach the configured model provider, remain in durable storage and prompt a public reply or receipt feedback. Review [Telegram developer terms](https://telegram.org/tos/bot-developers#4-3-data-scraping), [content licensing terms](https://telegram.org/tos/content-licensing) and applicable law. Consent is not permission to scrape public groups or collect AI datasets.
 
-An informed self-paired human deliberately adding the bot opts in **only their own** ordinary messages in that group. Initial operator setup includes informed group participation; recovery grants only the informed adding person's consent. Pairing additional people never consents on their behalf. An authorized but uninformed human can enroll a group but must separately consent to ordinary reception.
+Pi Bots enforces reception permissions, not legal consent declarations. Under **Connected chats → group**, choose **Group message scope**, then **Follow ordinary messages from** to follow or stop following allowed people. With a single allowed sender this is a direct setting; with multiple senders select the people and apply. Expansion requires operator confirmation; narrowing does not. Direct requests remain available to allowed senders. A connected group without followed people can still supply passive bot context where covered.
 
-Other authorized humans can send the exact native plain-text command, using the receiving bot's verified username or alias:
+The verified operator is established by informed initial private pairing or managed creation. When that operator deliberately connects a new group, only their own ordinary reception is enabled automatically. For other people, obtain the required permission before following them. Pairing another sender or being in a connected group is not consent.
 
-- `/allow_conversation@reviewer_bot`: opt in for that bot and group.
-- `/revoke_conversation@reviewer_bot`: withdraw.
+New ordinary messages must be strictly later than their follow cutoff and within current chat, sender and topic cutoffs. Expansion never fetches history; continuously included scope keeps its earlier cutoff. Narrowing or withdrawal holds excluded pending records; restoring eligibility may release them. Neither recalls attempted submissions nor erases history. Pausing or replacing the same bot's token preserves access; removing a sender clears their followed scope and removing a group clears its policy.
 
-Quotes, forwards and rich text are not controls. Controls are saved before acknowledgement; they do not reach the agent or get delivery feedback. The latest decision wins; same-second controls use chat-local message ordering, and a new grant after local withdrawal must have a strictly later timestamp. Membership/setup grants without a chat-local message ID require strictly later ordinary messages. The operator can withdraw locally even when paused, not grant consent. Remote withdrawals take effect once observed and saved; offline controls can expire.
+On upgrade from the former consent protocol, existing affirmative grants within covered conversations become followed-sender permissions. Withdrawn or missing grants never become access. Same-second historical messages without sufficient timestamp evidence may be excluded; accepted records and history are preserved. To enable your own ordinary messages in an existing group with no followed sender, use its follow setting.
 
-New ordinary messages must follow the grant and relevant scope cutoffs. Expansion never fetches history; continuously covered topics keep their earlier cutoff. Withdrawal or narrowing holds excluded pending records; restoring eligibility may release them. Neither recalls attempted submissions nor erases history. Pausing, reception changes or replacing the same bot's token do not revoke consent; removing a sender clears their decisions, removing a group clears its policy/decisions, and moving assignments requires fresh consent.
+For existing users who were told to use the former withdrawal command, exact verified `/revoke_conversation@reviewer_bot` still stops following that sender in that group when observed and saved. The former `/allow_conversation@reviewer_bot` no longer grants access. Neither control starts an agent run. Offline updates can expire; tell participants how to contact the operator for withdrawal or deletion. Retire this compatibility path only after the withdrawal promise is replaced.
 
 ### Forums and group migration
 
 Telegram has no general topic list. To discover a missing topic, have an authorized sender mention the bot there. Use numeric IDs when names are unavailable. Verified forum topic messages need native thread evidence; otherwise non-topic messages count as General (1). Unknown topic identity cannot qualify for selected-topic reception. Policy topic identity and native reply routing are distinct.
 
-A verified migration to a supergroup transfers chat authorization and reception choices, but humans must consent again; existing independently authorized successor settings take precedence. Historical references remain unchanged and pending old-chat records may be held. For a missed migration, use **Reconnect existing group** and disconnect the obsolete chat. Enabling topics within the same supergroup requires no re-pairing.
+A verified migration to a supergroup transfers chat authorization and topic coverage, but followed senders must be selected again with appropriate permissions for the new conversation; existing independently authorized successor settings take precedence. Historical references remain unchanged and pending old-chat records may be held. For a missed migration, use **Reconnect existing group** and disconnect the obsolete chat. Enabling topics within the same supergroup requires no re-pairing.
 
 ## Reception, addressing and content
 
 | Input | Reception |
 | --- | --- |
 | Private human message | Addressed by the authorized conversation. |
-| Group/forum human mention, targeted command or same-chat/topic reply to the bot | Explicitly addressed, regardless of conversational consent. |
-| Unaddressed authorized human message | Requires group/topic coverage and individual consent. |
+| Group/forum human mention, targeted command or same-chat/topic reply to the bot | Explicitly addressed, regardless of followed-sender selection. |
+| Unaddressed authorized human message | Requires group/topic coverage and followed-sender permission. |
 | Bot-authored group message | [Passive context](#peer-bot-context), never a standalone inference trigger. |
 | Reaction | Only eligible human additions on verified targets (below). |
 | Forward | Authorized human private forward or verified group reply to the bot; see [forwards](#forwards-and-external-replies). |
@@ -82,7 +81,7 @@ Long polling acknowledges only the durably handled prefix. Malformed supported u
 
 ### Forwards and external replies
 
-Authorized humans can forward supported text, rich content or a [primary attachment](#receiving-telegram-files) privately. In groups/forums the forward itself must be a verified reply to the bot in the same chat and topic. Unaddressed forwards and peer forwards are excluded before file acquisition even with conversational reception enabled. Inherited mentions and commands cannot address, pair or change consent. The forwarder's permission does not establish third-party consent; see [data protection](#telegram-data-protection-and-retention).
+Authorized humans can forward supported text, rich content or a [primary attachment](#receiving-telegram-files) privately. In groups/forums the forward itself must be a verified reply to the bot in the same chat and topic. Unaddressed forwards and peer forwards are excluded before file acquisition even with conversational reception enabled. Inherited mentions and commands cannot address, pair or change reception permissions. The forwarder's permission does not establish third-party consent; see [data protection](#telegram-data-protection-and-retention).
 
 The receiving event's sender, chat, topic and time determine eligibility. Telegram's original date and origin (user, hidden user, chat or channel) remain separate provenance; missing identities stay unknown. Repeated forwards are distinct events; replay preserves accepted provenance. Replies and feedback target the receiving message, never its original.
 
@@ -123,7 +122,7 @@ Use [`bot_send`](behavior.md#publishing-messages) with an exact supplied referen
 | `telegram:710:-1001234567890:25:183` | Exact reply to message 183 in native thread 25 |
 | `telegram:710:-1001234567890:0:184` | Exact reply to threadless message 184 (possibly General) |
 
-Four components identify a logical conversation. No previous request is needed; local or GitHub turns can send too. Chat authorization and write policy, not sender consent or selected reception topics, govern standalone sends. Private topic mode is unsupported for standalone sends. Group sends verify native chat type/forum mode with a targeted lookup before reserving intent. A forum needs General or an observed named topic; known closed topics and hidden General are excluded. Unknown status is not proof of availability. Only named topics supply a native thread ID in standalone sends.
+Four components identify a logical conversation. No previous request is needed; local or GitHub turns can send too. Chat authorization and write policy, not followed-sender permission or selected reception topics, govern standalone sends. Private topic mode is unsupported for standalone sends. Group sends verify native chat type/forum mode with a targeted lookup before reserving intent. A forum needs General or an observed named topic; known closed topics and hidden General are excluded. Unknown status is not proof of availability. Only named topics supply a native thread ID in standalone sends.
 
 Five components identify an exact accepted message or registered publication. Copy its reply reference intact. The fourth component is native thread evidence (0 if absent), not necessarily the logical topic. Never strip the message ID to derive a conversation. Native replies require the exact anchor (including supported private threads); quoted/forwarded context alone is insufficient. General reply chains omit the thread parameter even when Telegram returns a generic thread ID. Named topics keep their native thread identity.
 
@@ -143,7 +142,7 @@ bot_send({
 
 Use 1–8 nonempty rows, at most 16 distinct labels total, each 1–64 Unicode code points, nonblank, single-line, without controls or surrounding whitespace. Labels are exact. Buttons work with rich Markdown, long Markdown documents and authorized uploads, but cannot replace required content. Missing/mismatched returned keyboards leave publication uncertain; never resend automatically.
 
-Keep Telegram's default callback mode: an accessible original message and keyboard must match this session's verified, registered publication, bot, chat and thread. Only authorized humans in authorized chats can select; group presses are direct input without conversational consent. Since Telegram supplies no click time, admission and delivery require the same assignment and publication intent within current activation and uninterrupted sender/chat grants. Later pairing, restored access or moving a bot cannot enable old buttons.
+Keep Telegram's default callback mode: an accessible original message and keyboard must match this session's verified, registered publication, bot, chat and thread. Only authorized humans in authorized chats can select; group presses are direct input regardless of followed-sender selection. Since Telegram supplies no click time, admission and delivery require the same assignment and publication intent within current activation and uninterrupted sender/chat grants. Later pairing, restored access or moving a bot cannot enable old buttons.
 
 Every new press can wake Pi as human input, **not tool approval**. Replay of a bot's same native query does not create another request. Pi sees the exact label, local observation time and original submission context (marked preview above 16 KiB UTF-8, full verified artifact path/digest and upload provenance where applicable).
 
@@ -173,7 +172,7 @@ Typing starts after roughly one second and refreshes about every four seconds un
 
 ### Receiving Telegram files
 
-Eligible messages can contain one document, photo, audio, voice, video, video note, animation or sticker. Album items are separate messages; animation compatibility documents are not extra files. Pi Bots selects one photo variant (prefers variants within the limit, then largest area/size), not thumbnails or alternates. Received bytes are Telegram's representation, not necessarily the sender's original. Captions are preserved exactly (empty if absent); non-forwarded captions can address requests. No caption can change consent or pair.
+Eligible messages can contain one document, photo, audio, voice, video, video note, animation or sticker. Album items are separate messages; animation compatibility documents are not extra files. Pi Bots selects one photo variant (prefers variants within the limit, then largest area/size), not thumbnails or alternates. Received bytes are Telegram's representation, not necessarily the sender's original. Captions are preserved exactly (empty if absent); non-forwarded captions can address requests. No caption can change reception permissions or pair.
 
 One hosted Bot API transfer per eligible file, up to 20,000,000 bytes and 60 seconds. Known oversized/protected files are not downloaded. Accepted outcomes contain verified bytes or a terminal reason: `too_large`, `protected`, `unavailable`, `transfer_failed`. Missing protection metadata is not proof of unprotected content. Credential/receiver conflicts, cancellation and storage failure are not file unavailability. Resend as a new message to retry a terminal outcome; replay does not download again.
 
@@ -206,7 +205,7 @@ Use documents when exact bytes matter. One file per call, no extra fields, split
 
 ## Telegram data protection and retention
 
-Before production use, assess applicable law and [Telegram Bot Developer Terms §4](https://telegram.org/tos/bot-developers#4-privacy). Provide an accessible privacy policy explaining what is collected, why, recipients (including model providers), withdrawal and deletion. Obtain individual explicit, active, revocable consent for intended use of voluntarily submitted data, including files, captions, metadata and onward disclosure. Pairing, sender authorization and upload grants are not substitutes for informed consent. See [group disclosure](#disclosure-and-individual-consent).
+Before production use, assess applicable law and [Telegram Bot Developer Terms §4](https://telegram.org/tos/bot-developers#4-privacy). Provide an accessible privacy policy explaining what is collected, why, recipients (including model providers), withdrawal and deletion. Obtain individual explicit, active, revocable consent for intended use of voluntarily submitted data, including files, captions, metadata and onward disclosure. Pairing, sender authorization, following and upload grants are not substitutes for informed consent. The operator must obtain and document required consent outside Pi Bots and honor withdrawals. See [group disclosure](#disclosure-and-individual-consent).
 
 > [!IMPORTANT]
 > Use a compliant deployment with **user data encrypted at rest and keys stored separately**. Pi Bots does not supply encryption. Private permissions are not encryption; disk encryption alone does not establish compliance. Operators are responsible for access control, secure operation, breach notification and timely deletion when required.
@@ -228,7 +227,7 @@ A persistent reservation assigns one bot to a session/assignment; an exclusive o
 | Symptom | First action |
 | --- | --- |
 | Missing private messages | Check pairing, activation and sender/chat IDs. |
-| Missing group/topic messages | Check native visibility, authorization, coverage and consent; mention the bot to surface a topic. |
+| Missing group/topic messages | Check native visibility, authorization, coverage and followed senders; mention the bot to surface a topic. |
 | Missing group enrollment | Reconnect existing group or remove/re-add after privacy changes. |
 | Missing peer context | Check group scope, Messages from other bots and native visibility diagnostics. |
 | Missing reactions | Check administrator status and target eligibility. |

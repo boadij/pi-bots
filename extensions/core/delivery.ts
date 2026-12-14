@@ -270,7 +270,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     if (!startup) break;
     includeContext(r);
   }
-  // Both pump and startup hold serialization through submission. Consent edits share
+  // Both pump and startup hold serialization through submission. Reception edits share
   // that queue; local binding edits also invalidate the listener checked by live().
   const ready = selected.filter(({ record }) => live(record));
   if (!ready.length || !canSubmit()) return;

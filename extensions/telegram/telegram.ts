@@ -953,8 +953,8 @@ export function authoredTelegramControl(message: TelegramMessage): boolean {
   return !message.forwardedFrom && !message.attachment;
 }
 
-/** Recognize controls only on supported, decoded message updates. Authorization is separate. */
-export function telegramConversationConsent(identity: TelegramIdentity, message: TelegramMessage): boolean | undefined {
+/** Recognize retired consent commands without treating them as agent input. Authorization is separate. */
+export function telegramLegacyConversationControl(identity: TelegramIdentity, message: TelegramMessage): boolean | undefined {
   const { text, entities } = message;
   if (!authoredTelegramControl(message) || message.chatType === "private" || message.senderBot || message.senderId === identity.botId || message.rich || !text || entities.length !== 1) return;
   const command = entities[0];

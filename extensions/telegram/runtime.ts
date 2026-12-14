@@ -9,7 +9,7 @@ import {
   type ProviderState, type TelegramState, ConfigError,
 } from "../core/model.ts";
 import {
-  eligibleActivityChat, telegramTypingRoute, applyTelegramMembership, migrateTelegramChat, setupTelegramConversation, grantTelegramGroupEnrollment,
+  eligibleActivityChat, telegramTypingRoute, applyTelegramMembership, migrateTelegramChat, updateConversationSenders,
   telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
@@ -23,14 +23,14 @@ import {
   type ManagedTelegramSetup, type TelegramOperation, type TelegramOwner,
 } from "./accounts.ts";
 import {
-  TelegramError, normalizeTelegramMessage, telegramConversationConsent, telegramMessageSource,
+  TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource,
   documentLimit, photoLimit, validateTelegramUpload, type TelegramUpload, type TelegramAcquisition,
   type TelegramTypingRoute, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
 import { published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
-import { peerLabel, consentingSenders, telegramChatLabel } from "../presentation.ts";
+import { peerLabel, telegramChatLabel } from "../presentation.ts";
 
 export type TelegramRuntime = {
   run?: TelegramRun;
@@ -389,8 +389,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
           b.telegram.run?.metadataDue?.delete(update.chatId);
         }
         b.ctx.ui.notify("Telegram group " + (connected ? "connected: " + telegramChatLabel(config, update.chatId) :
-          "disconnected: " + telegramChatLabel(state.telegram.config, update.chatId)) +
-          (connected && !consentingSenders(config, update.chatId) ? ". Individual conversational consent is still required." : ""), "info");
+          "disconnected: " + telegramChatLabel(state.telegram.config, update.chatId)), "info");
       }
       b.coordinator.status(b);
       b.coordinator.schedulePump(b);
@@ -406,7 +405,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
       b.telegram.unsupported?.delete(update.fromChatId);
       b.telegram.run?.metadataDue?.delete(update.fromChatId);
       b.ctx.ui.notify("Telegram group migrated: " + label + ". Authorization transferred; historical destinations unchanged." +
-        (config.conversationReception?.[update.toChatId] ? " Check conversational consent in Chats." : ""), "info");
+        (config.conversationReception?.[update.toChatId] ? " Review followed senders in Connected chats." : ""), "info");
       b.coordinator.status(b);
       b.coordinator.schedulePump(b);
       return;
@@ -463,15 +462,26 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         }, operation.identity.usernames) === "accepted") b.coordinator.schedulePump(b);
         return;
       }
-      const allowed = telegramConversationConsent(operation.identity, update.message);
-      if (allowed !== undefined) {
-        const { chatId, topicId, messageId, senderId, triggeredAt } = update.message;
-        const target = { botId: operation.identity.botId, chatId, topicId, messageId };
-        // A newly adopted alias must not turn an accepted conversation replay into consent.
-        if (!Object.hasOwn(state.messages, telegramEventId(target))) {
-          if (await b.inbox.acceptTelegramConsent(state, { target, senderId, triggeredAt, allowed }) === "accepted") {
-            authorizationSaved?.(state.telegram.config);
-            b.coordinator.schedulePump(b);
+      const legacy = telegramLegacyConversationControl(operation.identity, update.message);
+      if (legacy !== undefined) {
+        const source = telegramMessageSource(operation.identity, update.message);
+        // Retired opt-ins never grant access or start inference. Keep the existing
+        // withdrawal promise: a verified, current withdrawal only narrows reception.
+        if (source && !Object.hasOwn(state.messages, telegramEventId(source.target))) {
+          if (!legacy && matchesTelegramReception(source, state.telegram, operation.identity.usernames)) {
+            const { chatId } = source.target;
+            const policy = state.telegram.config.conversationReception?.[chatId];
+            const since = policy?.senders?.[source.senderId];
+            if (policy && since && Date.parse(source.triggeredAt) >= Date.parse(since)) {
+              const config = { ...state.telegram.config, conversationReception: {
+                ...state.telegram.config.conversationReception,
+                [chatId]: updateConversationSenders(policy, Object.keys(policy.senders ?? {}).filter(id => id !== source.senderId), source.triggeredAt),
+              } };
+              if (!await b.coordinator.commit(b, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
+              authorizationSaved?.(config);
+              b.coordinator.status(b);
+              b.coordinator.schedulePump(b);
+            }
           }
           return;
         }
@@ -574,7 +584,7 @@ export function startTelegram(b: SessionRuntime) {
             b.state.telegram.config.assignmentId !== state?.telegram?.config.assignmentId) throw new TelegramError("conflict");
       };
       run.groupVisibility = operation.identity.canReadAllGroupMessages ? "account setting verified" : "not verified";
-      const groupContext = !!config?.groupEnrollment || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
+      const groupContext = !!config?.operatorId || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
       if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages && groupContext) {
         try { await accounts.setGroupReception(operation, signal); run.groupVisibility = "account setting verified; re-add if needed"; }
         catch {
@@ -924,12 +934,15 @@ export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, 
         peerReception: peerReception && { since: at, chats: peerReception.chats && Object.fromEntries(
           Object.entries(peerReception.chats).map(([id, value]) => [id, value === false ? false as const : at])) },
         conversationReception: policies && Object.fromEntries(Object.entries(policies).map(([id, policy]) =>
-          [id, policy.allSince ? { allSince: at, topics: {} } : { topics: floors(policy.topics) }])),
+          [id, { ...(policy.allSince ? { allSince: at, topics: {} } : { topics: floors(policy.topics) }),
+            ...(policy.senders && { senders: floors(policy.senders) }) }])),
+        operatorId: retained?.telegram.config.operatorId,
         writesEnabled: writesEnabled && (retained?.telegram.config.writesEnabled ?? true),
         senders: retained ? floors(retained.telegram.config.senders) : {}, chats: retained ? floors(retained.telegram.config.chats) : {},
         metadata: retained?.telegram.config.metadata };
       if (setup) {
-        config = setupTelegramConversation(authorizeTelegramChat(config, setup.creatorId, setup.creatorId, at), setup.creatorId, at);
+        config = authorizeTelegramChat(config, setup.creatorId, setup.creatorId, at);
+        config.operatorId = setup.creatorId;
         config.activityChatId = setup.creatorId;
       }
       const next: BoundTelegramState = retained || setup
@@ -954,7 +967,10 @@ function authorizeTelegramChat(config: TelegramConfig, senderId: string, chatId:
     chats: { ...config.chats, [chatId]: config.chats[chatId] ?? at } };
 }
 
-export const telegramDisclosure = "Connecting enables AI processing and stored context from your messages in groups you add the bot to, and other bots’ messages." +
+export const telegramReceptionDisclosure = "Messages may start AI runs and incur costs, reach your model provider, remain in session and inbox history, and receive public replies or feedback. " +
+  "You are responsible for providing privacy information, obtaining required consent for this conversation, honoring withdrawals and complying with Telegram’s terms and applicable laws.";
+export const telegramDisclosure = "When you add the bot to a group, it can follow your ordinary messages and receive other bots’ messages. " +
+  telegramReceptionDisclosure +
   "\n\nYour private chat shows typing when this Pi session is working, including work started elsewhere.";
 
 export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, kind: "private" | "group", commandSignal: AbortSignal) {
@@ -988,8 +1004,8 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
         if (!refreshed || !Object.keys(refreshed.telegram.config.senders).length) throw new ConfigError("Pair a private chat before enrolling a group.");
         if (!await b.ctx.ui.confirm("Recover Telegram group connection?",
           "Normally add the bot directly in Telegram. Use this link if an enrollment event was missed. " +
-          "New groups include ordinary messages from allowed people who opted in; existing reception restrictions are preserved. " +
-          "Messages may trigger AI runs and costs, reach your model provider, be stored in session and inbox history and receive public replies and delivery feedback." +
+          "New groups follow the verified operator if they connect the group; existing reception restrictions are preserved. " +
+          telegramReceptionDisclosure +
           " If needed, remove and re-add the bot after BotFather privacy changes.", { signal })) return;
         fence();
         if (!operation.identity.canReadAllGroupMessages) await accounts.setGroupReception(operation, signal);
@@ -1025,11 +1041,11 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
                 const at = new Date().toISOString();
                 let config = authorizeTelegramChat(latest.telegram.config, senderId, chatId, at);
                 if (kind === "group" && !Object.hasOwn(latest.telegram.config.chats, chatId)) {
-                  config.conversationReception = { ...config.conversationReception, [chatId]: { allSince: at, topics: {} } };
-                  config = grantTelegramGroupEnrollment(config, chatId, senderId, at, "pairing");
+                  config.conversationReception = { ...config.conversationReception, [chatId]: { allSince: at, topics: {},
+                    ...(senderId === config.operatorId && { senders: { [senderId]: at } }) } };
                 }
                 if (informedSetup) {
-                  config = setupTelegramConversation(config, senderId, at);
+                  config.operatorId = senderId;
                   config.activityChatId = senderId;
                 }
                 const configured = { ...latest, telegram: { ...latest.telegram, config: context ? observeTelegram(config, {
