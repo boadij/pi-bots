@@ -43,7 +43,7 @@ export type TelegramRuntime = {
   verificationPending?: boolean;
   movedAssignment?: string;
   movingAssignment?: string;
-  problem?: { kind: "retrying" | "blocked" | "degraded"; detail: string; label?: string };
+  problem?: { kind: "retrying" | "blocked"; detail: string; label?: string };
   visibilityWarnings?: { assignmentId: string; group?: boolean; peer?: boolean };
 };
 
@@ -312,12 +312,11 @@ export function observeTelegramMove(b: SessionRuntime, { projection = false } = 
   } catch { return false; }
 }
 
-export function telegramError(b: SessionRuntime, error: unknown, kind: "blocked" | "retrying" | "degraded" = "blocked") {
+export function telegramError(b: SessionRuntime, error: unknown, kind: "blocked" | "retrying" = "blocked") {
   if (observeTelegramMove(b) && (error instanceof TelegramOwnershipError || error instanceof TelegramError && error.kind === "conflict")) {
     b.coordinator.status(b);
     return;
   }
-  if (kind === "degraded" && b.telegram.problem && b.telegram.problem.kind !== "degraded") return;
   const detail = error instanceof TelegramLockCleanupError || error instanceof TelegramOwnershipError ? error.message : error instanceof TelegramError ? error.message + "." :
     error instanceof Error && error.message === "Telegram webhook is active; polling was not started." ? error.message :
       "Telegram operation stopped; check account credentials, reservation and local runtime locks.";
@@ -577,7 +576,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   fence();
   if (retry) {
     const error = new TelegramError("rate_limited", false, retry);
-    telegramError(b, error, run?.operation === operation ? "retrying" : "degraded");
+    if (run?.operation === operation) telegramError(b, error, "retrying");
     await waitTelegramRetry(signal, 0, error);
     fence();
   }
@@ -592,16 +591,6 @@ async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => 
       observed.telegram.config.assignmentId !== telegramOwner(b).assignmentId ||
       !samePersistedValue(observed, state)) throw new TelegramError("conflict");
   return state;
-}
-
-// Finite setup polls can end without a receiver. Never promise background retries.
-function setupDiagnostics(b: SessionRuntime) {
-  return {
-    onError: (error: TelegramError) => telegramError(b, error, "degraded"),
-    onContact() {
-      if (b.telegram.problem?.kind === "degraded") { b.telegram.problem = undefined; b.coordinator.status(b); }
-    },
-  };
 }
 
 export function startTelegram(b: SessionRuntime) {
@@ -1128,7 +1117,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
         const check = () => { signal.throwIfAborted(); fence(); };
         await pollTelegram(operation.client, { signal, fence: check,
           retryInitialConflict: !manager && b.telegram.movingAssignment === state?.telegram?.config.assignmentId, allowedUpdates: manager ? ["message"] : ["message", "message_reaction", "my_chat_member", "callback_query"],
-          shouldStop: () => saved, ...setupDiagnostics(b),
+          shouldStop: () => saved,
           handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
             const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
             if (!await b.ctx.ui.confirm(initial ? "Connect @" + account.username + "?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
@@ -1203,7 +1192,7 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
       "\nFinish registration in Telegram or recover an existing registration.", async signal => {
       const check = () => { signal.throwIfAborted(); fence(); };
       await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: ["managed_bot"], shouldStop: () => !!registered,
-        ...setupDiagnostics(b), handle: async update => {
+        handle: async update => {
           check();
           const account = await accounts.registerManaged(operation, update, signal);
           if (!account) return;

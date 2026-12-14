@@ -1082,11 +1082,12 @@ test("competing session writer cannot recover publication intents", async t => {
   assert.equal(h.sent.length, 0);
 });
 
-test("a modified, wrong-type or memory-only receipt remains uncertain on restoration", async t => {
+for (const paused of [false, true]) test(paused ? "status clears the last uncertain receipt from a paused listener's footer" :
+  "a modified, wrong-type or memory-only receipt remains uncertain on restoration", async t => {
   const h = await harness(t);
   const session = h.session("restore");
   const saved = state("restore", session.file, true);
-  for (const id of ["modified", "wrong-type", "memory-only"]) {
+  for (const id of paused ? ["memory-only"] : ["modified", "wrong-type", "memory-only"]) {
     const incoming = original(id);
     assert.equal(await session.inbox.acceptGitHub(saved, incoming), true);
     const record = saved.messages[id];
@@ -1096,9 +1097,19 @@ test("a modified, wrong-type or memory-only receipt remains uncertain on restora
     if (id !== "memory-only") await appendFile(session.file, JSON.stringify(entry) + "\n");
     saved.messages[id] = { ...record, status: "dispatching", envelopeDigest: digest(submitted), dispatchedAt: new Date().toISOString() };
   }
+  saved.github.active = !paused;
   await session.inbox.saveState(saved);
+  if (paused) t.mock.timers.enable({ apis: ["setTimeout"] }); // Only the command can reconcile the late receipt.
   await session.start();
   const restored = await session.state();
+  if (paused) {
+    assert.match(session.statuses.at(-1) ?? "", /1 delivery to review/);
+    await appendFile(session.file, JSON.stringify(session.entries.at(-1)) + "\n");
+    await session.command("bot-status");
+    assert.equal((await session.state())!.messages["memory-only"].status, "delivered");
+    assert.match(session.statuses.at(-1) ?? "", /paused$/);
+    return;
+  }
   assert.deepEqual(Object.values(restored!.messages).map(r => r.status), ["uncertain", "uncertain", "uncertain"]);
   // The missing receipt reaches disk while retry confirmation is open. Refresh rather than replaying.
   const retry = gate<boolean>();
@@ -5698,7 +5709,8 @@ test("moving a closed session's bot reuses only explicitly confirmed access, kee
   assert.deepEqual(accounts.reservation("710"), bOwner);
 });
 
-test("an active Telegram session observes reassignment without an error or another poll", async t => {
+for (const cleanupFails of [false, true]) test("an active Telegram session observes reassignment " +
+  (cleanupFails ? "and reports failed cleanup" : "without an error or another poll"), async t => {
   const release = gate<void>();
   t.after(() => release.release());
   let polls = 0;
@@ -5712,9 +5724,15 @@ test("an active Telegram session observes reassignment without an error or anoth
   const s = h.session("active-move");
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   await seedTelegram(s.inbox, "active-move", s.file, accounts);
+  const open = t.mock.method(TelegramAccounts.prototype, "open");
   await s.start();
   try {
     await waitFor(() => polls === 1);
+    if (cleanupFails) {
+      const operation = await open.mock.calls[0].result!;
+      const close = operation.close.bind(operation);
+      t.mock.method(operation, "close", async () => { await close(); throw new Error("cleanup failed"); });
+    }
     const previous = (await s.promptContext()).message;
     assert.ok(previous);
     s.projectedMessages.push(previous);
@@ -5724,6 +5742,13 @@ test("an active Telegram session observes reassignment without an error or anoth
     assert.match(String(updated?.content), /"binding":"not configured or unavailable"/);
     assert.equal(updated?.display, true);
     release.release();
+    if (cleanupFails) {
+      await waitFor(() => s.notifications.some(message => message.includes("runtime lock cleanup failed")));
+      assert.match(s.statuses.at(-1) ?? "", /Bots · attention required/);
+      await s.command("bot-status");
+      assert.match(s.notifications.at(-1) ?? "", /runtime lock cleanup failed/);
+      return;
+    }
     await waitFor(() => s.notifications.some(message => message.includes("moved to another session")) && s.statuses.at(-1) === undefined);
     await s.command("bot");
     assert.equal(polls, 1);

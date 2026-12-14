@@ -267,6 +267,7 @@ export function operationalStatus(b: SessionRuntime) {
   const telegram = provider("telegram", tgReadiness, b.telegram.problem, feedbackIssue ? "feedback issue" : limited ? "limited visibility" : undefined);
   return {
     github, telegram,
+    sharedBlocked: !!b.problem || (tgMoved && b.telegram.problem?.kind === "blocked"),
     sharedHistory: [!gh && github.history, (!tg || tgMoved) && telegram.history].filter(Boolean).join(" · "),
     tgMoved,
     inbox, replies, uncertainReplies, unreviewed, held,
@@ -400,8 +401,8 @@ export function renderStatus(b: SessionRuntime) {
     }
     parts.push(render("TG", username ? "@" + username : "#" + botId, operational.telegram));
   }
-  if (b.problem || operational.sharedHistory) parts.push(render("Bots", undefined, { readiness: "not verified",
-    label: [b.problem && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
+  if (operational.sharedBlocked || operational.sharedHistory) parts.push(render("Bots", undefined, { readiness: "not verified",
+    label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
   const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
   if (b.lastStatus === (status ?? null)) return;
   b.ctx.ui.setStatus("bot", status);

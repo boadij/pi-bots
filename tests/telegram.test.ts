@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import timers from "node:timers/promises";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
-import { startTelegram } from "../extensions/telegram/runtime.ts";
+import { registerManaged, startTelegram } from "../extensions/telegram/runtime.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
@@ -181,7 +181,46 @@ void test("receiver retries opening but reports terminal failure and warns once 
   assert.deepEqual(notices.slice(3), notices.slice(0, 2));
 });
 
-async function retryOnce(t: TestContext, poll: Promise<void>, ms: number, beforeRetry: () => void) {
+void test("cancelled creation account retries never degrade the listening agent", async t => {
+  const manager = { botId: "200", username: "CreatorBot", role: "manager" } as const;
+  const state = { telegram: { active: true, config: { botId: identity.botId, assignmentId: "first" } } };
+  let ready!: () => void, respond!: (updates: never[]) => void;
+  const listening = new Promise<void>(resolve => { ready = resolve; });
+  const contact = new Promise<never[]>(resolve => { respond = resolve; });
+  const agent = { getUpdates() {
+    if (b.telegram.contact) b.telegram.run!.controller.abort();
+    ready();
+    return contact;
+  } };
+  const accounts = {
+    reservation: () => ({ sessionId: "session", assignmentId: "first" }),
+    managedBotLink: () => "https://t.me/newbot/CreatorBot",
+    open(botId: string) {
+      const client = botId === manager.botId ? fixture(() => new Response(null, { status: 503 })) : agent;
+      return { identity: { ...identity, botId }, client, fence: () => true, close() {} };
+    },
+  };
+  let cancel!: () => void;
+  const dialog = new Promise<string>(resolve => { cancel = () => resolve("Cancel"); });
+  const b = {
+    id: "session", telegram: {}, state, inbox: { peekState: () => state }, ctx: { ui: { select: () => dialog } },
+    coordinator: { bound: () => true, status() {}, registry: () => accounts, commit: () => true,
+      serialized: (work: () => Promise<void>) => work(), reconcile() {}, schedulePump() {} },
+  } as unknown as SessionRuntime;
+  startTelegram(b);
+  const receiver = b.telegram.run!.task!;
+  await Promise.race([listening, receiver]);
+  assert.ok(b.telegram.run?.ready);
+  const setup = registerManaged(b, manager, new AbortController().signal);
+  await retryOnce(t, setup, 500, cancel);
+  assert.equal(b.telegram.problem, undefined);
+  respond([]);
+  await receiver;
+  assert.ok(b.telegram.contact);
+  assert.equal(b.telegram.problem, undefined);
+});
+
+async function retryOnce(t: TestContext, poll: Promise<unknown>, ms: number, beforeRetry: () => void) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const timeout = timers.setTimeout;
   const scheduled = new Promise<number | undefined>(resolve => {

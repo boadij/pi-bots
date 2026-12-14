@@ -45,6 +45,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
   while (live()) {
     if (writable()) await coordinator.serialized(async () => { if (writable()) await coordinator.reconcile(b); });
     if (!live()) return;
+    coordinator.status(b);
     const records = Object.values(b.state?.messages ?? {}).filter(r => ["pending", "dispatching", "uncertain"].includes(r.status));
     const replies = Object.values(b.state?.replies ?? {}).filter(r => r.status === "uncertain" && !r.reviewedAt);
     if (!records.length && !replies.length) { ctx.ui.notify(statusSummary(b), "info"); return; }
