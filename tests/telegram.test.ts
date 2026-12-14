@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import timers from "node:timers/promises";
+import { copyFile, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { registerManaged, startTelegram, telegramWrite } from "../extensions/telegram/runtime.ts";
@@ -37,6 +41,16 @@ function fixture(fn: (method: string, body: unknown) => Response | Promise<Respo
     return fn(url.pathname.split("/")[2], typeof init?.body === "string" ? JSON.parse(init.body) as unknown : init?.body);
   });
 }
+
+test("avatar module loads without an installed JPEG encoder", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-avatar-"));
+  try {
+    const path = join(dir, "avatar.mts");
+    await copyFile(new URL("../extensions/telegram/avatar.ts", import.meta.url), path);
+    const isolated: typeof import("../extensions/telegram/avatar.ts") = await import(pathToFileURL(path).href);
+    assert.throws(() => isolated.generateAvatar("review_bot"), { code: "MODULE_NOT_FOUND" });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 test("avatar is a deterministic handle-based JPEG", () => {
   const image = generateAvatar("@Review_bot");

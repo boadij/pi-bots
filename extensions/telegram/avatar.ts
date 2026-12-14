@@ -1,4 +1,4 @@
-import jpeg from "jpeg-js";
+import { createRequire } from "node:module";
 import { writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 
@@ -56,6 +56,8 @@ function eye(x: number, y: number, expression: number, left: boolean) {
 export function generateAvatar(handle: string): Buffer {
   const name = handle.replace(/^@/, "").toLowerCase();
   if (!/^[a-z0-9_]{1,32}$/.test(name)) throw new Error("Invalid Telegram bot handle.");
+  // A local development checkout can run Pi without installing the cosmetic encoder.
+  const jpeg = createRequire(import.meta.url)("jpeg-js") as typeof import("jpeg-js");
   const h = createHash("sha256").update(name).digest();
   const body=rgb(palette[h[0]%palette.length]);
   const angle=(h[1]%5-2)*5*Math.PI/180;

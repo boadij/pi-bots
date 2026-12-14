@@ -290,7 +290,9 @@ function trackAvatar(run: TelegramRun, work: Promise<void>): Promise<void> {
 
 async function applyAvatar(operation: TelegramOperation, handle: string, fence: () => void, signal: AbortSignal) {
   fence();
-  const bytes = generateAvatar(handle);
+  let bytes: Buffer;
+  try { bytes = generateAvatar(handle); }
+  catch { throw new ConfigError("Telegram avatar generation failed. Install Pi Bots dependencies (npm ci in a checkout)."); }
   fence();
   try { await operation.client.setProfilePhoto(bytes, signal); }
   catch (error) {
