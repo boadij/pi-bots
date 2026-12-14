@@ -5280,18 +5280,33 @@ for (const outcome of ["retry", "pause", "credential"] as const) test("Telegram 
   const s = h.session(id);
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   await seedTelegram(s.inbox, id, s.file, accounts);
+  const { scheduled, advance, waits } = activityClock(t);
+  const open = t.mock.method(TelegramAccounts.prototype, "open");
   await s.start();
-  await waitFor(() => s.statuses.some(status => status?.includes("attention required")));
+  if (outcome === "credential") {
+    // The listener aborts its operation signal in finally, after deciding against retry.
+    await waitFor(() => open.mock.calls[0]?.arguments[2]?.aborted);
+    assert.equal(waits.mock.callCount(), 0);
+  } else {
+    await scheduled(500);
+  }
+  assert.ok(s.statuses.some(status => status?.includes("attention required")));
   assert.equal(polls, 0);
   await s.command("bot-status");
   assert.doesNotMatch(s.notifications.at(-1) ?? "", /Telegram: listening/);
   assert.deepEqual((await s.reply("preverified", "Reply", undefined, "telegram:710:42:0:7")).structuredContent, { status: "failed", reason: "not_authorized" });
+  if (outcome === "pause") {
+    const signal = waits.mock.calls[0].arguments[2]?.signal;
+    assert.equal(signal?.aborted, false);
+    await s.command("bot-stop");
+    assert.equal(signal.aborted, true);
+  }
+  advance(500);
   if (outcome === "retry") {
     await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:7"]);
     assert.equal(attempts, 2);
   } else {
-    if (outcome === "pause") await s.command("bot-stop");
-    await delay(550);
+    await nextTurn();
     assert.equal(attempts, 1);
     assert.equal(polls, 0);
     assert.equal((await s.inbox.peekState())?.telegram?.active, outcome !== "pause");
