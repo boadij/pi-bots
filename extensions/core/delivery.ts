@@ -79,25 +79,24 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
       // Missing/unreadable transcript, or an incomplete write: not evidence.
     }
   }
-  const messages = { ...s.messages };
-  let changed = false;
+  let messages: typeof s.messages | undefined;
   let newlyUncertain = false;
   let queuedGitHubFeedback = false;
   for (const r of outstanding) {
     if (has(native, r) && has(persisted, r)) {
       const delivered = { ...r, status: "delivered" as const, deliveredAt: new Date().toISOString() };
-      messages[r.messageId] = isGitHubRecord(r) && !isGitHubContext(r) && hasGitHub(s) ? await queueGitHubFeedback(b, s, delivered) :
+      const record = isGitHubRecord(r) && !isGitHubContext(r) && hasGitHub(s) ? await queueGitHubFeedback(b, s, delivered) :
         !isGitHubRecord(r) && hasTelegram(s) ? await queueTelegramFeedback(b, s, delivered) : delivered;
-      if (isGitHubRecord(messages[r.messageId]) && messages[r.messageId].feedback) queuedGitHubFeedback = true;
+      (messages ??= { ...s.messages })[r.messageId] = record;
+      if (isGitHubRecord(record) && record.feedback) queuedGitHubFeedback = true;
     } else if (r.status === "dispatching" && (restoring || (
       b.ctx.isIdle() && !b.ctx.hasPendingMessages() && Date.now() >= Date.parse(r.dispatchedAt ?? "") + receiptGrace
     ))) {
-      messages[r.messageId] = { ...r, status: "uncertain" };
+      (messages ??= { ...s.messages })[r.messageId] = { ...r, status: "uncertain" };
       newlyUncertain = true;
-    } else continue;
-    changed = true;
+    }
   }
-  if (changed && await b.coordinator.commit(b, { ...s, messages }) && b.coordinator.bound(b)) {
+  if (messages && await b.coordinator.commit(b, { ...s, messages }) && b.coordinator.bound(b)) {
     if (queuedGitHubFeedback) b.github.wakeFeedback?.();
     if (newlyUncertain) b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-inbox; it will not be replayed automatically.", "warning");
   }
@@ -179,7 +178,6 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const groups = new Map<string, GitHubContextRecord[]>();
   const pending: ProviderRecord[] = [];
   for (const r of ordered.reverse()) {
-    if (r.status !== "pending") continue;
     if (!githubContext(r)) pending.push(r);
     else if (ownStartup && s.github && matchesContext(r.source, s.github)) {
       const root = r.source.snapshot.rootId;

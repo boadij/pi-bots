@@ -690,8 +690,8 @@ export class Inbox {
       staged.set(source.id, { ...base, source } as ProviderRecord);
     }
     const next = { ...state, messages: { ...state.messages, ...Object.fromEntries(staged) } };
-    this.validate(next);
     this.checkHistory(next, stored);
+    this.validate(next);
     await this.writeState(next, this.sessionFile, fence);
     if (this.sessionFile !== undefined) next.sessionFile = this.sessionFile;
     Object.assign(state, next);

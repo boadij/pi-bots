@@ -1670,6 +1670,40 @@ function pollClock(t: TestContext) {
   };
 }
 
+test("ordinary GitHub discovery commits a message burst in one admission and skips empty admission", async t => {
+  const clock = pollClock(t);
+  const messages = Array.from({ length: 20 }, (_, i) => original("batch-" + i));
+  let scans = 0;
+  const h = await harness(t, async () => ({ ...noMessages, messages: scans++ === 0 ? messages : [] }));
+  const id = "batch-admission";
+  const s = h.session(id);
+  s.setIdle(false);
+  await s.inbox.saveState(state(id, s.file, true));
+  const statePath = join(h.dir, "pi-bots", "sessions", id, "state.json");
+  const realRename = fs.rename;
+  let writes = 0;
+  const rename = t.mock.method(fs, "rename", async (...args: Parameters<typeof realRename>) => {
+    await realRename(...args);
+    if (args[1] === statePath) writes++;
+  });
+  syncBuiltinESMExports();
+  try {
+    await s.start();
+    await clock.scheduled();
+    assert.deepEqual(Object.keys((await s.state())!.messages), messages.map(message => message.id));
+    assert.equal(writes, 2, "one admission and one discovery checkpoint");
+    const statuses = s.statuses.length;
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(writes, 3, "empty scan only advances its checkpoint");
+    assert.equal(s.statuses.length, statuses, "unchanged footer is not republished");
+  } finally {
+    await s.shutdown();
+    rename.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 const githubFile = "https://github.com/user-attachments/files/123/example.pdf";
 
 test("GitHub attachments share a poll budget across independent scans and reactions without context", async t => {

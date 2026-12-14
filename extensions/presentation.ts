@@ -206,26 +206,22 @@ export const renderConfigurationNotice: MessageRenderer = ({ content }, options,
   });
 };
 
-function heldFeedback(state: GitHubState): number {
-  let count = 0;
-  for (const { feedback } of Object.values(state.messages).filter(isGitHubRecord)) {
-    if (!feedback) continue;
-    for (const action of [feedback.eyes, feedback.label]) {
-      if (action?.status === "attempted" && action.accountId !== state.github.account.id) count++;
-    }
-  }
-  return count;
-}
-
 export function operationalStatus(b: SessionRuntime) {
   const s = b.state;
   const inbox = { pending: 0, dispatching: 0, delivered: 0, uncertain: 0, discarded: 0 };
   const pending = { github: 0, telegram: 0 };
   const attention = { github: false, telegram: false };
+  const gh = s?.github;
+  let held = 0;
   for (const record of Object.values(s?.messages ?? {})) {
     inbox[record.status]++;
     if (record.status === "pending" || record.status === "dispatching") pending[record.source.provider]++;
     if (record.status === "uncertain" || b.holds.has(record.messageId)) attention[record.source.provider] = true;
+    if (gh && isGitHubRecord(record) && record.feedback) {
+      for (const action of [record.feedback.eyes, record.feedback.label]) {
+        if (action?.status === "attempted" && action.accountId !== gh.account.id) held++;
+      }
+    }
   }
   const replies = { published: 0, publishing: 0, failed: 0, uncertain: 0 };
   const uncertainReplies = { github: 0, telegram: 0 };
@@ -236,8 +232,6 @@ export function operationalStatus(b: SessionRuntime) {
       attention[reply.provider] = true;
     }
   }
-  const held = hasGitHub(s) ? heldFeedback(s) : 0;
-  const gh = s?.github;
   const tg = s?.telegram;
   const tgMoved = !!tg && b.telegram.movedAssignment === tg.config.assignmentId;
   const degraded = gh && (b.github.feedbackProblem || held || b.github.reactionCoverage?.degraded ||

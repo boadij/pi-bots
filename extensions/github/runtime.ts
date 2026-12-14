@@ -672,10 +672,10 @@ export function startPoll(b: SessionRuntime) {
     if (!authority) return;
     const { config, account, signal } = authority;
     const eligible = new Set<string>();
-    for (const record of Object.values(githubState(b)!.messages).filter(isGitHubRecord)) {
-      if (isGitHubContext(record)) continue;
+    for (const record of Object.values(githubState(b)!.messages)) {
+      if (record.status !== "delivered" || !isGitHubRecord(record) || isGitHubContext(record)) continue;
       const intent = record.feedback;
-      if (record.status !== "delivered" || !intent || intent.handle !== config.handle ||
+      if (!intent || ((!intent.eyes || intent.eyes.status === "applied") && (!intent.label || intent.label.status === "applied")) || intent.handle !== config.handle ||
           !matchesScope(record.source, config) || !matchesSender(record.source.sender, config)) continue;
       for (const kind of ["eyes", "label"] as const) {
         const action = intent[kind];
