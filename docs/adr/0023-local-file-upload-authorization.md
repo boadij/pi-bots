@@ -1,6 +1,6 @@
 # 0023: Local file upload authorization
 
-**Status:** Accepted
+**Status:** Accepted; new grant lifetime superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context
 

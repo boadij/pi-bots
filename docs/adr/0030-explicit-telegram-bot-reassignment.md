@@ -1,6 +1,6 @@
 # 0030: Explicit Telegram bot reassignment
 
-**Status:** Accepted; supersedes the idle-only move restriction of [0012](0012-native-telegram-communication.md).
+**Status:** Accepted; supersedes the idle-only move restriction of [0012](0012-native-telegram-communication.md); scope reuse and re-pairing superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context
 

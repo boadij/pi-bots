@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import timers from "node:timers/promises";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
-import { registerManaged, startTelegram } from "../extensions/telegram/runtime.ts";
+import { registerManaged, startTelegram, telegramWrite } from "../extensions/telegram/runtime.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
@@ -143,13 +143,36 @@ void test("unsafe callback IDs hold the offset; cancelled or invalid answers nev
   assert.deepEqual(calls, ["answerCallbackQuery", "getUpdates"]);
 });
 
+void test("a prepared Telegram write cannot survive application or revoke/regrant within one receiver", () => {
+  const ctx = { sessionManager: { getSessionId: () => "session", getSessionFile: () => "file" } };
+  const config = { botId: "123", assignmentId: keyboard.assignmentId, writesEnabled: true, chats: { "42": "2026-01-01T00:00:00.000Z" } };
+  const state = { telegram: { active: true, config, policyRevision: "original" } };
+  const b = { id: "session", file: "file", state, ctx, coordinator: { bound: () => true },
+    telegram: { run: { controller: new AbortController(), ready: true, operation: { fence: () => true } } } } as unknown as SessionRuntime;
+  b.coordinator.current = b;
+  const prepared = telegramWrite(b.coordinator, b.ctx)!;
+  const check = () => prepared.assertLive("telegram:123:42:0", { botId: "123", chatId: "42" });
+  check();
+  b.telegram.policyApplying = true;
+  assert.throws(check, { reason: "authority_changed" });
+  b.telegram.policyApplying = false;
+  state.telegram = { ...state.telegram, policyRevision: "revoked", config: { ...config, writesEnabled: false } };
+  assert.equal(telegramWrite(b.coordinator, b.ctx), undefined);
+  state.telegram = { ...state.telegram, policyRevision: "regranted", config };
+  assert.throws(check, { reason: "authority_changed" });
+  assert.ok(telegramWrite(b.coordinator, b.ctx));
+});
+
 void test("receiver retries opening but reports terminal failure and warns once per assignment and visibility outage", async t => {
-  const config = { botId: identity.botId, assignmentId: "first", operatorId: "42" };
+  const policy = { botId: identity.botId, operatorId: "42" };
+  const config = { ...policy, assignmentId: "first" };
+  const state = { telegram: { active: true, config, policyRevision: "current" } };
   let opening = true;
   let privacy = true;
   const notices: string[] = [];
   const accounts = {
     reservation: () => ({ sessionId: "session", assignmentId: config.assignmentId }),
+    withAuthority: (_operation: unknown, work: (authority: unknown) => Promise<void>) => work({ read: () => ({ policy, revision: "current" }) }),
     async open() {
       if (opening) { opening = false; throw new TelegramError("unavailable"); }
       return { identity, fence: () => true, close() {} };
@@ -158,10 +181,10 @@ void test("receiver retries opening but reports terminal failure and warns once 
     enablePeerReception() { throw new TelegramError("rejected"); },
   };
   const b = {
-    id: "session", telegram: {}, state: { telegram: { active: true, config } },
+    id: "session", telegram: {}, state, inbox: { peekState() { throw new TelegramError("unavailable"); } },
     ctx: { ui: { notify: (message: string) => notices.push(message) } },
     coordinator: { bound: () => true, status() {}, registry: () => accounts,
-      serialized() { throw new TelegramError("unavailable"); } },
+      serialized: (work: () => Promise<void>) => work() },
   } as unknown as SessionRuntime;
   function start() {
     startTelegram(b);
@@ -183,7 +206,7 @@ void test("receiver retries opening but reports terminal failure and warns once 
 
 void test("cancelled creation account retries never degrade the listening agent", async t => {
   const manager = { botId: "200", username: "CreatorBot", role: "manager" } as const;
-  const state = { telegram: { active: true, config: { botId: identity.botId, assignmentId: "first" } } };
+  const state = { telegram: { active: true, config: { botId: identity.botId, assignmentId: "first" }, policyRevision: "current" } };
   let ready!: () => void, respond!: (updates: never[]) => void;
   const listening = new Promise<void>(resolve => { ready = resolve; });
   const contact = new Promise<never[]>(resolve => { respond = resolve; });
@@ -195,6 +218,7 @@ void test("cancelled creation account retries never degrade the listening agent"
   const accounts = {
     reservation: () => ({ sessionId: "session", assignmentId: "first" }),
     managedBotLink: () => "https://t.me/newbot/CreatorBot",
+    withAuthority: (_operation: unknown, work: (authority: unknown) => Promise<void>) => work({ read: () => ({ policy: { botId: identity.botId }, revision: "current" }) }),
     open(botId: string) {
       const client = botId === manager.botId ? fixture(() => new Response(null, { status: 503 })) : agent;
       return { identity: { ...identity, botId }, client, fence: () => true, close() {} };

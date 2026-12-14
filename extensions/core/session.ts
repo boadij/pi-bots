@@ -6,7 +6,7 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
-  startTelegram, editTelegramBinding, observeTelegramMove,
+  startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram,
 } from "../telegram/runtime.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
@@ -231,14 +231,25 @@ export class SessionCoordinator {
       const restored = snapshot ? await b.inbox.loadState() : undefined;
       if (!this.bound(b)) return;
       b.state = restored;
-      if (b.state && b.file && !b.state.sessionFile && !await this.commit(b, { ...b.state })) return;
-      if (restored?.telegram) {
+      if (hasTelegram(b.state)) {
         try {
-          if (!this.ownsTelegram(b, this.registry(), restored.telegram.config.botId) && !observeTelegramMove(b)) {
+          const accounts = this.registry();
+          const { botId } = b.state.telegram.config;
+          const reservation = accounts.reservation(botId);
+          const owner = telegramOwner(b);
+          if (matchesTelegramOwner(reservation, owner)) {
+            // A legacy writer could persist the first transcript before reopening the reservation.
+            if (!reservation?.sessionFile && b.state.sessionFile && b.writer && !b.state.telegram.policyRevision) {
+              accounts.reserve(botId, owner, { existingOnly: true });
+            }
+            await restoreTelegram(b, b.state);
+          } else if (!observeTelegramMove(b)) {
             b.telegram.problem = { kind: "blocked", detail: "Telegram bot was moved or disconnected. Choose a bot in /bot-config." };
           }
         } catch (error) { telegramError(b, error); }
       }
+      // Verify a legacy file-less owner before strengthening the inbox identity.
+      if (b.state && b.file && !b.state.sessionFile && !await this.commit(b, { ...b.state })) return;
     } catch (error) {
       if (this.bound(b)) {
         if (error instanceof SessionWriterBusy) {

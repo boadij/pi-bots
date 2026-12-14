@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { SessionRuntime } from "../extensions/core/session.ts";
+import type { TelegramBotPolicy, TelegramConfig } from "../extensions/telegram/model.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
@@ -46,18 +47,30 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
 }
 
 function telegramAccess(chats: Record<string, string> = {}, senders: Record<string, string> = {}) {
-  const owner = { sessionId: "session", assignmentId: "assignment" };
-  const config = { botId: "710", assignmentId: owner.assignmentId, writesEnabled: false, chats, senders };
+  const owner = { sessionId: "session", assignmentId: crypto.randomUUID() };
+  const config: TelegramConfig = { botId: "710", assignmentId: owner.assignmentId, writesEnabled: false, chats, senders };
+  let revision = crypto.randomUUID();
+  const read = () => {
+    const { assignmentId: _, uploadsEnabled, ...fields } = b.state!.telegram!.config;
+    return { revision, policy: uploadsEnabled ? { ...fields, uploadGrant: { scope: "profile" } } : fields };
+  };
+  const snapshot = () => ({ configuration: read(), generation: "registered", reservation: owner });
   const registry = {
     list: () => [{ botId: config.botId, username: "Review_bot", role: "agent" }],
     reservations: () => [{ botId: config.botId, reservation: owner }], reservation: () => owner, staleLocks: () => [],
     lockBinding: () => ({ fence: () => true, close() {} }),
-    withAuthority: (_authority: unknown, work: () => unknown) => work(),
+    previewBinding: snapshot, bindingSnapshot: snapshot, removalSnapshot: snapshot,
+    withAuthority: (_authority: unknown, work: (authority: object) => unknown) => work({ read,
+      save: (_expected: string, policy: TelegramBotPolicy) => {
+        revision = crypto.randomUUID();
+        return { revision, policy };
+      },
+    }),
   };
   const prompts: string[] = [];
   const saved: unknown[] = [];
   const b = {
-    id: owner.sessionId, telegram: {}, github: {}, state: { telegram: { active: false, activatedAt: new Date().toISOString(), config } },
+    id: owner.sessionId, writer: {}, telegram: {}, github: {}, state: { telegram: { active: false, policyRevision: revision, activatedAt: new Date().toISOString(), config } },
     ctx: { ui: { confirm: (_title: string, message: string) => { prompts.push(message); return prompts.length > 1; }, notify() {} } },
     inbox: { peekState: () => b.state },
     coordinator: {
@@ -95,9 +108,11 @@ test("Typing indicator scope requires disclosure, can be cleared and ends with s
 
 test("Telegram file access requires confirmation, independent of cwd and writes, and can be revoked", async () => {
   const { b, config, prompts, saved } = telegramAccess();
-  const actions = [config.botId, "outgoing", "uploads", "uploads", "uploads"];
+  const actions = [config.botId, "outgoing", "uploads", "block", "uploads", undefined, "uploads", "allow", "uploads", "allow", "uploads", "block"];
   await telegramSettings(async () => actions.shift(), b, new AbortController().signal);
   assert.equal(prompts[0], prompts[1]);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0]!, /other sessions.*trusted Pi profile/);
   assert.match(prompts[0]!, /process permissions.*outside the workspace/);
   assert.match(prompts[0]!, /read tool do not apply.*host policy/);
   assert.match(prompts[0]!, /raw bytes.*Telegram/);
@@ -108,14 +123,17 @@ test("Outgoing feedback blocks typing and files without clearing their settings"
   const at = new Date().toISOString();
   const { b, config, saved } = telegramAccess({ "22": at }, { "22": at });
   Object.assign(config, { activityChatId: "22", uploadsEnabled: true });
-  const actions = [config.botId, "outgoing", "writes", "writes", "writes"];
+  const actions = [config.botId, "outgoing", "writes", "allow", "writes", "allow", "writes", "block"];
   const values: string[][] = [];
-  await telegramSettings(async (_ctx, _signal, title, rows) => {
+  const selections: (string | undefined)[] = [];
+  await telegramSettings(async (_ctx, _signal, title, rows, selected) => {
+    if (title === "Send messages & feedback") selections.push(selected);
     if (title.endsWith("› Outgoing messages & feedback")) {
       values.push(rows.map(row => row.value ?? ""));
     }
     return actions.shift();
   }, b, new AbortController().signal);
+  assert.deepEqual(selections, ["block", "block", "allow"]);
   assert.deepEqual(values, [
     ["Blocked", "Inactive · Entire session: Private chat 22", "Inactive · Allowed"],
     ["Blocked", "Inactive · Entire session: Private chat 22", "Inactive · Allowed"],
@@ -123,6 +141,45 @@ test("Outgoing feedback blocks typing and files without clearing their settings"
     ["Blocked", "Inactive · Entire session: Private chat 22", "Inactive · Allowed"],
   ]);
   assert.deepEqual(saved, [{ ...config, writesEnabled: true }, config]);
+});
+
+test("Disconnected Telegram settings edit only registered policy and become read-only after a move", async () => {
+  const at = new Date().toISOString();
+  const { b, config, saved } = telegramAccess({ "22": at }, { "22": at });
+  let policy: TelegramBotPolicy = { botId: config.botId, chats: config.chats, senders: config.senders, writesEnabled: true };
+  let reservation: { sessionId: string; assignmentId: string } | undefined;
+  let revision = crypto.randomUUID();
+  const snapshot = () => ({ configuration: { policy, revision }, reservation });
+  Object.assign(b.coordinator.registry(), {
+    reservations: () => [], reservation: () => reservation, previewBinding: snapshot, bindingSnapshot: snapshot,
+    saveUnassigned: (_id: string, observed: ReturnType<typeof snapshot>, next: TelegramBotPolicy) => {
+      assert.equal(observed.configuration.revision, revision);
+      policy = next;
+      revision = crypto.randomUUID();
+    },
+  });
+  b.state = undefined;
+  const actions = [config.botId, "outgoing", "writes", "block", undefined, "senders", "22", "remove", "remove"];
+  const available: string[] = [];
+  await telegramSettings(async (_ctx, _signal, _title, rows) => {
+    available.push(...rows.map(row => row.id));
+    return actions.shift();
+  }, b, new AbortController().signal);
+  assert.equal(available.includes("private"), false);
+  assert.equal(policy.writesEnabled, false);
+  assert.deepEqual(policy.senders, {});
+  assert.deepEqual(policy.chats, config.chats);
+  assert.deepEqual(saved, []);
+  assert.equal(b.state, undefined);
+  reservation = { sessionId: "elsewhere", assignmentId: crypto.randomUUID() };
+  available.length = 0;
+  actions.push(config.botId);
+  await telegramSettings(async (_ctx, _signal, _title, rows) => {
+    available.push(...rows.map(row => row.id));
+    return actions.shift();
+  }, b, new AbortController().signal);
+  assert.ok(available.includes("inspect"));
+  assert.ok(!available.includes("outgoing") && !available.includes("senders"));
 });
 
 test("native Telegram waiting dialog cancels work and closes when work finishes", async () => {

@@ -1453,6 +1453,10 @@ test("Telegram conversation policy and followed senders are scoped to authorized
     config.conversationReception = { "-10022": { allSince: cutoff, topics: {}, senders } };
     await assert.rejects(inbox.saveState(binding), /Invalid Telegram inbox state/);
   }
+  for (const withdrawalSince of [{ "23": cutoff }, { "22": "invalid" }, { "22": cutoff }, {}] as Record<string, string>[]) {
+    config.conversationReception = { "-10022": { allSince: cutoff, topics: {}, senders: { "22": cutoff }, withdrawalSince } };
+    await assert.rejects(inbox.saveState(binding), /Invalid Telegram inbox state/);
+  }
   delete config.conversationReception;
   config.operatorId = "23";
   await assert.rejects(inbox.saveState(binding), /Invalid Telegram inbox state/);

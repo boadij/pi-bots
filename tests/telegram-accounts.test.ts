@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram/accounts.ts';
-import type { SessionRuntime } from '../extensions/core/session.ts';
+import { Github } from '../extensions/github/github.ts';
+import { Inbox } from '../extensions/core/inbox.ts';
+import { projectTelegramConfig, validTelegramBotConfiguration } from '../extensions/telegram/model.ts';
+import { SessionCoordinator, type SessionRuntime } from '../extensions/core/session.ts';
 import { telegramSettings } from '../extensions/telegram/settings.ts';
 import { pollTelegram, type TelegramUpdate } from '../extensions/telegram/telegram.ts';
 
@@ -284,6 +287,9 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   assert.equal(first?.needsAttention, false);
   assert.ok(first.managedSetup);
   assert.equal(first.managedSetup.creatorId, '21');
+  const configuration = f.accounts.bindingSnapshot('100').configuration;
+  assert.equal(configuration.policy.writesEnabled, true);
+  assert.throws(() => statSync(join(f.root, 'config-200')), { code: 'ENOENT' });
   assert.deepEqual(await f.accounts.registerManaged(manager, update), first);
   await assert.rejects(f.accounts.claimBinding('100', owner, f.accounts.bindingSnapshot('100'), undefined, { ...first.managedSetup, creatorId: '22' }), /registration changed/);
   const claim = await f.accounts.claimBinding('100', owner, f.accounts.bindingSnapshot('100'), undefined, first.managedSetup);
@@ -298,6 +304,7 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   await agent.close();
   await assert.rejects(f.accounts.open('100', owner), /needs explicit/);
   await f.accounts.importToken(token, { replaceBotId: '100' });
+  assert.deepEqual(f.accounts.bindingSnapshot('100').configuration, configuration);
   f.accounts.unreserve('100', owner);
   await assert.rejects(f.accounts.claimBinding('100', owner, f.accounts.bindingSnapshot('100'), undefined, first.managedSetup), /registration changed/);
   f.accounts.reserve('100', owner);
@@ -337,6 +344,111 @@ test('reservation inspection and explicit recovery do not require a readable cre
   assert.deepEqual(accounts.reservations(), []);
 });
 
+
+test('only the exact legacy owner seeds policy; interrupted initialization resumes without reimport', async t => {
+  const { dir, root, accounts } = await reserved(t);
+  const credential = join(root, 'account-100');
+  const file = join(root, 'config-100');
+  const legacy = JSON.parse(readFileSync(credential, 'utf8'));
+  delete legacy.policyInitialized;
+  writeFileSync(credential, JSON.stringify(legacy));
+  rmSync(file);
+  const inbox = new Inbox(dir, owner.sessionId, undefined);
+  const config = { assignmentId: otherOwner.assignmentId, botId: '100', writesEnabled: false, uploadsEnabled: true as const, senders: {}, chats: {} };
+  const state = { version: 6 as const, sessionId: owner.sessionId, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: false as const, config } };
+  await inbox.saveState(state);
+  await assert.rejects(accounts.previewBinding('100'), /original Telegram assignment/);
+  config.assignmentId = owner.assignmentId;
+  await inbox.saveState({ ...state, telegram: { ...state.telegram, policyRevision: owner.assignmentId } });
+  await assert.rejects(accounts.previewBinding('100'), /original Telegram assignment/);
+  // The old runtime persisted the first transcript before reopening the reservation.
+  const sessionFile = join(dir, 'session.jsonl');
+  const persisted = new Inbox(dir, owner.sessionId, sessionFile);
+  await persisted.saveState(state);
+  await assert.rejects(accounts.previewBinding('100'), /different Pi session/);
+  const coordinator = new SessionCoordinator({} as SessionCoordinator['pi'], () => dir, () => new Github(dir));
+  const ctx = { sessionManager: { getSessionId: () => owner.sessionId, getSessionFile: () => sessionFile },
+    ui: { setStatus() {}, notify() {} } } as unknown as SessionRuntime['ctx'];
+  const competing = await persisted.claimWriter();
+  try {
+    await coordinator.start(ctx);
+    assert.ok(coordinator.current?.writerBusy);
+    assert.deepEqual(accounts.reservation('100'), owner);
+  } finally { await competing.close(); }
+  await coordinator.start(ctx);
+  await coordinator.shutdown(ctx);
+  assert.deepEqual(accounts.reservation('100'), { ...owner, sessionFile });
+  const { configuration } = accounts.bindingSnapshot('100');
+  assert.equal((await persisted.peekState())?.telegram?.policyRevision, configuration.revision);
+  assert.deepEqual(projectTelegramConfig(configuration, owner.assignmentId), config);
+  assert.equal(projectTelegramConfig(configuration, otherOwner.assignmentId).uploadsEnabled, undefined);
+  assert.equal(JSON.parse(readFileSync(credential, 'utf8')).policyInitialized, true);
+  writeFileSync(credential, JSON.stringify(legacy)); // durable config, interrupted marker
+  config.writesEnabled = true;
+  await persisted.saveState(state);
+  assert.deepEqual((await accounts.previewBinding('100')).configuration, configuration);
+  rmSync(file);
+  await assert.rejects(accounts.previewBinding('100'), /storage/);
+  await assert.rejects(accounts.importToken(token, { replaceBotId: '100' }), /storage/);
+});
+
+test('configuration is protected, validated and retained across token replacement but not re-registration', async t => {
+  const { accounts, root } = fixture(t);
+  await accounts.importToken(token);
+  const file = join(root, 'config-100');
+  const snapshot = accounts.bindingSnapshot('100');
+  const { configuration: initial } = snapshot;
+  assert.deepEqual(initial.policy, { botId: '100', writesEnabled: true, senders: {}, chats: {} });
+  assert.doesNotMatch(readFileSync(file, 'utf8'), /token|fixture_agent/);
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600);
+  for (const fields of [{ extra: true }, { assignmentId: owner.assignmentId }, { uploadsEnabled: true },
+    { uploadGrant: { scope: 'profile', assignmentId: owner.assignmentId } }, { uploadGrant: { scope: 'assignment' } }]) {
+    assert.equal(validTelegramBotConfiguration({ ...initial, policy: { ...initial.policy, ...fields } }), false);
+  }
+  assert.equal(validTelegramBotConfiguration({ ...initial, revision: 'invalid' }), false);
+  writeFileSync(file, JSON.stringify({ ...initial, policy: { ...initial.policy, botId: '101' } }));
+  await assert.rejects(accounts.previewBinding('100'), /storage/);
+  const senders = Object.fromEntries(Array.from({ length: 2200 }, (_, i) => [i + 101, '2026-01-01T00:00:00.000Z']));
+  writeFileSync(file, JSON.stringify({ ...initial, policy: { ...initial.policy, senders } }));
+  assert.ok(statSync(file).size > 65536);
+  assert.deepEqual(accounts.bindingSnapshot('100').configuration.policy.senders, senders);
+  writeFileSync(file, JSON.stringify(initial));
+  await assert.rejects(accounts.saveUnassigned('100', snapshot, { ...initial.policy, senders }), /before granting/);
+  const changed = await accounts.saveUnassigned('100', snapshot, { ...initial.policy, writesEnabled: false, uploadGrant: { scope: 'profile' } });
+  assert.notEqual(changed.revision, initial.revision);
+  assert.equal(projectTelegramConfig(changed, owner.assignmentId).uploadsEnabled, true);
+  await assert.rejects(accounts.claimBinding('100', owner, snapshot), /settings changed/);
+  await assert.rejects(accounts.saveUnassigned('100', snapshot, initial.policy), /settings changed/);
+  await accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
+  assert.deepEqual(accounts.bindingSnapshot('100').configuration, changed);
+  accounts.remove('100');
+  assert.throws(() => statSync(file), { code: 'ENOENT' });
+  writeFileSync(file, JSON.stringify(changed), { mode: 0o600 }); // interrupted deletion
+  await accounts.importToken(token);
+  assert.deepEqual(accounts.bindingSnapshot('100').configuration.policy, initial.policy);
+});
+
+test('assigned policy writes require current scoped authority, preserving revision for metadata only', async t => {
+  const { accounts, dir } = fixture(t);
+  await accounts.importToken(token);
+  const snapshot = accounts.bindingSnapshot('100');
+  const claim = await accounts.claimBinding('100', owner, snapshot);
+  const { policy, revision } = claim.configuration;
+  await assert.rejects(accounts.saveUnassigned('100', snapshot, policy), /assignment changed/);
+  const escaped = await new TelegramAccounts(dir).withAuthority(claim, authority => {
+    const observed = authority.save(revision, { ...policy, metadata: { chats: {}, senders: {} } });
+    assert.equal(observed.revision, revision);
+    assert.deepEqual(authority.read(), observed);
+    const changed = authority.save(revision, { ...policy, writesEnabled: false });
+    assert.notEqual(changed.revision, revision);
+    assert.throws(() => authority.save(revision, policy), /settings changed/);
+    assert.equal(authority.save(changed.revision, changed.policy).revision, changed.revision);
+    return authority;
+  });
+  assert.throws(() => escaped.read(), /lost local authority/);
+  await claim.close();
+});
 
 test('explicit moves fence previous assignments, including A → B → A', async t => {
   const { accounts } = await reserved(t);
