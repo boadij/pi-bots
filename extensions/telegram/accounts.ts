@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
   readdirSync, renameSync, unlinkSync, writeFileSync,
@@ -32,6 +32,11 @@ export type TelegramOperation = {
 };
 
 const positiveId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
+const managedBotNames = [
+  'Atlas', 'Nova', 'Orbit', 'Pixel', 'Echo', 'Cosmo', 'Comet', 'Pico',
+  'Nimbus', 'Sparky', 'Byte', 'Rocket', 'Zephyr', 'Pebble', 'Astro', 'Quark',
+  'Flux', 'Pulsar', 'Nexus', 'Scout', 'Milo', 'Ziggy', 'Pip', 'Tango',
+];
 const username = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value);
 const validToken = (value: unknown): value is string => typeof value === 'string' && /^\d{1,16}:[A-Za-z0-9_-]{1,128}$/.test(value);
 const nonce = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
@@ -741,7 +746,8 @@ export class TelegramAccounts {
     return manager;
   }
 
-  managedBotLink(operation: TelegramOperation, suggestedUsername = 'pi_bots_' + randomBytes(6).toString('hex') + '_bot', name = 'Pi Bots'): string {
+  managedBotLink(operation: TelegramOperation, suggestedUsername = 'pi_bots_' + randomBytes(6).toString('hex') + '_bot',
+    name = 'Pi Bots ' + managedBotNames[randomInt(managedBotNames.length)]): string {
     this.#manager(operation);
     if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
     // Telegram's web redirect can fail without prefilled registration details.
