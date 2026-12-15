@@ -120,6 +120,19 @@ void test("anchored publish verifies pinned keyboard sender and exact markup wit
   }
 });
 
+void test("keyboard edits verify the registered target and only accept a specific already-applied rejection", async () => {
+  const selected = telegramKeyboardMarkup({ id: "send", target, keyboard }, { row: 0, col: 0 })!;
+  await fixture((method, body) => {
+    assert.equal(method, "editMessageReplyMarkup");
+    assert.deepEqual(body, { chat_id: chat.id, message_id: target.messageId, reply_markup: selected });
+    return ok({ ...origin, reply_markup: selected });
+  }).editKeyboard(target, selected);
+  await assert.rejects(fixture(() => ok({ ...origin, message_id: 51, reply_markup: selected })).editKeyboard(target, selected), { kind: "invalid_response" });
+  const rejection = (description: string) => Response.json({ ok: false, error_code: 400, description }, { status: 400 });
+  await fixture(() => rejection("Bad Request: message is not modified")).editKeyboard(target, selected);
+  await assert.rejects(fixture(() => rejection("Bad Request: message can't be edited")).editKeyboard(target, selected), { kind: "rejected" });
+});
+
 void test("callback spinner answers precede handling even for unsupported actors, origins and data", async () => {
   const queries = [query, { ...query, from: bot }, { ...query, inline_message_id: "inline" }, { ...query, game_short_name: "game" },
     ...["", "🌕".repeat(17), "\ud800", null].map(data => ({ ...query, data })),

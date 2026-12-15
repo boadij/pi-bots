@@ -5224,7 +5224,7 @@ for (const verified of [true, false]) test("Telegram acknowledges before keyboar
 
 test("Telegram highlights a button only after its durable Pi receipt", async t => {
   const { h, s, updates, press, edits } = await buttonSession(t, () => telegramOk(true));
-  assert.deepEqual((await s.execute(choiceRequest)).structuredContent, choiceResult);
+  assert.deepEqual((await s.execute({ ...choiceRequest, body: "Q".repeat(17 * 1024) })).structuredContent, choiceResult);
   const click = await press();
   updates.release([click(1)]);
   const request = await waitFor(() => h.sent[0]);
@@ -5236,7 +5236,10 @@ test("Telegram highlights a button only after its durable Pi receipt", async t =
   await appendFile(s.file, JSON.stringify(entry) + "\n");
   await s.messageEnded("user");
   const id = "telegram-callback:710:" + digest("query-1");
-  await waitFor(async () => (await s.observeState())?.messages[id]?.feedback?.status === "applied");
+  await waitFor(async () => {
+    const record = (await s.observeState())?.messages[id];
+    return record && !isGitHubRecord(record) && record.feedback?.status === "applied";
+  });
   const callback = click(1) as { callback_query: { message: { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } } } };
   const expected = structuredClone(callback.callback_query.message.reply_markup);
   Object.assign(expected.inline_keyboard[0][1], { text: "✓ Two", style: "success" });
