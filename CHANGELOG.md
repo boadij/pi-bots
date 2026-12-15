@@ -1,5 +1,53 @@
 # Changelog
 
+## [0.12.0](https://github.com/boadij/pi-bots/compare/v0.11.0...v0.12.0) (2026-12-15)
+
+
+### Features
+
+* streamline bot status, recovery and configuration ([#143](https://github.com/boadij/pi-bots/issues/143)) ([a7584fb](https://github.com/boadij/pi-bots/commit/a7584fb8eaf73f061370f4d2f81a14ae3b820a77)), refs [#141](https://github.com/boadij/pi-bots/issues/141)
+* **telegram:** enrich agent identity and relationship context ([#134](https://github.com/boadij/pi-bots/issues/134)) ([0bd774e](https://github.com/boadij/pi-bots/commit/0bd774e99c0f2bd8d04c4a74e405fe1be5a42234))
+* **telegram:** generate deterministic bot avatars ([#156](https://github.com/boadij/pi-bots/issues/156)) ([7f87d79](https://github.com/boadij/pi-bots/commit/7f87d7974b1bd2e974d554612186b5ca14f1f16b))
+* **telegram:** move bots between active sessions ([#136](https://github.com/boadij/pi-bots/issues/136)) ([cf0c366](https://github.com/boadij/pi-bots/commit/cf0c3664862f05dc9af08216273ad3d5aa2ee73b))
+* **telegram:** persist bot-owned configuration across sessions ([#145](https://github.com/boadij/pi-bots/issues/145)) ([76a8d37](https://github.com/boadij/pi-bots/commit/76a8d379b2da25863406073a387a9186afed4236))
+* **telegram:** prefer verified bot display names in the TUI ([#163](https://github.com/boadij/pi-bots/issues/163)) ([9194dad](https://github.com/boadij/pi-bots/commit/9194dadf4e6afd70c2cef2a12f9359611ddbb916))
+* **telegram:** refine generated bot avatars with pastel backgrounds ([#157](https://github.com/boadij/pi-bots/issues/157)) ([c057704](https://github.com/boadij/pi-bots/commit/c057704b1cfae8c17a7c5129bbfdddfbb18ceb10))
+* **telegram:** simplify operator-managed group reception ([#132](https://github.com/boadij/pi-bots/issues/132)) ([b6bd242](https://github.com/boadij/pi-bots/commit/b6bd242325c55413e369094d0068b72b7676b8a4))
+* **telegram:** strengthen avatar pastel backgrounds ([#161](https://github.com/boadij/pi-bots/issues/161)) ([41edb81](https://github.com/boadij/pi-bots/commit/41edb81cccaff201c889d18a901386e3a640d306))
+
+
+### Fixes
+
+* route external responses through bot_send ([#160](https://github.com/boadij/pi-bots/issues/160)) ([4f0d2d0](https://github.com/boadij/pi-bots/commit/4f0d2d03ef76288e57a5043d928d0062d2339315))
+* **telegram:** give registration link more visual spacing ([#159](https://github.com/boadij/pi-bots/issues/159)) ([3660318](https://github.com/boadij/pi-bots/commit/3660318f248a5fd2933d1153b0aacc7fca359b7e))
+* **telegram:** prefill managed bot registration links ([#158](https://github.com/boadij/pi-bots/issues/158)) ([0ee0424](https://github.com/boadij/pi-bots/commit/0ee04240f4a7fcdd52282f1472226116745cec43))
+* **telegram:** preserve communication during bot replacement ([#152](https://github.com/boadij/pi-bots/issues/152)) ([3e19abf](https://github.com/boadij/pi-bots/commit/3e19abfce749f6bbf508bc34edcd1f2272b25f7a))
+* **telegram:** put bot nickname first in display name ([#162](https://github.com/boadij/pi-bots/issues/162)) ([6cc15f6](https://github.com/boadij/pi-bots/commit/6cc15f61989484e87eb21bb0858af83bcae0463f))
+* **ui:** simplify dialogs and compact settings on narrow terminals ([#154](https://github.com/boadij/pi-bots/issues/154)) ([6f9f250](https://github.com/boadij/pi-bots/commit/6f9f250edd02fe549ba2aa991263ef53a15e2c37))
+
+
+### Performance
+
+* eliminate redundant communication and persistence overhead ([#139](https://github.com/boadij/pi-bots/issues/139)) ([ef90ee6](https://github.com/boadij/pi-bots/commit/ef90ee68f2245172117d0401bf6e5b21acfbceed))
+
+
+### Documentation
+
+* establish cross-provider parity as a foundational principle ([#146](https://github.com/boadij/pi-bots/issues/146)) ([9feb825](https://github.com/boadij/pi-bots/commit/9feb8252c178ed340128cf93ee7926cf2e4b8ade))
+* establish seamless UX as a foundational principle ([#135](https://github.com/boadij/pi-bots/issues/135)) ([cf321f1](https://github.com/boadij/pi-bots/commit/cf321f19595aa7e6e720df4d803bec74c1a2a7d0))
+* prioritize eliminating repetitive UX interactions ([#137](https://github.com/boadij/pi-bots/issues/137)) ([543db6a](https://github.com/boadij/pi-bots/commit/543db6a9460880817eb71418a21536f6ae77d135))
+* require adaptive interfaces for constrained displays ([#153](https://github.com/boadij/pi-bots/issues/153)) ([7289a0f](https://github.com/boadij/pi-bots/commit/7289a0fdaf1be32e3f572556368a8a54d9587c4f))
+
+
+### Tests
+
+* eliminate redundant coverage and real-time waits ([#140](https://github.com/boadij/pi-bots/issues/140)) ([04c0415](https://github.com/boadij/pi-bots/commit/04c041529a8949141873f723f91d5f2f5bcdfe63))
+
+
+### Other Changes
+
+* **deps:** update dependency oxlint to v1.98.0 ([#88](https://github.com/boadij/pi-bots/issues/88)) ([db40c97](https://github.com/boadij/pi-bots/commit/db40c9769e4eeb54d6a5f73b998ffcb210875094))
+
 ## [0.11.0](https://github.com/boadij/pi-bots/compare/v0.10.0...v0.11.0) (2026-12-13)
 
 
