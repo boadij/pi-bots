@@ -24,7 +24,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     promptGuidelines: [
       "For bot_send replies, copy the exact incoming Telegram reply reference or GitHub URL. For standalone Telegram messages, use a supplied conversation reference; never derive one by removing the message ID from a reply reference.",
       "Use bot_send with a nonblank Markdown body, or an authorized Telegram attachment with an optional plain-text caption of at most 1024 UTF-16 units.",
-      "Use bot_send buttons for explicit Telegram choices: rows of distinct plain-text labels. Selections are human input, not tool approval.",
+      "Prefer bot_send buttons over typed replies when asking Telegram users to choose between concrete options. Use rows of concise, distinct plain-text labels. Selections are human input, not tool approval.",
       "Use bot_send attachments only when disclosure is explicitly authorized. Supply a readable local file outside Pi profile/session storage or an exact verified received attachment. Do not create outgoing files in Pi profile/session storage. Default to documents (50 MB); explicitly select photos only for JPEG/PNG files up to 10 MB, which Telegram may transform.",
       "Omit your own literal bot handle from bot_send messages.",
       "Check bot_send results before reporting success. Never repost a published message to fix local registration. Verify uncertain publication before deliberately retrying; never automatically resend or fall back to another format.",

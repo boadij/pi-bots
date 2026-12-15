@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { contextPreview, githubFiles, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
 import { digest, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
-import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles } from "../telegram/model.ts";
+import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles, telegramFeedbackRecords } from "../telegram/model.ts";
 import type { SessionRuntime } from "./session.ts";
 import { queueGitHubFeedback } from "../github/runtime.ts";
 import { telegramLive, queueTelegramFeedback, telegramFeedback } from "../telegram/runtime.ts";
@@ -109,9 +109,9 @@ export function patchRecord(b: SessionRuntime, record: ProviderRecord) {
 
 export function schedulePump(b: SessionRuntime, delay = 0) {
   if (!b.coordinator.bound(b) || b.blocked || (b.pumpTimer && delay)) return;
-  if (!b.pumpTimer && !Object.values(b.state?.messages ?? {}).some(r =>
-    r.status === "pending" || r.status === "dispatching" || r.status === "uncertain" ||
-    (!isGitHubRecord(r) && r.status === "delivered" && r.feedback && r.feedback.status !== "applied"))) {
+  const records = Object.values(b.state?.messages ?? {});
+  if (!b.pumpTimer && !records.some(r => r.status === "pending" || r.status === "dispatching" || r.status === "uncertain") &&
+    !telegramFeedbackRecords(records).some(r => r.feedback?.status !== "applied")) {
     // Status also observes Telegram reassignment; skipping delivery must not skip that observation.
     b.coordinator.status(b);
     return;

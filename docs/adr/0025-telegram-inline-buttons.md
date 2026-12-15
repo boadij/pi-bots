@@ -14,7 +14,8 @@ even when the interaction cannot be accepted.
 Bind the exact keyboard and bot assignment to the durable publication intent.
 Derive callback data from the bot, assignment, publication and button position
 rather than maintaining a token registry. Verify the accessible originating
-message and keyboard against the registered publication. Recover the label
+message and canonical keyboard against the registered publication, allowing only
+our single checkmarked success-style delivery decoration. Recover the label
 from that intent, not from caller-supplied callback data.
 
 Require continuous sender and chat authority since the intent began, under
@@ -23,7 +24,11 @@ native query ID. Deliver the selection as human input with the submitted
 publication as context, not as a command or approval.
 
 Answer queries neutrally under verified reception authority, independently
-of publication permission, polling offsets and durable Pi receipts.
+of publication permission, polling offsets and durable Pi receipts. After a
+confirmed Pi receipt, reuse the existing feedback worker to highlight the last
+delivered selection without changing its identity or disabling any option.
+Derive the desired presentation and supersession from delivered inbox records;
+shared keyboards do not represent individual user state.
 
 ## Consequences
 

@@ -120,8 +120,22 @@ void test("anchored publish verifies pinned keyboard sender and exact markup wit
   }
 });
 
+void test("keyboard edits verify the registered target and only accept a specific already-applied rejection", async () => {
+  const selected = telegramKeyboardMarkup({ id: "send", target, keyboard }, { row: 0, col: 0 })!;
+  await fixture((method, body) => {
+    assert.equal(method, "editMessageReplyMarkup");
+    assert.deepEqual(body, { chat_id: chat.id, message_id: target.messageId, reply_markup: selected });
+    return ok({ ...origin, reply_markup: selected });
+  }).editKeyboard(target, selected);
+  await assert.rejects(fixture(() => ok({ ...origin, message_id: 51, reply_markup: selected })).editKeyboard(target, selected), { kind: "invalid_response" });
+  const rejection = (description: string) => Response.json({ ok: false, error_code: 400, description }, { status: 400 });
+  await fixture(() => rejection("Bad Request: message is not modified")).editKeyboard(target, selected);
+  await assert.rejects(fixture(() => rejection("Bad Request: message can't be edited")).editKeyboard(target, selected), { kind: "rejected" });
+});
+
 void test("callback spinner answers precede handling even for unsupported actors, origins and data", async () => {
-  const queries = [query, { ...query, from: bot }, { ...query, inline_message_id: "inline" }, { ...query, game_short_name: "game" },
+  const decorated = telegramKeyboardMarkup({ id: "send", target, keyboard }, { row: 0, col: 0 })!;
+  const queries = [query, { ...query, message: { ...origin, edit_date: origin.date + 1, reply_markup: decorated } }, { ...query, from: bot }, { ...query, inline_message_id: "inline" }, { ...query, game_short_name: "game" },
     ...["", "🌕".repeat(17), "\ud800", null].map(data => ({ ...query, data })),
     ...[{ date: 0 }, { message_id: 0 }, { from: human }, { sender_chat: chat }, { forward_origin: {} }, { ephemeral_message_id: 1 },
       { business_connection_id: "x" }, { guest_query_id: "x" }, { widget: {} }, { reply_markup: undefined }, { message_thread_id: -1 },
@@ -146,12 +160,12 @@ void test("callback spinner answers precede handling even for unsupported actors
     assert.equal(value.kind, "callback");
     assert.equal(value.queryId, String(i));
     assert.equal(new Date(value.observedAt).toISOString(), value.observedAt);
-    if (i) assert.equal(value.candidate, undefined);
+    if (i > 1) assert.equal(value.candidate, undefined);
     else {
       assert.deepEqual(value.candidate?.target, target);
       assert.equal(value.candidate?.senderId, "42");
       assert.equal(value.candidate?.data, query.data);
-      assert.deepEqual(value.candidate?.markup, markup);
+      assert.deepEqual(value.candidate?.markup, i ? decorated : markup);
       assert.equal(value.candidate?.isTopicMessage, true);
       assert.equal(value.candidate?.context.chat.isForum, true);
     }

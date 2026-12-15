@@ -22,7 +22,7 @@ import type { GitHubRecord, GitHubReply, IncomingMessage, GitHubBinding } from "
 import type { TelegramIncoming, TelegramReactionInput, TelegramReply } from "../extensions/telegram/model.ts";
 import { normalizeTelegramMessage } from "../extensions/telegram/telegram.ts";
 import {
-  telegramFeedbackRetryAt, applyTelegramMembership, disconnectTelegramChat, telegramPeerSince, telegramConversationSnapshot,
+  telegramFeedbackRetryAt, telegramFeedbackRecords, applyTelegramMembership, disconnectTelegramChat, telegramPeerSince, telegramConversationSnapshot,
 } from "../extensions/telegram/model.ts";
 
 type GitHubTestState = GitHubState & { messages: Record<string, GitHubRecord>; replies: Record<string, GitHubReply> };
@@ -1978,7 +1978,18 @@ test("Telegram selections retain verified context, deduplicate native queries an
   assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, observedAt: later, updateId: 102 }, []), "duplicate");
   assert.deepEqual(restored.messages[id], record);
   await assert.rejects(inbox.acceptTelegramCallback(restored, { ...input, data: markup.inline_keyboard[0][0].callback_data }, []), /duplicate conflict/);
-  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, queryId: "again", updateId: 103 }, []), "accepted");
+  const highlighted = telegramKeyboardMarkup(intent, { row: 0, col: 1 })!;
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, markup: highlighted, queryId: "again", updateId: 103 }, []), "accepted");
+  const again = restored.messages[telegramCallbackEventId("10", "again")];
+  assert.equal(await inbox.readArtifact(again), "No");
+  assert.ok(!isGitHubRecord(again));
+  const previous = { ...record, status: "delivered" as const, deliveredAt: cutoff, feedback: { status: "attempted" as const } };
+  const latest = { ...again, status: "delivered" as const, deliveredAt: later, feedback: { status: "queued" as const } };
+  assert.deepEqual(telegramFeedbackRecords([latest, previous]), [latest]);
+  assert.deepEqual(telegramFeedbackRecords([{ ...latest, feedback: undefined }, previous]), []);
+  const forgedMarkup = structuredClone(highlighted);
+  forgedMarkup.inline_keyboard[0][1].text = "✓ Forged";
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, markup: forgedMarkup, queryId: "forged" }, []), "irrelevant");
   assert.equal(matchesTelegramDelivery(record, restored.telegram, []), true);
   assert.equal(matchesTelegramDelivery(record, { ...restored.telegram, config: {
     ...restored.telegram.config, assignmentId: moved.keyboard.assignmentId,

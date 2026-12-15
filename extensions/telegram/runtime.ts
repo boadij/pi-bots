@@ -12,7 +12,7 @@ import {
   projectTelegramConfig, validTelegramBotConfiguration, validateTelegramBinding, pruneTelegramMetadata, type TelegramBotPolicy, type TelegramBotConfiguration,
   eligibleActivityChat, telegramTypingRoute, applyTelegramMembership, migrateTelegramChat, updateConversationSenders,
   telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
-  telegramFeedbackWindow, telegramFeedbackRetryAt, type TelegramRecord, knownTelegramMessage,
+  telegramFeedbackWindow, telegramFeedbackRetryAt, telegramFeedbackRecords, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
   resolveTelegramCallback, telegramKeyboardMarkup, type TelegramCallbackInput,
   resolveTelegramDestination, isMessageTarget, telegramEventId, telegramGeneral, telegramReference, type TelegramReply,
@@ -969,7 +969,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
 }
 
 export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-  if (isGitHubRecord(r) || r.source.callback || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+  if (isGitHubRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
       !matchesTelegramBinding(r.source, state.telegram)) return r;
   // Receipt reconciliation can precede Telegram verification at session startup.
   // Queue only the durable receipt intent; actual feedback still requires live
@@ -978,7 +978,7 @@ export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramSt
     const body = await b.inbox.readArtifact(r);
     for (const ref of telegramFiles(r.source)) await b.inbox.readFileArtifact(ref, ref.size);
     if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r), await b.inbox.readTelegramReference(r),
-      ref => b.inbox.exposedFilePath(ref)))) {
+      ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r)))) {
       return { ...r, feedback: { status: "queued" } };
     }
   } catch { /* Receipt proof does not depend on continued artifact availability. */ }
@@ -995,7 +995,8 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
     r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined && r.feedback.status !== "applied");
   const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
     ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);
-  const eligibleRecords = records.filter(r => r.source.attachment?.status !== "unavailable" && matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));
+  const eligibleRecords = telegramFeedbackRecords(Object.values(state.messages)).filter(r => r.feedback?.status !== "applied" &&
+    r.source.attachment?.status !== "unavailable" && matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));
   const due = (r: TelegramRecord) => r.feedback?.status === "queued" ? now : telegramFeedbackRetryAt(r.feedback, now) ?? Infinity;
   const earliest = eligibleRecords.reduce((at, r) => Math.min(at, due(r)), Infinity);
   if (!Number.isFinite(earliest)) return;
@@ -1017,13 +1018,21 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
       const eligible = () => {
         const telegram = b.state?.telegram;
         return telegramLive(b, run) && !!telegram?.config.writesEnabled && telegram.policyRevision === state.telegram.policyRevision &&
-          matchesTelegramDelivery(candidate, telegram, operation.identity.usernames);
+          matchesTelegramDelivery(candidate, telegram, operation.identity.usernames) && (!candidate.source.callback ||
+            telegramFeedbackRecords(Object.values(b.state!.messages)).some(r => r.messageId === candidate.messageId));
       };
       const saved = await b.coordinator.serialized(async () => eligible() && b.state?.messages[candidate.messageId] === candidate && b.coordinator.patchRecord(b, attempt));
       if (!saved) return;
       for (const ref of telegramFiles(candidate.source)) await b.inbox.readFileArtifact(ref, ref.size);
       if (!sameAttempt() || !eligible() || Date.now() >= Date.parse(firstAttemptAt) + telegramFeedbackWindow) return;
-      await operation.client.react(candidate.source.target, run!.controller.signal);
+      if (candidate.source.callback) {
+        const reply = state.replies[candidate.source.callback.replyId];
+        if (!reply || reply.provider !== "telegram" || reply.status !== "published" ||
+          telegramReference(reply.result) !== telegramReference(candidate.source.target)) throw new TelegramError("invalid_request", true);
+        const markup = telegramKeyboardMarkup(reply, candidate.source.callback);
+        if (!markup) throw new TelegramError("invalid_request", true);
+        await operation.client.editKeyboard(candidate.source.target, markup, run!.controller.signal);
+      } else await operation.client.react(candidate.source.target, run!.controller.signal);
       await b.coordinator.serialized(async () => {
         if (sameAttempt() && await b.coordinator.patchRecord(b, { ...attempt, feedback: { status: "applied" } }) &&
             telegramLive(b, run)) {
@@ -1047,7 +1056,7 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
         });
         if (telegramLive(b, run)) {
           (b.telegram.feedbackProblems ??= new Map()).set(candidate.source.target.chatId,
-            telegramFeedbackRetryAt(feedback) !== undefined ? "Delivery reaction pending recovery." : "Delivery reaction unresolved; automatic recovery stopped.");
+            telegramFeedbackRetryAt(feedback) !== undefined ? "Delivery feedback pending recovery." : "Delivery feedback unresolved; automatic recovery stopped.");
           b.coordinator.status(b);
           if (error instanceof TelegramError && (kind === "credential" || kind === "conflict")) {
             telegramError(b, error);

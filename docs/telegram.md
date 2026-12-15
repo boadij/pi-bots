@@ -164,7 +164,7 @@ Keep Telegram's default callback mode: an accessible original message and keyboa
 
 Every new press can wake Pi as human input, **not tool approval**. Replay of a bot's same native query does not create another request. Pi sees the exact label, local observation time and original submission context (marked preview above 16 KiB UTF-8, full verified artifact path/digest and upload provenance where applicable).
 
-The receiver attempts a neutral spinner dismissal even for ignored/duplicate presses or with **Send messages & feedback** blocked. It is independent of polling acknowledgement and durable delivery; timeout alone does not discard a valid choice. Internal receipts apply, but button selections receive no 👀.
+The receiver attempts a neutral spinner dismissal even for ignored/duplicate presses or with **Send messages & feedback** blocked. It is independent of polling acknowledgement and durable delivery; timeout alone does not discard a valid choice. Confirmed durable delivery highlights the last delivered selection with a green checkmarked button instead of 👀. The original options and callback identities remain unchanged. All buttons stay active; the highlight is shared in groups, not per-user, and another press of the same option may leave it visually unchanged.
 
 Rationale: [ADR 0025](https://github.com/boadij/pi-bots/blob/main/docs/adr/0025-telegram-inline-buttons.md).
 
@@ -174,7 +174,7 @@ In **Outgoing messages & feedback**, **Send messages & feedback** defaults to Al
 
 Text-only publication requires nonblank valid Unicode, up to 256 KiB UTF-8. At up to 32,768 Unicode code points Pi Bots uses native rich Markdown (Telegram's own rich-content limits apply); above that it sends one exact UTF-8 Markdown document (`message.md` or `reply.md`). It chooses the method before submission; never automatically reposts or switches format. See [publication outcomes](behavior.md#publishing-messages).
 
-👀 feedback follows confirmed local delivery, including eligible human reactions and passive peer messages. No backfill when writes were off. Failed/interrupted receipt reactions can retry the same desired action on the same target under current authority, at most three attempts in ten minutes honoring retry-after. Attempts survive restart; permanent rejections and old attempts without a deadline remain unresolved. Applied feedback is not replayed. This does not retry message publications.
+👀 feedback follows confirmed local delivery, including eligible human reactions and passive peer messages. No backfill when writes were off. Failed/interrupted receipt feedback can retry the same desired action on the same target under current authority, at most three attempts in ten minutes honoring retry-after. Newer confirmed selections supersede older keyboard edits; already-submitted ambiguous edits cannot be revoked. Attempts survive restart; permanent rejections and old attempts without a deadline remain unresolved. Applied feedback is not replayed. This does not retry message publications.
 
 ### Activity indicators
 
@@ -261,6 +261,6 @@ Once initialized, the registry is authoritative. Missing or invalid settings blo
 | Locked operation | Follow [ownership recovery](#credentials-ownership-and-recovery). |
 | Failed or uncertain send | Check `/bot-status` and [publication outcomes](behavior.md#publishing-messages). |
 
-Reaction feedback health is per chat; later successful feedback can clear current diagnostics without erasing unresolved history. See [shared diagnostics](behavior.md#status-and-troubleshooting).
+Delivery feedback health is per chat; later successful feedback can clear current diagnostics without erasing unresolved history. See [shared diagnostics](behavior.md#status-and-troubleshooting).
 
 [Native Pi acceptance](https://github.com/boadij/pi-bots/blob/main/tests/native.test.ts) uses simulated Telegram responses. [PR #55](https://github.com/boadij/pi-bots/pull/55) records exact-revision live Telegram/native Pi evidence, not verification of later changes. Live coverage of conversational/group peer updates, General/named topic routing and standalone rich/document result shapes is not established by fixtures; verify intended deployment and applicable terms.

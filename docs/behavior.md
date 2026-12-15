@@ -28,7 +28,7 @@ Submit verified active requests to Pi using native steering, including during an
 
 Each record has its own durable attempt and receipt. Delivery requires the exact envelope digest in native Pi history and the persisted transcript, even outside the active branch. The native custom message type must match its provider. Missing or unverified evidence leaves an attempted delivery uncertain, not safe to replay. Deduplication is not exactly-once execution.
 
-👀 confirms durable delivery, not inference, file inspection or task completion. External receipt feedback requires current write permission and an eligible record; GitHub passive context and Telegram button selections receive no 👀. An existing reaction may be historical, shared or manual. It does not identify a particular revision or reaction event. See [GitHub feedback](github.md#confirmed-delivery-feedback) and [Telegram feedback](telegram.md#telegram-publication-and-feedback).
+👀 confirms durable delivery, not inference, file inspection or task completion. External receipt feedback requires current write permission and an eligible record; GitHub passive context receives no 👀; Telegram button selections receive a native keyboard highlight instead. An existing reaction may be historical, shared or manual. It does not identify a particular revision or reaction event. See [GitHub feedback](github.md#confirmed-delivery-feedback) and [Telegram feedback](telegram.md#telegram-publication-and-feedback).
 
 ### Presentation and routing
 
