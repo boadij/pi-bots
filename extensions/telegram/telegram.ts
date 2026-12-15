@@ -808,7 +808,8 @@ function callbackCandidate(query: ObjectValue): TelegramCallbackCandidate | unde
     if (sender.bot || !author.bot || !messageId || chatType === "channel" || (chatType === "private" && sender.id !== chatId) ||
       !data || Buffer.byteLength(data) > 64 || !validTelegramKeyboardMarkup(message.reply_markup, true) ||
       (chat.is_direct_messages !== undefined && boolean(chat.is_direct_messages)) || "external_reply" in message || "forward_origin" in message ||
-      Object.keys(message).some(k => !ordinaryFields.has(k) && !["document", "photo", "caption", "caption_entities"].includes(k))) return;
+      Object.keys(message).some(k => !ordinaryFields.has(k) && !["document", "photo", "caption", "caption_entities", "edit_date"].includes(k))) return;
+    if (message.edit_date !== undefined) integer(message.edit_date);
     const isForum = chat.is_forum === undefined ? undefined : boolean(chat.is_forum);
     if (chatType === "group" && isForum) return;
     return { target: { botId: author.id, chatId, messageId, ...(topicId === undefined ? {} : { topicId }) },

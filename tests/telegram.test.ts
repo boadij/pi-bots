@@ -134,7 +134,8 @@ void test("keyboard edits verify the registered target and only accept a specifi
 });
 
 void test("callback spinner answers precede handling even for unsupported actors, origins and data", async () => {
-  const queries = [query, { ...query, from: bot }, { ...query, inline_message_id: "inline" }, { ...query, game_short_name: "game" },
+  const decorated = telegramKeyboardMarkup({ id: "send", target, keyboard }, { row: 0, col: 0 })!;
+  const queries = [query, { ...query, message: { ...origin, edit_date: origin.date + 1, reply_markup: decorated } }, { ...query, from: bot }, { ...query, inline_message_id: "inline" }, { ...query, game_short_name: "game" },
     ...["", "🌕".repeat(17), "\ud800", null].map(data => ({ ...query, data })),
     ...[{ date: 0 }, { message_id: 0 }, { from: human }, { sender_chat: chat }, { forward_origin: {} }, { ephemeral_message_id: 1 },
       { business_connection_id: "x" }, { guest_query_id: "x" }, { widget: {} }, { reply_markup: undefined }, { message_thread_id: -1 },
@@ -159,12 +160,12 @@ void test("callback spinner answers precede handling even for unsupported actors
     assert.equal(value.kind, "callback");
     assert.equal(value.queryId, String(i));
     assert.equal(new Date(value.observedAt).toISOString(), value.observedAt);
-    if (i) assert.equal(value.candidate, undefined);
+    if (i > 1) assert.equal(value.candidate, undefined);
     else {
       assert.deepEqual(value.candidate?.target, target);
       assert.equal(value.candidate?.senderId, "42");
       assert.equal(value.candidate?.data, query.data);
-      assert.deepEqual(value.candidate?.markup, markup);
+      assert.deepEqual(value.candidate?.markup, i ? decorated : markup);
       assert.equal(value.candidate?.isTopicMessage, true);
       assert.equal(value.candidate?.context.chat.isForum, true);
     }
