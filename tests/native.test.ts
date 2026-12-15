@@ -442,11 +442,20 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   try {
     await until(() => modelInputs.length > start, "active local inference");
     enqueue(first, second);
-    await until(async () => {
-      const queued = afterReplay.agent.peekQueuedMessages();
-      return queued.filter(m => m.role === "custom" && m.customType === "pi-bots-telegram").length === 2 &&
-        (await record(8))?.status === "dispatching" && (await record(9))?.status === "dispatching";
-    }, "both requests submitted before settlement");
+    try {
+      await until(async () => {
+        const queued = afterReplay.agent.peekQueuedMessages();
+        return queued.filter(m => m.role === "custom" && m.customType === "pi-bots-telegram").length === 2 &&
+          (await record(8))?.status === "dispatching" && (await record(9))?.status === "dispatching";
+      }, "both requests submitted before settlement");
+    } catch (error) {
+      const records = [(await record(8)), (await record(9))];
+      assert.fail(String(error) + ": " + JSON.stringify({
+        records: records.map(r => r && { status: r.status, submitted: submitted.has(r.envelopeDigest ?? "") }),
+        queued: afterReplay.agent.peekQueuedMessages().map(m => m.role === "custom" ? m.customType : m.role),
+        idle: afterReplay.isIdle, active: !!afterReplay.agent.signal, acknowledgements, remainingUpdates: pending.length, errors,
+      }));
+    }
     assert.equal(modelInputs.length, start + 1);
   } finally {
     releaseSteering();
