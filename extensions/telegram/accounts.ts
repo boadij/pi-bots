@@ -14,7 +14,7 @@ import { TelegramClient, authoredTelegramControl, type TelegramIdentity, type Te
 export type TelegramReplacement = { botId: string; owner: TelegramOwner; generation: string; revision: string };
 export type TelegramOwner = { sessionId: string; sessionFile?: string; assignmentId: string };
 export type TelegramAccount = {
-  botId: string; username: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
+  botId: string; username: string; name?: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
 };
 export type ManagedTelegramSetup = { managerId: string; creatorId: string; managerGeneration: string; generation: string; botId: string };
 export type RegisteredTelegramAccount = TelegramAccount & { managedSetup?: ManagedTelegramSetup };
@@ -133,8 +133,8 @@ function sameAssignment(actual: TelegramOwner | undefined, expected: TelegramOwn
     actual?.assignmentId === expected?.assignmentId;
 }
 
-function publicAccount({ botId, username, role, managerCreatorId, needsAttention }: Credential): TelegramAccount {
-  return { botId, username, role, managerCreatorId, needsAttention };
+function publicAccount({ botId, username, name, role, managerCreatorId, needsAttention }: Credential): TelegramAccount {
+  return { botId, username, ...(name !== undefined && { name }), role, managerCreatorId, needsAttention };
 }
 
 export class TelegramAccounts {
@@ -184,7 +184,7 @@ export class TelegramAccounts {
     if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
     const value = read(join(this.#root, 'account-' + botId));
     if (!value) return undefined;
-    const { token, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending } = value;
+    const { token, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending, name } = value;
     if (value.botId !== botId || !username(value.username) || !validToken(token) || !nonce(generation) ||
       (role !== 'agent' && role !== 'manager') || (managerCreatorId !== undefined && !positiveId(managerCreatorId)) ||
       (policyInitialized !== undefined && (role !== 'agent' || policyInitialized !== true)) ||
@@ -192,7 +192,8 @@ export class TelegramAccounts {
       (managedBy !== undefined && !positiveId(managedBy)) ||
       (managedUpdateId !== undefined && (typeof managedUpdateId !== 'number' || !Number.isSafeInteger(managedUpdateId) || managedUpdateId < 0)) ||
       (needsAttention !== undefined && typeof needsAttention !== 'boolean')) throw storageError();
-    return { botId, username: value.username, role, token, generation, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending };
+    return { botId, username: value.username, name: typeof name === 'string' && name.length <= 512 && !/[\uD800-\uDFFF]/u.test(name) ? name : undefined,
+      role, token, generation, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending };
   }
 
   #configuration(account: Credential): TelegramBotConfiguration | undefined {
@@ -327,7 +328,7 @@ export class TelegramAccounts {
       const role = previous?.role ?? options.role ?? 'agent';
       if (current) this.#idle(identity.botId, role);
       const credential: Credential = {
-        botId: identity.botId, username: identity.username, role, token, generation: randomUUID(),
+        botId: identity.botId, username: identity.username, name: identity.name, role, token, generation: randomUUID(),
         managerCreatorId: previous?.managerCreatorId, managedBy: previous?.managedBy, managedUpdateId: previous?.managedUpdateId,
         avatarSetupPending: previous?.avatarSetupPending,
       };
@@ -669,6 +670,15 @@ export class TelegramAccounts {
       const client = new TelegramClient(credential.token, this.#fetcher, fence);
       const identity = await this.#verify(botId, client, signal);
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
+      // Refresh descriptive identity only after verification, under the existing registry and operation fences.
+      if (identity.name !== credential.name || identity.username !== credential.username) {
+        await this.#mutateRuntime(() => {
+          if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
+          const current = this.#credential(botId)!;
+          this.#write('account-' + botId, { ...current, name: identity.name, username: identity.username }, true);
+        }, signal);
+      }
+      if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const state = { identity, role: credential.role };
       const operation = { get identity() { return state.identity; }, client, fence, close };
       this.#operations.set(operation, state);
@@ -798,7 +808,8 @@ export class TelegramAccounts {
       });
       if (current?.managedUpdateId === update.updateId && (current.token === token || current.needsAttention)) return registered(current);
       const credential: Credential = {
-        ...(current ?? { botId: identity.botId, username: identity.username, role: 'agent', token }),
+        ...(current ?? { botId: identity.botId, role: 'agent', token }),
+        name: identity.name, username: identity.username,
         generation: randomUUID(), managedBy: manager.botId, managedUpdateId: update.updateId,
         needsAttention: !!current,
       };

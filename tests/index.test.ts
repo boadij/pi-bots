@@ -3803,12 +3803,12 @@ for (const mode of ["cancelled", "empty", "lookup_failed", "upload_failed"] as c
   assert.equal(s.telegramWaits.length, 1);
   assert.match(s.telegramWaits[0], /https:\/\/t\.me\/newbot\/Manager_bot\/pi_bots_([a-z]+)_[0-9a-z]{5}_bot\?name=\1\+%C2%B7\+Pi\+Bots\n/i);
   assert.equal(s.confirmationTitles.length, 1);
-  assert.equal(s.confirmationTitles[0], "Connect @Review_bot to this session?");
+  assert.equal(s.confirmationTitles[0], "Connect Fixture (@Review_bot) to this session?");
   assert.match(s.confirmationMessages[0], /Your Telegram user: 42\nWhen you add the bot to a group, it can follow your ordinary messages/);
   assert.match(s.confirmationMessages[0], /obtaining required consent for this conversation, honoring withdrawals/);
   assert.match(s.confirmationMessages[0], /Your private chat shows typing when this Pi session is working, including work started elsewhere\./);
   assert.ok(accounts.list().some(account => account.botId === "710"));
-  assert.equal(s.selectionTitles.some(title => title.startsWith("Telegram › @Review_bot")), accepted);
+  assert.equal(s.selectionTitles.some(title => title.startsWith("Telegram › Fixture (@Review_bot)")), accepted);
   if (!accepted) {
     assert.equal(accounts.reservation("710"), undefined);
     assert.ok(!hasTelegram(await s.inbox.peekState()));
@@ -3987,14 +3987,14 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await s.command("bot");
   await waitFor(async () => (await s.observeState())?.telegram?.config.chats["-22"]);
   await waitFor(() => activePolls === 1);
-  assert.equal(s.statuses.at(-1), "● TG @Review_bot");
+  assert.equal(s.statuses.at(-1), "● TG Fixture");
   s.selections.push("Telegram", 0, "Pause communication");
   await s.command("bot-config");
   assert.equal(activePolls, 0);
   const paused = await s.inbox.peekState();
   assert.ok(hasTelegram(paused) && !paused.telegram.active && paused.telegram.activatedAt);
   assert.deepEqual(paused.telegram.config.conversationReception, { "-22": { allSince: paused.telegram.config.chats["-22"], topics: {}, senders: { "42": paused.telegram.config.chats["-22"] } } });
-  assert.equal(s.statuses.at(-1), "○ TG · paused @Review_bot");
+  assert.equal(s.statuses.at(-1), "○ TG · paused Fixture");
   s.selections.push("Telegram", 0, "Set Pi Bots avatar");
   s.confirmations.push(false);
   await s.command("bot-config");
@@ -4040,7 +4040,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   // Persisted receipt must be acknowledged even while the agent is busy.
   await waitFor(() => reactions === 1);
   await waitFor(() => s.statuses.some(status => status?.includes("feedback issue")));
-  assert.equal(s.statuses.at(-1), "● TG · feedback issue @Review_bot");
+  assert.equal(s.statuses.at(-1), "● TG · feedback issue Fixture");
   s.setIdle(true);
   await s.settled();
   await waitFor(() => accounts.reservation("710")?.sessionFile === s.file);
@@ -4299,7 +4299,7 @@ for (const stopDuringResponse of [false, true]) test("Telegram feedback preserve
   assert.ok(Date.parse(failed.retryAt) >= calls[0] + retryAfter * 1000);
   if (stopDuringResponse) {
     await s.command("bot");
-    await waitFor(() => /^● TG (?:· .* )?@Review_bot$/.test(s.statuses.at(-1) ?? ""));
+    await waitFor(() => /^● TG (?:· .* )?Fixture$/.test(s.statuses.at(-1) ?? ""));
     assert.deepEqual(await feedback(), failed);
     assert.equal(calls.length, 1, "reopened listener must retain the full cooldown");
   } else {
@@ -6253,7 +6253,7 @@ for (const interruption of [undefined, "owner", "runtime", "inbox"]) test("Teleg
   const signal = await polling.promise;
   const original = accounts.bindingSnapshot("710");
   const connect = async (label = "Connect to this session", confirmation: boolean | Promise<boolean> = true) => {
-    s.selections.push("Telegram", "@Second_bot", label);
+    s.selections.push("Telegram", "Fixture (@Second_bot)", label);
     s.confirmations.push(confirmation);
     await s.command("bot-config");
   };
@@ -6326,13 +6326,13 @@ for (const interruption of [undefined, "owner", "runtime", "inbox"]) test("Teleg
   assert.equal(accounts.reservation("710"), undefined);
   assert.equal(accounts.reservation("711")?.sessionId, id);
   if (interruption) return;
-  s.selections.push("Telegram", "@Review_bot", "Outgoing messages & feedback", "Send local files", "Allowed");
+  s.selections.push("Telegram", "Fixture (@Review_bot)", "Outgoing messages & feedback", "Send local files", "Allowed");
   await s.command("bot-config");
   assert.equal(accounts.bindingSnapshot("710").configuration.policy.uploadGrant?.scope, "profile");
   assert.equal(accounts.reservation("710"), undefined);
   assert.equal(polls, 3);
   for (const count of [4, 5]) {
-    s.selections.push("Telegram", "@Review_bot", "Connect to this session");
+    s.selections.push("Telegram", "Fixture (@Review_bot)", "Connect to this session");
     await s.command("bot-config");
     await waitFor(() => polls === count);
     const back = (await s.observeState())?.telegram;
@@ -6343,7 +6343,7 @@ for (const interruption of [undefined, "owner", "runtime", "inbox"]) test("Teleg
     assert.equal(back?.policyRevision, accounts.bindingSnapshot("710").configuration.revision);
     assert.notEqual(back?.config.assignmentId, first.telegram.config.assignmentId);
     assert.equal(accounts.reservation("711"), undefined);
-    s.selections.push("Telegram", "@Review_bot", "Disconnect from session");
+    s.selections.push("Telegram", "Fixture (@Review_bot)", "Disconnect from session");
     await s.command("bot-config");
     assert.equal(accounts.reservation("710"), undefined);
     assert.equal((await s.inbox.peekState())?.telegram, undefined);

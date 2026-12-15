@@ -18,7 +18,7 @@ import {
 } from "./runtime.ts";
 import {
   oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
-  telegramSenderLabel, settingsStatus, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel,
+  telegramSenderLabel, settingsStatus, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel, telegramBotLabel,
 } from "../presentation.ts";
 
 export async function telegramSettings(selectAction: typeof selectSettingsAction, b: SessionRuntime, signal: AbortSignal): Promise<void> {
@@ -45,13 +45,15 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         "Telegram operation failed. Check the token, authorization and local ownership, then retry.", "warning");
   };
   const importAccount = async (role: TelegramAccount["role"], replacement?: TelegramAccount, title = "Telegram bot token") => {
-    const token = await promptSecret(ctx, signal, replacement ? "New token for @" + replacement.username : title);
+    const token = await promptSecret(ctx, signal, replacement ? "New token for " + telegramBotLabel(replacement, true) : title);
     if (!token) return;
     guard();
     const account = await accounts.importToken(token, { signal, replaceBotId: replacement?.botId, role });
-    ctx.ui.notify("Verified @" + account.username + ".", "info");
+    ctx.ui.notify("Verified " + telegramBotLabel(account) + ".", "info");
     return account;
   };
+  const listLabel = (account: TelegramAccount, peers: readonly TelegramAccount[]) =>
+    telegramBotLabel(account, peers.some(peer => peer.botId !== account.botId && telegramBotLabel(peer) === telegramBotLabel(account)));
   const currentBinding = (botId: string, reservation = accounts.reservation(botId)) =>
     hasTelegram(b.state) && b.state.telegram.config.botId === botId && matchesTelegramOwner(reservation, telegramOwner(b)) ? b.state : undefined;
   const sameSession = (assignment: TelegramOwner | undefined) => !!assignment && assignment.sessionId === b.id &&
@@ -124,13 +126,13 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (registered.configuration.revision !== prior.policyRevision) throw new ConfigError("Telegram settings changed. Reopen this session.");
       replace = { botId: prior.config.botId, owner: old, generation: registered.generation, revision: prior.policyRevision };
     }
-    const name = "@" + account.username;
+    const name = telegramBotLabel(account, true);
     const policy = snapshot.configuration.policy;
     const ready = Object.keys(policy.chats).length && Object.keys(policy.senders).length;
-    const previousName = prior?.config.metadata?.self?.username;
+    const previousName = prior && telegramBotLabel({ ...prior.config.metadata?.self, botId: prior.config.botId }, true);
     const transition = [
       observed && !sameSession(observed) ? "Previous session loses the bot, keeps history." : "",
-      replace ? "Disconnect " + (previousName ? "@" + previousName : "bot " + replace.botId) + " here; keep its settings and history." : "",
+      replace ? "Disconnect " + (previousName ?? "bot " + replace.botId) + " here; keep its settings and history." : "",
       observed || replace ? "Submitted requests may finish." : "",
       replace && !ready && !setup ? "Cancelling pairing leaves the new bot assigned, not listening." : "",
     ].filter(Boolean);
@@ -168,7 +170,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const managers = accounts.list().filter(account => account.role === "manager");
       const id = await choose("Telegram › Bot creation accounts", [
         ...managers.map(account => ({
-          id: account.botId, label: "@" + account.username, value: managerStatus(account) + " ›",
+          id: account.botId, label: listLabel(account, managers), value: managerStatus(account) + " ›", description: "@" + account.username,
         })),
         { id: "add", label: "Set up bot creation account", description: "Register a separate bot to create new bots directly in Telegram." },
       ], selected);
@@ -181,14 +183,14 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       }
       const manager = managers.find(account => account.botId === id);
       if (!manager) return;
-      const action = await choose("Creation account @" + manager.username, [
+      const action = await choose("Creation account " + telegramBotLabel(manager, true), [
         { id: "replace", label: "Replace bot token" },
         ...(!manager.managerCreatorId && !manager.needsAttention ? [{ id: "pair", label: "Verify account ownership" }] : []),
         { id: "remove", label: "Remove creation account" },
       ]);
       if (action === "replace") await importAccount("manager", manager);
       if (action === "pair") await pairTelegram(b, manager, "private", signal);
-      if (action === "remove" && await confirm("Remove creation account?", "Remove its local token only; existing bots stay registered.")) accounts.remove(manager.botId);
+      if (action === "remove" && await confirm("Remove " + telegramBotLabel(manager, true) + " creation account?", "Remove its local token only; existing bots stay registered.")) accounts.remove(manager.botId);
     }
   };
   const createBot = async (): Promise<RegisteredTelegramAccount | undefined> => {
@@ -209,8 +211,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       }
       let manager: TelegramAccount | undefined = verified[0] ?? managers[0];
       if (managers.length > 1) {
-        const id = await choose("Select bot creation account", managers.map(account => ({ id: account.botId, label: "@" + account.username,
-          value: managerStatus(account) })), manager.botId);
+        const id = await choose("Select bot creation account", managers.map(account => ({ id: account.botId, label: listLabel(account, managers),
+          value: managerStatus(account), description: "@" + account.username })), manager.botId);
         manager = managers.find(account => account.botId === id);
         if (!manager) return;
       }
@@ -386,7 +388,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   };
   const access = async (account: TelegramAccount, chats: boolean, assigned: boolean) => {
     let selected: string | undefined;
-    const title = "Telegram › @" + account.username + (chats ? " › Connected chats" : " › Allowed senders");
+    const title = "Telegram › " + telegramBotLabel(account, true) + (chats ? " › Connected chats" : " › Allowed senders");
     const privateRow: SettingsRow = { id: "private", label: "Connect private chat & sender",
       description: "Verify the person in Telegram and authorize both their private chat and incoming requests. Bot: https://t.me/" + account.username };
     const label = (config: TelegramConfig, id: string) => chats ? telegramChatLabel(config, id, false) : telegramSenderLabel(config, id, false);
@@ -470,7 +472,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       let account: TelegramAccount | undefined;
       try { account = accounts.list().find(a => a.botId === botId && a.role === "agent"); }
       catch { /* Keep assignment repair available without a readable token. */ }
-      const name = account ? "@" + account.username : "Bot " + botId;
+      const name = telegramBotLabel(account ?? { botId }, true);
       let snapshot: Snapshot | undefined;
       if (account && !account.needsAttention) {
         try {
@@ -550,7 +552,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       try {
         if (action === "recover" && lock) await recoverLock(lock);
         if (action === "retry-held" && lock && state && account &&
-            await confirm("Restore @" + account.username + " in this session?", "Close the previous connection and retry. Already-submitted requests may still complete.")) {
+            await confirm("Restore " + telegramBotLabel(account, true) + " in this session?", "Close the previous connection and retry. Already-submitted requests may still complete.")) {
           if (!await b.coordinator.claimWriter(b) || b.telegram.run || !currentBinding(botId)) throw new ConfigError("Connection changed. Reopen settings.");
           accounts.recoverLock(lock, { sessionId: b.id, sessionFile: b.file, assignmentId: state.telegram.config.assignmentId });
           if (telegramReady(state)) await activateTelegram(b, signal);
@@ -646,8 +648,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         const reservation = reservations.find(r => r.botId === botId)?.reservation;
         const state = currentBinding(botId, reservation);
         const held = locks.some(l => l.name === "runtime-" + botId) && !(state && b.telegram.run);
-        return { id: botId, label: account ? "@" + account.username : "Bot " + botId,
-          value: accountStatus(account, reservation, state, held) + " ›" };
+        return { id: botId, label: account ? listLabel(account, registered) : "Bot " + botId,
+          value: accountStatus(account, reservation, state, held) + " ›", description: account && "@" + account.username };
       });
       const action = await choose("Pi Bots settings › Telegram · Changes apply immediately", [
         ...rows, { id: "create", label: "Create new bot" },

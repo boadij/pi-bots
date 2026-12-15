@@ -32,7 +32,7 @@ import { waitForTelegram } from "../settings.ts";
 import { generateAvatar } from "./avatar.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
 import { published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
-import { peerLabel, telegramChatLabel } from "../presentation.ts";
+import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.ts";
 
 export type TelegramRuntime = {
   run?: TelegramRun;
@@ -383,9 +383,12 @@ export function observeTelegramMove(b: SessionRuntime, { projection = false } = 
     b.telegram.problem = undefined;
     b.telegram.verificationPending = false;
     stopTelegram(b);
-    let username = b.telegram.run?.operation?.identity.username ?? metadata?.self?.username;
-    try { username ??= accounts.list().find(account => account.botId === botId)?.username; } catch { /* Assignment is already verified. */ }
-    b.ctx.ui.notify("Telegram: " + (username ? "@" + username : "Bot " + botId) +
+    let name = telegramBotLabel({ ...metadata?.self, botId });
+    try {
+      const account = accounts.list().find(account => account.botId === botId);
+      if (account) name = telegramBotLabel(account);
+    } catch { /* Assignment is already verified. */ }
+    b.ctx.ui.notify("Telegram: " + name +
       (owner.sessionId === b.id ? " connection replaced." : " moved to another session."), "info");
     return true;
   } catch { return false; }
@@ -799,7 +802,7 @@ export function startTelegram(b: SessionRuntime) {
           b.telegram.contact = new Date().toISOString();
           if (moving && b.telegram.movingAssignment === state?.telegram?.config.assignmentId) {
             b.telegram.movingAssignment = undefined;
-            b.ctx.ui.notify("Telegram: @" + operation.identity.username + " connected.", "info");
+            b.ctx.ui.notify("Telegram: " + telegramBotLabel(operation.identity) + " connected.", "info");
           }
           if (b.telegram.problem?.kind === "retrying") { b.telegram.problem = undefined; b.coordinator.status(b); }
         },
@@ -1400,7 +1403,7 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
           shouldStop: () => saved,
           handle: update => pair.handle(update, async ({ senderId, chatId, context, triggeredAt }, pairingFence) => {
             const initial = !manager && !refreshed?.telegram.activatedAt && kind === "private";
-            if (!await b.ctx.ui.confirm(initial ? "Connect @" + account.username + "?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
+            if (!await b.ctx.ui.confirm(initial ? "Connect " + telegramBotLabel(operation.identity, true) + "?" : manager ? "Connect creation account?" : "Connect Telegram chat?", (informedSetup ? "Your Telegram user: " : "Telegram user: ") + peerLabel(context?.sender, senderId, "Sender") +
               (kind === "group" ? "\nChat: " + peerLabel(context?.chat, chatId, "Chat") : "") +
               (informedSetup ? "\n\n" + telegramDisclosure : ""), { signal })) {
               cancel();
@@ -1480,7 +1483,7 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
           const account = await accounts.registerManaged(operation, update, signal);
           if (!account) return;
           registered = account;
-          b.ctx.ui.notify("Telegram bot @" + account.username + (account.needsAttention ? " needs token revalidation." : " registered locally."), "info");
+          b.ctx.ui.notify("Telegram bot " + telegramBotLabel(account) + (account.needsAttention ? " needs token revalidation." : " registered locally."), "info");
         },
       });
     });

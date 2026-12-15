@@ -11,7 +11,7 @@ import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/se
 import { githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
 import { stopTelegram, telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
-import { oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary } from "./presentation.ts";
+import { oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
 function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): SettingsDraft & { defaultSenderPending: boolean } {
@@ -301,7 +301,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           try {
             const accounts = coordinator.registry();
             const account = accounts.list().find(a => a.botId === telegram.config.botId);
-            const name = account ? "@" + account.username : "Bot " + telegram.config.botId;
+            const name = telegramBotLabel(account ?? { botId: telegram.config.botId });
             telegramLabel = name + " · " + (coordinator.ownsTelegram(b, accounts, telegram.config.botId) ?
               settingsStatus(b, "telegram") : "Moved");
           } catch { telegramLabel = "Attention required"; }
