@@ -8,13 +8,15 @@ Pi owns execution, model selection and lifecycle. GitHub has repository-scoped d
 
 ## Decision
 
-Compose providers explicitly within one saved Pi session:
+Compose providers explicitly within one saved Pi session (diagram extended by [0039](0039-discord-authority-and-transport.md)):
 
 ```mermaid
 flowchart TD
     G[GitHub CLI / API] <--> GR[GitHub policy and runtime]
     T[Telegram Bot API] <--> TR[Telegram policy and runtime]
+    DCS[Discord Gateway / REST] <--> DR[Discord policy and runtime]
     GR <--> C[Shared session coordinator]
+    DR <--> C
     TR <--> C
     C <--> I[Durable inbox and artifacts]
     C <--> D[Delivery and publication]
@@ -23,7 +25,7 @@ flowchart TD
 
 Use provider-native outbound connectivity and authentication. Keep credentials, verified identity, address, repository/chat scope and sender authorization independent; copy defaults on setup rather than inheriting live changes. Never fall back to another identity. Verify native actors, stable action identities and content at admission, then recheck current eligibility at dispatch. Deduplicate actions, not text. Newly allowed scope starts fresh.
 
-One v6 session inbox, profile-local exclusive writer and serialized mutations own the shared history. Independent optional provider bindings retain activation, verification, reception progress and remote authority. Telegram's bot policy and assignment have their own ownership ([0038](0038-telegram-identity-policy-and-ownership.md)). Shared storage failure fences both; provider failure need not.
+One v6 session inbox, profile-local exclusive writer and serialized mutations own the shared history. Independent optional provider bindings retain activation, verification, reception progress and remote authority. Bot policy and assignment have their own ownership for [Telegram](0038-telegram-identity-policy-and-ownership.md) and [Discord](0039-discord-authority-and-transport.md). Shared storage failure fences all providers; provider failure need not.
 
 Separate verified publication authority from routine reception revalidation. Initial/unverified and invalidated authority fail closed; recheck before mutation and fence stale results. Use bounded, fair source/reaction/feedback work, verified coverage checkpoints and evidence-based diagnostics. Unresolved objects are not proven deleted. Share durable mechanisms, not platform policy or an abstract provider framework.
 

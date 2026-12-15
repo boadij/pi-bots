@@ -2,7 +2,7 @@
 
 Pi Bots connects external conversations to existing Pi sessions, not an orchestration framework. It must work without Pi Herdsman.
 
-Before changing behavior, read the [principles](docs/principles.md), relevant [architecture decisions](docs/adr/README.md) and current contracts ([shared](docs/behavior.md), [GitHub](docs/github.md), [Telegram](docs/telegram.md)).
+Before changing behavior, read the [principles](docs/principles.md), relevant [architecture decisions](docs/adr/README.md) and current contracts ([shared](docs/behavior.md), [GitHub](docs/github.md), [Telegram](docs/telegram.md), [Discord](docs/discord.md)).
 
 <a name="evidence-gated-simplification"></a>
 <a name="contract-and-documentation-ownership"></a>
@@ -30,10 +30,12 @@ Before changing behavior, read the [principles](docs/principles.md), relevant [a
 | UI | `extensions/commands.ts` dispatch/configuration/recovery; `extensions/settings.ts` native settings and GitHub drafts; `extensions/presentation.ts` cards, notices, labels, status |
 | Session | `extensions/core/session.ts` lifecycle/writer/serialized mutations; `model.ts` records, validation and digests; `inbox.ts` state, admission, persistence, recovery, preferences |
 | Content | `extensions/core/artifacts.ts` atomic and verified artifacts; `delivery.ts` native submission, fan-in, receipts; `publication.ts` schemas, intents, outcomes |
-| Provider policy | `extensions/{github,telegram}/model.ts` native types, addressing, reception, envelopes; `runtime.ts` binding, authority, polling, writes/feedback |
+| Bot infrastructure | `extensions/core/bot-ownership.ts` protected registration, assignment and operation locks; `avatar.ts` shared avatar generation |
+| Provider policy | `extensions/{github,telegram,discord}/model.ts` native types, addressing, reception, envelopes; `runtime.ts` binding, authority, reception, writes/feedback |
 | GitHub | `extensions/github/github.ts` CLI, auth, discovery/quotas, provenance and file acquisition; `context.ts` snapshots/revisions/deduplication |
 | Telegram | `extensions/telegram/telegram.ts` Bot API, updates, files and writes; `accounts.ts` credentials, pairing, reservations/ownership; `settings.ts` account/chat controls; `avatar.ts` generated profile pictures |
-| Tests | `tests/{github,telegram}.test.ts` provider contracts; `github-attachments-transport.test.ts` transfer boundaries; `inbox.test.ts` persistence/recovery; `index.test.ts` integration/lifecycle; `settings.test.ts` UI; `telegram-accounts.test.ts` ownership; `native.test.ts` real Pi SDK with simulated inference/transport |
+| Discord | `extensions/discord/discord.ts` HTTPS, rate limits and Gateway lifecycle; `gateway.mjs` SDK worker; `accounts.ts` credentials and policy; `access.ts` conversations and permissions; `content.ts` messages and files; `settings.ts` controls; `setup.ts` verification and pairing; `avatar.ts` profile pictures |
+| Tests | `tests/{github,telegram}.test.ts`, `tests/discord-*.test.ts` provider contracts; `github-attachments-transport.test.ts` transfer boundaries; `inbox.test.ts` persistence/recovery; `index.test.ts` integration/lifecycle; `settings.test.ts` UI; `telegram-accounts.test.ts` ownership; `native.test.ts` real Pi SDK with simulated inference/transport |
 | CI | `.github/workflows/checks.yml`, `.github/workflows/release.yml` |
 | Docs | README = first use; provider guides = setup/policy; shared behavior = delivery/publication/recovery; principles = philosophy; ADRs = rationale; [release notes style](docs/release-notes.md) |
 

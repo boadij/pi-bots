@@ -5,8 +5,8 @@
 </p>
 
 <h3 align="center">Give your Pi agents a voice.</h3>
-<p align="center">Talk to your <a href="https://github.com/earendil-works/pi">Pi</a> agents from GitHub and Telegram, even while they're working. No additional infrastructure.</p>
-<p align="center"><a href="#quick-start">Get started</a> · <a href="docs/github.md">GitHub</a> · <a href="docs/telegram.md">Telegram</a></p>
+<p align="center">Talk to your <a href="https://github.com/earendil-works/pi">Pi</a> agents from GitHub, Telegram and Discord, even while they're working. No additional infrastructure.</p>
+<p align="center"><a href="#quick-start">Get started</a> · <a href="docs/github.md">GitHub</a> · <a href="docs/telegram.md">Telegram</a> · <a href="docs/discord.md">Discord</a></p>
 
 ## See it in action
 
@@ -54,7 +54,15 @@ Use [the GitHub guide](docs/github.md) to address agents with labels and reactio
 
 Use [the Telegram guide](docs/telegram.md) for groups, forwards, files and inline choices. Ordinary group messages require covered chats/topics and followed allowed senders. [Review disclosures before adding the bot to a group](docs/telegram.md#disclosure-and-individual-consent).
 
-Keep Pi running; terminated sessions cannot receive requests. GitHub and Telegram share model context when connected to the same session, not separate privacy boundaries.
+### Discord
+
+1. Create a dedicated bot in the [Discord Developer Portal](https://discord.com/developers/applications).
+2. In a saved Pi session, open `/bot-config` → **Discord** → **Import bot**. Enter the bot token and follow the prompts to authorize your account and a conversation.
+3. In an authorized server channel, mention the bot: `@Atlas What changed in the latest patch?`
+
+See the [Discord guide](docs/discord.md) for installation, DMs, threads and the Message Content setting for broader conversations.
+
+Keep Pi running; terminated sessions cannot receive requests. All connections to the same session share model context, not separate privacy boundaries.
 
 ## Multiple bots
 
@@ -66,7 +74,7 @@ Give independent Pi sessions their own identities, instructions and models:
 | `/bot @reviewer` | `@reviewer Check the patch for edge cases.` |
 | `/bot @release` | `@release Draft the release notes.` |
 
-Use a dedicated Telegram bot per session. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
+Use a separate bot per session on Telegram and Discord. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
 
 ## Controls
 
@@ -77,16 +85,17 @@ Use a dedicated Telegram bot per session. Work with Pi Bots on its own or alongs
 | `/bot-status` | Check listeners and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
 | `/bot-stop` | Pause communication without losing accepted history |
 
+> [!IMPORTANT]
+> Pi Bots is self-hosted software. Operators are responsible for secure operation, privacy, consent, applicable laws and platform terms, including third-party processing. [Understand the data and deployment responsibilities](docs/behavior.md#deployment-responsibilities).
+
 ## Documentation
 
 | What you want to do | Read |
 | :--- | :--- |
 | Connect a repository, address an agent or follow a thread | [GitHub](docs/github.md) |
 | Pair a bot, converse in groups or send files | [Telegram](docs/telegram.md) |
+| Connect a server, follow threads or chat privately | [Discord](docs/discord.md) |
 | Understand deliveries, troubleshoot or upgrade | [Behavior and recovery](docs/behavior.md) |
 | Develop Pi Bots or understand its design | [Contributor guide](https://github.com/boadij/pi-bots/blob/main/AGENTS.md) · [Principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md) · [Architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/adr/README.md) |
-
-> [!IMPORTANT]
-> Pi Bots is self-hosted software. Operators are responsible for secure operation, privacy, consent, applicable laws and platform terms, including third-party processing. [Understand the data and deployment responsibilities](docs/behavior.md#deployment-responsibilities).
 
 Pi Bots is in early development. Breaking changes may occur; check the [release notes](https://github.com/boadij/pi-bots/releases) before updating. You can also install from GitHub: `pi install git:github.com/boadij/pi-bots`.

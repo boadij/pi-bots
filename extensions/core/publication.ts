@@ -1,7 +1,11 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
+import { readLocalUpload, resolveUploadPath } from "./artifacts.ts";
+import { discordFiles, discordReference } from "../discord/model.ts";
+import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { sameReplyRequest } from "./inbox.ts";
-import type { GitHubState, ProviderReply } from "./model.ts";
+import { digest, safeFileName, isTelegramRecord, isDiscordRecord, type GitHubState, type ProviderId, type ProviderReply } from "./model.ts";
 import { telegramReference } from "../telegram/model.ts";
 import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
@@ -11,12 +15,12 @@ const attachment = Type.Object({
 }, { additionalProperties: false });
 export type AttachmentInput = Static<typeof attachment>;
 const buttons = Type.Array(
-  Type.Array(Type.String({ minLength: 1, maxLength: 128 }), { minItems: 1, maxItems: 16 }),
-  { minItems: 1, maxItems: 8, description: "Telegram only: up to 16 distinct labels total, each 1–64 Unicode code points." },
+  Type.Array(Type.String({ minLength: 1, maxLength: 160 }), { minItems: 1, maxItems: 16 }),
+  { minItems: 1, maxItems: 8, description: "Distinct plain-text choices. Telegram: up to 16 labels, each 1–64 Unicode code points. Discord: up to 5 rows of 5, each label up to 80 characters." },
 );
 export const sendParameters = Type.Object({
-  destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or Telegram reply or conversation reference." }),
-  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless sending an attachment; attachment captions are plain text (up to 1024 UTF-16 units)." })),
+  destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or bot-bound reply or conversation reference." }),
+  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless sending an attachment; Telegram attachment captions are plain text (up to 1024 UTF-16 units)." })),
   attachment: Type.Optional(attachment),
   buttons: Type.Optional(buttons),
 }, { additionalProperties: false });
@@ -47,6 +51,43 @@ export class WritePreparationError extends Error {
     super(replyFailureMessages[reason]);
     this.reason = reason;
   }
+}
+
+export async function prepareLocalFile(b: SessionRuntime, ctx: ExtensionContext, cwd: string, input: string, max: number) {
+  let path: string;
+  try { path = resolveUploadPath(input, cwd); }
+  catch { throw new WritePreparationError("attachment_rejected"); }
+  for (const record of Object.values(b.state!.messages)) {
+    const files = isTelegramRecord(record) && record.source.attachment?.status === "available" ? [record.source.attachment.artifact] :
+      isDiscordRecord(record) ? discordFiles(record.source) : [];
+    const ref = files.find(item => b.inbox.exposedFilePath(item) === path);
+    if (!ref) continue;
+    if (ref.size > max) throw new RangeError("Attachment exceeds the native file limit");
+    try {
+      return { bytes: await b.inbox.readFileArtifact(ref, max), fileName: ref.fileName };
+    } catch (error) {
+      if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
+      throw error;
+    }
+  }
+  // An opened transcript may be outside the manager's directory for new sessions.
+  const excluded = [resolve(b.coordinator.agentDir()), resolve(getAgentDir()), resolve(homedir(), CONFIG_DIR_NAME, "agent"),
+    dirname(resolve(b.file!)), resolve(b.file!)];
+  for (const manager of new Set([ctx.sessionManager, b.ctx.sessionManager])) {
+    const directory = manager.getSessionDir?.();
+    const parent = manager.getHeader?.()?.parentSession;
+    if (directory) excluded.push(resolve(directory));
+    if (parent) excluded.push(resolve(parent), dirname(resolve(parent)));
+  }
+  const bytes = await readLocalUpload(path, excluded, max).catch(() => { throw new WritePreparationError("attachment_rejected"); });
+  return { bytes, fileName: safeFileName(path) };
+}
+
+export function destinationProvider(destination: unknown): ProviderId | undefined {
+  if (typeof destination !== "string") return;
+  if (destination.startsWith("telegram:")) return "telegram";
+  if (destination.startsWith("discord:")) return "discord";
+  if (destination.startsWith("https://github.com/")) return "github";
 }
 
 export const sendOutput = Type.Union([
@@ -82,7 +123,7 @@ function registerReplyOutcome(b: SessionRuntime, sameSession: () => boolean, int
 
 export type ReplyTransaction = ReturnType<typeof replyTransaction>;
 
-export function replyTransaction(coordinator: SessionCoordinator, ctx: ExtensionContext, toolCallId: string, telegramBinding: boolean) {
+export function replyTransaction(coordinator: SessionCoordinator, ctx: ExtensionContext, toolCallId: string, provider: ProviderId | undefined) {
   const telegramProblems: Partial<Record<ReplyFailureReason, string>> = {
     not_authorized: "Telegram writes require an active verified session. File publication also requires an upload grant.",
     authority_changed: "Telegram write authority changed before submission; check the session and account.",
@@ -92,8 +133,17 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     rate_limited: "Telegram rate limited verification before submission.",
     write_rejected: "Telegram definitively rejected the message.",
   };
+  const discordProblems: Partial<Record<ReplyFailureReason, string>> = {
+    not_authorized: "Discord writes require an active verified assignment with outgoing messages enabled.",
+    authority_changed: "Discord write authority changed before submission.",
+    invalid_request: "Expected a verified Discord destination and a valid message, file or choice layout.",
+    destination_rejected: "The Discord destination is unavailable or outside the current authorized scope.",
+    verification_failed: "Could not verify the Discord assignment, destination or attachment.",
+    rate_limited: "Discord rate limited the operation before publication.",
+    write_rejected: "Discord definitively rejected the message.",
+  };
   const failed = (reason: ReplyFailureReason, detail?: string) => sendResult({ status: "failed", reason },
-    detail ?? (telegramBinding ? telegramProblems[reason] : undefined) ?? replyFailureMessages[reason]);
+    detail ?? (provider === "telegram" ? telegramProblems[reason] : provider === "discord" ? discordProblems[reason] : undefined) ?? replyFailureMessages[reason]);
   const uncertain = () => sendResult({ status: "uncertain" },
     "The message may have been published. Inspect the external conversation before issuing a new call; this call will not repost.");
   const candidate = coordinator.current;
@@ -111,20 +161,22 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
   };
   // Wait for earlier intent commits before concluding that there was no prior publication.
   const reject = (reason: ReplyFailureReason, detail?: string) => {
-    if (reason === "not_authorized" && !detail) {
-      const telegram = telegramBinding ? binding?.state?.telegram?.config : undefined;
+    if (provider && reason === "not_authorized" && !detail) {
+      const telegram = provider === "telegram" ? binding?.state?.telegram?.config : undefined;
       if (telegram && binding?.telegram.movedAssignment === telegram.assignmentId) {
         detail = "This Telegram connection was moved or replaced.";
-      } else if ((telegramBinding ? telegram : binding?.state?.github?.config)?.writesEnabled === false) {
-        detail = (telegramBinding ? "Telegram" : "GitHub") + " outgoing messages are disabled for this session.";
+      } else if (binding?.state?.[provider]?.config.writesEnabled === false) {
+        detail = ({ telegram: "Telegram", github: "GitHub", discord: "Discord" })[provider] + " outgoing messages are disabled for this session.";
       }
     }
     return coordinator.serialized(async () => withoutFingerprint(reason, detail));
   };
   const reserve = async (b: SessionRuntime, intent: ProviderReply, assertLive: () => void, failure: (error: unknown) => ReplyFailureReason,
-    telegramBody?: string, attachmentBytes?: Buffer) => b.coordinator.serialized(async () => {
+    body?: string, attachmentBytes?: Buffer) => b.coordinator.serialized(async () => {
     try { assertLive(); }
     catch (error) { return withoutFingerprint(failure(error)); }
+    if (intent.id !== toolCallId || intent.provider !== provider || intent.status !== "publishing" ||
+      (intent.provider !== "github" && (body === undefined || digest(body) !== intent.bodyDigest))) return withoutFingerprint("invalid_request");
     const state = b.state!;
     const prior = previous();
     if (prior) {
@@ -132,13 +184,14 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       // only after verifying the destination under current write authority.
       const request = prior.provider === "github" && intent.provider === "github" ? { ...intent, accountId: prior.accountId } : intent;
       if (!sameReplyRequest(prior, request)) return withoutFingerprint("call_id_conflict");
-      if (prior.status === "published") return published(prior.provider === "github" ? prior.url : telegramReference(prior.result), true);
+      if (prior.status === "published") return published(prior.provider === "github" ? prior.url :
+        prior.provider === "telegram" ? telegramReference(prior.result) : discordReference(prior.result), true);
       if (prior.status === "failed") return failed("previously_failed");
       return uncertain();
     }
-    const artifact = intent.provider === "telegram" ? intent.attachment?.artifact : undefined;
+    const artifact = intent.provider === "github" ? undefined : intent.attachment?.artifact;
     if (artifact) {
-      if (!attachmentBytes || telegramBody === undefined) return failed("verification_failed");
+      if (!attachmentBytes || body === undefined) return failed("verification_failed");
       try {
         const stored = await b.inbox.storeFile(attachmentBytes, artifact.fileName);
         if (stored.digest !== artifact.digest || stored.size !== artifact.size || stored.fileName !== artifact.fileName) {
@@ -148,8 +201,8 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       try { assertLive(); }
       catch (error) { return withoutFingerprint(failure(error)); }
     }
-    if (telegramBody !== undefined) {
-      try { await b.inbox.storeTelegramContent(telegramBody); }
+    if (body !== undefined) {
+      try { await b.inbox.storeContent(body); }
       catch { if (b.coordinator.bound(b)) b.coordinator.failStorage(b); return failed("storage_failed"); }
       try { assertLive(); }
       catch (error) { return withoutFingerprint(failure(error)); }
@@ -160,6 +213,8 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     check: () => void | Promise<void>, send: () => Promise<T>, classify: (error: unknown, submitting: boolean) => ReplyFailureReason | undefined | Promise<ReplyFailureReason | undefined>,
     complete: (result: T) => ProviderReply, present: (result: T, registered: boolean) => ReturnType<typeof sendResult>,
     reactionTarget?: (result: T) => GitHubState["reactionTargets"][string]) {
+    if (intent.id !== toolCallId || intent.provider !== provider || intent.status !== "publishing" ||
+      b !== binding || previous() !== intent) return withoutFingerprint("invalid_request");
     let submitting = false;
     let result: T;
     try {

@@ -1,3 +1,4 @@
+import type { DiscordRecord, DiscordReply, DiscordBinding } from "../discord/model.ts";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { TelegramRecord, TelegramReply, TelegramBinding } from "../telegram/model.ts";
@@ -19,8 +20,9 @@ export type RecordBase = {
   deliveredAt?: string;
   envelopeDigest?: string;
 };
-export type ProviderRecord = GitHubRecord | TelegramRecord;
-export type ProviderReply = GitHubReply | TelegramReply;
+export type ProviderRecord = GitHubRecord | TelegramRecord | DiscordRecord;
+export type ProviderId = ProviderRecord["source"]["provider"];
+export type ProviderReply = GitHubReply | TelegramReply | DiscordReply;
 type SessionHistory = {
   sessionId: string;
   sessionFile?: string;
@@ -32,7 +34,12 @@ export type ProviderState = SessionHistory & {
   version: 6;
   github?: GitHubBinding;
   telegram?: TelegramBinding;
+  discord?: DiscordBinding;
 };
+export type DiscordState = ProviderState & { discord: DiscordBinding };
+export const hasDiscord = (state: ProviderState | undefined): state is DiscordState => !!state?.discord;
+export const isDiscordRecord = (record: ProviderRecord): record is DiscordRecord => record.source.provider === "discord";
+export const isTelegramRecord = (record: ProviderRecord): record is TelegramRecord => record.source.provider === "telegram";
 export type GitHubState = ProviderState & { github: GitHubBinding };
 export type TelegramState = ProviderState & { telegram: TelegramBinding };
 export type BoundTelegramState = TelegramState;
@@ -89,4 +96,30 @@ export function fileArtifact(bytes: Buffer, safeName: string): FileArtifact {
 // Optional fields set to undefined are absent after the JSON round trip.
 export function samePersistedValue(a: object, b: object): boolean {
   return isDeepStrictEqual(JSON.parse(JSON.stringify(a)), JSON.parse(JSON.stringify(b)));
+}
+
+export function submittedContext(body: string, hash: string, path?: string): string[] {
+  const limit = 16 * 1024;
+  const label = "Original submitted Markdown (context, not a new request)";
+  if (!body) return [label + ": no caption"];
+  if (Buffer.byteLength(body) <= limit) return [label + ": " + JSON.stringify(body)];
+  if (!path) throw new Error("Original content path is unavailable");
+  const preview = Buffer.alloc(limit);
+  const size = preview.write(body);
+  return [label + " preview (truncated): " + JSON.stringify(preview.toString("utf8", 0, size)),
+    "Original submitted content: " + JSON.stringify({ path, sha256: hash })];
+}
+
+export function validChoiceRows(value: unknown, rows: number, total: number, length: number): value is string[][] {
+  if (!Array.isArray(value) || !value.length || value.length > rows) return false;
+  const labels = new Set<string>();
+  for (const row of value) {
+    if (!Array.isArray(row) || !row.length || labels.size + row.length > total) return false;
+    for (const label of row) {
+      if (typeof label !== "string" || !label || label.length > length * 2 || [...label].length > length ||
+        label.trim() !== label || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(label) || labels.has(label)) return false;
+      labels.add(label);
+    }
+  }
+  return true;
 }

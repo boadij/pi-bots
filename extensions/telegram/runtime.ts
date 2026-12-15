@@ -1,11 +1,8 @@
 import timers from "node:timers/promises";
-import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
-import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { readLocalUpload, resolveUploadPath } from "../core/artifacts.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../core/inbox.ts";
 import {
-  digest, fileArtifact, hash, safeFileName, isGitHubRecord, samePersistedValue, hasTelegram, type BoundTelegramState, type ProviderRecord,
+  digest, fileArtifact, hash, isTelegramRecord, samePersistedValue, hasTelegram, type BoundTelegramState, type ProviderRecord,
   type ProviderState, type TelegramState, ConfigError,
 } from "../core/model.ts";
 import {
@@ -31,7 +28,7 @@ import {
 import { waitForTelegram } from "../settings.ts";
 import { generateAvatar } from "./avatar.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
-import { published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
+import { prepareLocalFile, published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
 import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.ts";
 
 export type TelegramRuntime = {
@@ -152,10 +149,10 @@ export function observeTelegramActivity(b: SessionRuntime, ctx: ExtensionContext
   // One fan-in worth of distinct requests per execution, including revoked evidence, plus the operator.
   if (!state || a.candidates.filter(c => c.request).length >= 32) return;
   const envelopeDigest = digest(text);
-  const matches = Object.values(state.messages).filter(r => r.status === "dispatching" && !isGitHubRecord(r) && r.envelopeDigest === envelopeDigest);
+  const matches = Object.values(state.messages).filter(r => r.status === "dispatching" && isTelegramRecord(r) && r.envelopeDigest === envelopeDigest);
   const r = matches[0];
   const { identity } = a.run.operation!;
-  if (matches.length !== 1 || isGitHubRecord(r) || a.candidates.some(c => c.request?.id === r.messageId) ||
+  if (matches.length !== 1 || !isTelegramRecord(r) || a.candidates.some(c => c.request?.id === r.messageId) ||
       !matchesTelegramDelivery(r, state.telegram, identity.usernames)) return;
   const route = telegramTypingRoute(state, r.source, identity.hasTopicsEnabled);
   if (!route) return;
@@ -172,7 +169,7 @@ function eligibleTyping(state: TelegramState, { identity }: TelegramOperation, c
   if (!c.request) return !identity.hasTopicsEnabled && config.activityChatId === chatId &&
     eligibleActivityChat(config, chatId) && config.senders[chatId] === c.senderSince;
   const r = state.messages[c.request.id];
-  if (!r || isGitHubRecord(r) || r.status === "discarded" || r.status === "pending" ||
+  if (!r || !isTelegramRecord(r) || r.status === "discarded" || r.status === "pending" ||
       config.senders[r.source.senderId] !== c.senderSince || attemptFingerprint(r) !== c.request.fingerprint ||
       !matchesTelegramDelivery(r, state.telegram, identity.usernames)) return false;
   const route = telegramTypingRoute(state, r.source, identity.hasTopicsEnabled);
@@ -834,34 +831,13 @@ export function startTelegram(b: SessionRuntime) {
 
 type TelegramWrite = NonNullable<ReturnType<typeof telegramWrite>>;
 
-async function prepareUpload({ b, ctx }: TelegramWrite, cwd: string, { path: input, presentation = "document" }: AttachmentInput): Promise<TelegramUpload> {
+async function prepareUpload({ b, ctx }: TelegramWrite, cwd: string, { path, presentation = "document" }: AttachmentInput): Promise<TelegramUpload> {
   const max = presentation === "photo" ? photoLimit : documentLimit;
-  let path: string;
-  try { path = resolveUploadPath(input, cwd); }
-  catch { throw new WritePreparationError("attachment_rejected"); }
-  for (const record of Object.values(b.state!.messages)) {
-    if (isGitHubRecord(record) || record.source.attachment?.status !== "available") continue;
-    const ref = record.source.attachment.artifact;
-    if (b.inbox.exposedFilePath(ref) !== path) continue;
-    if (ref.size > max) throw new TelegramError("invalid_request");
-    try {
-      return { bytes: await b.inbox.readFileArtifact(ref, max), fileName: ref.fileName, presentation };
-    } catch (error) {
-      if (b.coordinator.bound(b)) b.coordinator.failStorage(b);
-      throw error;
-    }
+  try { return { ...await prepareLocalFile(b, ctx, cwd, path, max), presentation }; }
+  catch (error) {
+    if (error instanceof RangeError) throw new TelegramError("invalid_request");
+    throw error;
   }
-  // An opened transcript may be outside the manager's directory for new sessions.
-  const excluded = [resolve(b.coordinator.agentDir()), resolve(getAgentDir()), resolve(homedir(), CONFIG_DIR_NAME, "agent"),
-    dirname(resolve(b.file!)), resolve(b.file!)];
-  for (const manager of new Set([ctx.sessionManager, b.ctx.sessionManager])) {
-    const directory = manager.getSessionDir?.();
-    const parent = manager.getHeader?.()?.parentSession;
-    if (directory) excluded.push(resolve(directory));
-    if (parent) excluded.push(resolve(parent), dirname(resolve(parent)));
-  }
-  const bytes = await readLocalUpload(path, excluded, max).catch(() => { throw new WritePreparationError("attachment_rejected"); });
-  return { bytes, presentation, fileName: safeFileName(path) };
 }
 
 export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
@@ -969,7 +945,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
 }
 
 export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
-  if (isGitHubRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
+  if (!isTelegramRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
       !matchesTelegramBinding(r.source, state.telegram)) return r;
   // Receipt reconciliation can precede Telegram verification at session startup.
   // Queue only the durable receipt intent; actual feedback still requires live
@@ -977,8 +953,8 @@ export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramSt
   try {
     const body = await b.inbox.readArtifact(r);
     for (const ref of telegramFiles(r.source)) await b.inbox.readFileArtifact(ref, ref.size);
-    if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r), await b.inbox.readTelegramReference(r),
-      ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r)))) {
+    if (r.envelopeDigest === digest(envelope(r, "", body, b.inbox.exposedPath(r), await b.inbox.readReference(r),
+      ref => b.inbox.exposedFilePath(ref), b.inbox.referencePath(r)))) {
       return { ...r, feedback: { status: "queued" } };
     }
   } catch { /* Receipt proof does not depend on continued artifact availability. */ }
@@ -991,7 +967,7 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
   if (!telegramLive(b, run) || run!.feedback || !hasTelegram(state) || !state.telegram.config.writesEnabled) return;
   const operation = run!.operation!;
   const now = Date.now();
-  const records = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
+  const records = Object.values(state.messages).filter((r): r is TelegramRecord => isTelegramRecord(r) &&
     r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined && r.feedback.status !== "applied");
   const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
     ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);

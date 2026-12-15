@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { TelegramTypingRoute } from "./telegram.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
-  type FileArtifact, validFileArtifact, type RecordBase, type ProviderRecord, samePersistedValue, type ProviderState, type TelegramState, isGitHubRecord, digest,
+  type FileArtifact, validFileArtifact, type RecordBase, type ProviderRecord, samePersistedValue, type ProviderState, type TelegramState, isTelegramRecord, validChoiceRows, submittedContext, digest,
   object, nonempty, positiveInteger, timestamp, onlyKeys, sha256,
 } from "../core/model.ts";
 
@@ -157,7 +157,7 @@ export type TelegramRecord = RecordBase & {
 };
 // The last confirmed selection owns the shared keyboard; older receipts remain history.
 export function telegramFeedbackRecords(records: readonly ProviderRecord[]): TelegramRecord[] {
-  const delivered = records.filter((r): r is TelegramRecord => !isGitHubRecord(r) && r.status === "delivered");
+  const delivered = records.filter((r): r is TelegramRecord => isTelegramRecord(r) && r.status === "delivered");
   const latest = new Map<string, TelegramRecord>();
   for (const r of delivered) {
     if (!r.source.callback) continue;
@@ -272,17 +272,7 @@ function validAssignment(value: unknown): boolean {
 }
 
 export function validTelegramButtons(value: unknown): value is string[][] {
-  if (!Array.isArray(value) || !value.length || value.length > 8) return false;
-  const labels = new Set<string>();
-  for (const row of value) {
-    if (!Array.isArray(row) || !row.length || labels.size + row.length > 16) return false;
-    for (const label of row) {
-      if (typeof label !== "string" || !label || label.length > 128 || [...label].length > 64 ||
-        label.trim() !== label || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(label) || labels.has(label)) return false;
-      labels.add(label);
-    }
-  }
-  return true;
+  return validChoiceRows(value, 8, 16, 64);
 }
 
 function validKeyboard(value: unknown): value is SubmittedKeyboard {
@@ -885,7 +875,7 @@ export function telegramConversationSnapshot(state: TelegramState, chatId: strin
   const policy = config.conversationReception?.[chatId];
   let receiver: string | undefined;
   for (const record of Object.values(state.messages).reverse()) {
-    if (isGitHubRecord(record) || record.status === "discarded" || isTelegramInteraction(record.source)) continue;
+    if (!isTelegramRecord(record) || record.status === "discarded" || isTelegramInteraction(record.source)) continue;
     const source = record.source;
     if (source.target.chatId !== chatId || source.target.botId !== config.botId ||
         Date.parse(source.triggeredAt) < Date.parse(config.chats[chatId]) ||
@@ -916,7 +906,7 @@ export function knownTelegramMessage(state: ProviderState, target: Omit<Telegram
   TelegramRecord | Extract<TelegramReply, { status: "published" }> | undefined {
   const id = telegramEventId(target);
   const record = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
-  if (record && !isGitHubRecord(record) && !isTelegramInteraction(record.source)) return record;
+  if (record && isTelegramRecord(record) && !isTelegramInteraction(record.source)) return record;
   return Object.values(state.replies).find((reply): reply is Extract<TelegramReply, { status: "published" }> =>
     reply.provider === "telegram" && reply.status === "published" && telegramEventId(reply.result) === id);
 }
@@ -1067,7 +1057,7 @@ function conflictingReference(a: TelegramReferenceContext, b: TelegramReferenceC
 
 export function validateTelegramDuplicate(source: TelegramSource, prior: ProviderRecord, file?: TelegramFile): asserts prior is TelegramRecord {
   const { context: _context, reference, attachment, ...identity } = source;
-  if (isGitHubRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
+  if (!isTelegramRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
   const { context: _priorContext, reference: priorReference, attachment: previous, ...priorIdentity } = prior.source;
   if (identity.callback && priorIdentity.callback) {
     // Neither local observation time nor the transport offset identifies a selection.
@@ -1219,18 +1209,6 @@ function attachmentLine(label: string, attachment: TelegramReferenceContext["att
   return [label + ": " + JSON.stringify({ ...metadata, size, path: filePath(attachment.artifact), sha256: digest })];
 }
 
-function callbackContext(body: string, hash: string, path?: string): string[] {
-  const limit = 16 * 1024;
-  const label = "Original submitted Markdown (context, not a new request)";
-  if (!body) return [label + ": no caption"];
-  if (Buffer.byteLength(body) <= limit) return [label + ": " + JSON.stringify(body)];
-  if (!path) throw new Error("Telegram original content path is unavailable");
-  const preview = Buffer.alloc(limit);
-  const size = preview.write(body);
-  return [label + " preview (truncated): " + JSON.stringify(preview.toString("utf8", 0, size)),
-    "Original submitted content: " + JSON.stringify({ path, sha256: hash })];
-}
-
 export function telegramEnvelope(metadata: TelegramRecord["source"], deliveryId: string, body: string, resolvedPath: string,
   referenceBody?: string, filePath?: (ref: FileArtifact) => string, referencePath?: string): string {
   const { senderId, triggeredAt, target, format, reference, reaction, callback } = metadata;
@@ -1258,7 +1236,7 @@ export function telegramEnvelope(metadata: TelegramRecord["source"], deliveryId:
     ...(callback ? [
       "Observed at: " + triggeredAt + " (local observation; click time unavailable)",
       "Selected option: " + JSON.stringify(body) + " (row " + (callback.row + 1) + ", choice " + (callback.col + 1) + ")",
-      ...callbackContext(referenceBody!, reference!.content!.digest, referencePath),
+      ...submittedContext(referenceBody!, reference!.content!.digest, referencePath),
       ...attachmentLine("Original attachment", reference!.attachment, filePath),
     ] : [(reaction ? "Reacted at: " : "Published at: ") + triggeredAt]),
     ...(metadata.forwardedFrom ? ["Forwarded from (externally supplied): " + JSON.stringify(metadata.forwardedFrom)] : []),

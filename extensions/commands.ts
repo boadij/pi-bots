@@ -3,7 +3,10 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { GithubError } from "./github/github.ts";
 import { DEFAULT_WRITES_ENABLED, SOURCE_KINDS, isGitHubContext, reactionEmoji, validateHandle, type GlobalSettings } from "./github/model.ts";
 import { envelope, readGlobalSettings, saveGlobalSettings, SessionWriterBusy } from "./core/inbox.ts";
-import { isGitHubRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
+import { discordControls } from "./discord/setup.ts";
+import { discordSettings, type DiscordLifecycleFactory } from "./discord/settings.ts";
+import { discordFiles, discordReference } from "./discord/model.ts";
+import { isDiscordRecord, isTelegramRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
 import { telegramFiles, telegramReference } from "./telegram/model.ts";
 import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
@@ -11,7 +14,7 @@ import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/se
 import { githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
 import { stopTelegram, telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
-import { oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
+import { discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
 function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): SettingsDraft & { defaultSenderPending: boolean } {
@@ -27,7 +30,8 @@ function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): Sett
 }
 
 function incomingLabel(r: ProviderRecord) {
-  if (!isGitHubRecord(r)) return telegramMessageSummary(r.source).label + " · " + telegramReference(r.source.target);
+  if (isDiscordRecord(r)) return discordMessageSummary(r.source).label;
+  if (isTelegramRecord(r)) return telegramMessageSummary(r.source).label + " · " + telegramReference(r.source.target);
   if (isGitHubContext(r)) return "context by @" + r.source.snapshot.author.login + " · " + r.source.url;
   const { trigger, sender, url } = r.source;
   return (trigger.kind === "reacted" ? reactionEmoji(trigger.reaction) + " by " : "") + "@" + sender.login + " · " + url;
@@ -56,6 +60,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     });
     for (const reply of replies) {
       const destination = reply.provider === "telegram" ? telegramReference(reply.target) :
+        reply.provider === "discord" ? discordReference(reply.target) :
         reply.handle + " · " + reply.repository.nameWithOwner + " " + reply.thread.kind + " #" + reply.thread.number + " · " + reply.destinationId;
       labels.push("Send unconfirmed · " + destination);
     }
@@ -70,7 +75,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     const inspect = "View message";
     if (reply) {
       if (b.state?.replies[reply.id] !== reply) continue;
-      const stored = reply.provider === "telegram" && reply.bodyStored;
+      const stored = "bodyStored" in reply && reply.bodyStored;
       const review = "Mark as reviewed";
       const actions = [...(stored ? [inspect] : []), ...(writable() ? [review] : []), "Back"];
       const action = await ctx.ui.select(choice + " · " + reply.startedAt + (stored ? "" : " · Body not stored") +
@@ -78,7 +83,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
       if (!live()) return;
       if (b.state?.replies[reply.id] !== reply) continue;
       if (action === inspect && stored) {
-        try { view(choice, await b.inbox.readTelegramContent(reply.bodyDigest)); }
+        try { view(choice, await b.inbox.readContent(reply.bodyDigest)); }
         catch { if (live()) ctx.ui.notify("Unable to verify the selected content.", "error"); }
         return;
       }
@@ -94,7 +99,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     const r = records[index];
     if (b.state?.messages[r.messageId] !== r) continue;
     const inspectContext = "View message context";
-    const actions = [inspect, ...(!isGitHubRecord(r) && (r.source.reference || r.source.attachment) ? [inspectContext] : [])];
+    const actions = [inspect, ...(isDiscordRecord(r) || isTelegramRecord(r) && (r.source.reference || r.source.attachment) ? [inspectContext] : [])];
     const canEdit = writable();
     if (canEdit && r.status !== "dispatching") actions.push("Discard message");
     if (canEdit && r.status === "uncertain") actions.push("Retry delivery");
@@ -106,14 +111,14 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
         const body = await b.inbox.readArtifact(r);
         const artifact = b.inbox.exposedPath(r);
         let text = body;
-        if (action === inspectContext && !isGitHubRecord(r)) {
-          const files = telegramFiles(r.source);
+        if (action === inspectContext && (isTelegramRecord(r) || isDiscordRecord(r))) {
+          const files = isTelegramRecord(r) ? telegramFiles(r.source) : discordFiles(r.source);
           for (const [index, ref] of files.entries()) {
             if (!live()) return;
             if (!index || !samePersistedValue(files[0], ref)) await b.inbox.readFileArtifact(ref, ref.size);
           }
-          text = envelope(r, "", body, artifact, await b.inbox.readTelegramReference(r),
-            ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r));
+          text = envelope(r, "", body, artifact, await b.inbox.readReference(r),
+            ref => b.inbox.exposedFilePath(ref), b.inbox.referencePath(r));
         }
         view(artifact, text);
       }
@@ -140,7 +145,8 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
   }
 }
 
-export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinator, openSettings: typeof editSettings, selectAction: typeof selectSettingsAction) {
+export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinator, openSettings: typeof editSettings, selectAction: typeof selectSettingsAction,
+  discord?: DiscordLifecycleFactory) {
   async function execute(op: BotOperation, args: string, ctx: ExtensionContext): Promise<void> {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
@@ -171,7 +177,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       const previous = b.command;
       // A pause already in progress must finish before reopening settings.
       if (previous.operation !== "stop") previous.abort();
-      if (op === "stop") { stopPoll(b); stopTelegram(b); }
+      if (op === "stop") { stopPoll(b); stopTelegram(b); b.discord?.stop(); }
       ctx.ui.notify(previous.operation === "stop" ? "Waiting for bot to pause…" : "Cancelling previous bot command…", "info");
       await previous.settled;
       if (!coordinator.bound(b) || blocked()) return;
@@ -261,12 +267,13 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       // A replaced configuration may have cancelled a paused-for-edit receiver.
       if (replaced && op === "config" && b.state?.telegram?.active) startTelegram(b);
       if (op === "activate") {
+        const hasOther = !!(b.state?.telegram || b.state?.discord);
         const s = githubState(b);
-        if (s?.github.active && b.github.poll && !b.github.poll.signal.aborted && (!arg || arg === s.github.config.handle) && (arg || !b.state?.telegram)) {
+        if (s?.github.active && b.github.poll && !b.github.poll.signal.aborted && (!arg || arg === s.github.config.handle) && (arg || !hasOther)) {
           ctx.ui.notify("Already active as " + s.github.config.handle + " · " + (operationalStatus(b).github.label ?? "active") + "; see /bot-status.", "info");
           return;
         }
-        if (arg || b.state?.github || !b.state?.telegram) {
+        if (arg || b.state?.github || !hasOther) {
           command.provider = "github";
           try {
             if (arg) validateHandle(arg);
@@ -279,7 +286,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
                 " · GitHub account: " + githubState(b)!.github.account.login + " (source discovery continues)", "info");
             }
           } catch (error) {
-            if (arg || !b.state?.telegram || !live()) throw error;
+            if (arg || !hasOther || !live()) throw error;
             ctx.ui.notify(diagnostic(error), "warning");
           }
         }
@@ -287,6 +294,11 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           command.provider = "telegram";
           try { await activateTelegram(b, signal); }
           catch (error) { if (live()) telegramError(b, error); }
+        }
+        if (!arg && b.state?.discord && discord && live()) {
+          command.provider = "discord";
+          try { await discord(b, signal).resume(); }
+          catch (error) { if (live()) ctx.ui.notify(error instanceof ConfigError ? error.message : "Unable to resume Discord. Check /bot-status.", "error"); }
         }
         return;
       }
@@ -309,9 +321,17 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         const provider = await selectAction(ctx, signal, "Pi Bots settings", [
           { id: "github", label: "GitHub", value: (github ? github.github.config.handle + " · " + settingsStatus(b, "github") : "Not configured") + " ›" },
           { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
-        ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : undefined));
+          ...(discord ? [{ id: "discord", label: "Discord", value: (b.state?.discord ? "#" + b.state.discord.config.botId + " · " +
+            settingsStatus(b, "discord") : "Not configured") + " ›" }] : []),
+        ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : b.state?.discord ? "discord" : undefined));
         guard();
         selectedProvider = provider;
+        if (provider === "discord" && discord) {
+          command.provider = "discord";
+          await discordSettings(selectAction, b, signal, discordControls(b, signal, discord(b, signal)));
+          command.provider = undefined;
+          continue;
+        }
         if (provider === "telegram") {
           command.provider = "telegram";
           await telegramSettings(selectAction, b, signal);

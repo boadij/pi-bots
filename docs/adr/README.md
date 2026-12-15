@@ -2,11 +2,11 @@
 
 # Architecture decisions
 
-Why Pi Bots works the way it does. For current operational contracts, see [shared behavior](../behavior.md), [GitHub](../github.md) and [Telegram](../telegram.md). For decision-making priorities, see [principles](../principles.md).
+Why Pi Bots works the way it does. For current operational contracts, see [shared behavior](../behavior.md), [GitHub](../github.md), [Telegram](../telegram.md) and [Discord](../discord.md). For decision-making priorities, see [principles](../principles.md).
 
 ## Effective architecture
 
-The six records below consolidate the effective decisions from 0001–0032 as of the [v0.13.0 documentation baseline](https://github.com/boadij/pi-bots/tree/c2f63f221bc1851a0576bb89dabae6168174b4d3). Each explains the current rationale, rejected alternatives and consequences and links to the original evidence. Consolidation changes no runtime behavior; where an earlier decision was amended, the effective record takes precedence.
+Records 0033–0038 consolidate the effective decisions from 0001–0032 as of the [v0.13.0 documentation baseline](https://github.com/boadij/pi-bots/tree/c2f63f221bc1851a0576bb89dabae6168174b4d3). Each explains the current rationale, rejected alternatives and consequences and links to the original evidence. Consolidation changes no runtime behavior; where an earlier decision was amended, the effective record takes precedence.
 
 | Decision | Question it answers |
 | --- | --- |
@@ -16,6 +16,7 @@ The six records below consolidate the effective decisions from 0001–0032 as of
 | <a name="content-and-model-context"></a>[0036: Content integrity and file exchange](0036-content-integrity-and-file-exchange.md) | How do content, file references and transfer permissions remain trustworthy? |
 | [0037: Model context and conversational participation](0037-model-context-and-conversational-participation.md) | How does an agent gain context without needless inference or authority? |
 | <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, and how do group access and moves work? |
+| [0039: Discord authority and transport](0039-discord-authority-and-transport.md) | Why a dedicated bot, runtime-local resume and separate Gateway and HTTPS boundaries? |
 
 <a name="superseded"></a>
 
@@ -65,4 +66,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0039), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0040), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

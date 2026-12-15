@@ -106,9 +106,10 @@ function panel(theme: Theme, title: string, child: Component, hint: string, diag
   });
 }
 
-// Native waiting dialog stays visible while Telegram is polled. Dismissing it
+// Native waiting dialog stays visible during pairing. Dismissing it
 // programmatically is not user cancellation; always settle both sides.
-export async function waitForTelegram(ctx: ExtensionContext, parent: AbortSignal, title: string,
+export { waitForPairing as waitForTelegram };
+export async function waitForPairing(ctx: ExtensionContext, parent: AbortSignal, title: string,
   work: (signal: AbortSignal, cancel: () => void) => Promise<void>, timeout = 5 * 60_000): Promise<boolean> {
   parent.throwIfAborted();
   const expired = AbortSignal.timeout(timeout);

@@ -2,7 +2,8 @@ import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { contextPreview, githubFiles, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
-import { digest, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
+import { discordFiles, matchesDiscordDelivery } from "../discord/model.ts";
+import { digest, isDiscordRecord, isTelegramRecord, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
 import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles, telegramFeedbackRecords } from "../telegram/model.ts";
 import type { SessionRuntime } from "./session.ts";
 import { queueGitHubFeedback } from "../github/runtime.ts";
@@ -17,6 +18,9 @@ const fanInFileBytes = 20_000_000;
 
 export const githubMessageType = "pi-bots-github";
 export const telegramMessageType = "pi-bots-telegram";
+export const discordMessageType = "pi-bots-discord";
+const messageTypes = { github: githubMessageType, telegram: telegramMessageType, discord: discordMessageType };
+const messageType = (record: ProviderRecord) => messageTypes[record.source.provider];
 
 function hasPersistedTranscript(file: string | undefined): boolean {
   if (!file) return false;
@@ -36,22 +40,27 @@ export function userEnvelopeText(content: unknown): string | undefined {
 }
 
 function receiptDigests(entries: Iterable<unknown>, outstanding: ProviderRecord[]) {
-  const wanted = { github: new Set<string>(), telegram: new Set<string>() };
-  const found = { github: new Set<string>(), telegram: new Set<string>() };
-  for (const r of outstanding) if (r.envelopeDigest) wanted[r.source.provider].add(r.envelopeDigest);
+  const wanted = new Map<string, Map<string, ProviderRecord>>();
+  for (const r of outstanding) {
+    if (!r.envelopeDigest) continue;
+    const hashes = wanted.get(messageType(r)) ?? new Map<string, ProviderRecord>();
+    hashes.set(r.envelopeDigest, r);
+    wanted.set(messageType(r), hashes);
+  }
+  const found = new Set<ProviderRecord>();
   for (const entry of entries) {
     const value = entry as { type?: string; customType?: string; content?: unknown; message?: { role?: string; content?: unknown } } | null;
-    if (value?.type === "custom_message" && typeof value.content === "string") {
-      const provider = value.customType === githubMessageType ? "github" : value.customType === telegramMessageType ? "telegram" : undefined;
-      if (!provider || !wanted[provider].size) continue;
-      const hash = digest(value.content);
-      if (wanted[provider].has(hash)) found[provider].add(hash);
+    if (value?.type === "custom_message" && value.customType && wanted.has(value.customType) && typeof value.content === "string") {
+      const record = wanted.get(value.customType)?.get(digest(value.content));
+      if (record) found.add(record);
     } else if (value?.type === "message" && value.message?.role === "user") {
       const body = userEnvelopeText(value.message.content);
       if (body === undefined) continue;
       const hash = digest(body);
-      if (wanted.github.has(hash)) found.github.add(hash);
-      if (wanted.telegram.has(hash)) found.telegram.add(hash);
+      for (const hashes of wanted.values()) {
+        const record = hashes.get(hash);
+        if (record) found.add(record);
+      }
     }
   }
   return found;
@@ -66,11 +75,10 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   const outstanding = Object.values(s.messages).filter(r => r.status === "dispatching" || r.status === "uncertain");
   if (!outstanding.length) return;
   const receipts = (entries: Iterable<unknown>) => receiptDigests(entries, outstanding);
-  const has = (evidence: ReturnType<typeof receipts>, r: ProviderRecord) => r.envelopeDigest && evidence[r.source.provider].has(r.envelopeDigest);
   const native = receipts(b.ctx.sessionManager.getEntries());
   const file = b.ctx.sessionManager.getSessionFile();
   let persisted = receipts([]);
-  if (file && outstanding.some(r => has(native, r))) {
+  if (file && outstanding.some(r => native.has(r))) {
     try {
       // Pi can retain entries in memory for nonpersistent sessions. A history
       // entry without a corresponding transcript record is not a receipt.
@@ -82,11 +90,17 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   let messages: typeof s.messages | undefined;
   let newlyUncertain = false;
   let queuedGitHubFeedback = false;
+  let queuedDiscordFeedback = false;
   for (const r of outstanding) {
-    if (has(native, r) && has(persisted, r)) {
+    if (native.has(r) && persisted.has(r)) {
       const delivered = { ...r, status: "delivered" as const, deliveredAt: new Date().toISOString() };
-      const record = isGitHubRecord(r) && !isGitHubContext(r) && hasGitHub(s) ? await queueGitHubFeedback(b, s, delivered) :
-        !isGitHubRecord(r) && hasTelegram(s) ? await queueTelegramFeedback(b, s, delivered) : delivered;
+      let record: ProviderRecord = isGitHubRecord(r) && !isGitHubContext(r) && hasGitHub(s) ? await queueGitHubFeedback(b, s, delivered) :
+        isTelegramRecord(r) && hasTelegram(s) ? await queueTelegramFeedback(b, s, delivered) : delivered;
+      if (isDiscordRecord(record) && record.source.kind === "message" && s.discord?.active && s.discord.config.writesEnabled &&
+        matchesDiscordDelivery(record.source, s.discord.config)) {
+        record = { ...record, feedback: { status: "pending" } };
+        queuedDiscordFeedback = true;
+      }
       (messages ??= { ...s.messages })[r.messageId] = record;
       if (isGitHubRecord(record) && record.feedback) queuedGitHubFeedback = true;
     } else if (r.status === "dispatching" && (restoring || (
@@ -97,6 +111,14 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
     }
   }
   if (messages && await b.coordinator.commit(b, { ...s, messages }) && b.coordinator.bound(b)) {
+    // Native execution and a durable receipt are separate observations. Neither
+    // a passive append nor restored history alone should start contextual typing.
+    for (const prior of outstanding) {
+      const record = messages[prior.messageId];
+      if (isDiscordRecord(record) && record.status === "delivered" && !isPassiveDelivery(record) &&
+        b.discordExecution?.delete(record.deliveryId)) b.discord?.activity(record);
+    }
+    if (queuedDiscordFeedback) b.discord?.wakeFeedback();
     if (queuedGitHubFeedback) b.github.wakeFeedback?.();
     if (newlyUncertain) b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-status; it will not be replayed automatically.", "warning");
   }
@@ -138,7 +160,7 @@ export function schedulePump(b: SessionRuntime, delay = 0) {
 
 type StartupTrigger = { text: string; customType?: string };
 export const matchesStartup = (r: ProviderRecord, startup: StartupTrigger) => r.status === "dispatching" &&
-  (startup.customType === undefined || startup.customType === (isGitHubRecord(r) ? githubMessageType : telegramMessageType)) &&
+  (startup.customType === undefined || startup.customType === messageType(r)) &&
   r.envelopeDigest === digest(startup.text);
 
 export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
@@ -172,10 +194,12 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   let fileBytes = 0;
   let firstFile = true;
   const verified = new Set<string>();
+  const discord = b.discord;
   const run = b.telegram.run;
   const live = (r: ProviderRecord) => b.coordinator.bound(b) && !b.blocked && (isGitHubRecord(r)
     ? !!s.github?.active && b.github.poll === poll && b.github.verification === "verified" && b.github.authEpoch === authEpoch
-    : !!s.telegram?.active && telegramLive(b, run));
+    : isTelegramRecord(r) ? !!s.telegram?.active && telegramLive(b, run)
+    : !!s.discord?.active && !!discord && b.discord === discord && discord.live());
   const holdArtifact = (r: ProviderRecord) => {
     if (!live(r)) return;
     if (!b.holds.has(r.messageId)) b.ctx.ui.notify("An inbox artifact cannot be verified; delivery was held.", "error");
@@ -229,7 +253,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     let referenceBody: string | undefined;
     try {
       body = await b.inbox.readArtifact(r);
-      referenceBody = await b.inbox.readTelegramReference(r);
+      referenceBody = await b.inbox.readReference(r);
       path = b.inbox.exposedPath(r);
     } catch {
       if (!b.coordinator.bound(b)) return;
@@ -240,6 +264,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     if (!live(r)) continue;
     const eligible = githubContext(r) ? matchesContext(r.source, s.github!) :
       isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, s.replies) :
+      isDiscordRecord(r) ? matchesDiscordDelivery(r.source, s.discord!.config) :
       matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames);
     if (!eligible) {
       b.holds.set(r.messageId, "excluded by current configuration");
@@ -254,21 +279,21 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       continue;
     }
     const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody,
-      ref => b.inbox.exposedFilePath(ref), b.inbox.telegramReferencePath(r));
+      ref => b.inbox.exposedFilePath(ref), b.inbox.referencePath(r));
     const size = Buffer.byteLength(text);
-    if (!isGitHubRecord(r) && (r.source.reference || r.source.forwardedFrom) && size > inlineLimit) {
+    if (size > inlineLimit && (isDiscordRecord(r) || isTelegramRecord(r) && (r.source.reference || r.source.forwardedFrom))) {
       b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
       continue;
     }
     if (bounded && bytes + size > fanInBytes) break;
-    const refs = isGitHubRecord(r) ? githubFiles(r.source) : telegramFiles(r.source);
+    const refs = isGitHubRecord(r) ? githubFiles(r.source) : isTelegramRecord(r) ? telegramFiles(r.source) : discordFiles(r.source);
     if (refs.length) {
       const files = new Map(refs.map(ref => [ref.digest + ":" + ref.size + ":" + ref.fileName, ref]));
       for (const key of files.keys()) if (verified.has(key)) files.delete(key);
       // Budget the whole candidate before opening any file, charging failed reads too.
       const required = [...files.values()].reduce((total, ref) => total + ref.size, 0);
       // Reactions and callbacks have only a parent file; only submitted snapshots can exceed the batch limit.
-      if (bounded && required && fileBytes + required > fanInFileBytes && !(firstFile && !isGitHubRecord(r) && isTelegramInteraction(r.source))) break;
+      if (bounded && required && fileBytes + required > fanInFileBytes && !(firstFile && isTelegramRecord(r) && isTelegramInteraction(r.source))) break;
       try {
         for (const [key, ref] of files) {
           firstFile = false;
@@ -311,7 +336,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     try {
       if (startup || persistedSession) {
         b.coordinator.pi.sendMessage<{ source: ProviderRecord["source"]; bodyStart: number }>({
-          customType: isGitHubRecord(r) ? githubMessageType : telegramMessageType, content: text, display: true,
+          customType: messageType(r), content: text, display: true,
           details: { source: r.source, bodyStart },
         }, startup ? { deliverAs: "nextTurn" } : isPassiveDelivery(r) ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" });
       } else {
