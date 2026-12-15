@@ -1,6 +1,6 @@
 # 0015: Recipient-side fan-in
 
-**Status:** Accepted
+**Status:** Accepted; idle-only scheduling superseded by [0032](0032-native-steering-delivery.md).
 
 ## Context
 

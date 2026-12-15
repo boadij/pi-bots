@@ -30,6 +30,7 @@ Consequential decisions and rationale, not current implementation manuals. The i
 | [0008: Durable outgoing write intents](0008-durable-outgoing-write-intents.md) | Accepted |
 | [0010: Fair reception and evidence-based diagnostics](0010-fair-reception-and-diagnostics.md) | Accepted |
 | [0021: Unified conversation publication](0021-unified-conversation-publication.md) | Accepted |
+| [0032: Native steering and passive delivery](0032-native-steering-delivery.md) | Accepted |
 
 ## Content and model context
 
@@ -38,10 +39,10 @@ Consequential decisions and rationale, not current implementation manuals. The i
 | [0005: Stable, exact-content artifacts](0005-exact-content-artifacts.md) | Accepted |
 | [0011: Native message presentation with persistence safeguards](0011-native-message-presentation.md) | Accepted |
 | [0013: Prefix-safe model context](0013-prefix-safe-model-context.md) | Accepted |
-| [0015: Recipient-side fan-in](0015-recipient-side-fan-in.md) | Accepted |
+| [0015: Recipient-side fan-in](0015-recipient-side-fan-in.md) | Accepted; idle-only scheduling superseded by 0032 |
 | [0022: Telegram attachments and binary artifacts](0022-telegram-attachments.md) | Accepted; workspace scope superseded by 0023 |
 | [0023: Local file upload authorization](0023-local-file-upload-authorization.md) | Accepted; new grant lifetime superseded by 0031 |
-| [0026: Request-driven GitHub conversation context](0026-github-conversation-context.md) | Accepted |
+| [0026: Request-driven GitHub conversation context](0026-github-conversation-context.md) | Accepted; startup-only association superseded by 0032 |
 | [0028: Native GitHub conversation attachments](0028-github-conversation-attachments.md) | Accepted |
 
 ## Telegram participation
