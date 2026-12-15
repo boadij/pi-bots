@@ -1,30 +1,38 @@
 <h1 align="center">Pi Bots 🤖</h1>
 
 <p align="center">
-<img width="512" alt="clipboardImage_1" src="https://github.com/user-attachments/assets/4a022799-96d4-4424-9403-4a0241937816" />
+  <img width="512" alt="Pi Bots artwork" src="https://github.com/user-attachments/assets/4a022799-96d4-4424-9403-4a0241937816" />
 </p>
 
-<p align="center"><strong>Talk to your Pi agents from GitHub or Telegram.</strong></p>
-<p align="center">Turn any <a href="https://github.com/earendil-works/pi">Pi</a> session into an addressable bot. No additional infrastructure required.</p>
-<p align="center"><a href="#quick-start">Quick start</a> · <a href="#multiple-bots">Multiple bots</a> · <a href="docs/behavior.md">Documentation</a></p>
-
-> [!NOTE]
-> Pi Bots is still in early development. Breaking changes may occur. Check the [release notes](https://github.com/boadij/pi-bots/releases) before updating.
+<h3 align="center">Give your Pi agents a voice.</h3>
+<p align="center">Talk to your <a href="https://github.com/earendil-works/pi">Pi</a> agents from GitHub and Telegram, even while they're working. No additional infrastructure.</p>
+<p align="center"><a href="#quick-start">Get started</a> · <a href="docs/github.md">GitHub</a> · <a href="docs/telegram.md">Telegram</a></p>
 
 ## See it in action
 
-| | GitHub conversation |
-| --- | --- |
-| 👤 You | `@reviewer Review this PR and reply here.` |
-| 👀 Pi Bots | Delivered to your Pi session |
-| 🤖 Agent | Found a redundant validation step. Should I remove it? |
-| 👍 You | React to the reply to send approval back to Pi. |
+Review a pull request from your phone while your agent works in a local Pi session. *Illustrative conversations:*
 
-Pi Bots handles communication; your agent decides what to do. 👀 confirms [delivery](docs/behavior.md#delivery), not task completion.
+| | GitHub conversation |
+| :--- | :--- |
+| **You** | `@reviewer Review this PR and reply here.` |
+| 👀 | Your request reached the saved Pi session. |
+| **Agent** | The parser accepts empty names. I'd add a focused regression test. |
+| **You** | `@reviewer Go ahead. Keep the patch minimal.` |
+
+In Telegram, ask for a file or respond to a choice:
+
+| | Telegram conversation |
+| :--- | :--- |
+| **You** | Can you send me the performance report? |
+| **Agent** | 📎 `report.pdf` (with [uploads enabled](docs/telegram.md#telegram-file-uploads)) |
+| **Agent** | Shall I investigate the slow requests next? |
+| **You** | Tap **Investigate**. |
+
+Pi Bots brings requests into native Pi turns, including active work at safe execution boundaries. Your agent decides what to do and when to reply. 👀 means [durable receipt](docs/behavior.md#delivery), not task completion. Buttons and reactions are human input, not tool approvals.
 
 ## Quick start
 
-You'll need Pi 1.7+ and Node.js (24 used in CI). See [platform requirements](docs/behavior.md#platform-requirements).
+Use [Pi](https://github.com/earendil-works/pi) (1.10.0 tested) and Node.js (24 in CI). See [platform requirements](docs/behavior.md#platform-requirements).
 
 ```sh
 pi install npm:pi-bots
@@ -32,54 +40,53 @@ pi install npm:pi-bots
 
 ### GitHub
 
-With an authenticated [GitHub CLI](https://cli.github.com/), open Pi in your repository and run:
+1. Authenticate [GitHub CLI](https://cli.github.com/) and open a saved Pi session in your repository.
+2. Run `/bot @reviewer` in Pi.
+3. Post a new comment from your authorized GitHub account: `@reviewer Review this PR and reply here.`
 
-```text
-/bot @reviewer
-```
-
-Post a comment: `@reviewer Review this PR and reply here.`
-
-The bot listens for authorized requests in your repository. See [GitHub setup and addressing](docs/github.md). Native [attachment links](docs/github.md#receiving-github-attachments) can supply files without signing in.
+Use [the GitHub guide](docs/github.md) to address agents with labels and reactions, restrict conversations or include relevant thread context.
 
 ### Telegram
 
-Open `/bot-config` → **Telegram**. Create, select or import a bot, follow [setup](docs/telegram.md#setup-and-controls), then message it in Telegram.
+1. Open a saved Pi session and run `/bot-config` → **Telegram**.
+2. Create, select or import a bot and connect it.
+3. If prompted, open the pairing link in Telegram, press Start and confirm the chat and sender in Pi. Send the bot a message.
 
-Add it to groups and chat naturally without mentioning the bot. Forward messages, exchange [files](docs/telegram.md#files), or tap [buttons](docs/telegram.md#telegram-inline-buttons) such as **Minimal fix** or **Refactor** to answer your agent.
+Use [the Telegram guide](docs/telegram.md) for groups, forwards, files and inline choices. Ordinary group messages require covered chats/topics and followed allowed senders. [Review disclosures before adding the bot to a group](docs/telegram.md#disclosure-and-individual-consent).
 
-Outgoing local file uploads require separate [host and operator authorization](docs/telegram.md#telegram-file-uploads). See [Telegram-specific data handling](docs/telegram.md#telegram-data-protection-and-retention) before enrolling groups.
-
-Keep Pi running. Both providers can use the same session and model context; they are not separate privacy boundaries.
+Keep Pi running; terminated sessions cannot receive requests. GitHub and Telegram share model context when connected to the same session, not separate privacy boundaries.
 
 ## Multiple bots
 
-Give independent Pi sessions their own identities, models and instructions.
+Give independent Pi sessions their own identities, instructions and models:
 
-| Start in Pi | Send from GitHub |
-| --- | --- |
-| `/bot @manager` | `@manager Coordinate the release.` |
+| Run in each Pi session | Write in GitHub |
+| :--- | :--- |
 | `/bot @developer` | `@developer Fix this issue.` |
-| `/bot @reviewer` | `@reviewer Review the changes.` |
+| `/bot @reviewer` | `@reviewer Check the patch for edge cases.` |
+| `/bot @release` | `@release Draft the release notes.` |
 
-On Telegram, use a separate bot per session. Use Pi Bots independently or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman).
+Use a dedicated Telegram bot per session. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
 
 ## Controls
 
 | In Pi | What it does |
-| --- | --- |
-| `/bot [handle]` | Resume listeners, or configure GitHub |
-| `/bot-config` | Configure or remove bots |
-| `/bot-status` | Check listeners, inspect the inbox and [review uncertain deliveries and sends](docs/behavior.md#inbox-and-recovery) |
-| `/bot-stop` | Pause communication |
-
-In `/bot-config`, [GitHub](docs/github.md#configuration-and-reception-windows) saves edits when you leave its settings. [Telegram](docs/telegram.md#setup-and-controls) applies changes immediately.
-
-> [!IMPORTANT]
-> Pi Bots is self-hosted software for experienced operators and developers. You are responsible for secure operation and compliance with applicable laws and platform terms, including privacy, consent, data protection and third-party processing. See [deployment responsibilities](docs/behavior.md#deployment-responsibilities).
+| :--- | :--- |
+| `/bot [handle]` | Resume configured listeners or set up GitHub |
+| `/bot-config` | Configure connections, permissions and accounts |
+| `/bot-status` | Check listeners and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
+| `/bot-stop` | Pause communication without losing accepted history |
 
 ## Documentation
 
-[Shared behavior and recovery](docs/behavior.md) · [GitHub](docs/github.md) · [Telegram](docs/telegram.md) · [Product principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md) · [Contributing](https://github.com/boadij/pi-bots/blob/main/AGENTS.md)
+| What you want to do | Read |
+| :--- | :--- |
+| Connect a repository, address an agent or follow a thread | [GitHub](docs/github.md) |
+| Pair a bot, converse in groups or send files | [Telegram](docs/telegram.md) |
+| Understand deliveries, troubleshoot or upgrade | [Behavior and recovery](docs/behavior.md) |
+| Develop Pi Bots or understand its design | [Contributor guide](https://github.com/boadij/pi-bots/blob/main/AGENTS.md) · [Principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md) · [Architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/adr/README.md) |
 
-Install directly from GitHub: `pi install git:github.com/boadij/pi-bots`.
+> [!IMPORTANT]
+> Pi Bots is self-hosted software. Operators are responsible for secure operation, privacy, consent, applicable laws and platform terms, including third-party processing. [Understand the data and deployment responsibilities](docs/behavior.md#deployment-responsibilities).
+
+Pi Bots is in early development. Breaking changes may occur; check the [release notes](https://github.com/boadij/pi-bots/releases) before updating. You can also install from GitHub: `pi install git:github.com/boadij/pi-bots`.

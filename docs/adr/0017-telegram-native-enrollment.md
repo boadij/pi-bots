@@ -1,5 +1,7 @@
 # 0017: Telegram native enrollment
 
+> **Historical record.** For the effective decision, see [0038](0038-telegram-identity-policy-and-ownership.md). Original status and rationale are preserved.
+
 **Status:** Accepted; consent protocol superseded by [0029](0029-operator-managed-telegram-reception.md).
 
 ## Context

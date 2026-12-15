@@ -1,5 +1,7 @@
 # 0014: Independent provider bindings
 
+> **Historical record.** For the effective decision, see [0033](0033-session-architecture-and-authority.md). Original status and rationale are preserved.
+
 **Status:** Accepted
 
 ## Context

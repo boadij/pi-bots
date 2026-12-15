@@ -1,5 +1,7 @@
 # 0031: Telegram bot policy
 
+> **Historical record.** For the effective decision, see [0038](0038-telegram-identity-policy-and-ownership.md). Original status and rationale are preserved.
+
 **Status:** Accepted
 
 ## Context

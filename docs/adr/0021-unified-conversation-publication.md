@@ -1,5 +1,7 @@
 # 0021: Unified conversation publication
 
+> **Historical record.** For the effective decision, see [0035](0035-publication-and-interaction.md). Original status and rationale are preserved.
+
 **Status:** Accepted
 
 ## Context

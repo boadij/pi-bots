@@ -1,5 +1,7 @@
 # 0007: Native bidirectional communication
 
+> **Historical record.** For the effective decision, see [0035](0035-publication-and-interaction.md). Original status and rationale are preserved.
+
 **Status:** Accepted (retrospective); public reply tool contract superseded by [0021](0021-unified-conversation-publication.md).
 
 ## Context

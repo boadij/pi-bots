@@ -1,5 +1,7 @@
 # 0030: Explicit Telegram bot reassignment
 
+> **Historical record.** For the effective decision, see [0038](0038-telegram-identity-policy-and-ownership.md). Original status and rationale are preserved.
+
 **Status:** Accepted; supersedes the idle-only move restriction of [0012](0012-native-telegram-communication.md); scope reuse and re-pairing superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context

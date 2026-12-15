@@ -1,5 +1,7 @@
 # 0016: Telegram conversational reception
 
+> **Historical record.** For the effective decision, see [0038](0038-telegram-identity-policy-and-ownership.md). Original status and rationale are preserved.
+
 **Status:** Accepted; group enrollment, informed operator setup and automatic delivery feedback superseded by [0017](0017-telegram-native-enrollment.md); consent protocol superseded by [0029](0029-operator-managed-telegram-reception.md).
 
 ## Context

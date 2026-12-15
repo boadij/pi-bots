@@ -1,5 +1,7 @@
 # 0023: Local file upload authorization
 
+> **Historical record.** For the effective decision, see [0036](0036-content-integrity-and-file-exchange.md). Original status and rationale are preserved.
+
 **Status:** Accepted; new grant lifetime superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context
