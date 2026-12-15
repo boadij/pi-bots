@@ -274,7 +274,7 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   f.accounts.setManagerCreator(manager, '21');
   assert.throws(() => f.accounts.setManagerCreator(manager, '22'), /another creator/);
   await f.accounts.setManagementEnabled(manager);
-  assert.match(f.accounts.managedBotLink(manager), /^https:\/\/t\.me\/newbot\/PrimaryBot\/pi_bots_([a-z]+)_[0-9a-z]{5}_bot\?name=Pi\+Bots\+\1$/i);
+  assert.match(f.accounts.managedBotLink(manager), /^https:\/\/t\.me\/newbot\/PrimaryBot\/pi_bots_([a-z]+)_[0-9a-z]{5}_bot\?name=\1\+%C2%B7\+Pi\+Bots$/i);
   assert.equal(f.accounts.managedBotLink(manager, 'DedicatedBot', 'Test & Save'), 'https://t.me/newbot/PrimaryBot/DedicatedBot?name=Test+%26+Save');
   const update: TelegramUpdate = { kind: 'managed_bot', updateId: 5, creatorId: '21', botId: '100' };
   assert.equal(await f.accounts.registerManaged(manager, { ...update, creatorId: '22' }), undefined);
