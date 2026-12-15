@@ -85,6 +85,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
     rich_message: { blocks: [{ type: "paragraph", text: "Which solution should I implement?" }] } };
   const publications: (typeof origin & { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } })[] = [];
   const answers: unknown[] = [];
+  const edits: typeof publications = [];
   const pending: unknown[] = [b];
   const updates = new EventEmitter();
   function enqueue(...batch: unknown[]) {
@@ -133,6 +134,13 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
       const sent = { ...origin, reply_markup: body.reply_markup };
       publications.push(sent);
       return ok(sent);
+    }
+    if (method === "editMessageReplyMarkup") {
+      assert.equal(body.chat_id, 42);
+      assert.equal(body.message_id, origin.message_id);
+      const edited = { ...origin, edit_date: origin.date + 1, reply_markup: body.reply_markup };
+      edits.push(edited);
+      return ok(edited);
     }
     if (method === "answerCallbackQuery") {
       answers.push(body);
@@ -408,13 +416,16 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   await resumed.waitForIdle();
   assert.equal(typingSignal?.aborted, true);
   const selectionRecord = await until(async () => Object.values((await snapshot()).messages).find(r =>
-    r.envelopeDigest === digest(selection) && r.status === "delivered"), "selection receipt");
+    r.envelopeDigest === digest(selection) && r.status === "delivered" && !isGitHubRecord(r) && r.feedback?.status === "applied"), "selection receipt and keyboard feedback");
+  const highlighted = structuredClone(published.reply_markup);
+  Object.assign(highlighted.inline_keyboard[0][1], { text: "✓ " + choice, style: "success" });
+  assert.deepEqual(edits.map(edited => edited.reply_markup), [highlighted]);
   expected.push({ kind: "custom", text: selection });
   assert.deepEqual(await diskReceipts(), expected);
   await runtime!.dispose();
   runtime = undefined;
 
-  enqueue({ update_id: 7, callback_query: query });
+  enqueue({ update_id: 7, callback_query: { ...query, message: edits[0] } });
   const replay = SessionManager.open(sessionFile, sessions);
   const afterReplay = await open(replay);
   await until(() => acknowledgements.includes(8), "replayed query acknowledged");
@@ -427,6 +438,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   assert.deepEqual(await diskReceipts(), expected);
   assert.equal(faux.state.callCount, priorCalls + 1);
   assert.deepEqual(reactions, [1, 2, 3, 4, 5]);
+  assert.equal(edits.length, 1);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
 
