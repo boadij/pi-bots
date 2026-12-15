@@ -143,20 +143,27 @@ export const matchesStartup = (r: ProviderRecord, startup: StartupTrigger) => r.
 
 export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const s = b.state;
+  const running = () => {
+    const signal = b.ctx.signal;
+    return !b.ctx.isIdle() && !!signal && !signal.aborted;
+  };
+  const steering = !startup && running();
+  // Standalone compaction and startup are also busy, but not active agent runs.
   const canSubmit = () => b.coordinator.bound(b) && !b.blocked &&
-    (startup ? !b.ctx.isIdle() : b.ctx.isIdle() && !b.ctx.hasPendingMessages());
+    (startup ? !b.ctx.isIdle() : steering ? running() : b.ctx.isIdle() && !b.ctx.hasPendingMessages());
   if (!s || !canSubmit()) return;
   const poll = b.github.poll;
   const authEpoch = b.github.authEpoch;
   const records = Object.values(s.messages);
   const outstanding = records.filter(r => r.status === "dispatching");
+  const trigger = startup ? outstanding.find(r => matchesStartup(r, startup)) : undefined;
   if (startup) {
     // An existing trigger may fan in; unrelated native startup may carry only passive peers.
-    if (outstanding.length && (outstanding.length !== 1 || !matchesStartup(outstanding[0], startup))) return;
-  } else if (outstanding.length) return;
+    if (outstanding.length && !trigger) return;
+  } else if (!steering && outstanding.length) return;
   const ordered = records.filter(r => r.status === "pending").sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
   if (!ordered.length) return;
-  const ownStartup = !!startup && outstanding.length === 1;
+  const ownStartup = !!trigger;
   const persistedSession = hasPersistedTranscript(b.file);
   const selected: { record: ProviderRecord; attempt: ProviderRecord; text: string; bodyStart: number }[] = [];
   let bytes = startup ? Buffer.byteLength(startup.text) : 0;
@@ -179,7 +186,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const pending: ProviderRecord[] = [];
   for (const r of ordered.reverse()) {
     if (!githubContext(r)) pending.push(r);
-    else if (ownStartup && s.github && matchesContext(r.source, s.github)) {
+    else if ((ownStartup || steering) && s.github && matchesContext(r.source, s.github)) {
       const root = r.source.snapshot.rootId;
       const group = groups.get(root) ?? [];
       group.push(r);
@@ -199,21 +206,23 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       pending.push(item);
     }
   };
-  const trigger = outstanding[0];
   // Recheck the trigger's current addressing before taking its group, charging
   // the extra artifact read against the same startup verification budget.
   if (trigger && isGitHubRecord(trigger) && !isGitHubContext(trigger) &&
       trigger.source.snapshot && groups.has(trigger.source.snapshot.rootId)) pending.push(trigger);
   while (pending.length) {
     const r = pending.pop()!;
+    // Outside startup, submit one request and its associated context per pump.
+    if (!startup && selected.length && !githubContext(r)) break;
     if (startup ? !ownStartup && !isPassiveDelivery(r) : isPassiveDelivery(r) && !persistedSession) continue;
     if (!s[r.source.provider]) {
       b.holds.set(r.messageId, "excluded by current configuration");
       continue;
     }
     if (!live(r)) continue;
-    // ponytail: bound startup artifact I/O, not only successful submissions.
-    if (startup && (remainingChecks-- <= 0 || bytes >= fanInBytes)) break;
+    // ponytail: bound associated artifact I/O, not only successful submissions.
+    const bounded = !!startup || steering && selected.length > 0;
+    if (bounded && (remainingChecks-- <= 0 || bytes >= fanInBytes)) break;
     let body: string;
     let path: string;
     let referenceBody: string | undefined;
@@ -250,7 +259,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
       continue;
     }
-    if (startup && bytes + size > fanInBytes) break;
+    if (bounded && bytes + size > fanInBytes) break;
     const refs = isGitHubRecord(r) ? githubFiles(r.source) : telegramFiles(r.source);
     if (refs.length) {
       const files = new Map(refs.map(ref => [ref.digest + ":" + ref.size + ":" + ref.fileName, ref]));
@@ -258,7 +267,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       // Budget the whole candidate before opening any file, charging failed reads too.
       const required = [...files.values()].reduce((total, ref) => total + ref.size, 0);
       // Reactions and callbacks have only a parent file; only submitted snapshots can exceed the batch limit.
-      if (startup && required && fileBytes + required > fanInFileBytes && !(firstFile && !isGitHubRecord(r) && isTelegramInteraction(r.source))) break;
+      if (bounded && required && fileBytes + required > fanInFileBytes && !(firstFile && !isGitHubRecord(r) && isTelegramInteraction(r.source))) break;
       try {
         for (const [key, ref] of files) {
           firstFile = false;
@@ -278,7 +287,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     const attempt: ProviderRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
     const renderedBody = githubContext(r) ? contextPreview(body) : body;
     selected.push({ record: r, attempt, text, bodyStart: text.length - renderedBody.length });
-    if (!startup) break;
+    if (!startup && !steering) break;
     includeContext(r);
   }
   // Both pump and startup hold serialization through submission. Reception edits share
@@ -303,9 +312,9 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
         b.coordinator.pi.sendMessage<{ source: ProviderRecord["source"]; bodyStart: number }>({
           customType: isGitHubRecord(r) ? githubMessageType : telegramMessageType, content: text, display: true,
           details: { source: r.source, bodyStart },
-        }, startup ? { deliverAs: "nextTurn" } : { triggerTurn: !isPassiveDelivery(r), deliverAs: "followUp" });
+        }, startup ? { deliverAs: "nextTurn" } : isPassiveDelivery(r) ? { triggerTurn: false } : { triggerTurn: true, deliverAs: "steer" });
       } else {
-        b.coordinator.pi.sendUserMessage(text, { deliverAs: "followUp", expandPromptTemplates: false });
+        b.coordinator.pi.sendUserMessage(text, { deliverAs: "steer", expandPromptTemplates: false });
       }
       participating.add(r.messageId);
     } catch {

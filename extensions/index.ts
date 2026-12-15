@@ -1,4 +1,4 @@
-import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { Github } from "./github/github.ts";
 import { editSettings, selectSettingsAction } from "./settings.ts";
@@ -112,6 +112,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.on("agent_start", (_event, ctx) => {
     if (coordinator.current) beginTelegramActivity(coordinator.current, ctx);
   });
+  const wakeDelivery = (_event: unknown, ctx: ExtensionContext) => {
+    const b = coordinator.current;
+    if (b && b.id === ctx.sessionManager.getSessionId()) coordinator.schedulePump(b);
+  };
+  // Native turn boundaries also reconcile passive messages appended without extension message events.
+  pi.on("turn_start", wakeDelivery);
+  pi.on("session_compact", wakeDelivery);
+  pi.on("session_compact_failed", wakeDelivery);
   pi.on("message_start", ({ message }, ctx) => {
     const b = coordinator.current;
     if (!b?.telegram.activity) return;
