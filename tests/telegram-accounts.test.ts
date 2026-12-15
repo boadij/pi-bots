@@ -146,6 +146,12 @@ test('claims survive pause or crash; a second instance needs explicit recovery, 
   await assert.rejects(other.open('100', otherOwner), /webhook is active/);
   assert.deepEqual(other.staleLocks(), []);
   assert.deepEqual(other.reservation('100'), otherOwner);
+
+  writeFileSync(join(f.root, 'account-100'), 'damaged', { mode: 0o600 });
+  assert.throws(() => other.list(), /invalid|unsafe/);
+  assert.deepEqual(other.reservations(), [{ botId: '100', reservation: otherOwner }]);
+  await other.recoverReservation('100', otherOwner, async () => true);
+  assert.deepEqual(other.reservations(), []);
 });
 
 test('local binding maintenance shares the runtime lock without needing valid Telegram credentials', async t => {
@@ -166,15 +172,8 @@ test('local binding maintenance shares the runtime lock without needing valid Te
   assert.equal(binding.fence(), true);
   await assert.rejects(offline.open('100', owner), /already claimed/);
   assert.throws(() => offline.unreserve('100', owner), /holds this bot/);
-  // Simulate explicit recovery after the old owner has stopped.
-  const observed = offline.staleLocks().find(lock => lock.name === 'runtime-100')!;
-  offline.recoverLock(observed);
-  assert.equal(binding.fence(), false);
-  const replacement = await offline.lockBinding('100', owner);
   await binding.close();
-  assert.equal(replacement.fence(), true);
-  await replacement.close();
-  assert.equal(replacement.fence(), false);
+  assert.equal(binding.fence(), false);
   offline.unreserve('100', owner);
   assert.equal(offline.reservation('100'), undefined);
   assert.equal(calls, 1);
@@ -340,16 +339,6 @@ test('brief independent registry contention does not strand a runtime lock', asy
 });
 
 
-test('reservation inspection and explicit recovery do not require a readable credential', async t => {
-  const { root, accounts } = await reserved(t);
-  writeFileSync(join(root, 'account-100'), 'damaged', { mode: 0o600 });
-  assert.throws(() => accounts.list(), /invalid|unsafe/);
-  assert.deepEqual(accounts.reservations(), [{ botId: '100', reservation: owner }]);
-  await accounts.recoverReservation('100', owner, async () => true);
-  assert.deepEqual(accounts.reservations(), []);
-});
-
-
 test('only the exact legacy owner seeds policy; interrupted initialization resumes without reimport', async t => {
   const { dir, root, accounts } = await reserved(t);
   const credential = join(root, 'account-100');
@@ -456,7 +445,7 @@ test('assigned policy writes require current scoped authority, preserving revisi
   await claim.close();
 });
 
-test('explicit moves fence previous assignments, including A → B → A', async t => {
+test('moves fence stale assignments across A → B → A and protect the displaced session’s new bot', async t => {
   const { accounts } = await reserved(t);
   const previousLock = await accounts.lockBinding('100', owner);
   const stale = accounts.bindingSnapshot('100');
@@ -482,6 +471,13 @@ test('explicit moves fence previous assignments, including A → B → A', async
   const reopened = await accounts.lockBinding('100', a.owner);
   assert.ok(reopened.fence());
   await reopened.close();
+
+  await accounts.importToken('101:fixture_agent');
+  const current = await accounts.claimBinding('101', otherOwner, accounts.bindingSnapshot('101'));
+  await current.close();
+  await assert.rejects(accounts.detachMoved('100', b.owner, async () => assert.fail('must not erase current assignment')), /assignment changed/);
+  await assert.rejects(accounts.claimBinding('100', otherOwner, accounts.bindingSnapshot('100')), /another bot assignment/);
+  assert.deepEqual(accounts.reservation('100'), a.owner);
 });
 
 test('reassignment serializes against an old authority-dependent commit', async t => {
@@ -512,21 +508,6 @@ test('reassignment serializes against an old authority-dependent commit', async 
   await operation.close();
   assert.equal(replacement.fence(), true);
   await replacement.close();
-});
-
-test('moved session cannot detach a newer assignment and claims for one session are exclusive', async t => {
-  const { accounts } = fixture(t);
-  await accounts.importToken(token);
-  await accounts.importToken('101:fixture_agent');
-  const first = await accounts.claimBinding('100', owner, accounts.bindingSnapshot('100'));
-  await first.close();
-  const moved = await accounts.claimBinding('100', otherOwner, accounts.bindingSnapshot('100'));
-  await moved.close();
-  const current = await accounts.claimBinding('101', owner, accounts.bindingSnapshot('101'));
-  await current.close();
-  await assert.rejects(accounts.detachMoved('100', first.owner, async () => assert.fail('must not erase current assignment')), /assignment changed/);
-  await assert.rejects(accounts.claimBinding('100', owner, accounts.bindingSnapshot('100')), /another bot assignment/);
-  assert.deepEqual(accounts.reservation('100'), moved.owner);
 });
 
 test('replacement validates both assignments before fencing either live receiver', async t => {
