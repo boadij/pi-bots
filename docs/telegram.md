@@ -6,7 +6,7 @@ Telegram uses a dedicated bot per session. Before processing user data or enroll
 
 ## Setup and controls
 
-1. Open `/bot-config` → **Telegram**. Select a registered bot, create one or import its BotFather token. Registered bots remain visible even when assigned elsewhere.
+1. Open `/bot-config` → **Telegram**. Select a registered bot, create one or import its BotFather token. Registered bots remain visible even when assigned elsewhere. Settings and status prefer the bot’s last verified Telegram display name, refreshed when opening the account. Handles identify duplicate names and remain visible in bot details and identity-sensitive confirmations. Older registrations fall back to their handle until verified.
 2. Select **Connect to this session** (import/creation continues automatically). If the bot has no usable access yet, open the pairing link in Telegram, press Start, and confirm the observed human and chat IDs in Pi. Pairing is single-use, expires in five minutes and does not deliver a request. First confirmation saves authorization before activating communication. Managed creation can confirm the verified bot and previously paired creator instead of a second pairing.
 3. Message the bot privately or add it to a group as an authorized human. Initial operator confirmation includes informed group participation and [private activity disclosure](#activity-indicators). Review the group disclosure before adding it. Private communication must be initiated by the operator; it need not precede group enrollment.
 

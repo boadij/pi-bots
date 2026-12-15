@@ -27,13 +27,14 @@ function fixture(t: TestContext, updates?: Updates) {
   let manage = false;
   let groups = false;
   let webhook = false;
+  let name = 'Fixture';
   const fetcher: typeof fetch = async (input, init) => {
     const [, credential, method] = new URL(String(input)).pathname.split('/');
     const id = Number(credential.slice(3).split(':')[0]);
     calls.push(method);
     if (method === 'getUpdates' && updates) return Response.json({ ok: true, result: updates(JSON.parse(String(init?.body)).offset) });
     switch (method) {
-      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: 'Fixture', username: 'PrimaryBot', active_usernames: ['OtherBot'],
+      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: name, username: 'PrimaryBot', active_usernames: ['OtherBot'],
         can_join_groups: true, can_read_all_group_messages: groups, can_manage_bots: id === 200 && manage } });
       case 'getWebhookInfo': return Response.json({ ok: true, result: { url: webhook ? 'https://fixture.invalid/' : '' } });
       case 'getManagedBotToken':
@@ -50,7 +51,7 @@ function fixture(t: TestContext, updates?: Updates) {
   };
   return { dir, root: join(dir, 'pi-bots', 'telegram'), accounts: new TelegramAccounts(dir, fetcher), fetcher, calls,
     rotate: () => { managedToken = '100:fixture_rotated'; }, wrongIdentity: () => { managedToken = '101:fixture_wrong'; },
-    activeWebhook: () => { webhook = true; } };
+    activeWebhook: () => { webhook = true; }, rename: (next: string) => { name = next; } };
 }
 
 test('managed creation offers a fallback on failure but not when permission is declined', async t => {
@@ -86,6 +87,7 @@ async function reserved(t: TestContext, updates?: Updates) {
 test('credentials are protected, redacted, verified, and replace only the same unowned identity', async t => {
   const f = fixture(t);
   assert.equal((await f.accounts.importToken(token)).botId, '100');
+  assert.equal(f.accounts.list()[0]?.name, 'Fixture');
   assert.doesNotMatch(JSON.stringify(f.accounts.list()), /fixture_agent|token|generation/);
   const file = join(f.root, 'account-100');
   if (process.platform !== 'win32') {
@@ -120,8 +122,10 @@ test('claims survive pause or crash; a second instance needs explicit recovery, 
   assert.deepEqual(other.reservation('100'), owner);
   assert.throws(() => other.reserve('100', otherOwner), /another session/);
   assert.throws(() => other.remove('100'), /Unbind/);
+  f.rename('Renamed');
   const operation = await f.accounts.open('100', owner);
   assert.equal(operation.fence(), true);
+  assert.equal(other.list()[0]?.name, 'Renamed');
   await assert.rejects(other.open('100', owner), /already claimed/);
   await assert.rejects(other.importToken(token, { replaceBotId: '100' }), /holds this bot/);
   await assert.rejects(() => other.recoverReservation('100', owner, async () => true), /holds this bot/);
@@ -286,6 +290,7 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   const first = await f.accounts.registerManaged(manager, update);
   assert.equal(first?.needsAttention, false);
   assert.ok(first.managedSetup);
+  assert.equal(first.name, 'Fixture');
   assert.equal(first.managedSetup.creatorId, '21');
   const configuration = f.accounts.bindingSnapshot('100').configuration;
   assert.equal(configuration.policy.writesEnabled, true);

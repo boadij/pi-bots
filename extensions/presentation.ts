@@ -20,6 +20,11 @@ function displayText(text: string): string {
 }
 
 export const oneLine = (text: string) => displayText(text).replace(/\s+/gu, " ").trim();
+export function telegramBotLabel(bot: { botId: string; name?: string; username?: string }, withUsername = false): string {
+  const name = oneLine(bot.name ?? "").replace(/\p{Bidi_Control}/gu, "").trim();
+  const handle = bot.username ? "@" + bot.username : "";
+  return name ? name + (withUsername && handle ? " (" + handle + ")" : "") : handle || "Bot " + bot.botId;
+}
 export function peerLabel(peer: TelegramPeer | undefined, id: string, fallback: string, withId = true) {
   const name = oneLine([typeof peer?.name === "string" ? peer.name : undefined,
     typeof peer?.username === "string" ? "@" + peer.username : undefined].filter(Boolean).join(" ")).replace(/\p{Bidi_Control}/gu, "");
@@ -332,13 +337,15 @@ export function statusDetails(b: SessionRuntime): string {
   if (hasTelegram(b.state)) {
     const state = b.state;
     let connection: string = operational.telegram.readiness;
-    let name = b.telegram.run?.operation?.identity.username ?? state.telegram.config.botId ?? "no bot";
+    const liveIdentity = b.telegram.run?.operation?.identity;
+    const identity = liveIdentity?.botId === state.telegram.config.botId ? liveIdentity : undefined;
+    let name = telegramBotLabel(identity ?? { botId: state.telegram.config.botId }, true);
     if (state.telegram.config.botId) {
       try {
         const accounts = b.coordinator.registry();
         if (!operational.tgMoved && !b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "not connected";
         const account = accounts.list().find(a => a.botId === state.telegram.config.botId);
-        if (account) name = "@" + account.username;
+        if (account && !identity) name = telegramBotLabel(account, true);
       } catch { connection = "ownership/credential unavailable"; }
     }
     const unconfirmed = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
@@ -401,13 +408,20 @@ export function renderStatus(b: SessionRuntime) {
     label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
   if (github) parts.push(render("GH", compact ? undefined : s?.github?.config.handle, operational.github));
   if (s?.telegram && !operational.tgMoved) {
-    let username = b.telegram.run?.operation?.identity.username;
     const botId = s.telegram.config.botId;
-    if (!compact && !username) {
-      try { username = b.coordinator.registry().list().find(account => account.botId === botId)?.username; }
-      catch { /* Missing credentials must not prevent status rendering. */ }
+    let name: string | undefined;
+    if (!compact) {
+      const identity = b.telegram.run?.operation?.identity;
+      if (identity?.botId === botId) name = telegramBotLabel(identity);
+      else {
+        try {
+          const account = b.coordinator.registry().list().find(account => account.botId === botId);
+          if (account) name = telegramBotLabel(account);
+        } catch { /* Missing credentials must not prevent status rendering. */ }
+      }
+      name ??= "#" + botId;
     }
-    parts.push(render("TG", compact ? undefined : username ? "@" + username : "#" + botId, operational.telegram));
+    parts.push(render("TG", name, operational.telegram));
   }
   const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
   if (b.lastStatus === (status ?? null)) return;
