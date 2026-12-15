@@ -10,6 +10,17 @@ Use Pi 1.7+ and Node.js (24 in CI). Keep the entire Pi profile, including custom
 
 Linux, macOS and native Windows are CI targets. WSL should use its native Linux filesystem. Windows remains provisional: use a private, correctly ACLed NTFS profile. Pi Bots cannot verify Windows ACLs, provide atomic no-follow opens or guarantee equivalent filesystem security or power-loss durability; file identity checks cannot defeat a concurrent adversary with profile write access. Directory flush semantics differ for Telegram.
 
+## Deployment responsibilities
+
+> [!IMPORTANT]
+> Pi Bots is self-hosted software, not a managed service or compliance framework. Operators are responsible for secure deployment and operation, applicable laws and platform terms, privacy notices, consent, withdrawal and deletion requests, encryption, retention, backups and third-party processing (including model providers). Authorization within Pi Bots is not evidence of legal consent or deployment compliance.
+
+Incoming content, including ordinary messages and passive context where enabled, can enter the Pi session and model context, be sent to the configured model provider, remain in durable storage and incur inference costs. Outgoing publications and feedback can disclose content or activity externally. Review the enabled providers' documentation and terms before use: [GitHub](github.md), [Telegram](telegram.md#telegram-data-protection-and-retention).
+
+Pi Bots does not provide encryption at rest, automatic data expiry or a compliance assessment. Private filesystem permissions are not encryption. Operators must arrange appropriate host and storage protection, key management and third-party agreements as required for their deployment.
+
+Plan retention and deletion across inboxes, archives, artifacts and their public hard links, attachment and submission snapshots (including failed or uncertain sends), Pi transcripts and compaction summaries, provider/account settings, external services and backups. Discarding records, disconnecting a provider, unlinking one hard link or archiving a session does not erase its content. Removing individual active-history artifacts breaks receipt and integrity verification; retiring history loses deduplication evidence. Stop affected writers and preserve unrelated sessions and credentials when retiring data. Never resume partially deleted state. See provider-specific retirement and ownership guidance.
+
 ## Sessions and lifecycle
 
 Installation alone does not activate reception. Use the [commands](../README.md#controls) and the [GitHub](github.md#activation-and-polling) or [Telegram](telegram.md#setup-and-controls) setup. Each saved Pi session owns its inbox and optional independent provider bindings. Pausing stops receiving and sending while retaining history and backlog; disconnecting one provider leaves the other intact.
@@ -46,7 +57,7 @@ Telegram retains original plain text with native entity metadata or structured r
 
 Both providers retain verified binary snapshots under session-local `attachments/<sha256>/<safe-file-name>`; see [GitHub attachments](github.md#receiving-github-attachments) and [Telegram files](telegram.md#receiving-telegram-files). Startup verifies distinct files against a shared 20,000,000-byte budget; a first Telegram interaction referring to a larger submitted file can exceed it. Binary bytes do not consume the text budget. Treat files as untrusted; paths are not permission to read or disclose bytes. Pi Bots does not automatically execute, extract, transcribe or send them to a vision model.
 
-Request text artifacts over 128 KiB and Telegram contextual envelopes over 128 KiB are held for inspection, not automatically delivered or replaced by file-only prompts. [GitHub passive snapshots](github.md#github-conversation-context) and [Telegram button context](telegram.md#telegram-inline-buttons) can use explicitly marked previews with full verified artifact references. Corrupt or unverifiable accepted artifacts are held. Discarding keeps artifacts and deduplication history. See [retention and deletion](telegram.md#telegram-data-protection-and-retention) before removing history.
+Request text artifacts over 128 KiB and Telegram contextual envelopes over 128 KiB are held for inspection, not automatically delivered or replaced by file-only prompts. [GitHub passive snapshots](github.md#github-conversation-context) and [Telegram button context](telegram.md#telegram-inline-buttons) can use explicitly marked previews with full verified artifact references. Corrupt or unverifiable accepted artifacts are held. Discarding keeps artifacts and deduplication history. See [deployment responsibilities](#deployment-responsibilities) before removing history.
 
 Rationale: [exact-content artifacts](https://github.com/boadij/pi-bots/blob/main/docs/adr/0005-exact-content-artifacts.md).
 
