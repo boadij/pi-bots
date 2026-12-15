@@ -754,7 +754,7 @@ export class TelegramAccounts {
     if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
     // Telegram's web redirect can fail without prefilled registration details.
     const url = new URL('https://t.me/newbot/' + operation.identity.username + '/' + suggestedUsername);
-    url.searchParams.set('name', name ?? nickname + ' (Pi Bots)');
+    url.searchParams.set('name', name ?? nickname + ' · Pi Bots');
     return url.href;
   }
 
