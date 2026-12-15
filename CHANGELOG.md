@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.13.0](https://github.com/boadij/pi-bots/compare/v0.12.0...v0.13.0) (2026-12-15)
+
+
+### Features
+
+* deliver incoming messages through native Pi steering ([#164](https://github.com/boadij/pi-bots/issues/164)) ([8128fdc](https://github.com/boadij/pi-bots/commit/8128fdc8d79b4d798d2a6b90b0e588f607e100f3))
+* **telegram:** highlight delivered button selections ([#167](https://github.com/boadij/pi-bots/issues/167)) ([873e95b](https://github.com/boadij/pi-bots/commit/873e95bc161d797f51ce510b3f2db6893bddcf3f))
+
+
+### Tests
+
+* purge redundant and low-signal regression tests ([#166](https://github.com/boadij/pi-bots/issues/166)) ([4083620](https://github.com/boadij/pi-bots/commit/40836202810f1886dfeb8951fecff78c2d4c07c2))
+
 ## [0.12.0](https://github.com/boadij/pi-bots/compare/v0.11.0...v0.12.0) (2026-12-15)
 
 
