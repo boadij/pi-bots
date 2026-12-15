@@ -66,7 +66,7 @@ The first four distinct native URLs in order receive individual outcomes, with a
 
 Pi receives unchanged Markdown plus each stable URL and a verified local path, safe name, size and digest, or `unavailable`, `too_large`, `transfer_failed` or `limit`. Feedback confirms the request and its recorded outcomes, not successful download. Replay never changes outcomes; a new request can retry. Reuse requires verified bytes and the same authorized account, repository, thread, contribution, revision, body and reference, not URL equality alone. Storage failure holds admission; corrupt bytes hold delivery.
 
-See [shared artifacts](behavior.md#artifacts). Discarding or removing a binding does not erase snapshots. Protect profile data, transcripts and backups with encryption, restrict host access and manage retention/deletion. Links, names and paths enter model context. GitHub sending remains Markdown only.
+See [shared artifacts](behavior.md#artifacts) and [deployment responsibilities](behavior.md#deployment-responsibilities). Discarding or removing a binding does not erase snapshots. Links, names and paths enter model context. GitHub sending remains Markdown only.
 
 ## Settings saves and account identity
 

@@ -44,12 +44,11 @@ The bot listens for authorized requests in your repository. See [GitHub setup an
 
 ### Telegram
 
-> [!IMPORTANT]
-> Before processing user data or adding bots to groups, review [privacy, consent and retention](docs/telegram.md#telegram-data-protection-and-retention) and [group disclosure](docs/telegram.md#group-conversations). Outgoing file uploads require separate [host and operator authorization](docs/telegram.md#telegram-file-uploads).
-
 Open `/bot-config` → **Telegram**. Create, select or import a bot, follow [setup](docs/telegram.md#setup-and-controls), then message it in Telegram.
 
 Add it to groups and chat naturally without mentioning the bot. Forward messages, exchange [files](docs/telegram.md#files), or tap [buttons](docs/telegram.md#telegram-inline-buttons) such as **Minimal fix** or **Refactor** to answer your agent.
+
+Outgoing local file uploads require separate [host and operator authorization](docs/telegram.md#telegram-file-uploads). See [Telegram-specific data handling](docs/telegram.md#telegram-data-protection-and-retention) before enrolling groups.
 
 Keep Pi running. Both providers can use the same session and model context; they are not separate privacy boundaries.
 
@@ -75,6 +74,9 @@ On Telegram, use a separate bot per session. Use Pi Bots independently or alongs
 | `/bot-stop` | Pause communication |
 
 In `/bot-config`, [GitHub](docs/github.md#configuration-and-reception-windows) saves edits when you leave its settings. [Telegram](docs/telegram.md#setup-and-controls) applies changes immediately.
+
+> [!IMPORTANT]
+> Pi Bots is self-hosted software for experienced operators and developers. You are responsible for secure operation and compliance with applicable laws and platform terms, including privacy, consent, data protection and third-party processing. See [deployment responsibilities](docs/behavior.md#deployment-responsibilities).
 
 ## Documentation
 
