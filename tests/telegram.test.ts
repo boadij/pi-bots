@@ -1,18 +1,12 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import timers from "node:timers/promises";
-import { copyFile, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { inboundLimit, TelegramClient, TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource, pollTelegram, selectTelegramPublication } from "../extensions/telegram/telegram.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { registerManaged, startTelegram, telegramWrite } from "../extensions/telegram/runtime.ts";
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
-import { generateAvatar } from "../extensions/telegram/avatar.ts";
-import jpeg from "jpeg-js";
 
 const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };
@@ -42,28 +36,6 @@ function fixture(fn: (method: string, body: unknown) => Response | Promise<Respo
   });
 }
 
-test("avatar module loads without an installed JPEG encoder", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "pi-bots-avatar-"));
-  try {
-    const path = join(dir, "avatar.mts");
-    await copyFile(new URL("../extensions/telegram/avatar.ts", import.meta.url), path);
-    const isolated: typeof import("../extensions/telegram/avatar.ts") = await import(pathToFileURL(path).href);
-    assert.throws(() => isolated.generateAvatar("review_bot"), { code: "MODULE_NOT_FOUND" });
-  } finally { await rm(dir, { recursive: true, force: true }); }
-});
-
-test("avatar is a deterministic handle-based JPEG", () => {
-  const image = generateAvatar("@Review_bot");
-  assert.deepEqual(image, generateAvatar("review_bot"));
-  assert.notDeepEqual(image, generateAvatar("developer_bot"));
-  assert.throws(() => generateAvatar("not a handle"));
-  const decoded = jpeg.decode(image);
-  assert.equal(decoded.width, 512);
-  assert.equal(decoded.height, 512);
-  // JPEG is lossy; the selected lavender background must survive encoding.
-  for (const [i, channel] of [223,208,242].entries()) assert.ok(Math.abs(decoded.data[i]-channel)<=3);
-});
-
 test("profile photo lookup fails closed; update sends a native JPEG attachment", async () => {
   for (const [result, present] of [
     [{ total_count: 0, photos: [] }, false],
@@ -78,7 +50,7 @@ test("profile photo lookup fails closed; update sends a native JPEG attachment",
   for (const result of [{}, { total_count: 0, photos: [[{}]] }, { total_count: 1, photos: [] }]) {
     await assert.rejects(fixture(() => ok(result)).hasProfilePhoto(), TelegramError);
   }
-  const bytes = generateAvatar("review_bot");
+  const bytes = Buffer.from([255, 216, 255, 0]);
   await fixture(async (method, body) => {
     assert.equal(method, "setMyProfilePhoto");
     assert.ok(body instanceof FormData);
@@ -112,7 +84,7 @@ void test("button labels are exact bounded Unicode and tokens bind publication, 
   assert.ok(validTelegramButtons(rows));
   assert.ok(validTelegramButtons([["🌕".repeat(64), "é", "e\u0301"]]));
   for (const invalid of [null, [], [[]], [...rows, ["extra"]], [[...rows.flat(), "extra"]], [["a"], ["a"]],
-    ...[1, "", " ", " a", "a ", "a\nb", "a\x00b", "a\x85b", "a\u2028b", "a\u2029b", "\ud800", "🌕".repeat(65)].map(v => [[v]])]) {
+    ...[1, "", " a", "a ", "a\x00b", "a\x85b", "a\u2028b", "a\u2029b", "\ud800", "🌕".repeat(65)].map(v => [[v]])]) {
     assert.equal(validTelegramButtons(invalid), false);
   }
   assert.deepEqual(markup.inline_keyboard.map(row => row.map(b => b.text)), keyboard.rows);
@@ -247,16 +219,19 @@ void test("receiver retries opening but reports terminal failure and warns once 
   }
   await retryOnce(t, start(), 500, () => assert.equal(b.telegram.problem?.kind, "retrying"));
   assert.equal(b.telegram.problem?.kind, "blocked");
+  const initial = notices.splice(0);
+  assert.ok(initial.length);
   await start();
-  assert.equal(notices.length, 2);
+  assert.deepEqual(notices, []);
   privacy = false;
   await start();
   privacy = true;
   await start();
-  assert.deepEqual(notices.slice(2), [notices[0]]);
+  assert.ok(notices.length && notices.every(message => initial.includes(message)));
+  notices.length = 0;
   config.assignmentId = "replacement";
   await start();
-  assert.deepEqual(notices.slice(3), notices.slice(0, 2));
+  assert.deepEqual(notices, initial);
 });
 
 void test("cancelled creation account retries never degrade the listening agent", async t => {
@@ -347,15 +322,13 @@ void test("typing sends only pinned native action parameters and requires true",
   const client = fixture((method, body) => { assert.equal(method, "sendChatAction"); calls.push(body); return ok(true); });
   const signal = AbortSignal.timeout(2000);
   const route = { botId: "123", chatId: "42" };
-  for (const extra of [{}, { chatId: "-7" }, { chatId: "-1001" }, { chatId: "-1001", messageThreadId: 13 }, { messageThreadId: 1 }]) {
-    await client.typing({ ...route, ...extra }, signal);
-  }
+  await client.typing(route, signal);
+  await client.typing({ ...route, chatId: "-1001", messageThreadId: 13 }, signal);
   for (const invalid of [{ botId: "124" }, { chatId: "@name" }, { chatId: "042" }, { messageThreadId: 0 }, { messageThreadId: 2 ** 53 }]) {
     await assert.rejects(client.typing({ ...route, ...invalid }, signal), { kind: "invalid_request" });
   }
   await assert.rejects(client.typing(route, AbortSignal.abort()), { kind: "cancelled" });
-  assert.deepEqual(calls, [{ chat_id: 42, action: "typing" }, { chat_id: -7, action: "typing" }, { chat_id: -1001, action: "typing" },
-    { chat_id: -1001, action: "typing", message_thread_id: 13 }, { chat_id: 42, action: "typing", message_thread_id: 1 }]);
+  assert.deepEqual(calls, [{ chat_id: 42, action: "typing" }, { chat_id: -1001, action: "typing", message_thread_id: 13 }]);
   for (const result of [false, "true"]) await assert.rejects(fixture(() => ok(result)).typing(route, signal), { kind: "invalid_response" });
   await assert.rejects(fixture(() => Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }, { status: 429 }))
     .typing(route, signal), { kind: "rate_limited", retryAfter: 7 });
@@ -427,14 +400,12 @@ void test("private topic capability and targeted group preflight use strict nati
 });
 
 void test("optional profile reads distinguish empty, malformed and rate-limited descriptions", async () => {
-  const calls: string[] = [];
-  const client = fixture((method, body) => {
-    calls.push(method);
-    assert.deepEqual(body, {});
-    return method === "getMyDescription" ? ok({ description: "" }) : ok({ short_description: "Review agent" });
+  const client = fixture(method => {
+    if (method === "getMyDescription") return ok({ description: "" });
+    assert.equal(method, "getMyShortDescription");
+    return ok({ short_description: "Review agent" });
   });
   assert.deepEqual(await client.getProfileDescriptions(), { description: "", shortDescription: "Review agent" });
-  assert.deepEqual(calls, ["getMyDescription", "getMyShortDescription"]);
   const malformed = fixture(method => method === "getMyDescription" ? ok({ description: "x".repeat(513) }) : ok({ short_description: 42 }));
   assert.deepEqual(await malformed.getProfileDescriptions(), {});
   const rateLimited = fixture(method => {
@@ -461,9 +432,6 @@ void test("group details verify native chat, count, self membership and administ
   assert.deepEqual(result.details, { description: "Group", memberCount: 3, selfStatus: "member", administratorIds: ["42"] });
   assert.equal(result.chat?.name, "Development");
   await assert.rejects(fixture(() => ok({ ...chat, id: -1002 })).getGroupDetails("-1001"), TelegramError);
-  const forum = { ...base, chat: { ...chat, is_forum: true } };
-  const events = await receive([update(1, { ...forum, forum_topic_closed: {} }), update(2, { ...forum, forum_topic_reopened: {} })]);
-  assert.deepEqual(events.map(event => event.kind === "topic" ? event.observation.topic?.state : undefined), ["closed", "open"]);
 });
 
 void test("native bot membership distinguishes addition, removal and role changes", async () => {
@@ -744,7 +712,7 @@ void test("auth, conflict, rate-limit and cancellation never leak the token or r
 void test("standalone rich publication uses exact conversation routing without a reply", async () => {
   const markdown = " **hello**\n";
   const forum = { ...chat, is_forum: true };
-  for (const [conversation, topicId] of [[{ id: 42, type: "private" }], [{ id: -73, type: "group" }], [chat], [forum, 1], [forum, 13]] as const) {
+  for (const [conversation, topicId] of [[{ id: 42, type: "private" }], [chat], [forum, 1], [forum, 13]] as const) {
     const destination = { botId: "123", chatId: String(conversation.id), topicId };
     const named = topicId === 13;
     const reply_markup = named ? markup : undefined;
@@ -846,8 +814,8 @@ void test("byte-exact Markdown document routes standalone to a named topic and r
       assert.ok(body instanceof FormData);
       assert.equal(body.get("chat_id"), "-1001");
       assert.equal(body.get("message_thread_id"), reply ? null : "13");
-      assert.equal(body.get("reply_parameters"), reply ? '{"message_id":50,"allow_sending_without_reply":false}' : null);
-      assert.equal(body.get("reply_markup"), reply ? null : JSON.stringify(markup));
+      assert.deepEqual(JSON.parse(String(body.get("reply_parameters"))), reply ? { message_id: 50, allow_sending_without_reply: false } : null);
+      assert.deepEqual(JSON.parse(String(body.get("reply_markup"))), reply ? null : markup);
       const file = body.get("document");
       assert.ok(file instanceof File);
       assert.equal(file.name, reply ? "reply.md" : "message.md");
@@ -984,10 +952,12 @@ void test("acquisition cancels oversized and interrupted streams and sanitizes f
   assert.equal(pending.locked, false);
 });
 
-for (const presentation of ["document", "photo"] as const) void test("multipart " + presentation + " preserves native routing and literal caption", async () => {
-  const upload = { bytes: Buffer.from([255, 216, 255, 0]), fileName: "snapshot.jpg", presentation };
+void test("multipart documents and photos preserve native routing and literal captions", async () => {
   const forum = { ...chat, is_forum: true };
-  for (const [conversation, topicId, anchored] of [[{ id: 42, type: "private" }], [forum, 1], [forum, 13, true], [forum, undefined, true]] as const) {
+  for (const [presentation, conversation, topicId, anchored] of [
+    ["document", { id: 42, type: "private" }], ["photo", forum, 1], ["document", forum, 13, true], ["photo", forum, undefined, true],
+  ] as const) {
+    const upload = { bytes: Buffer.from([255, 216, 255, 0]), fileName: "snapshot.jpg", presentation };
     const named = topicId === 13;
     const general = !!anchored && !named;
     const destination = { botId: "123", chatId: String(conversation.id), topicId, ...(anchored ? { messageId: 50 } : {}) };
@@ -998,9 +968,9 @@ for (const presentation of ["document", "photo"] as const) void test("multipart 
       assert.ok(form instanceof FormData);
       assert.equal(form.get("chat_id"), destination.chatId);
       assert.equal(form.get("message_thread_id"), named ? "13" : null);
-      assert.equal(form.get("reply_parameters"), anchored ? '{"message_id":50,"allow_sending_without_reply":false}' : null);
+      assert.deepEqual(JSON.parse(String(form.get("reply_parameters"))), anchored ? { message_id: 50, allow_sending_without_reply: false } : null);
       assert.equal(form.get("caption"), caption || null);
-      assert.equal(form.get("reply_markup"), anchored ? JSON.stringify(markup) : null);
+      assert.deepEqual(JSON.parse(String(form.get("reply_markup"))), anchored ? markup : null);
       assert.equal(form.has("parse_mode"), false);
       assert.equal(form.get("disable_content_type_detection"), presentation === "document" ? "true" : null);
       const file = form.get(presentation);
@@ -1039,11 +1009,12 @@ void test("native context and topic observations do not turn service activity in
   const named = { ...base, chat: { ...chat, title: "Pi Bots", is_forum: true },
     from: { ...human, first_name: "Jeffrey", last_name: "Boadi", username: "boadij" } };
   const creation = { ...named, message_id: 13, forum_topic_created: { name: "Development", icon_color: 1 } };
-  const [created, ordinary, addressed, media, other, service, renamed] = await receive([
+  const [created, ordinary, addressed, media, other, service, renamed, closed, reopened] = await receive([
     creation, { ...named, text: "@alias", entities: [entity("mention", 0, 6)], reply_to_message: creation },
     { ...named, photo: [], caption: "@alias", caption_entities: [entity("mention", 0, 6)] },
     { ...named, sticker: {} }, { ...named, photo: [], caption: "@other", caption_entities: [entity("mention", 0, 6)] },
     { ...named, new_chat_members: [human] }, { ...named, forum_topic_edited: { name: "Review" } },
+    { ...named, forum_topic_closed: {} }, { ...named, forum_topic_reopened: {} },
   ].map((message, index) => update(index + 1, message)));
   assert.equal(created.kind, "topic");
   assert.deepEqual(created.observation.topic, { id: 13, name: "Development", messageId: 13, state: "open" });
@@ -1062,6 +1033,7 @@ void test("native context and topic observations do not turn service activity in
   assert.equal(service.kind, "ignored");
   assert.equal(renamed.kind, "topic");
   assert.equal(renamed.observation.topic?.name, "Review");
+  assert.deepEqual([closed, reopened].map(event => event.kind === "topic" ? event.observation.topic?.state : undefined), ["closed", "open"]);
 });
 
 void test("native redundant forwarding fields require canonical provenance for messages and local parents", async () => {

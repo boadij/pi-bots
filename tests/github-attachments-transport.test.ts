@@ -34,86 +34,63 @@ const redirect = (location = target, status = 302) => new Response(null, { statu
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 const image = { "content-type": "image/png" };
 
-test("one public PNG hop shares the signal, attempt and transfer limits", async () => {
-  const budget = { attempts: 1, bytes: png.length };
-  const calls: unknown[] = [];
-  const result = await downloadGitHubAttachment(asset, budget, png.length, signal, async (input, init) => {
-    calls.push([input, init]);
-    return input === asset ? redirect() : new Response(png, { headers: image });
-  });
-  assert.deepEqual(result, { status: "available", bytes: png, fileName: id + ".png" });
-  assert.deepEqual(calls, [asset, target].map(url => [url, { credentials: "omit", redirect: "manual", referrerPolicy: "no-referrer", signal }]));
-  assert.deepEqual(budget, { attempts: 0, bytes: 0 });
-});
-
 const documentUrl = "https://github.com/user-attachments/files/36289148/my%20notes.txt";
 const objectUrl = "https://objects.githubusercontent.com/github-production-repository-file-5c1aeb/123/36289148?signed=fixture";
 
-test("one public text document hop preserves the canonical safe name and transfer limits", async () => {
-  const budget = { attempts: 1, bytes: 5 };
-  const calls: unknown[] = [];
-  const result = await downloadGitHubAttachment(documentUrl, budget, 5, signal, async (input, init) => {
-    calls.push([input, init]);
-    return input === documentUrl ? redirect(objectUrl) : new Response("notes", { headers: {
+test("public redirects share one attempt, signal and transfer budget and keep the original name", async () => {
+  for (const [url, location, bytes, media, fileName] of [
+    [asset, target, png, image, id + ".png"],
+    [documentUrl, objectUrl, Buffer.from("notes"), {
       "content-type": "text/plain; charset=utf-8", "content-disposition": 'attachment; filename="other.txt"',
-    } });
-  });
-  assert.deepEqual(result, { status: "available", bytes: Buffer.from("notes"), fileName: "my_notes.txt" });
-  assert.deepEqual(calls, [documentUrl, objectUrl].map(url => [url, { credentials: "omit", redirect: "manual", referrerPolicy: "no-referrer", signal }]));
-  assert.deepEqual(budget, { attempts: 0, bytes: 0 });
-});
-
-test("document redirects require the exact raw object namespace and original ID", async () => {
-  for (const location of [objectUrl.replace("36289148", "36289149"), objectUrl.replace("objects.", "other."),
-    objectUrl.replace("5c1aeb", "other"), objectUrl.replace("/123", "/0"), objectUrl.replace("/123", "/x/../123"),
-    objectUrl.split("?")[0], objectUrl + "#fragment", target]) {
-    let calls = 0;
-    const result = await downloadGitHubAttachment(documentUrl, { attempts: 1, bytes: 100 }, 100, signal, async () => {
-      calls++;
-      return redirect(location);
+    }, "my_notes.txt"],
+  ] as const) {
+    const budget = { attempts: 1, bytes: bytes.length };
+    const calls: unknown[] = [];
+    const result = await downloadGitHubAttachment(url, budget, bytes.length, signal, async (input, init) => {
+      calls.push([input, init]);
+      return input === url ? redirect(location) : new Response(bytes, { headers: media });
     });
-    assert.deepEqual(result, failed("unavailable"));
-    assert.equal(calls, 1);
+    assert.deepEqual(result, { status: "available", bytes, fileName });
+    assert.deepEqual(calls, [url, location].map(input => [input, { credentials: "omit", redirect: "manual", referrerPolicy: "no-referrer", signal }]));
+    assert.deepEqual(budget, { attempts: 0, bytes: 0 });
   }
 });
 
-test("only a final 200 plain text document qualifies, not HTML or direct text", async () => {
-  for (const final of [redirect(objectUrl), new Response("notes", { status: 206 }), new Response("notes", { headers }),
-    new Response("notes", { headers: { "content-type": "text/html" } }), new Response("<html>login")]) {
-    let calls = 0;
-    assert.deepEqual(await downloadGitHubAttachment(documentUrl, { attempts: 1, bytes: 100 }, 100, signal,
-      async () => ++calls === 1 ? redirect(objectUrl) : final), failed("unavailable"));
-    assert.equal(calls, 2);
-  }
-  assert.deepEqual(await downloadGitHubAttachment(documentUrl, { attempts: 1, bytes: 100 }, 100, signal,
-    async () => new Response("notes")), failed("unavailable"));
-});
-
-test("only the verified raw PNG redirect for this asset is requested", async () => {
+test("redirects require the exact raw asset or document namespace and original ID", async () => {
   const locations = [target.replace("https:", "http:"), target.replace(storage, storage + ".example"),
     target.replace("//", "//user@"), target.replace(storage, storage + ":444"), target + "#", target.split("?")[0],
     target.replace("/123", "/x/../123"), target.replace("/123", "/0"), target.replace("456-", "01-"),
     target.replace(id, id.toUpperCase()), target.replace(".png", ".jpg"), target.replace("/456", "%2F456")];
-  for (const response of [...locations.map(location => redirect(location)), redirect(target, 307)]) {
-    let calls = 0;
-    const result = await downloadGitHubAttachment(asset, { attempts: 1, bytes: 100 }, 100, signal, async () => {
-      calls++;
-      return response;
-    });
-    assert.deepEqual(result, failed("unavailable"));
-    assert.equal(calls, 1);
+  const documents = [objectUrl.replace("36289148", "36289149"), objectUrl.replace("objects.", "other."),
+    objectUrl.replace("5c1aeb", "other"), objectUrl.replace("/123", "/0"), objectUrl.replace("/123", "/x/../123"),
+    objectUrl.split("?")[0], objectUrl + "#fragment", target];
+  for (const [url, redirects] of [[asset, locations], [documentUrl, documents]] as const) {
+    for (const location of redirects) {
+      let calls = 0;
+      const result = await downloadGitHubAttachment(url, { attempts: 1, bytes: 100 }, 100, signal, async () => {
+        calls++;
+        return redirect(location);
+      });
+      assert.deepEqual(result, failed("unavailable"), location);
+      assert.equal(calls, 1);
+    }
   }
 });
 
-test("PNG hop rejects further redirects, partial responses, wrong media and excess bytes", async () => {
-  for (const final of [redirect(), new Response(png, { status: 206, headers: image }),
-    new Response(png, { headers }), new Response("not PNG", { headers: image })]) {
-    let calls = 0;
-    const result = await downloadGitHubAttachment(asset, { attempts: 1, bytes: 100 }, 100, signal,
-      async () => ++calls === 1 ? redirect() : final);
-    assert.deepEqual(result, failed("unavailable"));
-    assert.equal(calls, 2);
+test("only a final 200 with matching media and content qualifies after a single redirect", async () => {
+  for (const [url, location, invalid] of [
+    [documentUrl, objectUrl, [new Response("notes", { headers }), new Response("notes", { headers: { "content-type": "text/html" } }), new Response("<html>login")]],
+    [asset, target, [redirect(), new Response(png, { status: 206, headers: image }), new Response(png, { headers }), new Response("not PNG", { headers: image })]],
+  ] as const) {
+    for (const final of invalid) {
+      let calls = 0;
+      assert.deepEqual(await downloadGitHubAttachment(url, { attempts: 1, bytes: 100 }, 100, signal,
+        async () => ++calls === 1 ? redirect(location) : final), failed("unavailable"));
+      assert.equal(calls, 2);
+    }
   }
+  assert.deepEqual(await downloadGitHubAttachment(documentUrl, { attempts: 1, bytes: 100 }, 100, signal,
+    async () => new Response("notes")), failed("unavailable"));
   const budget = { attempts: 1, bytes: 100 };
   assert.deepEqual(await downloadGitHubAttachment(asset, budget, 10, signal,
     async input => input === asset ? redirect() : new Response(png, { headers: image })), failed("too_large"));
@@ -123,15 +100,20 @@ test("PNG hop rejects further redirects, partial responses, wrong media and exce
 test("rejects unverified redirects, errors, pages and bad lengths without reading their bodies", async () => {
   const cases: ResponseInit[] = [
     { status: 302, headers: { ...headers, location: "https://example.org/?signed" } },
+    { status: 307, headers: { location: target } },
     { status: 404, headers }, { status: 206, headers }, { headers: { "content-type": "text/html" } },
     { headers: { "content-type": "application/json" } }, { headers: { ...headers, "content-length": "1x" } },
     { headers: { ...headers, "content-length": "5" } },
   ];
   for (const init of cases) {
     let cancelled = false;
+    let calls = 0;
     const budget = { attempts: 2, bytes: 10 };
-    const result = await downloadGitHubAttachment(asset, budget, 4, signal, async () =>
-      new Response(new ReadableStream({ cancel() { cancelled = true; } }), init));
+    const result = await downloadGitHubAttachment(asset, budget, 4, signal, async () => {
+      calls++;
+      return new Response(new ReadableStream({ cancel() { cancelled = true; } }), init);
+    });
+    assert.equal(calls, 1);
     assert.deepEqual(result, failed(new Headers(init.headers).get("content-length") === "5" ? "too_large" : "unavailable"));
     assert.ok(cancelled);
     assert.deepEqual(budget, { attempts: 1, bytes: 10 });
