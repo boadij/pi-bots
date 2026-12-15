@@ -2,7 +2,7 @@
 
 [Quick start](../README.md#telegram) · [Shared behavior and recovery](behavior.md) · [GitHub](github.md)
 
-Telegram uses a dedicated bot per session. Before processing user data or enrolling a group, review [data protection](#telegram-data-protection-and-retention) and [group disclosure and consent](#group-conversations).
+Telegram uses a dedicated bot per session. See [deployment responsibilities](behavior.md#deployment-responsibilities), [Telegram data protection](#telegram-data-protection-and-retention) and [group disclosure](#disclosure-and-individual-consent).
 
 ## Setup and controls
 
@@ -59,7 +59,7 @@ Visibility is not authorization or consent. Native membership transitions enroll
 ### Disclosure and individual consent
 
 > [!IMPORTANT]
-> Before adding a bot to a group or following more people, the operator must provide an accessible privacy policy and contact details, obtain appropriate individual, explicit, active and revocable consent for the intended use in that conversation, and honor withdrawal and deletion requests. Ordinary messages can start AI runs, incur inference costs, reach the configured model provider, remain in durable storage and prompt a public reply or receipt feedback. Review [Telegram developer terms](https://telegram.org/tos/bot-developers#4-3-data-scraping), [content licensing terms](https://telegram.org/tos/content-licensing) and applicable law. Consent is not permission to scrape public groups or collect AI datasets.
+> Operators are responsible for the group disclosures and individual consent required by [Telegram developer terms](https://telegram.org/tos/bot-developers#4-3-data-scraping), [content licensing terms](https://telegram.org/tos/content-licensing) and applicable law. Ordinary messages can enter model context, trigger inference and receive public replies or feedback. See [deployment responsibilities](behavior.md#deployment-responsibilities) and [Telegram data protection](#telegram-data-protection-and-retention).
 
 Pi Bots enforces reception permissions, not legal consent declarations. Under **Connected chats → group**, choose **Group message scope**, then **Follow ordinary messages from** to follow or stop following allowed people. With a single allowed sender this is a direct setting; with multiple senders select the people and apply. Expansion requires operator confirmation; narrowing does not. Direct requests remain available to allowed senders. A connected group without followed people can still supply passive bot context where covered.
 
@@ -225,14 +225,9 @@ Use documents when exact bytes matter. One file per call, no extra fields, split
 
 ## Telegram data protection and retention
 
-Before production use, assess applicable law and [Telegram Bot Developer Terms §4](https://telegram.org/tos/bot-developers#4-privacy). Provide an accessible privacy policy explaining what is collected, why, recipients (including model providers), withdrawal and deletion. Obtain individual explicit, active, revocable consent for intended use of voluntarily submitted data, including files, captions, metadata and onward disclosure. Pairing, sender authorization, following and upload grants are not substitutes for informed consent. The operator must obtain and document required consent outside Pi Bots and honor withdrawals. See [group disclosure](#disclosure-and-individual-consent).
+See [shared deployment responsibilities](behavior.md#deployment-responsibilities). Operators must assess and satisfy [Telegram Bot Developer Terms §4](https://telegram.org/tos/bot-developers#4-privacy), including privacy notices and contact details, individual explicit, active and revocable consent for intended processing and onward disclosure, withdrawal, deletion, breach notification and encryption at rest with keys stored separately where required. Consent is not permission to scrape public groups or collect AI datasets. Pairing, sender authorization, following and upload grants are not substitutes for consent. Pi Bots does not track legal consent or supply encryption.
 
-> [!IMPORTANT]
-> Use a compliant deployment with **user data encrypted at rest and keys stored separately**. Pi Bots does not supply encryption. Private permissions are not encryption; disk encryption alone does not establish compliance. Operators are responsible for access control, secure operation, breach notification and timely deletion when required.
-
-No automatic expiry or garbage collection. Budget for received files, submitted snapshots (including failed/uncertain sends) and unreferenced files from interrupted saves. Discarding, unlinking, withdrawing consent and archiving are not erasure.
-
-Plan deletion across inbox, archives, transcripts, profile artifacts, copies, provider storage and backups. Removing individual active-history artifacts breaks verification. To retire a session: resolve outstanding sends, release its assignment through settings, stop all profile writers; under exclusive control identify canonical files and matching public hard links and reservation links **before** removing them and session data. Removing one name does not erase the other links. Preserve other sessions' data, credentials and reservations. Retiring history loses receipt/deduplication evidence; never resume partial state.
+There is no automatic garbage collection of received files, submitted snapshots or unreferenced files from interrupted saves. To retire a session: resolve outstanding sends, release its assignment through settings, stop all profile writers; under exclusive control identify canonical files and matching public hard links and reservation links **before** removing them and session data. Removing one name does not erase the other links. Preserve other sessions' data, credentials and reservations. Retiring history loses receipt/deduplication evidence; never resume partial state.
 
 ## Credentials, ownership and recovery
 
