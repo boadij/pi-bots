@@ -159,7 +159,8 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const trigger = startup ? outstanding.find(r => matchesStartup(r, startup)) : undefined;
   if (startup) {
     // An existing trigger may fan in; unrelated native startup may carry only passive peers.
-    if (outstanding.length && !trigger) return;
+    // A repeated startup must not take another batch from the same trigger.
+    if (outstanding.length && (outstanding.length !== 1 || !trigger)) return;
   } else if (!steering && outstanding.length) return;
   const ordered = records.filter(r => r.status === "pending").sort((a, z) => a.receivedAt.localeCompare(z.receivedAt));
   if (!ordered.length) return;

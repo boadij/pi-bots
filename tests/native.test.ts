@@ -222,7 +222,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
     pi.on("agent_end", () => {
       lifecycle.push("end");
       if (faux.state.callCount === 1) {
-        pi.sendMessage({ customType: "fixture", content: "Continue", display: false }, { deliverAs: "followUp" });
+        pi.sendMessage({ customType: "fixture", content: "Continue", display: false }, { deliverAs: "steer" });
       }
     });
     pi.on("agent_settled", (_event, ctx) => { lifecycle.push(["settled", ctx.isIdle()]); });
