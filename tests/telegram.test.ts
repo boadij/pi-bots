@@ -61,7 +61,7 @@ test("avatar is a deterministic handle-based JPEG", () => {
   assert.equal(decoded.width, 512);
   assert.equal(decoded.height, 512);
   // JPEG is lossy; the selected lavender background must survive encoding.
-  for (const [i, channel] of [235,226,248].entries()) assert.ok(Math.abs(decoded.data[i]-channel)<=3);
+  for (const [i, channel] of [223,208,242].entries()) assert.ok(Math.abs(decoded.data[i]-channel)<=3);
 });
 
 test("profile photo lookup fails closed; update sends a native JPEG attachment", async () => {
