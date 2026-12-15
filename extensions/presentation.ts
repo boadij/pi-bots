@@ -337,7 +337,8 @@ export function statusDetails(b: SessionRuntime): string {
   if (hasTelegram(b.state)) {
     const state = b.state;
     let connection: string = operational.telegram.readiness;
-    const identity = b.telegram.run?.operation?.identity;
+    const liveIdentity = b.telegram.run?.operation?.identity;
+    const identity = liveIdentity?.botId === state.telegram.config.botId ? liveIdentity : undefined;
     let name = telegramBotLabel(identity ?? { botId: state.telegram.config.botId }, true);
     if (state.telegram.config.botId) {
       try {
@@ -411,12 +412,14 @@ export function renderStatus(b: SessionRuntime) {
     let name: string | undefined;
     if (!compact) {
       const identity = b.telegram.run?.operation?.identity;
-      let account;
-      if (!identity) {
-        try { account = b.coordinator.registry().list().find(account => account.botId === botId); }
-        catch { /* Missing credentials must not prevent status rendering. */ }
+      if (identity?.botId === botId) name = telegramBotLabel(identity);
+      else {
+        try {
+          const account = b.coordinator.registry().list().find(account => account.botId === botId);
+          if (account) name = telegramBotLabel(account);
+        } catch { /* Missing credentials must not prevent status rendering. */ }
       }
-      name = identity || account ? telegramBotLabel(identity ?? account!) : "#" + botId;
+      name ??= "#" + botId;
     }
     parts.push(render("TG", name, operational.telegram));
   }

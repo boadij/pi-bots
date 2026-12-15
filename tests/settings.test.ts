@@ -487,6 +487,10 @@ test("Browsing Telegram access and reselecting the current scope do not change p
     if (action) {
       const row = rows.find(item => item.id === action);
       assert.ok(row, "missing action: " + action);
+      if (action === config.botId) {
+        assert.equal(row.label, "@Review_bot");
+        assert.equal(row.description, "@Review_bot");
+      }
       if (action === "22") {
         assert.equal(row.label, "Jeff");
         assert.match(row.description ?? "", /Telegram ID: 22/);
