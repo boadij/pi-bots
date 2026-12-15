@@ -11,9 +11,6 @@
 > [!NOTE]
 > Pi Bots is still in early development. Breaking changes may occur. Check the [release notes](https://github.com/boadij/pi-bots/releases) before updating.
 
-> [!IMPORTANT]
-> Pi Bots is self-hosted software for experienced operators and developers. You are responsible for secure operation and compliance with applicable laws and platform terms, including privacy, consent, data protection and third-party processing. See [deployment responsibilities](docs/behavior.md#deployment-responsibilities).
-
 ## See it in action
 
 | | GitHub conversation |
@@ -77,6 +74,9 @@ On Telegram, use a separate bot per session. Use Pi Bots independently or alongs
 | `/bot-stop` | Pause communication |
 
 In `/bot-config`, [GitHub](docs/github.md#configuration-and-reception-windows) saves edits when you leave its settings. [Telegram](docs/telegram.md#setup-and-controls) applies changes immediately.
+
+> [!IMPORTANT]
+> Pi Bots is self-hosted software for experienced operators and developers. You are responsible for secure operation and compliance with applicable laws and platform terms, including privacy, consent, data protection and third-party processing. See [deployment responsibilities](docs/behavior.md#deployment-responsibilities).
 
 ## Documentation
 
