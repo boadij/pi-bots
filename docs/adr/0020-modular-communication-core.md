@@ -1,5 +1,7 @@
 # 0020: Modular communication core
 
+> **Historical record.** For the effective decision, see [0033](0033-session-architecture-and-authority.md). Original status and rationale are preserved.
+
 **Status:** Accepted; public reply tool contract superseded by [0021](0021-unified-conversation-publication.md).
 
 ## Context

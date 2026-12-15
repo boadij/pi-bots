@@ -1,5 +1,7 @@
 # 0019: Passive peer context
 
+> **Historical record.** For the effective decision, see [0037](0037-model-context-and-conversational-participation.md). Original status and rationale are preserved.
+
 **Status:** Accepted; human consent protocol superseded by [0029](0029-operator-managed-telegram-reception.md).
 
 ## Context

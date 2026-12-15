@@ -1,5 +1,7 @@
 # 0002: Outbound-only, infrastructure-free connectivity
 
+> **Historical record.** For the effective decision, see [0033](0033-session-architecture-and-authority.md). Original status and rationale are preserved.
+
 **Status:** Accepted (existing approach; provider-wide policy formalized here)
 
 ## Context

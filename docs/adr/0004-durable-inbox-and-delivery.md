@@ -1,5 +1,7 @@
 # 0004: Durable inbox and conservative delivery
 
+> **Historical record.** For the effective decision, see [0034](0034-durable-native-delivery.md). Original status and rationale are preserved.
+
 **Status:** Accepted (retrospective)
 
 ## Context

@@ -1,5 +1,7 @@
 # 0015: Recipient-side fan-in
 
+> **Historical record.** For the effective decision, see [0034](0034-durable-native-delivery.md). Original status and rationale are preserved.
+
 **Status:** Accepted; idle-only scheduling superseded by [0032](0032-native-steering-delivery.md).
 
 ## Context

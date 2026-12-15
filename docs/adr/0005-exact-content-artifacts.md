@@ -1,5 +1,7 @@
 # 0005: Stable, exact-content artifacts
 
+> **Historical record.** For the effective decision, see [0036](0036-content-integrity-and-file-exchange.md). Original status and rationale are preserved.
+
 **Status:** Accepted (retrospective)
 
 ## Context

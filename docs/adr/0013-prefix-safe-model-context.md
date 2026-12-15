@@ -1,5 +1,7 @@
 # 0013: Prefix-safe model context
 
+> **Historical record.** For the effective decision, see [0037](0037-model-context-and-conversational-participation.md). Original status and rationale are preserved.
+
 **Status:** Accepted
 
 ## Context

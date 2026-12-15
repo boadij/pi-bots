@@ -1,5 +1,7 @@
 # 0009: Independent reception and write authority
 
+> **Historical record.** For the effective decision, see [0033](0033-session-architecture-and-authority.md). Original status and rationale are preserved.
+
 **Status:** Accepted (retrospective)
 
 ## Context

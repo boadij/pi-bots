@@ -1,5 +1,7 @@
 # 0001: Session-scoped communication
 
+> **Historical record.** For the effective decision, see [0033](0033-session-architecture-and-authority.md). Original status and rationale are preserved.
+
 **Status:** Accepted (retrospective); Telegram configuration ownership superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context

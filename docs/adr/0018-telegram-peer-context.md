@@ -1,5 +1,7 @@
 # 0018: Telegram peer context
 
+> **Historical record.** For the effective decision, see [0037](0037-model-context-and-conversational-participation.md). Original status and rationale are preserved.
+
 **Status:** Superseded by [0019](0019-passive-peer-context.md)
 
 ## Context

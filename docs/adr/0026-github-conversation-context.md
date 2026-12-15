@@ -1,5 +1,7 @@
 # 0026: Request-driven GitHub conversation context
 
+> **Historical record.** For the effective decision, see [0037](0037-model-context-and-conversational-participation.md). Original status and rationale are preserved.
+
 **Status:** Accepted; startup-only association superseded by [0032](0032-native-steering-delivery.md).
 
 ## Context

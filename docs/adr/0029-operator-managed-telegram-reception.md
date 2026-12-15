@@ -1,5 +1,7 @@
 # 0029: Operator-managed Telegram reception
 
+> **Historical record.** For the effective decision, see [0038](0038-telegram-identity-policy-and-ownership.md). Original status and rationale are preserved.
+
 **Status:** Accepted; assignment-based reception policy retention superseded by [0031](0031-telegram-bot-policy.md).
 
 ## Context

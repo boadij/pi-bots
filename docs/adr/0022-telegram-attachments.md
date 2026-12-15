@@ -1,5 +1,7 @@
 # 0022: Telegram attachments and binary artifacts
 
+> **Historical record.** For the effective decision, see [0036](0036-content-integrity-and-file-exchange.md). Original status and rationale are preserved.
+
 **Status:** Accepted; workspace scope superseded by [0023](0023-local-file-upload-authorization.md).
 
 ## Context
