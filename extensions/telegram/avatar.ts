@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 
 const palette = ['f8f2e9','b978ed','35aff0','ff8429','71eac0','288df1','98f5ef','fa59a6','ffca25'];
 const rgb = (hex: string) => Buffer.from(hex, 'hex');
-const pastels = ['ebe2f8','f6dfe7','dfedea','dfe8f7','f5e9ce','e4ebd5','f4ded0','e6e6eb'];
+const pastels = ['dfd0f2','f0cad9','c9e3da','cadcf4','f0ddb3','d7e3bd','efcbb7','d9d9e3'];
 const ink = rgb('032c34'), eyes = rgb('fff8ee');
 const size = 512;
 const outline: number[][] = [[0,-35]];
