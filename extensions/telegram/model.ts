@@ -47,7 +47,7 @@ export type TelegramReactionInput = {
   context: TelegramContext;
 };
 export type SubmittedKeyboard = { assignmentId: string; rows: string[][] };
-export type TelegramKeyboardMarkup = { inline_keyboard: { text: string; callback_data: string }[][] };
+export type TelegramKeyboardMarkup = { inline_keyboard: { text: string; callback_data: string; style?: "success" }[][] };
 export type TelegramCallbackCandidate = {
   target: TelegramTarget;
   senderId: string;
@@ -155,6 +155,22 @@ export type TelegramRecord = RecordBase & {
   source: TelegramSource;
   feedback?: TelegramFeedback;
 };
+// The last confirmed selection owns the shared keyboard; older receipts remain history.
+export function telegramFeedbackRecords(records: readonly ProviderRecord[]): TelegramRecord[] {
+  const delivered = records.filter((r): r is TelegramRecord => !isGitHubRecord(r) && r.status === "delivered");
+  const latest = new Map<string, TelegramRecord>();
+  for (const r of delivered) {
+    if (!r.source.callback) continue;
+    const key = telegramReference(r.source.target);
+    const prior = latest.get(key);
+    if (!prior || (Date.parse(r.deliveredAt!) - Date.parse(prior.deliveredAt!) ||
+      Date.parse(r.receivedAt) - Date.parse(prior.receivedAt) ||
+      r.source.callback.updateId - prior.source.callback!.updateId ||
+      r.messageId.localeCompare(prior.messageId)) > 0) latest.set(key, r);
+  }
+  return delivered.filter(r => r.feedback && (!r.source.callback || latest.get(telegramReference(r.source.target)) === r));
+}
+
 export type TelegramReply = {
   provider: "telegram";
   id: string;
@@ -273,27 +289,35 @@ function validKeyboard(value: unknown): value is SubmittedKeyboard {
   return object(value) && onlyKeys(value, "assignmentId", "rows") && validAssignment(value.assignmentId) && validTelegramButtons(value.rows);
 }
 
-export function telegramKeyboardMarkup(reply: Pick<TelegramReply, "id" | "target" | "keyboard">): TelegramKeyboardMarkup | undefined {
+export function telegramKeyboardMarkup(reply: Pick<TelegramReply, "id" | "target" | "keyboard">,
+  selected?: Pick<TelegramCallback, "row" | "col">): TelegramKeyboardMarkup | undefined {
   const { keyboard } = reply;
   if (!("keyboard" in reply)) return;
   if (!validKeyboard(keyboard)) throw new Error("Invalid Telegram keyboard");
   return { inline_keyboard: keyboard.rows.map((row, i) => row.map((text, j) => ({
-    text, callback_data: "pb1:" + createHash("sha256").update(JSON.stringify([
+    text: selected?.row === i && selected.col === j ? "✓ " + text : text,
+    ...(selected?.row === i && selected.col === j && { style: "success" as const }),
+    callback_data: "pb1:" + createHash("sha256").update(JSON.stringify([
       reply.target.botId, keyboard.assignmentId, reply.id, i, j,
     ])).digest("base64url"),
   }))) };
 }
 
-export function validTelegramKeyboardMarkup(value: unknown): value is TelegramKeyboardMarkup {
+export function validTelegramKeyboardMarkup(value: unknown, allowSelected = false): value is TelegramKeyboardMarkup {
   if (!object(value) || !onlyKeys(value, "inline_keyboard") || !Array.isArray(value.inline_keyboard) || value.inline_keyboard.length > 8) return false;
   const rows: unknown[][] = [];
+  let selected = false;
   for (const row of value.inline_keyboard) {
     if (!Array.isArray(row) || row.length > 16) return false;
     const labels = [];
     for (const button of row) {
-      if (!object(button) || !onlyKeys(button, "text", "callback_data") || typeof button.callback_data !== "string" ||
+      if (!object(button) || !onlyKeys(button, "text", "callback_data", "style") || typeof button.callback_data !== "string" ||
         !/^pb1:[A-Za-z0-9_-]{43}$/.test(button.callback_data)) return false;
-      labels.push(button.text);
+      if ("style" in button) {
+        if (!allowSelected || selected || button.style !== "success" || typeof button.text !== "string" || !button.text.startsWith("✓ ")) return false;
+        selected = true;
+        labels.push(button.text.slice(2));
+      } else labels.push(button.text);
     }
     rows.push(labels);
   }
@@ -966,7 +990,10 @@ export function resolveTelegramCallback(state: TelegramState, input: TelegramCal
     if (!reply.keyboard || reply.keyboard.assignmentId !== state.telegram.config.assignmentId ||
       !withinTelegramWindow({ target, senderId, triggeredAt: reply.startedAt }, state.telegram)) return;
     const markup = telegramKeyboardMarkup(reply);
-    if (!markup || !isDeepStrictEqual(markup, input.markup)) return;
+    if (!markup || !validTelegramKeyboardMarkup(input.markup, true) || !isDeepStrictEqual(markup, {
+      inline_keyboard: input.markup.inline_keyboard.map(row => row.map(({ text, callback_data, style }) =>
+        ({ text: style ? text.slice(2) : text, callback_data }))),
+    })) return;
     for (const [row, buttons] of markup.inline_keyboard.entries()) {
       const col = buttons.findIndex(button => button.callback_data === input.data);
       if (col >= 0) return { row, col, assignmentId: reply.keyboard.assignmentId, body: buttons[col].text };
@@ -1118,7 +1145,7 @@ export function telegramHistoryValidation(ownedContent: Set<string>) {
       ((source.senderBot || source.addressing.kind === "unaddressed") && (source.forwardedFrom ||
         (source.reference !== undefined && !onlyKeys(source.reference, "origin", "messageId")))) ||
       (!source.attachment && !source.reaction && contentDigest === digest("")) ||
-      (feedback !== undefined && (source.callback || source.attachment?.status === "unavailable" || record.status !== "delivered" || !validTelegramFeedback(feedback)))) {
+      (feedback !== undefined && (source.attachment?.status === "unavailable" || record.status !== "delivered" || !validTelegramFeedback(feedback)))) {
       throw new Error("Invalid Telegram inbox record");
     }
     if (isTelegramInteraction(source) || (source.reference?.attachment && source.reference.attachment !== "unavailable")) {

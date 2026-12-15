@@ -1978,7 +1978,12 @@ test("Telegram selections retain verified context, deduplicate native queries an
   assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, observedAt: later, updateId: 102 }, []), "duplicate");
   assert.deepEqual(restored.messages[id], record);
   await assert.rejects(inbox.acceptTelegramCallback(restored, { ...input, data: markup.inline_keyboard[0][0].callback_data }, []), /duplicate conflict/);
-  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, queryId: "again", updateId: 103 }, []), "accepted");
+  const highlighted = telegramKeyboardMarkup(intent, { row: 0, col: 1 })!;
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, markup: highlighted, queryId: "again", updateId: 103 }, []), "accepted");
+  assert.equal(await inbox.readArtifact(restored.messages[telegramCallbackEventId("10", "again")]), "No");
+  const forgedMarkup = structuredClone(highlighted);
+  forgedMarkup.inline_keyboard[0][1].text = "✓ Forged";
+  assert.equal(await inbox.acceptTelegramCallback(restored, { ...input, markup: forgedMarkup, queryId: "forged" }, []), "irrelevant");
   assert.equal(matchesTelegramDelivery(record, restored.telegram, []), true);
   assert.equal(matchesTelegramDelivery(record, { ...restored.telegram, config: {
     ...restored.telegram.config, assignmentId: moved.keyboard.assignmentId,

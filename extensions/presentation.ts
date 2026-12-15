@@ -3,7 +3,7 @@ import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTermin
 import { REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isGitHubContextSource, matchesScope, reactionEmoji, type GitHubRecord } from "./github/model.ts";
 import { isGitHubRecord, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
 import {
-  telegramFeedbackRetryAt, type TelegramRecord, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
+  telegramFeedbackRetryAt, telegramFeedbackRecords, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
   type TelegramSource, type TelegramPeer, eligibleTelegramStandalone, telegramReference,
 } from "./telegram/model.ts";
 import type { SessionRuntime } from "./core/session.ts";
@@ -348,7 +348,7 @@ export function statusDetails(b: SessionRuntime): string {
         if (account && !identity) name = telegramBotLabel(account, true);
       } catch { connection = "ownership/credential unavailable"; }
     }
-    const unconfirmed = Object.values(state.messages).filter((r): r is TelegramRecord => !isGitHubRecord(r) &&
+    const unconfirmed = telegramFeedbackRecords(Object.values(state.messages)).filter(r =>
       r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted");
     const retryable = unconfirmed.filter(r => telegramFeedbackRetryAt(r.feedback) !== undefined).length;
     parts.push("Telegram: " + connection + " · " + name +
@@ -369,7 +369,7 @@ export function statusDetails(b: SessionRuntime): string {
         "\nUnsupported addressed request: " + telegramChatLabel(state.telegram.config, id) + " · message " + messageId).join("") +
       [...(b.telegram.feedbackProblems ?? [])].filter(([id]) => Object.hasOwn(state.telegram.config.chats, id)).map(([id, problem]) =>
         "\n" + telegramChatLabel(state.telegram.config, id) + ": " + problem).join("") +
-      "\nUnconfirmed delivery reactions: " + unconfirmed.length +
+      "\nUnconfirmed delivery feedback: " + unconfirmed.length +
       " (" + retryable + " retryable, " + (unconfirmed.length - retryable) + " unresolved)" +
       (b.telegram.problem ? "\n" + b.telegram.problem.detail : ""));
   }

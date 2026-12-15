@@ -3826,7 +3826,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
     return record && !isGitHubRecord(record) && record.feedback?.status === "applied" && !s.statuses.at(-1)?.includes("feedback issue");
   });
   await s.command("bot-status");
-  assert.match(s.notifications.at(-1) ?? "", /Unconfirmed delivery reactions: 1/);
+  assert.match(s.notifications.at(-1) ?? "", /Unconfirmed delivery feedback: 1/);
   assert.doesNotMatch(s.notifications.at(-1) ?? "", /Delivery reaction unavailable or uncertain/);
   s.setIdle(true);
   assert.deepEqual((await s.reply("bad", undefined, undefined, "telegram:710:-1001:12:9")).structuredContent, { status: "failed", reason: "destination_rejected" });
@@ -5141,6 +5141,7 @@ async function buttonSession(t: TestContext, answer: (id: string) => Response, h
   const offsets: unknown[] = [];
   const answers: string[] = [];
   const typing: unknown[][] = [];
+  const edits: unknown[] = [];
   let sends = 0;
   let press: ((id: number, actor?: number) => unknown) | undefined;
   const { h, s } = await standaloneSession(t, telegramFixture(async (method, body, signal) => {
@@ -5159,6 +5160,11 @@ async function buttonSession(t: TestContext, answer: (id: string) => Response, h
       return telegramOk(true);
     }
     if (method === "getChat") return telegramOk(forum);
+    if (method === "editMessageReplyMarkup") {
+      edits.push(body);
+      return telegramOk({ chat: forum, date: 1_800_000_000, from: telegramBot, message_id: 90, rich_message: { blocks: [] },
+        message_thread_id: 13, is_topic_message: true, reply_markup: body.reply_markup });
+    }
     assert.equal(method, "sendRichMessage");
     sends++;
     const message = { chat: forum, date: 1_800_000_000, from: telegramBot, message_id: 90, rich_message: { blocks: [] },
@@ -5169,7 +5175,7 @@ async function buttonSession(t: TestContext, answer: (id: string) => Response, h
       from: { ...telegramHuman, id: actor }, message, data } });
     return telegramOk(holdSend && !await registration.promise ? { ...message, reply_markup: undefined } : message);
   }));
-  return { h, s, updates, registration, offsets, answers, typing, sends: () => sends, press: () => waitFor(() => press) };
+  return { h, s, updates, registration, offsets, answers, typing, edits, sends: () => sends, press: () => waitFor(() => press) };
 }
 
 for (const verified of [true, false]) test("Telegram acknowledges before keyboard registration and waits for " +
@@ -5214,6 +5220,27 @@ for (const verified of [true, false]) test("Telegram acknowledges before keyboar
   await clock.scheduled(4000);
   assert.deepEqual(typing, [[-1001, 13]]);
   await s.agentEnd();
+});
+
+test("Telegram highlights a button only after its durable Pi receipt", async t => {
+  const { h, s, updates, press, edits } = await buttonSession(t, () => telegramOk(true));
+  assert.deepEqual((await s.execute(choiceRequest)).structuredContent, choiceResult);
+  const click = await press();
+  updates.release([click(1)]);
+  const request = await waitFor(() => h.sent[0]);
+  const entry = userEntry(request.text);
+  s.setIdle(false);
+  s.entries.push(entry);
+  await s.messageEnded("user");
+  assert.deepEqual(edits, []);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  await s.messageEnded("user");
+  const id = "telegram-callback:710:" + digest("query-1");
+  await waitFor(async () => (await s.observeState())?.messages[id]?.feedback?.status === "applied");
+  const callback = click(1) as { callback_query: { message: { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } } } };
+  const expected = structuredClone(callback.callback_query.message.reply_markup);
+  Object.assign(expected.inline_keyboard[0][1], { text: "✓ Two", style: "success" });
+  assert.deepEqual(edits, [{ chat_id: -1001, message_id: 90, reply_markup: expected }]);
 });
 
 test("expired Telegram answers do not lose choices or admit strangers", async t => {

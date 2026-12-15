@@ -163,7 +163,7 @@ async function download(response: Response, expected: number | undefined, signal
 
 export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
 type Method = "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
-  "sendRichMessage" | "sendDocument" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto";
+  "sendRichMessage" | "sendDocument" | "editMessageReplyMarkup" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
   if (body.length > 1024 || unpairedSurrogate.test(body) || !bytes.length || safeFileName(fileName) !== fileName) {
@@ -237,6 +237,9 @@ export class TelegramClient {
       throw new TelegramError("rate_limited", definitive,
         typeof retryAfter === "number" && Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined);
     }
+    // Repeating the exact markup after an interrupted edit is safe.
+    if (method === "editMessageReplyMarkup" && definitive && code === 400 && typeof data.description === "string" &&
+      /^Bad Request: message is not modified(?::|$)/.test(data.description)) return undefined;
     if (definitive) throw new TelegramError("rejected", true);
     if (response.status >= 500 || (code !== undefined && code >= 500)) throw new TelegramError("unavailable");
     return invalid();
@@ -437,6 +440,19 @@ export class TelegramClient {
     this.#checkTarget(target);
     if (await this.#call("setMessageReaction", { chat_id: Number(target.chatId), message_id: target.messageId,
       reaction: [{ type: "emoji", emoji: "👀" }] }, signal) !== true) invalid();
+  }
+
+  async editKeyboard(target: TelegramTarget, markup: TelegramKeyboardMarkup, signal?: AbortSignal): Promise<void> {
+    this.#checkTarget(target);
+    if (!validTelegramKeyboardMarkup(markup, true)) throw new TelegramError("invalid_request", true);
+    const result = await this.#call("editMessageReplyMarkup", { chat_id: Number(target.chatId), message_id: target.messageId,
+      reply_markup: markup }, signal);
+    if (result === undefined) return; // Definitive not-modified response.
+    const message = object(result);
+    const location = locator(message);
+    const author = user(message.from);
+    if (!author.bot || author.id !== target.botId || location.chatId !== target.chatId || location.messageId !== target.messageId ||
+      location.topicId !== target.topicId || !isDeepStrictEqual(message.reply_markup, markup)) invalid();
   }
 
   async publish(target: TelegramDestination, body: string, mode: TelegramPublication | TelegramUpload,
@@ -790,7 +806,7 @@ function callbackCandidate(query: ObjectValue): TelegramCallbackCandidate | unde
     const chat = object(message.chat);
     const author = user(message.from);
     if (sender.bot || !author.bot || !messageId || chatType === "channel" || (chatType === "private" && sender.id !== chatId) ||
-      !data || Buffer.byteLength(data) > 64 || !validTelegramKeyboardMarkup(message.reply_markup) ||
+      !data || Buffer.byteLength(data) > 64 || !validTelegramKeyboardMarkup(message.reply_markup, true) ||
       (chat.is_direct_messages !== undefined && boolean(chat.is_direct_messages)) || "external_reply" in message || "forward_origin" in message ||
       Object.keys(message).some(k => !ordinaryFields.has(k) && !["document", "photo", "caption", "caption_entities"].includes(k))) return;
     const isForum = chat.is_forum === undefined ? undefined : boolean(chat.is_forum);
