@@ -99,6 +99,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   const actions: unknown[] = [];
   let typingSignal: AbortSignal | undefined;
   const lifecycle: unknown[] = [];
+  const submitted = new Set<string>();
   const ok = (result: unknown) => Response.json({ ok: true, result });
   const telegramFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -230,6 +231,11 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
       blocked.push(event.input);
       return { block: true, reason: "Fixture policy denied upload" };
     });
+    const sendMessage = pi.sendMessage.bind(pi);
+    pi.sendMessage = (message, options) => {
+      sendMessage(message, options);
+      if (message.customType === "pi-bots-telegram" && typeof message.content === "string") submitted.add(digest(message.content));
+    };
     registerBot(pi, () => agentDir, undefined, undefined, telegramFetch);
   });
     runtime = created;
@@ -301,7 +307,11 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   assert.deepEqual(await diskReceipts(), expected);
   assert.deepEqual(receipts(manager.getEntries()), expected);
   enqueue(c);
-  await until(async () => (await record(3))?.status === "pending", "backlog admitted while busy");
+  await until(async () => {
+    const value = await record(3);
+    return value?.status === "dispatching" && value.envelopeDigest && submitted.has(value.envelopeDigest);
+  }, "passive context submitted while busy");
+  const textC = await exactEnvelope(3, c.message.text);
   await until(() => acknowledgements.includes(4), "busy backlog acknowledged");
   assert.equal(faux.state.callCount, 1);
   assert.deepEqual(await diskReceipts(), expected);
@@ -310,6 +320,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   release();
   await until(() => modelInputs.length === 2, "queued continuation");
   assert.ok(modelInputs[1].includes("Continue"), "hidden custom messages reach the model");
+  assert.ok(modelInputs[1].includes(textC), "passive context reaches the existing continuation");
   const continued = [...initial, "end", ["start", false], "Continue"];
   assert.deepEqual(lifecycle, continued);
   await until(() => actions.length, "private request typing during continuation");
@@ -322,7 +333,6 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   enqueue(d);
   const confirmed = await Promise.all([1, 2, 3, 4].map(delivered));
   await session.waitForIdle();
-  const textC = await exactEnvelope(3, c.message.text);
   const textD = await exactEnvelope(4, d.message.text);
   expected.push({ kind: "custom", text: textC }, { kind: "custom", text: textD });
   assert.deepEqual(await diskReceipts(), expected);
@@ -419,6 +429,35 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   assert.deepEqual(reactions, [1, 2, 3, 4, 5]);
   assert.equal(faux.getPendingResponseCount(), 0);
   assert.deepEqual(errors, []);
+
+  // Both active messages must reach Pi's steering queue before the held inference finishes.
+  const first = message(8, "Change the approach");
+  const second = message(9, "Keep the existing interface");
+  let releaseSteering!: () => void;
+  const steeringGate = new Promise<void>(resolve => { releaseSteering = resolve; });
+  const start = modelInputs.length;
+  const lifecycleStart = lifecycle.length;
+  faux.setResponses([response(steeringGate), response(), response()]);
+  const work = afterReplay.prompt("Work in progress");
+  try {
+    await until(() => modelInputs.length > start, "active local inference");
+    enqueue(first, second);
+    await until(async () => {
+      const queued = afterReplay.agent.peekQueuedMessages();
+      return queued.filter(m => m.role === "custom" && m.customType === "pi-bots-telegram").length === 2 &&
+        (await record(8))?.status === "dispatching" && (await record(9))?.status === "dispatching";
+    }, "both requests submitted before settlement");
+    assert.equal(modelInputs.length, start + 1);
+  } finally {
+    releaseSteering();
+    await work;
+  }
+  await Promise.all([delivered(8), delivered(9)]);
+  const steeringInputs = modelInputs.slice(start + 1).flat();
+  assert.ok(steeringInputs.includes(await exactEnvelope(8, first.message.text)));
+  assert.ok(steeringInputs.includes(await exactEnvelope(9, second.message.text)));
+  assert.equal(lifecycle.slice(lifecycleStart).filter(event => Array.isArray(event) && event[0] === "start").length, 1);
+  assert.deepEqual(errors, []);
 });
 
 test("native Pi appends only new GitHub context alongside its request across reopen", { timeout: 60_000 }, async t => {
@@ -437,8 +476,12 @@ test("native Pi appends only new GitHub context alongside its request across reo
   });
   const account = { id: "A", login: "sender" };
   const repository = { id: "R", nameWithOwner: "owner/repo" };
-  const github = { pin: async () => ({ account: async () => account, recheck: async () => "same",
-    repository: async () => repository, scan: async () => ({ messages: [], rejectedEdits: 0 }) }) } as unknown as Github;
+  let verificationGate: Promise<void> | undefined;
+  const github = { pin: async () => {
+    await verificationGate;
+    return { account: async () => account, recheck: async () => "same",
+      repository: async () => repository, scan: async () => ({ messages: [], rejectedEdits: 0 }) };
+  } } as unknown as Github;
   const contextSince = "2025-01-01T00:00:00.000Z";
   let state: GitHubState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
     github: { active: true, account, activatedAt: contextSince, checkpoints: {}, config: { contextSince,
@@ -469,6 +512,12 @@ test("native Pi appends only new GitHub context alongside its request across reo
   const inputs: string[][] = [];
   const errors: string[] = [];
   const expected: string[] = [];
+  const response = (hold?: Promise<void>): FauxResponseFactory => async context => {
+    inputs.push(context.messages.flatMap(m => m.role !== "user" ? [] : typeof m.content === "string" ? [m.content] :
+      m.content.flatMap(p => p.type === "text" ? [p.text] : [])));
+    if (hold) await hold;
+    return fauxAssistantMessage("Received");
+  };
   for (const [id, fresh] of [["2", [root, a]], ["4", [c]], ["5", []]] as const) {
     if (id === "5") {
       // Exercise Pi's native compacted history without a summarization call.
@@ -478,11 +527,7 @@ test("native Pi appends only new GitHub context alongside its request across reo
     await admit(id, 1, id === "2" ? [root, a] : [root, a, c]);
     const start = manager.getEntries().length;
     const calls = inputs.length;
-    faux.setResponses([async context => {
-      inputs.push(context.messages.flatMap(m => m.role !== "user" ? [] : typeof m.content === "string" ? [m.content] :
-        m.content.flatMap(p => p.type === "text" ? [p.text] : [])));
-      return fauxAssistantMessage("Received");
-    }]);
+    faux.setResponses([response()]);
     runtime = await nativeRuntime(dir, agentDir, manager, faux, pi => registerBot(pi, () => agentDir, () => github));
     await runtime.session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
     await until(() => inputs.length > calls, "GitHub request " + id);
@@ -537,6 +582,48 @@ test("native Pi appends only new GitHub context alongside its request across reo
     assert.equal(faux.state.callCount, calls + (id === "5" ? 2 : 1));
     assert.deepEqual(errors, []);
   }
+  // Gate credential verification until a local model invocation is already active.
+  // The pending request and its independently admitted snapshot must enter that run.
+  const fresh = contribution("10", "New evidence during work.");
+  await admit("6", 1, [fresh]);
+  let releaseVerification!: () => void;
+  verificationGate = new Promise<void>(resolve => { releaseVerification = resolve; });
+  let releaseModel!: () => void;
+  const hold = new Promise<void>(resolve => { releaseModel = resolve; });
+  const before = inputs.length;
+  faux.setResponses([response(hold), response()]);
+  let work: Promise<void> | undefined;
+  const snapshot = async () => JSON.parse(await readFile(join(agentDir, "pi-bots", "sessions", sessionId, "state.json"), "utf8")) as ProviderState;
+  const newContext = (saved: ProviderState) => Object.values(saved.messages).find(r => isGitHubRecord(r) && r.source.contentId === fresh.contentId);
+  try {
+    runtime = await nativeRuntime(dir, agentDir, manager, faux, pi => registerBot(pi, () => agentDir, () => github));
+    await runtime.session.bindExtensions({ mode: "rpc", onError: error => errors.push(error.error) });
+    work = runtime.session.prompt("Local work");
+    await until(() => inputs.length > before, "local inference before GitHub verification");
+    releaseVerification();
+    await until(async () => {
+      const saved = await snapshot();
+      return runtime!.session.agent.peekQueuedMessages().some(m => m.role === "custom" && m.customType === "pi-bots-github") &&
+        saved.messages["6"].status === "dispatching" && newContext(saved)?.status === "dispatching";
+    }, "request and context submitted during inference");
+    assert.equal(inputs.length, before + 1);
+  } finally {
+    releaseVerification();
+    releaseModel();
+    await work;
+  }
+  const confirmed = await until(async () => {
+    const saved = await snapshot();
+    return saved.messages["6"].status === "delivered" && newContext(saved)?.status === "delivered" ? saved : undefined;
+  }, "mid-run GitHub receipts");
+  assert.equal(inputs.length, before + 2);
+  assert.ok(inputs[before + 1].some(text => digest(text) === confirmed.messages["6"].envelopeDigest));
+  assert.ok(inputs[before + 1].some(text => digest(text) === newContext(confirmed)?.envelopeDigest));
+  assert.equal(Object.values(confirmed.messages).find(r => isGitHubRecord(r) && r.source.contentId === "8")?.status, "pending");
+  assert.deepEqual(errors, []);
+  await runtime!.dispose();
+  runtime = undefined;
+  manager = SessionManager.open(sessionFile, sessions);
   const branch = manager.createBranchedSession(manager.getLeafId()!);
   assert.ok(branch);
   assert.notEqual(manager.getSessionId(), sessionId);

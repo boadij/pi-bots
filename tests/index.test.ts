@@ -693,7 +693,7 @@ for (const interruption of ["stop", "replacement"] as const) {
   });
 }
 
-test("durably dispatches after native settlement and confirms exact receipt outside the active branch", async t => {
+test("defers non-agent busy states and confirms exact receipt outside the active branch", async t => {
   t.mock.method(globalThis, "fetch", async () => new Response("fixture", { headers: { "content-type": "application/pdf" } }));
   const message = original("msg", "@bot\n# Startup recovery\r\n末尾\n" + githubFile);
   const h = await harness(t, async (_repo, group) => group === "issue_comments" ? {
@@ -723,7 +723,7 @@ test("durably dispatches after native settlement and confirms exact receipt outs
   assert.match(submission.text, /^Attachment: .*"path":/m);
   const expected = envelope(attempted, "@bot", message.body, path, undefined, ref => session.inbox.exposedFilePath(ref));
   assert.deepEqual(Buffer.from(submission.text), Buffer.from(expected));
-  assert.deepEqual(submission.options, { deliverAs: "followUp", triggerTurn: true });
+  assert.deepEqual(submission.options, { deliverAs: "steer", triggerTurn: true });
   assert.deepEqual(submission.message, { customType: "pi-bots-github", content: expected, display: true,
     details: { source: { ...attempted.source, provider: "github" }, bodyStart: expected.length - message.body.length } });
   const entry = customEntry(submission.text);
@@ -819,7 +819,7 @@ for (const kind of ["missing", "empty", "directory", "undefined"]) test("uses th
     assert.deepEqual((await s.reply("unsaved")).structuredContent, { status: "failed", reason: "not_authorized" });
   }
   assert.equal(fallback.message, undefined);
-  assert.deepEqual(fallback.options, { deliverAs: "followUp", expandPromptTemplates: false });
+  assert.deepEqual(fallback.options, { deliverAs: "steer", expandPromptTemplates: false });
   assert.equal((await s.state())!.messages.first.envelopeDigest, digest(fallback.text));
   const entry = userEntry(fallback.text);
   s.entries.push(entry);
