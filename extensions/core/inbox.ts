@@ -218,19 +218,22 @@ export class Inbox {
     owner: BotOwner | undefined, reservation: () => BotOwner | undefined, held: boolean): Promise<"Available" | "In use" | "Unknown"> {
     try {
       if (!owner) return reservation() ? "Unknown" : held ? "In use" : "Available";
-      if (!owner.sessionFile) return "Unknown";
       const inbox = new Inbox(agentDir, owner.sessionId, owner.sessionFile);
       if (!await inbox.directoriesReady(false)) return "Unknown";
-      const transcript = await lstat(owner.sessionFile, { bigint: true });
-      if (!transcript.isFile()) return "Unknown";
       const directory = inbox.directories.at(-1)!;
       const before = await lstat(directory, { bigint: true });
       const stateFile = await lstat(inbox.statePath, { bigint: true });
-      const state = await inbox.peekState();
+      // The transcript is conversation history, not liveness evidence: Pi may
+      // not have created it yet, and a message-free session may never create
+      // one. Assignment and writer state decide availability instead.
+      const state = await inbox.readState(false);
       const config = state?.[provider]?.config;
-      if (state?.sessionFile !== owner.sessionFile || config?.assignmentId !== owner.assignmentId ||
+      if (!state || !config || config.assignmentId !== owner.assignmentId ||
           (provider === "telegram" && !state.telegram?.activatedAt) ||
           ("appId" in config ? slackAccountKey(config) : config.botId) !== botId) return "Unknown";
+      // Either identity may still be unstrengthened; two recorded paths must agree.
+      if (owner.sessionFile !== undefined && state.sessionFile !== undefined &&
+          state.sessionFile !== owner.sessionFile) return "Unknown";
       const writer = await inbox.writerInfo();
       let status: "Available" | "In use" = "Available";
       if (writer) {
@@ -242,8 +245,7 @@ export class Inbox {
         try { await lstat(inbox.writerPath); return "Unknown"; }
         catch (error) { if (!errorCode(error, "ENOENT")) return "Unknown"; }
       }
-      if (!isDeepStrictEqual(writer, await inbox.writerInfo()) ||
-          !sameFile(transcript, await lstat(owner.sessionFile, { bigint: true }))) return "Unknown";
+      if (!isDeepStrictEqual(writer, await inbox.writerInfo())) return "Unknown";
       const updatedState = await lstat(inbox.statePath, { bigint: true });
       const after = await lstat(directory, { bigint: true });
       // State commits and lock installation/removal change the session directory.
@@ -381,14 +383,14 @@ export class Inbox {
     return directoriesReady(create, paths);
   }
 
-  private validateSession(state: { sessionId?: unknown; sessionFile?: unknown }): void {
+  private validateSession(state: { sessionId?: unknown; sessionFile?: unknown }, checkSessionFile = true): void {
     if (state.sessionId !== this.sessionId ||
-      (state.sessionFile !== undefined && state.sessionFile !== this.sessionFile)) {
+      (checkSessionFile && state.sessionFile !== undefined && state.sessionFile !== this.sessionFile)) {
       throw new Error("Inbox belongs to a different Pi session");
     }
   }
 
-  private validate(state: unknown): asserts state is ProviderState {
+  private validate(state: unknown, checkSessionFile = true): asserts state is ProviderState {
     if (!object(state)) throw new Error("Invalid inbox state");
     if (state.version !== 6) throw new UnsupportedInboxVersion();
     if (!object(state.messages)) throw new Error("Invalid inbox state");
@@ -440,7 +442,7 @@ export class Inbox {
       if (!object(reply) || reply.provider !== "github") throw new Error("Invalid inbox reply");
       replies.set(id, validateGitHubReply(reply, id, state.reactionTargets, ownedContent));
     }
-    this.validateSession(state);
+    this.validateSession(state, checkSessionFile);
     const replyIndex = Object.fromEntries(replies);
     const validateContext = githubContextHistory();
     const deliveryIds = new Set<string>();
@@ -474,6 +476,13 @@ export class Inbox {
   }
 
   async peekState(): Promise<ProviderState | undefined> {
+    return this.readState(true);
+  }
+
+  // Availability may observe a file-less assignment whose persisted inbox has
+  // since strengthened its session-file identity (or vice versa); session ID
+  // validation still applies and the caller reconciles both file identities.
+  private async readState(checkSessionFile: boolean): Promise<ProviderState | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     let contents: Buffer;
     try { ({ bytes: contents } = await readRegular(this.statePath)); }
@@ -502,7 +511,7 @@ export class Inbox {
         delete policy.externalSince;
       }
     }
-    this.validate(state);
+    this.validate(state, checkSessionFile);
     return state;
   }
 

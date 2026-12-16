@@ -642,3 +642,50 @@ test("native Pi appends only new GitHub context alongside its request across reo
   assert.notEqual(manager.getSessionId(), sessionId);
   assert.equal(await new Inbox(agentDir, manager.getSessionId(), branch).loadState(), undefined);
 });
+
+test("native session-file path precedes the transcript in reservation and persisted inbox", { timeout: 60_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-availability-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const agentDir = join(dir, "agent");
+  const sessions = join(dir, "sessions");
+  await mkdir(agentDir);
+  // Real Pi SDK session creation: the session-file path is assigned before
+  // Pi persists any transcript (no message has been sent in this session).
+  const manager = SessionManager.create(dir, sessions);
+  const sessionId = manager.getSessionId();
+  const sessionFile = manager.getSessionFile()!;
+  assert.ok(sessionFile);
+  assert.equal(existsSync(sessionFile), false);
+  const botId = "710";
+  const assignmentId = randomUUID();
+  const owner = { sessionId, sessionFile, assignmentId };
+  const accounts = new TelegramAccounts(agentDir, async () => Response.json({ ok: true,
+    result: { id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot", can_join_groups: true, can_read_all_group_messages: true } }));
+  await accounts.importToken(botId + ":synthetic_native_fixture");
+  accounts.reserve(botId, owner);
+  assert.deepEqual(accounts.reservation(botId), owner);
+  const cutoff = new Date(Date.now() - 60_000).toISOString();
+  const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
+      senders: { "42": cutoff }, chats: { "42": cutoff } } } };
+  const inbox = new Inbox(agentDir, sessionId, sessionFile);
+  await inbox.saveState(state);
+  const persisted = JSON.parse(await readFile(join(agentDir, "pi-bots", "sessions", sessionId, "state.json"), "utf8")) as TelegramState;
+  assert.equal(persisted.sessionFile, sessionFile);
+  assert.equal(existsSync(sessionFile), false);
+  const availability = () => Inbox.botAvailability(agentDir, "telegram", botId, owner,
+    () => accounts.reservation(botId), false);
+  let writer = await inbox.claimWriter();
+  try {
+    assert.equal(await availability(), "In use");
+    assert.equal(writer.fence(), true);
+  } finally { await writer.close(); }
+  // Message-free exit: writer released, transcript still never created.
+  assert.equal(existsSync(sessionFile), false);
+  assert.equal(await availability(), "Available");
+  // Resume: a fresh writer makes the same assignment in use again.
+  writer = await inbox.claimWriter();
+  try { assert.equal(await availability(), "In use"); }
+  finally { await writer.close(); }
+  assert.equal(await availability(), "Available");
+});
