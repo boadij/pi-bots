@@ -17,7 +17,7 @@ import {
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
 
-type SlackReceiver = Pick<SlackRuntime, "status" | "live" | "start" | "stop" | "executing" | "activity" | "wakeFeedback" | "publish">;
+type SlackReceiver = Pick<SlackRuntime, "deliveryAccess" | "status" | "live" | "start" | "stop" | "executing" | "activity" | "wakeFeedback" | "publish">;
 type SlackConstructor = new (b: SessionRuntime, options: { accounts: SlackAccounts; wakeDelivery(): void; changed(): void }) => SlackReceiver;
 
 export type BotOperation = "activate" | "config" | "status" | "stop";
@@ -31,6 +31,7 @@ export type SessionRuntime = {
   telegram: TelegramRuntime;
   slack?: SlackReceiver;
   slackExecution?: Set<string>;
+  slackDeliveryDenied?: Set<string>;
   slackOpening?: Promise<void>;
   slackStopping?: Promise<void>;
   discord?: DiscordRuntime;
@@ -297,6 +298,7 @@ export class SessionCoordinator {
         if (runtime.status().ready) this.schedulePump(b);
       },
     });
+    b.slackDeliveryDenied = undefined;
     b.slack = runtime;
     b.slackOpening = this.openReceiver(b, "slack", runtime, undefined,
       config => accounts.bindingSnapshot(slackAccountKey(config)), slackConfig, accounts);

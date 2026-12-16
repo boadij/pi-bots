@@ -4,14 +4,14 @@ import {
   BotRegistry, BotOwnershipError, matchesBotOwner, nonce, ownerOf, sameBinding, storageError,
   type BotOwner, type BotLockInfo,
 } from '../core/bot-ownership.ts';
-import { object, onlyKeys, samePersistedValue } from '../core/model.ts';
+import { ConfigError, object, onlyKeys, samePersistedValue } from '../core/model.ts';
 import {
   classifySlackSender, isSlackAccount, isSlackAccountKey, isSlackBotId, isSlackChannelId, isSlackConfig,
   isSlackPolicy, isSlackTeamId, isSlackUserId, slackAccountKey, isSlackEventId, isSlackTs,
   type SlackAccount, type SlackConfig, type SlackIdentity, type SlackPolicy,
 } from './model.ts';
 import { downloadSlackFile } from './content.ts';
-import { SlackClient, type SlackAuthority } from './slack.ts';
+import { SlackClient, SlackError, type SlackAuthority } from './slack.ts';
 
 export type SlackOwner = BotOwner;
 export type SlackSnapshot = SlackAccount & {
@@ -68,13 +68,27 @@ export async function verifySlackSender(bot: SlackClient, account: SlackIdentity
   return classifySlackSender(event, account, user);
 }
 
+function localConversation(c: unknown, teamId: string) {
+  if (object(c) && isSlackChannelId(c.id) && c.is_archived === false && !c.is_mpim && !c.is_shared && !c.is_ext_shared &&
+    !c.is_org_shared && !c.is_pending_ext_shared && (c.context_team_id === undefined || c.context_team_id === teamId) &&
+    (c.team_id === undefined || c.team_id === teamId)) return c;
+}
+
+function channelChoice(value: unknown, teamId: string) {
+  const c = localConversation(value, teamId);
+  if (!c || !isSlackChannelId(c.id) || c.id.startsWith('D') || c.is_shared !== false || c.is_im !== false || c.is_mpim !== false ||
+    typeof c.is_member !== 'boolean' || typeof c.is_private !== 'boolean' || typeof c.name !== 'string' || !c.name.trim() ||
+    (c.is_private ? !c.is_member || (c.is_channel !== true && c.is_group !== true) :
+      !c.id.startsWith('C') || c.is_channel !== true || c.is_group)) return;
+  return { id: c.id, name: c.name, private: c.is_private, join: !c.is_member };
+}
+
 export async function verifySlackAccess(bot: SlackClient, config: SlackIdentity & { operatorId: string }, channelId: string,
   authority: SlackAuthority): Promise<boolean> {
   if (!isSlackChannelId(channelId)) return false;
   const { channel: c } = await bot.request('conversations.info', { ...authority, body: { channel: channelId } });
   authority.fence();
-  if (!object(c) || c.id !== channelId || c.is_archived !== false || c.is_mpim || c.is_shared || c.is_ext_shared ||
-    c.is_org_shared || c.is_pending_ext_shared || (c.context_team_id !== undefined && c.context_team_id !== config.teamId)) return false;
+  if (!object(c) || c.id !== channelId || !localConversation(c, config.teamId)) return false;
   if (channelId.startsWith('D')) return c.is_im === true && !c.is_user_deleted && c.user === config.operatorId &&
     isSlackUserId(c.user) && c.user !== config.userId;
   return c.is_member === true && c.is_shared === false && c.is_im === false && c.is_mpim === false &&
@@ -262,6 +276,60 @@ export class SlackAccounts {
       return { operatorId, senderIds: [], channels: [{ channelId, mode: 'addressed' }],
         writesEnabled: true, uploadsEnabled: false, activityEnabled: false };
     } finally { await lock.close(); }
+  }
+
+  async listChannels(snapshot: SlackSnapshot, cursor: string, signal: AbortSignal) {
+    const policy = snapshot.configuration.policy;
+    if (!snapshot.reservation || !policy) throw changed();
+    const includeDm = !policy.channels.some(c => c.channelId.startsWith('D'));
+    const { bot, authority } = this.connect(snapshot, signal);
+    await verifyBot(bot, authority, snapshot);
+    const page = await bot.request('conversations.list', { ...authority, body: {
+      types: 'public_channel,private_channel' + (includeDm ? ',im' : ''), exclude_archived: true, limit: 100, cursor: cursor || undefined,
+    } });
+    authority.fence();
+    const next = object(page.response_metadata) ? page.response_metadata.next_cursor : undefined;
+    if (!Array.isArray(page.channels) || (next !== undefined && typeof next !== 'string')) throw invalid();
+    const channels = page.channels.map(c => {
+      if (includeDm && object(c) && isSlackChannelId(c.id) && c.id.startsWith('D') && c.is_im === true &&
+        c.user === policy.operatorId && !c.is_user_deleted && localConversation(c, snapshot.teamId)) {
+        return { id: c.id, name: 'Operator DM', private: true, join: false };
+      }
+      return channelChoice(c, snapshot.teamId);
+    }).filter(c => c !== undefined);
+    return { channels, next };
+  }
+
+  async joinPublic(snapshot: SlackSnapshot, channelId: string, signal: AbortSignal, current: () => boolean) {
+    const policy = snapshot.configuration.policy;
+    if (!snapshot.reservation || !policy || !isSlackChannelId(channelId) || !channelId.startsWith('C')) throw changed();
+    // A live receiver already owns the operation lock. Otherwise take it for this mutation only.
+    const lock = snapshot.lock ? undefined : await this.withAuthority(snapshot,
+      () => this.#store.operationLock('runtime-' + slackAccountKey(snapshot)), signal);
+    try {
+      const { bot, authority } = this.#clients(snapshot, signal, () => current() && (!lock || lock.fence()));
+      await verifyBot(bot, authority, snapshot);
+      const options = { ...authority, body: { channel: channelId } };
+      const before = channelChoice((await bot.request('conversations.info', options)).channel, snapshot.teamId);
+      authority.fence();
+      if (!before || before.id !== channelId || before.private) throw invalid();
+      if (before.join) {
+        try {
+          const { channel } = await bot.request('conversations.join', options);
+          authority.fence();
+          const joined = channelChoice(channel, snapshot.teamId);
+          if (!joined || joined.id !== channelId || joined.private || joined.join) throw invalid();
+        } catch (error) {
+          if (error instanceof SlackError && error.code === 'missing_scope') {
+            throw new ConfigError('Invite the bot in Slack, or add channels:join to Bot Token Scopes and reinstall the app. Then select the channel again.');
+          }
+          throw error;
+        }
+        // savePolicy already verifies new grants, but unchanged grants can be rejoined too.
+        if (policy.channels.some(c => c.channelId === channelId) &&
+          !await verifySlackAccess(bot, { ...snapshot, operatorId: policy.operatorId }, channelId, authority)) throw invalid();
+      }
+    } finally { await lock?.close(); }
   }
 
   async #validate(snapshot: SlackSnapshot, policy: SlackPolicy, signal?: AbortSignal) {

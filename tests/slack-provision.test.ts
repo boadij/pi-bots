@@ -274,7 +274,8 @@ test('recovery checks the complete managed manifest before any installation', as
   }
   assert.ok(!calls.includes('apps.managedInstall'));
   settings.event_subscriptions.bot_events.reverse();
-  oauth_config.scopes.bot.reverse();
+  assert.ok(oauth_config.scopes.bot.includes('channels:join'));
+  oauth_config.scopes.bot = oauth_config.scopes.bot.filter(scope => scope !== 'channels:join').reverse();
   native.manifest = manifest;
   assert.equal((await provision.recover(pending, undefined, 'A1')).account.appId, 'A1');
 });

@@ -22,7 +22,7 @@ function fixture(t: TestContext) {
   const native = {
     auth: { team_id: 'T1', bot_id: 'B1', user_id: 'U1' },
     bot: { id: 'B1', app_id: 'A1', user_id: 'U1', deleted: false, name: 'Orbit' },
-    channel: { ...dm } as Record<string, unknown>, user: { ...human }, hello: 'A1', stopped: 0,
+    channels: [] as unknown[], channel: { ...dm } as Record<string, unknown>, user: { ...human }, hello: 'A1', stopped: 0,
   };
   t.mock.method(SlackClient.prototype, 'request', (async (method, options) => {
     options.fence();
@@ -33,6 +33,7 @@ function fixture(t: TestContext) {
       case 'files.info': return { file: { id: 'F1', name: 'a', size: 2, ims: [dm.id],
         url_private_download: 'https://files.slack.com/files-pri/T1-F1/download/a' } };
       case 'conversations.open': return { channel: { id: dm.id } };
+      case 'conversations.list': return { channels: native.channels, response_metadata: { next_cursor: 'more' } };
       case 'conversations.info': return { channel: native.channel };
       default: throw new Error('Unexpected request');
     }
@@ -170,6 +171,30 @@ test('Slack imported challenge accepts only the native human in the matching ope
   await assert.rejects(accounts.pair(s, operatorId));
   await assert.rejects(accounts.claimBinding(s, destination, result));
   assert.equal(accounts.reservation(key), undefined);
+});
+
+test('Slack channel pages expose only safe member channels and joinable public channels under current ownership', async t => {
+  const { accounts, register, native } = fixture(t);
+  const snapshot = await register();
+  const signal = new AbortController().signal;
+  await assert.rejects(accounts.listChannels(snapshot, '', signal), /assignment/);
+  const policy = await accounts.pair(snapshot, operatorId);
+  await accounts.claimBinding(snapshot, destination, policy);
+  const bound = accounts.bindingSnapshot(key);
+  const channel = { id: 'C1', name: 'projects', is_channel: true, is_private: false, is_im: false,
+    is_archived: false, is_mpim: false, is_shared: false, is_member: false };
+  native.channels = [dm, channel, { ...channel, id: 'G2', is_private: true, is_member: true },
+    ...[{ is_member: undefined }, { is_private: true }, { is_shared: true }, { is_archived: true }, { is_mpim: true },
+      { is_ext_shared: true }, { is_pending_ext_shared: true }, { context_team_id: 'T2' }, { id: 'G3' }, { id: 'D3' },
+      { is_channel: false }, { is_im: true }].map(change => ({ ...channel, ...change }))];
+  assert.deepEqual(await accounts.listChannels(bound, '', signal), { next: 'more', channels: [
+    { id: 'C1', name: 'projects', private: false, join: true }, { id: 'G2', name: 'projects', private: true, join: false },
+  ] });
+  native.channels = [dm, { ...dm, id: 'D2', user: 'U3' }];
+  const noDm = await accounts.savePolicy(bound, { ...policy, channels: [] });
+  assert.deepEqual((await accounts.listChannels(noDm, '', signal)).channels.map(c => c.id), ['D1']);
+  await accounts.release(noDm);
+  await assert.rejects(accounts.listChannels(noDm, '', signal), /assignment/);
 });
 
 test('Slack native access fails closed for ambiguous peers, shared or inaccessible channels and damaged policy', async t => {

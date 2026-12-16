@@ -94,6 +94,7 @@ export async function downloadSlackFile(client: Client, token: string, { channel
 type Upload = SlackAuthority & {
   artifact: FileArtifact; bytes: Buffer; maxBytes: number; channelId: string; threadTs?: string;
   message?: ReturnType<typeof prepareSlackMessage>;
+  beforeSubmit(): Promise<void>;
   allocated(fileId: string): Promise<void>;
 };
 
@@ -105,7 +106,7 @@ export async function uploadSlackFile(client: Client, options: Upload) {
   if (hash(bytes) !== artifact.digest) throw new SlackError();
   const filename = artifact.fileName;
   const blocks = structuredClone(options.message?.blocks);
-  const authority = { signal, fence: () => options.fence() };
+  const authority = { signal, fence: () => options.fence(), beforeSubmit: options.beforeSubmit };
   const allocation = await client.request("files.getUploadURLExternal", { ...authority, body: { filename, length: bytes.length } });
   const id = allocation.file_id;
   if (!fileId(id)) throw new SlackError(true);

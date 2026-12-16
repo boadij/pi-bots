@@ -5,7 +5,7 @@ import type { SessionCoordinator, SessionRuntime } from "../core/session.ts";
 import { oneLine, slackBotLabel } from "../presentation.ts";
 import { promptSecret, promptText, waitForPairing, type selectSettingsAction, type SettingsRow } from "../settings.ts";
 import { SlackAccounts, type SlackSnapshot } from "./accounts.ts";
-import { isSlackAppId, isSlackChannelId, isSlackUserId, slackAccountKey, type SlackPolicy } from "./model.ts";
+import { isSlackAppId, isSlackUserId, slackAccountKey, type SlackPolicy } from "./model.ts";
 import { SlackProvision, slackManagerManifest, type SlackIntent } from "./provision.ts";
 
 export type SlackControls = ReturnType<SessionCoordinator["slackControls"]>;
@@ -185,30 +185,62 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     if (dm) ctx.ui.notify("Slack Messages · " + link(s.teamId, dm.channelId), "info");
   }
 
+  async function browse(s: SlackSnapshot) {
+    const cursors = [""];
+    for (;;) {
+      guard();
+      const { channels, next } = await accounts.listChannels(s, cursors.at(-1)!, signal);
+      const more = next && !cursors.includes(next);
+      if (!channels.length && !more && cursors.length === 1) throw new ConfigError("No available Slack channels. Invite the bot to a channel and try again.");
+      const id = await choose("Channels · " + s.teamId, [
+        ...channels.map(c => ({ id: c.id, label: c.id.startsWith("D") ? c.name : "#" + clean(c.name),
+          value: c.join ? "Join" : c.private ? "Private" : "Joined", description: c.id })),
+        ...(more ? [{ id: "next", label: "Next page" }] : []),
+        ...(cursors.length > 1 ? [{ id: "back", label: "Previous page" }] : []),
+      ]);
+      if (id === "next" && next) cursors.push(next);
+      else if (id === "back") cursors.pop();
+      else return channels.find(c => c.id === id);
+    }
+  }
+
   async function conversations(s: SlackSnapshot, p: SlackPolicy): Promise<SlackPolicy | undefined> {
     const id = await choose("Conversations", [
       ...p.channels.map(c => ({ id: c.channelId, label: c.channelId, value: c.channelId.startsWith("D") ? "Operator DM" : c.mode,
         description: link(s.teamId, c.channelId) })),
-      { id: "add", label: "Add conversation", description: "Invite the bot first. Use a channel ID or your DM ID." },
+      { id: "add", label: "Add conversation", description: "Browse Slack channels. Invite the bot to private channels first." },
     ]);
     if (!id) return;
-    const channelId = id === "add" ? await input("Slack conversation ID · " + s.teamId) : id;
+    const selected = id === "add" ? await browse(s) : undefined;
+    const channelId = id === "add" ? selected?.id : id;
     if (!channelId) return;
-    if (!isSlackChannelId(channelId)) throw new ConfigError("Use a Slack conversation ID beginning with C, G or D.");
     const prior = p.channels.find(c => c.channelId === channelId);
     const dm = channelId.startsWith("D");
-    const mode = await choose(link(s.teamId, channelId), [
+    const title = selected && !dm ? "#" + clean(selected.name) + " · " + channelId : link(s.teamId, channelId);
+    const mode = await choose(title, [
       { id: "addressed", label: dm ? "Operator DM" : "Addressed only" },
       ...(!dm ? [{ id: "all", label: "Entire conversation", description: "Include ordinary eligible messages and passive peer context." }] : []),
       ...(prior ? [{ id: "remove", label: "Remove conversation" }] : []),
     ], prior?.mode);
-    if (!mode || mode === prior?.mode) return;
+    if (!mode || (mode === prior?.mode && !selected?.join)) return;
     const channels = p.channels.filter(c => c.channelId !== channelId);
     if (mode === "remove") return { ...p, channels };
     if (mode !== "addressed" && mode !== "all") return;
-    if (!await confirm("Authorize " + channelId + " for " + label(s) + "?", (mode === "all" ? "Entire conversation" : dm ? "Operator DM" : "Addressed only") +
+    const question = (selected?.join ? "Join and authorize " : "Authorize ") + (selected ? title : channelId) + " for " + label(s) + "?";
+    if (!await confirm(question, (mode === "all" ? "Entire conversation" : dm ? "Operator DM" : "Addressed only") +
       " · Senders: " + [p.operatorId, ...p.senderIds].join(", ") + (p.writesEnabled ? "\nOutgoing messages enabled." : "") +
       (p.uploadsEnabled ? " Local file uploads allowed." : ""))) return;
+    if (selected?.join) {
+      const receiver = b.slack;
+      await accounts.joinPublic(s, channelId, signal, () => {
+        guard();
+        const config = b.state?.slack?.config;
+        return !!config && slackAccountKey(config) === slackAccountKey(s) && config.assignmentId === s.reservation?.assignmentId &&
+          config.policyRevision === s.configuration.revision && config.credentialGeneration === s.generation &&
+          (!s.lock || (b.slack === receiver && !!receiver?.live()));
+      });
+      if (mode === prior?.mode) return;
+    }
     return { ...p, channels: [...channels, { channelId, mode }] };
   }
 

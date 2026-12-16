@@ -44,16 +44,32 @@ Use an app dedicated to this session. Match the managed bot configuration:
 
 - Enable Socket Mode and interactivity. Enable the agent view and writable Messages tab; leave Tasks disabled.
 - Subscribe to bot events `message.im`, `message.channels`, `message.groups`, `reaction_added` and `reaction_removed`. No separate `app_mention` subscription is needed.
-- Use bot scopes `chat:write`, `assistant:write`, `users:read`, `im:read`, `im:write`, `im:history`, `channels:read`, `channels:history`, `groups:read`, `groups:history`, `files:read`, `files:write`, `reactions:read` and `reactions:write`. Reinstall after scope changes.
+- Use bot scopes `chat:write`, `assistant:write`, `users:read`, `im:read`, `im:write`, `im:history`, `channels:read`, `channels:history`, `groups:read`, `groups:history`, `files:read`, `files:write`, `reactions:read` and `reactions:write`. Add `channels:join` only if you want Pi to join public channels. Reinstall after scope changes.
 
 Choose **Import bot** and enter the installed bot token (`xoxb-`) and an app-level token (`xapp-`, `connections:write`) from the **same app** in `/bot-config`. When pairing, send the exact challenge alone in a DM to that bot from your own account. If the two-minute prompt expires, select the registered bot to try again. Verify the workspace, bot, operator and DM in Pi before granting access. Pairing starts with the operator DM only, writes on, uploads and activity off.
 
 ## Who can reach Pi
 
-- **DM:** Only the paired human operator in the authorized one-to-one DM. Adding a channel sender does not open their DMs.
-- **Channel:** Invite the bot to a public or private channel, add its native channel ID under **Conversations** and authorize other humans by Slack member ID under **Additional senders**. Both conversation and sender must qualify. Archived, shared (including Slack Connect) and group DM conversations are unsupported.
+In the connected bot’s Slack settings, open **Conversations → Add conversation**. Browse channels by name, choose a reception mode and review the channel, senders and permissions before confirming. Pi requests pages from Slack on demand; it does not poll for channels or keep a channel catalog.
+
+- **Public channel:** If the bot is not a member, confirm **Join and authorize**. New managed apps request the optional [`channels:join` scope](https://docs.slack.dev/reference/scopes/channels.join). Without it, invite the bot in Slack and select the joined channel, or add the scope and reinstall. Already joined channels need no join scope.
+- **Private channel:** Have a member invite the bot in Slack first, then reopen the selector and authorize the channel in Pi. The bot cannot join private channels itself.
+- **DM:** Only the paired operator can use the authorized one-to-one DM. If removed, select **Operator DM** to restore it. Adding channel senders does not open their DMs.
+
+Membership alone does not grant Pi access. Both the conversation and sender must qualify. Allow other humans by Slack member ID under **Additional senders**. Archived channels, shared channels (including Slack Connect) and group DMs are unsupported.
+
+Choose how Pi receives channel messages:
+
 - **Addressed only:** Mention the bot using Slack’s user picker, not its display name. Replies also qualify when the thread root is a registered bot message or an accepted addressed message for this assignment. Mentioning the bot in a child reply does not authorize the whole thread.
 - **Entire conversation:** Ordinary messages from allowed humans can also start or steer inference. Other bots’ messages can enter as passive context only in these channels, even when they mention this bot. They cannot start inference. The bot’s own messages are excluded.
+
+### Channel access and removal
+
+To withdraw local authorization, select the existing grant under **Conversations** and choose **Remove conversation**. This does not make the bot leave Slack. Conversely, removing the bot in Slack does not erase the local grant or history. If access returns, the existing grant can apply again. Joining and saving authorization are separate steps: if setup is interrupted, check both membership in Slack and the grant in Pi.
+
+Pi rechecks Slack access once per conversation in each queued delivery batch. If access is missing or cannot be verified, accepted messages stay pending and held. Other channels can proceed. Restore membership and check the local grant; Pi retries on the next delivery opportunity, not on a polling schedule.
+
+Pi also rechecks access before posting text, allocating a file and sharing it. Removal can still race delivery or publication after a successful check. File bytes may already have reached Slack even if the final share is rejected.
 
 ### Slack destinations
 

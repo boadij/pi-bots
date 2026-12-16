@@ -206,6 +206,13 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const verified = new Set<string>();
   const discord = b.discord;
   const slack = b.slack;
+  // A pump holds session serialization. Bound both fast denials and cooldowns.
+  // Only denials carry over to a continuation; never reuse positive authority.
+  const denied = b.slackDeliveryDenied ?? new Set<string>();
+  const allowed = new Set<string>();
+  let slackBudget: AbortSignal | undefined;
+  let slackChecks = 4;
+  let deferredSlack = false;
   const run = b.telegram.run;
   const live = (r: ProviderRecord) => b.coordinator.bound(b) && !b.blocked && (isGitHubRecord(r)
     ? !!s.github?.active && b.github.poll === poll && b.github.verification === "verified" && b.github.authEpoch === authEpoch
@@ -257,6 +264,17 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       continue;
     }
     if (!live(r)) continue;
+    if (isSlackRecord(r)) {
+      const { channelId } = r.source.target;
+      if (denied.has(channelId)) {
+        b.holds.set(r.messageId, "Slack conversation access not verified");
+        continue;
+      }
+      if (!allowed.has(channelId) && (!slackChecks || slackBudget?.aborted)) {
+        deferredSlack = true;
+        continue;
+      }
+    }
     // ponytail: bound associated artifact I/O, not only successful submissions.
     const bounded = !!startup || steering && selected.length > 0;
     if (bounded && (remainingChecks-- <= 0 || bytes >= fanInBytes)) break;
@@ -322,6 +340,27 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
         continue;
       }
     }
+    if (isSlackRecord(r)) {
+      const { channelId } = r.source.target;
+      // Share a check only within this batch. Leave unavailable channels pending
+      // for a future wake, without blocking selection of unrelated work.
+      if (!allowed.has(channelId)) {
+        slackBudget ??= AbortSignal.timeout(5000);
+        if (slackBudget.aborted) {
+          deferredSlack = true;
+          continue;
+        }
+        slackChecks--;
+        const access = await slack!.deliveryAccess(channelId, slackBudget);
+        if (!live(r) || !canSubmit()) continue;
+        if (!access) {
+          denied.add(channelId);
+          b.holds.set(r.messageId, "Slack conversation access not verified");
+          continue;
+        }
+        allowed.add(channelId);
+      }
+    }
     b.holds.delete(r.messageId);
     bytes += size;
     const attempt: ProviderRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
@@ -329,6 +368,12 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     selected.push({ record: r, attempt, text, bodyStart: text.length - renderedBody.length });
     if (!startup && !steering) break;
     includeContext(r);
+  }
+  // Each continuation skips the channels already denied in this sweep. Once
+  // no unchecked work remains, only an independent wake retries those holds.
+  if (slack && b.slack === slack) {
+    b.slackDeliveryDenied = deferredSlack ? denied : undefined;
+    if (deferredSlack && slack.live() && canSubmit()) schedulePump(b);
   }
   // Both pump and startup hold serialization through submission. Reception edits share
   // that queue; local binding edits also invalidate the listener checked by live().

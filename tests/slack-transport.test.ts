@@ -99,6 +99,31 @@ test("Slack distinguishes native rejection, ambiguous writes and read outages wi
   assert.equal(writes.length, 7);
 });
 
+test("Slack checks access after the write cooldown, without sending on denied access", async t => {
+  const { connections, writes } = transport(t);
+  t.mock.timers.enable({ apis: ["Date"] });
+  const client = new SlackClient("cooldown");
+  const first = client.request(post, authority);
+  connections[0].ready();
+  connections[0].reply({}, 429, { "retry-after": "60" });
+  await assert.rejects(first, { retryAfterMs: 60_000 });
+  const beforeSubmit = async () => {
+    const result = await client.request("conversations.info", { ...authority, body: { channel: "C1" } });
+    if (!result.allowed) throw new SlackError();
+  };
+  const controller = new AbortController();
+  const waiting = client.request(post, { ...authority, beforeSubmit, signal: controller.signal });
+  controller.abort();
+  await assert.rejects(waiting, { uncertain: false });
+  assert.equal(connections.length, 1);
+  t.mock.timers.tick(60_000);
+  const pending = client.request(post, { ...authority, beforeSubmit });
+  connections[1].ready();
+  connections[1].reply({ ok: true, allowed: false });
+  await assert.rejects(pending, { uncertain: false });
+  assert.deepEqual(writes.map(w => w.path), ["/api/chat.postMessage", "/api/conversations.info?channel=C1"]);
+});
+
 test("Slack honors shared method cooldowns even during TLS and cancels waits", async t => {
   const { connections, writes } = transport(t);
   const controller = new AbortController();

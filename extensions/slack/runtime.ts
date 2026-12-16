@@ -141,6 +141,14 @@ export class SlackRuntime {
     return { signal, fence: () => { if (!this.live() || signal.aborted) throw new SlackError(); } };
   }
 
+  async deliveryAccess(channelId: string, budget: AbortSignal) {
+    if (!this.live()) return false;
+    const signal = AbortSignal.any([this.#controller.signal, budget]);
+    try {
+      return await verifySlackAccess(this.#operation!.bot, this.#config, channelId, this.#authority(signal));
+    } catch { return false; }
+  }
+
   #track<T>(task: Promise<T>) {
     this.#tasks.add(task);
     const done = () => this.#tasks.delete(task);
@@ -447,15 +455,27 @@ export class SlackRuntime {
       authority.fence();
       if (!authorizedSlackIntent(b.state!, intent)) throw new SlackError();
     };
+    const denied = new SlackError();
+    const unverified = new SlackError();
+    const beforeSubmit = async () => {
+      fence();
+      let allowed: boolean;
+      try { allowed = await verifySlackAccess(bot, this.#config, channelId, { signal, fence }); }
+      catch (error) {
+        if (error instanceof SlackError && error.retryAfterMs !== undefined) throw error;
+        throw unverified;
+      }
+      if (!allowed) throw denied;
+    };
     const reserved = await tx.reserve(b, intent, fence, failure, body, upload?.bytes);
     if (reserved) return reserved;
     return tx.submitSlack(b, intent, () => this.#owns(), fence, async allocated => {
       if (upload) {
-        const result = await uploadSlackFile(bot, { signal, fence, allocated, channelId, threadTs, message,
+        const result = await uploadSlackFile(bot, { signal, fence, beforeSubmit, allocated, channelId, threadTs, message,
           bytes: upload.bytes, artifact: intent.attachment!.artifact, maxBytes: fileLimit });
         return { ...target, ...result };
       }
-      const result = await bot.request("chat.postMessage", { signal, fence, body: { ...message, channel: channelId, thread_ts: threadTs } });
+      const result = await bot.request("chat.postMessage", { signal, fence, beforeSubmit, body: { ...message, channel: channelId, thread_ts: threadTs } });
       const native = result.message;
       if (result.channel !== channelId || !isSlackTs(result.ts) || !object(native) || native.ts !== result.ts ||
         native.thread_ts !== threadTs || native.bot_id !== this.#config.botId ||
@@ -465,7 +485,9 @@ export class SlackRuntime {
     }, (error, submitting) => {
       if (submitting && (!(error instanceof SlackError) || error.uncertain)) return undefined;
       if (error instanceof SlackError && error.retryAfterMs !== undefined) return "rate_limited";
-      return !this.live() || signal.aborted ? failure() : "write_rejected";
+      if (!this.live() || signal.aborted) return failure();
+      if (error === denied) return "destination_rejected";
+      return error === unverified ? "verification_failed" : "write_rejected";
     });
   }
 }

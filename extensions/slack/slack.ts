@@ -8,6 +8,7 @@ type Body = Record<string, unknown>;
 type Options = SlackAuthority & {
   body?: Body;
   prepared?: { bytes: Buffer; contentType: string };
+  beforeSubmit?(): Promise<void>;
   onScopes?(scopes: string[]): void;
 };
 export type SlackEnvelope = { type: string; envelope_id: string; body: Body; ack(): Promise<void> };
@@ -144,6 +145,9 @@ export class SlackClient {
           continue;
         }
         cooldowns.delete(key);
+        // Reverify after every cooldown, including a new limit observed during TLS.
+        // submit still fences local authority synchronously before flushing bytes.
+        if (options.beforeSubmit) await options.beforeSubmit();
         const result = await submit(this.#token, key, request, options);
         if (result) return result;
       }

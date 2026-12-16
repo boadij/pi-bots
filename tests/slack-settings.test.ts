@@ -12,7 +12,7 @@ import { selectSettingsAction } from "../extensions/settings.ts";
 import { SlackAccounts, slackConfig } from "../extensions/slack/accounts.ts";
 import { SlackProvision, type SlackIntent } from "../extensions/slack/provision.ts";
 import { slackSettings, type SlackControls } from "../extensions/slack/settings.ts";
-import { SlackClient } from "../extensions/slack/slack.ts";
+import { SlackClient, SlackError } from "../extensions/slack/slack.ts";
 
 initTheme("dark");
 const manager = { teamId: "T1", userId: "U2" };
@@ -25,7 +25,10 @@ function setup(t: TestContext) {
   const accounts = new SlackAccounts(dir);
   const prompts: string[] = [], secrets: string[] = [], inputs: string[] = [], screens: string[] = [];
   const answers: boolean[] = [];
-  const edits: string[][] = [];
+  const channel = { id: "C1", name: "planning", is_channel: true, is_private: false, is_im: false,
+    is_mpim: false, is_archived: false, is_shared: false, is_member: true };
+  const native = { channel, joins: 0, pages: [] as unknown[], fail: "", beforeJoin: async () => {} };
+  const edits: string[][] = [], navigation: string[][] = [];
   const ui = {
     notify(message: string) { prompts.push(message); },
     async confirm(title: string, details: string) { prompts.push(title + " " + details); return answers.shift() ?? false; },
@@ -50,7 +53,7 @@ function setup(t: TestContext) {
         assert.match(screens.at(-1) ?? "", /Enter Create and install/);
         prompts.push("Edit name");
       }
-      for (const key of edit ?? [secret ? "\r" : "\x1b"]) component.handleInput?.(key);
+      for (const key of edit ?? navigation.shift() ?? [secret ? "\r" : "\x1b"]) component.handleInput?.(key);
       return result;
     },
   };
@@ -69,9 +72,20 @@ function setup(t: TestContext) {
       case "bots.info": return { bot: { id: "B1", user_id: "U1", app_id: "A1", deleted: false, name: "Orbit" } };
       case "users.info": return { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false } };
       case "conversations.open": return { channel: { id: "D1" } };
+      case "conversations.list":
+        native.pages.push(options.body?.cursor);
+        if (options.body?.cursor === "page2=") return { channels: [{ ...channel, id: "C2", name: "other" }] };
+        return { channels: [channel], response_metadata: { next_cursor: "page2=" } };
+      case "conversations.join":
+        await native.beforeJoin();
+        options.fence();
+        native.joins++;
+        if (native.fail === "scope") throw new SlackError(false, "missing_scope");
+        channel.is_member = native.fail !== "removed";
+        return { channel: { ...channel, id: native.fail === "mismatch" ? "C2" : channel.id, is_member: true } };
       case "conversations.info": return { channel: options.body?.channel === "D1" ?
         { id: "D1", is_im: true, is_archived: false, user: "U2" } :
-        { id: "C1", is_channel: true, is_im: false, is_mpim: false, is_archived: false, is_shared: false, is_member: true } };
+        channel };
       default: throw new Error("Unexpected request");
     }
   }) satisfies SlackClient["request"]);
@@ -85,7 +99,7 @@ function setup(t: TestContext) {
   }, b, signal, controls);
   const view = () => slackSettings(selectSettingsAction, b, signal, controls);
   const register = () => accounts.importTokens("xoxb-test", "xapp-test");
-  return { accounts, b, run, register, view, prompts, secrets, inputs, answers, screens, edits };
+  return { accounts, b, run, register, view, prompts, secrets, inputs, answers, screens, edits, native, navigation };
 }
 
 test("Slack import masks both tokens, waits for a DM and requires confirmation before assignment", async t => {
@@ -110,6 +124,60 @@ test("Slack import masks both tokens, waits for a DM and requires confirmation b
   assert.doesNotMatch(f.screens.join(" "), /xoxb-test|xapp-test/);
 });
 
+async function connected(t: TestContext) {
+  const f = setup(t);
+  await f.register();
+  const snapshot = f.accounts.bindingSnapshot("T1-A1");
+  await f.accounts.claimBinding(snapshot, { sessionId: "local", sessionFile: "/local" }, await f.accounts.pair(snapshot, manager.userId));
+  const bound = f.accounts.bindingSnapshot("T1-A1");
+  f.b.state!.slack = { config: slackConfig(bound), active: false };
+  f.native.channel.is_member = false;
+  return { ...f, bound };
+}
+
+test("Slack channel selector fits constrained settings and cancels without joining", async t => {
+  const f = await connected(t);
+  f.navigation.push(["\r"], ["\x1b[B", "\r"], ["\x1b"]);
+  await f.view();
+  assert.ok(f.screens.filter(screen => screen.includes("#planning")).length >= 3);
+  assert.equal(f.native.joins, 0);
+  assert.deepEqual(f.accounts.bindingSnapshot("T1-A1").configuration, f.bound.configuration);
+});
+
+test("Slack join is explicit, guarded at submission and cannot grant from a join receipt", async t => {
+  const f = await connected(t);
+  const choose = () => f.run("scope", "add", "C1", "addressed");
+  await choose();
+  assert.equal(f.native.joins, 0);
+  assert.match(f.prompts.join(" "), /Join and authorize #planning · C1/);
+  for (const fail of ["scope", "removed", "mismatch"]) {
+    f.native.fail = fail;
+    f.answers.push(true);
+    await assert.rejects(choose(), fail === "scope" ? /channels:join.*reinstall/ : /membership/);
+    assert.deepEqual(f.accounts.bindingSnapshot("T1-A1").configuration, f.bound.configuration);
+    f.native.channel.is_member = false;
+  }
+  f.native.fail = "";
+  f.native.beforeJoin = async () => { await f.accounts.savePolicy(f.bound, { ...f.bound.configuration.policy!, uploadsEnabled: true }); };
+  f.answers.push(true);
+  await assert.rejects(choose(), /assignment/);
+  assert.equal(f.native.joins, 3);
+});
+
+test("Slack joins under the live receiver lock without pausing or replacing DM access", async t => {
+  const f = await connected(t);
+  const op = await f.accounts.open(f.bound);
+  try {
+    f.b.state!.slack!.active = true;
+    f.b.slack = { live: op.fence } as SessionRuntime["slack"];
+    f.answers.push(true);
+    await f.run("scope", "add", "C1", "addressed");
+    assert.equal(f.native.joins, 1);
+    assert.deepEqual(f.b.state!.slack!.config.channels, [...f.bound.configuration.policy!.channels, { channelId: "C1", mode: "addressed" }]);
+    assert.equal(f.b.state!.slack!.active, true);
+  } finally { await op.close(); }
+});
+
 test("Slack move is explicit, paused grants verify membership and local removal follows disconnect", async t => {
   const f = setup(t);
   await f.register();
@@ -120,9 +188,11 @@ test("Slack move is explicit, paused grants verify membership and local removal 
   f.answers.push(true, true, true);
   await f.run("T1-A1");
   assert.equal(f.accounts.reservation("T1-A1")?.sessionId, "local");
-  f.inputs.push("C2", "C1");
-  await assert.rejects(f.run("toggle", "scope", "add", "all"), /membership/);
-  await f.run("scope", "add", "all");
+  await assert.rejects(f.run("toggle", "scope", "add", "next", "C2", "all"), /membership/);
+  assert.deepEqual(f.native.pages, [undefined, "page2="]);
+  f.native.channel.is_private = true;
+  await f.run("scope", "add", "C1", "all");
+  assert.equal(f.native.joins, 0);
   assert.equal(f.b.state?.slack?.active, false);
   assert.deepEqual(f.b.state?.slack?.config.channels.at(-1), { channelId: "C1", mode: "all" });
   f.answers.push(true, true);

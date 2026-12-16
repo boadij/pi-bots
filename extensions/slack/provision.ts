@@ -26,7 +26,7 @@ export function slackManifest(name: string) {
       app_home: { messages_tab_enabled: true, messages_tab_read_only_enabled: false, agent_tasks_enabled: false },
     },
     oauth_config: { scopes: { bot: ['chat:write', 'assistant:write', 'users:read', 'im:read', 'im:write', 'im:history',
-      'channels:read', 'channels:history', 'groups:read', 'groups:history', 'files:read', 'files:write', 'reactions:read', 'reactions:write'] } },
+      'channels:read', 'channels:join', 'channels:history', 'groups:read', 'groups:history', 'files:read', 'files:write', 'reactions:read', 'reactions:write'] } },
     settings: { socket_mode_enabled: true, interactivity: { is_enabled: true },
       event_subscriptions: { bot_events: ['message.im', 'message.channels', 'message.groups', 'reaction_added', 'reaction_removed'] } },
   };
@@ -336,8 +336,13 @@ async function verifyManaged(client: SlackClient, authority: SlackAuthority, app
   const { manifest } = await client.request('apps.manifest.export', { ...authority, body: { app_id: appId } });
   const name = object(manifest) && object(manifest.display_information) && manifest.display_information.name;
   if (!validName(name)) throw new Error('Slack managed application mismatch.');
-  if (expectedName !== undefined && !samePersistedValue(canonical(manifest), canonical(slackManifest(expectedName)))) {
-    throw new Error('Slack managed application mismatch.');
+  if (expectedName !== undefined) {
+    const actual = canonical(manifest), expected = slackManifest(expectedName);
+    if (!samePersistedValue(actual, canonical(expected))) {
+      // An unresolved create may predate optional public-channel joining.
+      expected.oauth_config.scopes.bot = expected.oauth_config.scopes.bot.filter(scope => scope !== 'channels:join');
+      if (!samePersistedValue(actual, canonical(expected))) throw new Error('Slack managed application mismatch.');
+    }
   }
   return name;
 }

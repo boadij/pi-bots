@@ -38,6 +38,7 @@ async function fixture(t: TestContext) {
     closing = false;
     live() { return !this.closing; }
     status() { return { ready: this.live(), problem: undefined, coverage: "" }; }
+    async deliveryAccess() { return false; }
     executing() {}
     activity() {}
     wakeFeedback() {}

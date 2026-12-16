@@ -65,14 +65,15 @@ test("Slack file acquisition checks source, identity and bounds before exposing 
 });
 
 const upload = { ...authority, artifact, maxBytes: 2, channelId: "C1", threadTs: "1700000000.000001", bytes: original,
-  async allocated() {} };
+  async beforeSubmit() {}, async allocated() {} };
 
 test("Slack records allocation before sending immutable bytes without bearer and sharing once", async t => {
   const { writes } = files(t);
   const bytes = Buffer.from(original);
   const message = prepareSlackMessage("Report");
   const calls: string[] = [];
-  const result = await uploadSlackFile({ async request(method, { body }) {
+  const result = await uploadSlackFile({ async request(method, { body, beforeSubmit }) {
+    await beforeSubmit!();
     calls.push(method);
     if (method === "files.getUploadURLExternal") {
       assert.deepEqual(body, { filename: artifact.fileName, length: 2 });
@@ -82,12 +83,12 @@ test("Slack records allocation before sending immutable bytes without bearer and
     assert.deepEqual(writes[0].options.headers, { "Content-Type": "application/octet-stream", "Content-Length": 2 });
     assert.deepEqual(body, { files: [{ id: file.id, title: artifact.fileName }], channel_id: "C1", thread_ts: upload.threadTs, blocks: message.blocks });
     return { files: [{ id: file.id }] };
-  } }, { ...upload, bytes, message, async allocated(id) {
+  } }, { ...upload, bytes, message, async beforeSubmit() { calls.push("check:" + writes.length); }, async allocated(id) {
     calls.push(id);
     assert.equal(writes.length, 0);
     bytes.fill(1);
   } });
-  assert.deepEqual(calls, ["files.getUploadURLExternal", "F1", "files.completeUploadExternal"]);
+  assert.deepEqual(calls, ["check:0", "files.getUploadURLExternal", "F1", "check:1", "files.completeUploadExternal"]);
   assert.deepEqual(result, { fileId: file.id });
 });
 

@@ -66,7 +66,7 @@ See the [Discord guide](docs/discord.md) for installation, DMs, threads and the 
 
 1. [Set up a private workspace manager](docs/slack.md#workspace-manager) once, or bring a dedicated Slack app.
 2. In a saved Pi session, open `/bot-config` → **Slack** to create or import a bot. Review the operator and DM, then confirm the connection to activate it.
-3. Message the bot in Slack. To use a channel, [invite the bot and authorize the conversation](docs/slack.md#who-can-reach-pi).
+3. Message the bot in Slack. To use a channel, [select and authorize it in Pi](docs/slack.md#who-can-reach-pi). Invite the bot to private channels first.
 
 Keep Pi running; terminated sessions cannot receive requests. All connections to the same session share model context, not separate privacy boundaries.
 
