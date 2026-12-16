@@ -2003,6 +2003,39 @@ test("session writer claims are exclusive, exact-marker recovery fences the old 
   } finally { await first.close(); }
 });
 
+test("bot availability observes the matching assignment without changing state or writer ownership", async t => {
+  const { inbox, dir, state, sessionId, sessionFile, sessionDir, statePath } = await fixture(t);
+  const paused = telegramBinding(state);
+  paused.telegram.active = false;
+  const { botId, assignmentId } = paused.telegram.config;
+  const owner = { sessionId, sessionFile, assignmentId };
+  let reservation = owner;
+  const availability = () => Inbox.botAvailability(dir, "telegram", botId, owner, () => reservation, false);
+  assert.equal(await availability(), "Unknown");
+  assert.equal(await Inbox.botAvailability(dir, "telegram", botId, undefined, () => undefined, true), "In use");
+  await inbox.saveState(paused);
+  assert.equal(await availability(), "Unknown"); // Pi has not written its transcript yet.
+  await writeFile(sessionFile, "transcript fixture");
+  const original = await readFile(statePath);
+  const writer = await inbox.claimWriter();
+  try {
+    assert.equal(await availability(), "In use");
+    reservation = { ...owner, assignmentId: crypto.randomUUID() };
+    assert.equal(await availability(), "Unknown");
+    reservation = owner;
+    assert.equal(writer.fence(), true);
+  } finally { await writer.close(); }
+  assert.equal(await availability(), "Available");
+  const lock = join(sessionDir, "writer.lock");
+  await mkdir(lock);
+  assert.equal(await availability(), "Unknown");
+  assert.deepEqual(await readdir(lock), []);
+  assert.deepEqual(await readFile(statePath), original);
+  await writeFile(statePath, "{");
+  assert.equal(await availability(), "Unknown");
+  assert.equal(await readFile(statePath, "utf8"), "{");
+});
+
 test("current inbox rejects unsupported fields and missing artifact aliases or assignment IDs", async t => {
   const { inbox, state, statePath } = await fixture(t);
   await inbox.acceptGitHub(state, message);

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { Inbox } from "../core/inbox.ts";
 import { hasTelegram, type BoundTelegramState, ConfigError } from "../core/model.ts";
 import {
   conversationSince, disconnectTelegramChat, eligibleActivityChat, telegramPeerSince, updateConversationSenders,
@@ -58,11 +59,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     hasTelegram(b.state) && b.state.telegram.config.botId === botId && matchesTelegramOwner(reservation, telegramOwner(b)) ? b.state : undefined;
   const sameSession = (assignment: TelegramOwner | undefined) => !!assignment && assignment.sessionId === b.id &&
     (!assignment.sessionFile || assignment.sessionFile === b.file);
-  const accountCondition = (account: TelegramAccount | undefined, reservation: TelegramOwner | undefined,
+  const accountCondition = async (botId: string, account: TelegramAccount | undefined, reservation: TelegramOwner | undefined,
     state: BoundTelegramState | undefined, held: boolean) =>
     !account ? "Token missing" : account.needsAttention ? "Token needs verification" :
       state ? held ? "Connection interrupted" : undefined : sameSession(reservation) ? "Setup incomplete" :
-        reservation ? "Assigned elsewhere" : held ? "In use" : "Available";
+        Inbox.botAvailability(b.coordinator.agentDir(), "telegram", botId, reservation, () => accounts.reservation(botId, { readOnly: true }), held);
   const groupUrl = (account: TelegramAccount) => telegramLive(b, b.telegram.run) &&
     b.telegram.run?.operation?.identity.canJoinGroups && telegramReady(currentBinding(account.botId)) ?
     "https://t.me/" + account.username + "?startgroup" : undefined;
@@ -488,7 +489,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const lock = accounts.staleLocks().find(l => l.name === "runtime-" + botId);
       const blocked = !!lock && !(state && b.telegram.run);
       const moved = hasTelegram(b.state) && b.state.telegram.config.botId === botId && !state;
-      const condition = accountCondition(account, reservation, state, blocked);
+      const condition = await accountCondition(botId, account, reservation, state, blocked);
       const title = "Telegram › " + name + (condition ? " · " + condition : "");
       const rows: SettingsRow[] = [];
       const view = snapshot && !blocked && (!state || state.telegram.activatedAt) ? editor(snapshot) : undefined;
@@ -644,14 +645,17 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const locks = accounts.staleLocks();
       const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId),
         ...(hasTelegram(b.state) ? [b.state.telegram.config.botId] : [])])];
-      const rows = ids.map(botId => {
+      const rows = await Promise.all(ids.map(async botId => {
         const account = registered.find(a => a.botId === botId);
         const reservation = reservations.find(r => r.botId === botId)?.reservation;
         const state = currentBinding(botId, reservation);
         const held = locks.some(l => l.name === "runtime-" + botId) && !(state && b.telegram.run);
+        const condition = await accountCondition(botId, account, reservation, state, held);
         return { id: botId, label: account ? listLabel(account, registered) : "Bot " + botId,
-          value: (accountCondition(account, reservation, state, held) ?? settingsStatus(b, "telegram")) + " ›", description: account && "@" + account.username };
-      });
+          rank: state ? 0 : condition === "Available" ? 1 : 2,
+          value: (condition ?? settingsStatus(b, "telegram")) + " ›", description: account && "@" + account.username };
+      }));
+      rows.sort((a, b) => a.rank - b.rank);
       const action = await choose("Pi Bots settings › Telegram · Changes apply immediately", [
         ...rows, { id: "create", label: "Create new bot" },
         { id: "import", label: "Import existing bot", description: "Register a bot using its token, then connect it to this session." },

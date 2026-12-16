@@ -235,8 +235,8 @@ export class BotRegistry {
   }
 
   // These are held locks, not proof of stale processes. Never recover based on PID or age alone.
-  staleLocks(): BotLockInfo[] {
-    this.ensure();
+  staleLocks(readOnly = false): BotLockInfo[] {
+    this.ensure(readOnly);
     return readdirSync(this.root).filter(name => name === 'registry.lock' || this.#operationName(name))
       .flatMap(name => this.lockInfo(name) ?? []);
   }
