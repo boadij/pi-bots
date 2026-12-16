@@ -178,9 +178,13 @@ test('forget preserves child accounts and pending operations without fallback', 
 test('uncertain create blocks replay; recovery requires exact manager-scoped export and verified bot', async t => {
   const { provision, native, calls, failures, restart, accounts } = fixture(t);
   await provision.configure(undefined, token, approve);
-  failures.set('apps.manifest.create', new SlackError(false, 'invalid_manager_app'));
-  await assert.rejects(provision.create('Orbit'), /invalid_manager_app/);
-  assert.equal(provision.status().pending, undefined);
+  const rejection = new SlackError(false, 'invalid_manager_app');
+  rejection.message = token;
+  failures.set('apps.manifest.create', rejection);
+  await assert.rejects(provision.create('Orbit'), error => error instanceof ConfigError &&
+    /invalid_manager_app.*enrollment.*home workspace/.test(error.message) && !error.message.includes(token));
+  assert.equal(restart().status().pending, undefined);
+  assert.deepEqual(calls, ['auth.test', 'auth.test', 'apps.manifest.create']);
   failures.set('apps.manifest.create', new SlackError(true));
   await assert.rejects(provision.create('Orbit'), /unknown/);
   await assert.rejects(restart().create('Orbit'), /pending/);
