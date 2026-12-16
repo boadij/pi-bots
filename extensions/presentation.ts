@@ -10,6 +10,7 @@ import {
   telegramFeedbackRetryAt, telegramFeedbackRecords, telegramPeerSince, telegramConversationSnapshot, type TelegramConfig, addedTelegramReactions,
   type TelegramSource, type TelegramPeer, eligibleTelegramStandalone, telegramReference,
 } from "./telegram/model.ts";
+import { botVersion } from "./version.ts";
 import type { SessionRuntime } from "./core/session.ts";
 
 export const configMessageType = "pi-bots-config";
@@ -338,7 +339,7 @@ export function settingsStatus(b: SessionRuntime, provider: ProviderId) {
 export function statusSummary(b: SessionRuntime, { github, telegram, discord, slack, inbox } = operationalStatus(b)) {
   return "GitHub: " + readinessLabel(github) + " · Telegram: " + readinessLabel(telegram) + " · Discord: " + readinessLabel(discord) +
     (b.state?.slack || slack.history ? " · Slack: " + readinessLabel(slack) : "") +
-    (inbox.pending ? " · " + inbox.pending + " pending" : "") + (inbox.dispatching ? " · " + inbox.dispatching + " dispatching" : "");
+    (inbox.pending ? " · " + inbox.pending + " pending" : "") + (inbox.dispatching ? " · " + inbox.dispatching + " dispatching" : "") + "\nPi Bots " + botVersion;
 }
 
 function historyDetails({ inbox, replies, uncertainReplies, unreviewed }: ReturnType<typeof operationalStatus>) {

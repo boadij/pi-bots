@@ -30,7 +30,7 @@ export type SettingsDraft = {
 };
 type Options = {
   signal: AbortSignal;
-  lifecycle?: { label(): string; status(): string; saveStarts(): boolean; run(draft: SettingsDraft): Promise<string | undefined> };
+  lifecycle?: { label(): string; saveStarts(): boolean; run(draft: SettingsDraft): Promise<string | undefined> };
   remove?: () => Promise<boolean>;
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
@@ -408,10 +408,8 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         ] : []),
         ...(remove ? [actionRow("remove", "Disconnect from session", "", "Remove session settings; keep history and CLI credentials.")] : []),
       ];
-      const header = new Text("", 0, 0);
-      const refresh = () => header.setText(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
-        (lifecycle ? " · " + lifecycle.status() : "") + " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"));
-      refresh();
+      const header = new Text(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
+        " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"), 0, 0);
       const list = actionList(items, rows, () => finish({ kind: "close" }));
       if (selected) list.selectItem(selected);
       const container = new Container();

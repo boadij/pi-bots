@@ -96,6 +96,8 @@ Telegram notices include observed bot profile, verified operator, known authoriz
 
 ## Inbox and recovery
 
+Settings (`/bot-config`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.
+
 Run `/bot-status`. Select a pending, held or uncertain item to inspect it, or **Details** for diagnostics. With no inspectable work, no interactive UI or another active command, status reports diagnostics without opening a menu. Viewing a message/context is read-only. Work being delivered is not editable. Recovery actions require the session writer and functioning storage.
 
 | What you see | Next action |
