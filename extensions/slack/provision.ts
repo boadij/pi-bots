@@ -169,6 +169,9 @@ export class SlackProvision {
     catch (error) {
       if (!(error instanceof SlackError) || error.uncertain || error.code === 'failed_generating_app_token') throw uncertain();
       await this.#save(state, authority);
+      if (method === 'apps.manifest.create' && (error.code === 'invalid_manifest' || error.code === 'invalid_app')) {
+        throw new ConfigError('Slack rejected the app configuration. If your custom name contains symbols, try using only letters and spaces.');
+      }
       if (method === 'apps.manifest.create' && error.code === 'invalid_manager_app') {
         throw new ConfigError('Slack rejected app creation (invalid_manager_app). Check manager app enrollment and manager support in its home workspace.');
       }

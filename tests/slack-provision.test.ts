@@ -175,6 +175,21 @@ test('forget preserves child accounts and pending operations without fallback', 
   assert.deepEqual(provision.status(), state);
 });
 
+test('definitive app configuration rejections offer conditional name guidance without exposing details or replaying', async t => {
+  const { provision, calls, failures, restart } = fixture(t);
+  await provision.configure(undefined, token, approve);
+  for (const code of ['invalid_manifest', 'invalid_app']) {
+    const rejection = new SlackError(false, code);
+    rejection.message = token;
+    failures.set('apps.manifest.create', rejection);
+    calls.length = 0;
+    await assert.rejects(provision.create('Orbit'), error => error instanceof ConfigError &&
+      /Slack rejected the app configuration\. If your custom name contains symbols, .*letters and spaces/.test(error.message) && !error.message.includes(token));
+    assert.equal(restart().status().pending, undefined);
+    assert.deepEqual(calls, ['auth.test', 'apps.manifest.create']);
+  }
+});
+
 test('uncertain create blocks replay; recovery requires exact manager-scoped export and verified bot', async t => {
   const { provision, native, calls, failures, restart, accounts } = fixture(t);
   await provision.configure(undefined, token, approve);

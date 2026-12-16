@@ -7,7 +7,7 @@ const managedBotNames = [
   'Bit', 'Hex', 'Cherry', 'Apple', 'Berry', 'Prime', 'Vector', 'Arc', 'Axis', 'Tau', 'Ion',
 ];
 
-export function suggestBotName() {
+export function suggestBotName(separator = ' · ') {
   const nickname = managedBotNames[randomInt(managedBotNames.length)];
-  return { nickname, displayName: nickname + ' · Pi Bots' };
+  return { nickname, displayName: nickname + separator + 'Pi Bots' };
 }

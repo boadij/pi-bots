@@ -268,7 +268,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
   async function create(team: string) {
     guard();
     const name = await promptText(ctx, signal, "New Slack app · " + team + " · Message, file and reaction access\nBot name (1–35 characters)",
-      suggestBotName().displayName, "Create and install");
+      suggestBotName(" ").displayName, "Create and install");
     guard();
     if (!name) return;
     if (name.length > 35 || /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(name)) throw new ConfigError("Use a printable Slack name of up to 35 characters.");
