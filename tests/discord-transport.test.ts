@@ -87,6 +87,29 @@ test("Discord carries first bucket reset across identity verification and rotati
   assert.equal(writes[1].path, "/api/v10/channels/222/messages");
 });
 
+test("Discord keeps an active channel turn when another channel discovers the bucket", async t => {
+  const { connections, events, writes } = transport(t);
+  const client = new DiscordClient("discovery", "4");
+  const first = client.request("POST", path, authority);
+  connections[0].ready();
+  const other = client.request("POST", "/channels/222/messages", authority);
+  connections[1].ready();
+  connections[1].reply(200, { "x-ratelimit-bucket": "messages" });
+  await other;
+
+  const resumed = once(events, "connected");
+  const queued = client.request("POST", path, authority);
+  connections[2]?.ready();
+  assert.equal(writes.length, 2);
+  connections[0].reply(200, { "x-ratelimit-bucket": "messages" });
+  await first;
+  await resumed;
+  connections[2].ready();
+  connections[2].reply(200);
+  await queued;
+  assert.equal(writes.length, 3);
+});
+
 test("Discord retries only definite 429 under fresh authority; callbacks bypass global waits without credentials", async t => {
   const { connections, writes, events } = transport(t);
   const client = new DiscordClient("limited", "3");

@@ -42,11 +42,19 @@ type Route = ReturnType<typeof route>;
 class Limits {
   readonly hashes = new Map<string, string>();
   readonly resets = new Map<string, number>();
-  readonly busy = new Map<string, AbortController>();
+  readonly active = new Map<Route, AbortController>();
   global = 0;
 
   bucket(r: Route) {
     return (this.hashes.get(r.key) ?? r.key) + ":" + r.major;
+  }
+
+  // Another major resource can discover a hash while a turn is in flight.
+  busy(r: Route) {
+    const key = this.bucket(r);
+    for (const [other, turn] of this.active) {
+      if (other !== r && this.bucket(other) === key) return turn;
+    }
   }
 
   wait(r: Route) {
@@ -159,22 +167,21 @@ export class DiscordClient {
       for (;;) {
         signal.throwIfAborted();
         const limits = this.#account.limits;
-        const key = limits.bucket(r);
         const wait = limits.wait(r);
         if (wait > 0) {
           await delay(Math.min(wait, 2_147_483_647), undefined, { signal });
           continue;
         }
-        const busy = limits.busy.get(key);
+        const busy = limits.busy(r);
         if (busy) {
           await once(busy.signal, "abort", { signal });
           continue;
         }
         const turn = new AbortController();
-        limits.busy.set(key, turn);
+        limits.active.set(r, turn);
         try {
           const reply = await submit(r.interaction ? undefined : this.#token, method, path, options,
-            () => limits === this.#account.limits && limits.bucket(r) === key && limits.wait(r) <= 0);
+            () => limits === this.#account.limits && !limits.busy(r) && limits.wait(r) <= 0);
           if (!reply) continue;
           const limited = this.#account.limits.observe(r, reply);
           const { status } = reply;
@@ -182,7 +189,7 @@ export class DiscordClient {
           if (status >= 200 && status < 300) return reply.data;
           throw new DiscordError(status < 400 || status === 408 || status >= 500, status);
         } finally {
-          limits.busy.delete(key);
+          limits.active.delete(r);
           turn.abort();
         }
       }
