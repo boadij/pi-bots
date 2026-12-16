@@ -25,6 +25,7 @@ function setup(t: TestContext) {
   const accounts = new SlackAccounts(dir);
   const prompts: string[] = [], secrets: string[] = [], inputs: string[] = [], screens: string[] = [];
   const answers: boolean[] = [];
+  const edits: string[][] = [];
   const ui = {
     notify(message: string) { prompts.push(message); },
     async confirm(title: string, details: string) { prompts.push(title + " " + details); return answers.shift() ?? false; },
@@ -44,7 +45,12 @@ function setup(t: TestContext) {
         assert.ok(lines.length <= 15 && lines.every(line => visibleWidth(line) <= width));
         screens.push(stripVTControlCharacters(lines.join("\n")));
       }
-      component.handleInput?.(secret ? "\r" : "\x1b");
+      const edit = edits.shift();
+      if (edit) {
+        assert.match(screens.at(-1) ?? "", /Enter Create and install/);
+        prompts.push("Edit name");
+      }
+      for (const key of edit ?? [secret ? "\r" : "\x1b"]) component.handleInput?.(key);
       return result;
     },
   };
@@ -79,7 +85,7 @@ function setup(t: TestContext) {
   }, b, signal, controls);
   const view = () => slackSettings(selectSettingsAction, b, signal, controls);
   const register = () => accounts.importTokens("xoxb-test", "xapp-test");
-  return { accounts, b, run, register, view, prompts, secrets, inputs, answers, screens };
+  return { accounts, b, run, register, view, prompts, secrets, inputs, answers, screens, edits };
 }
 
 test("Slack import masks both tokens, waits for a DM and requires confirmation before assignment", async t => {
@@ -150,15 +156,27 @@ test("Manager setup masks the saved token; creation and scoped deletion do not p
     await f.register(); state.managed.push("A1"); return { account, icon: false };
   });
   const remove = t.mock.method(SlackProvision.prototype, "delete", async () => {});
-  f.inputs.push("T1", "Orbit");
+  f.inputs.push("T1");
   f.secrets.push("xoxp-first");
-  f.answers.push(true, true);
+  f.answers.push(true);
   await f.run("manager", "ready");
   assert.match(f.screens[0], /native OS credential vault/);
+  f.prompts.length = 0;
+  f.edits.push(["\x15", "\x1b[200~Orbit\x1b[201~", "\r"]);
   await f.run("create");
+  for (const screen of f.screens.slice(3)) {
+    assert.match(screen, /New Slack app · T1/);
+    assert.match(screen, /[A-Z][a-z]+ · Pi Bots/);
+    assert.match(screen, /Enter Create and install/);
+  }
+  assert.equal(create.mock.calls[0].arguments[0], "Orbit");
+  assert.equal(f.prompts.length, 5);
+  assert.deepEqual(f.prompts.slice(0, 2), ["Slack › Bots", "Edit name"]);
+  assert.match(f.prompts[2], /icon not confirmed/);
+  assert.match(f.prompts[3], /Operator: U2.*Conversations: D1.*Allowed:/s);
+  assert.equal(f.prompts[4], "Slack Messages · https://app.slack.com/client/T1/D1");
   assert.equal(configure.mock.calls[0].arguments[1], "xoxp-first");
   assert.ok(create.mock.calls[0].arguments[1] instanceof AbortSignal);
-  assert.ok(f.prompts.some(p => p.includes("icon not confirmed")));
   assert.equal(f.b.state?.slack?.config.operatorId, "U2");
   f.answers.push(true);
   await f.run("disconnect");
@@ -168,8 +186,44 @@ test("Manager setup masks the saved token; creation and scoped deletion do not p
   await f.run("delete", "A1");
   assert.equal(remove.mock.calls[0].arguments[0], "A1");
   assert.ok(remove.mock.calls[0].arguments[1] instanceof AbortSignal);
-  assert.equal(f.screens.length, 3);
+  assert.equal(f.screens.length, 6);
   assert.doesNotMatch(f.screens.join(" "), /xoxp-/);
+});
+
+test("Managed creation stops on cancel or invalid input; declining access leaves the new bot disconnected", async t => {
+  const f = setup(t);
+  const managed: string[] = [];
+  t.mock.method(SlackProvision.prototype, "status", () => ({ manager, managed }));
+  const create = t.mock.method(SlackProvision.prototype, "create", async () => {
+    await f.register(); managed.push("A1"); return { account, icon: true };
+  });
+  f.edits.push(["\x1b"], ["\x1b[200~" + "x".repeat(36) + "\x1b[201~", "\r"], ["\r"]);
+  await f.run("create");
+  assert.deepEqual(f.prompts.splice(0), ["Slack › Bots", "Edit name", "Slack › Bots"]);
+  await assert.rejects(f.run("create"), /35 characters/);
+  assert.deepEqual(f.prompts.splice(0), ["Slack › Bots", "Edit name"]);
+  assert.equal(create.mock.callCount(), 0);
+  await f.run("create");
+  assert.match(create.mock.calls[0].arguments[0] ?? "", /^[A-Z][a-z]+ · Pi Bots$/);
+  assert.match(f.prompts[2], /^Connect .*Operator: U2/s);
+  assert.deepEqual(f.prompts, ["Slack › Bots", "Edit name", f.prompts[2], "Slack › Bots"]);
+  assert.equal(f.b.state?.slack, undefined);
+  assert.equal(f.accounts.reservation("T1-A1"), undefined);
+});
+
+test("Configured manager goes directly from creation to access review and the DM link", async t => {
+  const f = setup(t);
+  const managed: string[] = [];
+  t.mock.method(SlackProvision.prototype, "status", () => ({ manager, managed }));
+  t.mock.method(SlackProvision.prototype, "create", async () => {
+    await f.register(); managed.push("A1"); return { account, icon: true };
+  });
+  f.edits.push(["\r"]);
+  f.answers.push(true);
+  await f.run("create");
+  assert.match(f.prompts[2], /^Connect .*Operator: U2.*Conversations: D1.*Allowed:/s);
+  assert.deepEqual(f.prompts, ["Slack › Bots", "Edit name", f.prompts[2], "Slack Messages · https://app.slack.com/client/T1/D1"]);
+  assert.equal(f.b.state?.slack?.active, true);
 });
 
 test("Manager replacement stays scoped; forgetting requires confirmation and leaves a connected bot alone", async t => {

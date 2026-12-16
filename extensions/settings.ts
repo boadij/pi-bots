@@ -165,6 +165,20 @@ export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortS
   });
 }
 
+export function promptText(ctx: ExtensionContext, signal: AbortSignal, title: string, value: string, submit = "Accept") {
+  return view<string>(ctx, signal, title, (theme, finish) => {
+    const field = new Input();
+    field.setValue(display(value));
+    field.onSubmit = text => finish(text.trim());
+    field.onEscape = () => finish();
+    const container = panel(theme, title, field, "Enter " + submit + " · Esc Cancel");
+    return Object.defineProperty(container, "focused", {
+      get: () => field.focused,
+      set: (focused: boolean) => { field.focused = focused; },
+    });
+  });
+}
+
 // Pass a non-secret title. Use the accepted value directly, not as part of a settings draft.
 export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, title: string): Promise<string | undefined> {
   const pasteStart = "\x1b[200~";
@@ -226,17 +240,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
   };
   const repoNames = () => draft.repositoryNames ?? draft.repositories.map(repo => repo.nameWithOwner).join(", ");
   const authorLogins = () => draft.authorLogins ?? draft.authors.map(author => author.login).join(", ");
-  const input = (title: string, value: string) => view<string>(ctx, signal, title, (theme, finish) => {
-    const field = new Input();
-    field.setValue(display(value));
-    field.onSubmit = text => finish(text.trim());
-    field.onEscape = () => finish();
-    const container = panel(theme, title, field, "Enter Accept · Esc Cancel");
-    return Object.defineProperty(container, "focused", {
-      get: () => field.focused,
-      set: (focused: boolean) => { field.focused = focused; },
-    });
-  });
+  const input = (title: string, value: string) => promptText(ctx, signal, title, value);
   const draftTitle = (title: string) => title + (draft.botDirty || draft.globalDirty ? " · Unsaved changes" : " · Draft");
   const threadCount = () => draft.threadEdit?.kind === "replace" ? draft.threadEdit.urls.length
     : draft.threadEdit?.kind === "clear" ? undefined : draft.threads?.length;
