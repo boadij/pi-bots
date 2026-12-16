@@ -1,6 +1,6 @@
 # 0040: Slack provisioning and reception
 
-**Status:** Accepted. Extends [session architecture](0033-session-architecture-and-authority.md) to Slack.
+**Status:** Accepted. Only the memory-only manager credential decision is superseded by [0041](0041-slack-manager-credential-storage.md). Extends [session architecture](0033-session-architecture-and-authority.md) to Slack.
 
 ## Context
 

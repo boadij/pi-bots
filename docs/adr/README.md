@@ -2,7 +2,7 @@
 
 # Architecture decisions
 
-Why Pi Bots works the way it does. For current operational contracts, see [shared behavior](../behavior.md), [GitHub](../github.md), [Telegram](../telegram.md) and [Discord](../discord.md). For decision-making priorities, see [principles](../principles.md).
+Why Pi Bots works the way it does. For current operational contracts, see [shared behavior](../behavior.md), [GitHub](../github.md), [Telegram](../telegram.md), [Discord](../discord.md) and [Slack](../slack.md). For decision-making priorities, see [principles](../principles.md).
 
 ## Effective architecture
 
@@ -18,6 +18,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, and how do group access and moves work? |
 | [0039: Discord authority and transport](0039-discord-authority-and-transport.md) | Why a dedicated bot, runtime-local resume and separate Gateway and HTTPS boundaries? |
 | [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
+| [0041: Slack manager credential storage](0041-slack-manager-credential-storage.md) | How can manager authority be reused without putting the user token in profile files? |
 
 <a name="superseded"></a>
 
@@ -67,4 +68,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0041), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0042), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

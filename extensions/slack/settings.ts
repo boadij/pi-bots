@@ -51,19 +51,32 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     guard();
     return value?.trim();
   }
-  const managerToken = (team: string) => secret("Slack manager user token (xoxp) · " + team + " · Not saved");
-
-  async function configure() {
-    if (!await choose("Create a manager at https://api.slack.com/apps", [{ id: "ready", label: "Verify workspace manager",
+  async function workspaceManager() {
+    const { manager } = provision.status();
+    if (manager) {
+      const target = manager.teamId + " · " + manager.userId;
+      const action = await choose("Workspace manager · " + target, [
+        { id: "replace", label: "Replace manager token", description: "Restore or update access for this workspace and user." },
+        { id: "forget", label: "Forget manager token", description: "Remove the saved token from the OS credential vault." },
+      ]);
+      if (!action) return;
+      if (action === "forget") {
+        if (!await confirm("Forget manager token for " + target + "?", "Remove only the OS vault credential. No Slack apps or tokens will be revoked. Existing bots and assignments stay unchanged. Replace the token to manage apps again.")) return;
+        await provision.forget(signal);
+        guard();
+        ctx.ui.notify("Manager token forgotten. Existing bots are unchanged.", "info");
+        return;
+      }
+    } else if (!await choose("Create a manager at https://api.slack.com/apps", [{ id: "ready", label: "Verify workspace manager",
       description: "Enable manager support and install with User Token Scopes: " + slackManagerManifest.oauth_config.scopes.user.join(", ") }])) return;
-    const team = await input("Slack workspace ID (T…)");
+    const team = manager?.teamId ?? await input("Slack workspace ID (T…)");
     if (!team) return;
     if (!isSlackTeamId(team)) throw new ConfigError("Use the Slack workspace ID beginning with T.");
-    const token = await managerToken(team);
+    const token = await secret("Slack manager user token (xoxp) · " + team + " · Saved in the native OS credential vault for future app management");
     if (!token) return;
     await provision.configure(team, token, signal);
     guard();
-    ctx.ui.notify("Manager identity and scopes verified. Slack checks manager eligibility on creation.", "info");
+    ctx.ui.notify("Manager verified and token saved in the OS vault. Slack checks manager eligibility on creation.", "info");
   }
 
   async function recover(team: string, pending: SlackIntent) {
@@ -95,8 +108,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     const app = pending.appId ?? await input("Existing managed Slack app ID for " + target);
     if (!app) return;
     if (!isSlackAppId(app)) throw new ConfigError("Use the existing Slack application ID beginning with A.");
-    const token = await managerToken(team);
-    if (token) return provision.recover(pending, token, signal, app);
+    return provision.recover(pending, signal, app);
   }
 
   async function removeApp(team: string, managed: string[]) {
@@ -108,8 +120,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     if (!app) return;
     if (accounts.reservation(slackAccountKey({ teamId: team, appId: app }))) throw new ConfigError("Disconnect this bot first.");
     if (!await confirm("Permanently delete Slack app " + app + "?", "Workspace " + team + " · Delete the native app for everyone and remove local credentials and permissions. This cannot be undone.")) return;
-    const token = await managerToken(team);
-    if (token) await provision.delete(app, token, signal);
+    await provision.delete(app, signal);
   }
 
   async function credentials(replace?: SlackSnapshot, expected?: { teamId: string; appId: string }) {
@@ -219,10 +230,12 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
       { id: "toggle", label: active ? "Pause communication" : "Resume communication" },
       ...(!active ? [{ id: "tokens", label: "Replace tokens" }] : []),
       { id: "disconnect", label: "Disconnect from session" },
+      { id: "manager", label: "Workspace manager" },
     ]);
     if (!action) return false;
     let next: SlackPolicy | undefined;
-    if (action === "scope") next = await conversations(s, p);
+    if (action === "manager") await workspaceManager();
+    else if (action === "scope") next = await conversations(s, p);
     else if (action === "senders") next = await senders(s, p);
     else if (action === "toggle") {
       if (active) await coordinator.pauseBinding(b, signal, "slack");
@@ -253,8 +266,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     if (!name) return;
     if (name.length > 35 || /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u.test(name)) throw new ConfigError("Use a printable Slack name of up to 35 characters.");
     if (!await confirm("Create and install " + name + "?", "Workspace " + team + " · Separate Slack application with message, file and reaction access.")) return;
-    const token = await managerToken(team);
-    if (token) return provision.create(name, token, signal);
+    return provision.create(name, signal);
   }
 
   try {
@@ -286,12 +298,13 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
         ...bots.map(a => ({ id: slackAccountKey(a), label: clean(a.name), description: a.teamId + " / " + a.appId,
           value: accounts.reservation(slackAccountKey(a)) ? "Assigned" : "Available" })),
         ...(pending ? [{ id: "recover", label: pending.phase === "approval" ? "Review approval" : "Resolve pending operation", value: clean(pending.name) }] :
-          manager ? [{ id: "create", label: "Create new bot", value: manager.teamId }] : [{ id: "manager", label: "Configure workspace manager" }]),
+          manager ? [{ id: "create", label: "Create new bot", value: manager.teamId }] : []),
+        { id: "manager", label: manager ? "Workspace manager" : "Configure workspace manager", value: manager?.teamId },
         { id: "import", label: "Import bot", description: "Use bot and app-level tokens for a Socket Mode app." },
         ...(!pending && managed.length ? [{ id: "delete", label: "Delete managed Slack app" }] : []),
       ]);
       if (!id) return;
-      if (id === "manager") { await configure(); continue; }
+      if (id === "manager") { await workspaceManager(); continue; }
       if (id === "delete" && manager) { await removeApp(manager.teamId, managed); continue; }
       let snapshot: SlackSnapshot | undefined;
       if (manager && (id === "create" || id === "recover")) {

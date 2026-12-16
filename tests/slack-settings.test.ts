@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { ConfigError } from "../extensions/core/model.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { selectSettingsAction } from "../extensions/settings.ts";
 import { SlackAccounts, slackConfig } from "../extensions/slack/accounts.ts";
@@ -140,7 +141,7 @@ test("A displaced session can forget a removed registration only without a reser
   assert.equal(f.b.state?.slack, undefined);
 });
 
-test("Manager setup, creation and scoped deletion use fresh masked credentials; managed DM needs no challenge", async t => {
+test("Manager setup masks the saved token; creation and scoped deletion do not prompt again", async t => {
   const f = setup(t);
   const state: ReturnType<SlackProvision["status"]> = { managed: [] };
   t.mock.method(SlackProvision.prototype, "status", () => state);
@@ -150,11 +151,13 @@ test("Manager setup, creation and scoped deletion use fresh masked credentials; 
   });
   const remove = t.mock.method(SlackProvision.prototype, "delete", async () => {});
   f.inputs.push("T1", "Orbit");
-  f.secrets.push("xoxp-first", "xoxp-second");
+  f.secrets.push("xoxp-first");
   f.answers.push(true, true);
-  await f.run("manager", "ready", "create");
+  await f.run("manager", "ready");
+  assert.match(f.screens[0], /native OS credential vault/);
+  await f.run("create");
   assert.equal(configure.mock.calls[0].arguments[1], "xoxp-first");
-  assert.equal(create.mock.calls[0].arguments[1], "xoxp-second");
+  assert.ok(create.mock.calls[0].arguments[1] instanceof AbortSignal);
   assert.ok(f.prompts.some(p => p.includes("icon not confirmed")));
   assert.equal(f.b.state?.slack?.config.operatorId, "U2");
   f.answers.push(true);
@@ -162,10 +165,47 @@ test("Manager setup, creation and scoped deletion use fresh masked credentials; 
   await f.run("delete", "A1");
   assert.equal(remove.mock.callCount(), 0);
   f.answers.push(true);
-  f.secrets.push("xoxp-third");
   await f.run("delete", "A1");
-  assert.deepEqual(remove.mock.calls[0].arguments.slice(0, 2), ["A1", "xoxp-third"]);
+  assert.equal(remove.mock.calls[0].arguments[0], "A1");
+  assert.ok(remove.mock.calls[0].arguments[1] instanceof AbortSignal);
+  assert.equal(f.screens.length, 3);
   assert.doesNotMatch(f.screens.join(" "), /xoxp-/);
+});
+
+test("Manager replacement stays scoped; forgetting requires confirmation and leaves a connected bot alone", async t => {
+  const f = setup(t);
+  t.mock.method(SlackProvision.prototype, "status", () => ({ manager, managed: ["A1"] }));
+  const configure = t.mock.method(SlackProvision.prototype, "configure", async () => manager);
+  const forget = t.mock.method(SlackProvision.prototype, "forget", async () => {});
+  await f.register();
+  f.answers.push(true);
+  await f.run("T1-A1", "connect");
+  const before = structuredClone(f.b.state?.slack);
+  assert.ok(before?.active);
+  await f.run("manager", "forget");
+  assert.equal(forget.mock.callCount(), 0);
+  f.answers.push(true);
+  await f.run("manager", "forget");
+  assert.equal(forget.mock.callCount(), 1);
+  assert.equal(f.screens.length, 0);
+  f.secrets.push("xoxp-replacement");
+  await f.run("manager", "replace");
+  assert.deepEqual(configure.mock.calls[0].arguments.slice(0, 2), ["T1", "xoxp-replacement"]);
+  assert.deepEqual(f.b.state?.slack, before);
+  assert.doesNotMatch(f.screens.join(" "), /xoxp-replacement/);
+});
+
+test("Pending recovery surfaces manager credential guidance without another secret prompt", async t => {
+  const f = setup(t);
+  const pending: SlackIntent = { phase: "approval", id: "pending", name: "Orbit", appId: "A1" };
+  t.mock.method(SlackProvision.prototype, "status", () => ({ manager, managed: [], pending }));
+  const recover = t.mock.method(SlackProvision.prototype, "recover", async () => {
+    throw new ConfigError("Unlock the native credential store and retry.");
+  });
+  await assert.rejects(f.run("recover", "recover"), /Unlock the native credential store/);
+  assert.ok(recover.mock.calls[0].arguments[1] instanceof AbortSignal);
+  assert.equal(recover.mock.calls[0].arguments[2], "A1");
+  assert.equal(f.screens.length, 0);
 });
 
 test("Uncertain install allows exact app token import; retained deletion resolves without replay", async t => {

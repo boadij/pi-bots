@@ -10,12 +10,20 @@ Use this path to create bots from Pi. If you already have a dedicated app, [impo
 
 1. In [Your Apps](https://api.slack.com/apps), manually create a manager app in the target workspace. Follow Slack’s [Add to Slack setup](https://docs.slack.dev/app-management/add-to-slack/getting-started/) to enroll it as a manager. Its home workspace must have manager support enabled. Check eligibility with Slack or your administrator; installing an ordinary app is not enough.
 2. Under **OAuth & Permissions → User Token Scopes**, add only `app_configurations:read` (inspect managed apps for recovery), `app_configurations:write` (create, set icons and delete) and `managed_apps:install` (install). Install or reinstall in that workspace and authorize as the operator. Use the resulting **user OAuth token** (`xoxp-`), not a configuration token or manager bot token.
-3. In a saved Pi session, open `/bot-config` → **Slack**. Choose **Configure workspace manager** and supply the workspace ID (`T…`) and user token. Enter credentials only in the local credential prompts, never in messages, command arguments or transcripts. Pi checks the user, workspace and scopes; Slack checks manager eligibility at creation.
-4. Choose **Create new bot**, enter a distinct name (1–35 characters), confirm installation and re-enter the manager token. Pi verifies the new app’s credentials and opens the operator DM without a pairing challenge. Review access and confirm the connection to activate it. Send a DM to the new bot, not the manager.
-
-**Manager authority is temporary.** Pi stores workspace and user IDs, managed app IDs and recovery state, not the manager token. Supply the same operator’s manager user token again for privileged operations, including after restart. Each bot uses its own credentials for reception and publication. Losing manager access does not stop existing bots.
+3. In a saved Pi session, open `/bot-config` → **Slack**. Configure the workspace manager with the workspace ID (`T…`) and user token. This saves the token in the [native credential vault](#manager-credential-storage). Enter credentials only in the local credential prompts, never in messages, command arguments or transcripts. Pi checks the user, workspace and scopes; Slack checks manager eligibility at creation.
+4. Choose **Create new bot**, enter a distinct name (1–35 characters) and confirm installation. Pi verifies the new app’s credentials and opens the operator DM without a pairing challenge. Review access and confirm the connection to activate it. Send a DM to the new bot, not the manager.
 
 Workspace approvals and app quotas still apply. Each new identity needs another app installation; check plan limits and [managed app restrictions](https://docs.slack.dev/app-management/add-to-slack/faq/) before creating several. This is not a public distribution or organization-wide deployment flow.
+
+### Manager credential storage
+
+Pi reuses the saved manager user token across sessions and restarts for the same Pi profile and Slack workspace. It rechecks the workspace, operator and scopes with Slack before managing apps. The vault entry is keyed by the resolved profile directory and workspace ID, not by a Pi session. Copying profile files does not copy the token.
+
+Use macOS Keychain, Windows Credential Manager or, on Linux, a persistent Secret Service accessible over the user’s D-Bus session. If the vault is locked, denied or unavailable, unlock it or restore access and retry. A headless Linux session may lack the service or an unlock prompt. There is **no fallback** to a transient kernel keyring, profile file or one-off manager token.
+
+Under **Workspace manager**, use **Replace** to save a token for the same workspace and operator after rotation, an interrupted save or an upgrade from a version that did not save it. **Forget** removes only the vault entry. It does not revoke the token in Slack, erase manager metadata or delete apps. To revoke access, use Slack as well.
+
+**Existing bots run independently.** They receive and publish with their own [file-backed credentials](#credentials-and-ownership), even if manager access is lost. You can also import a dedicated bot without a manager vault.
 
 ### Interrupted setup or deletion
 

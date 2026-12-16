@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { renderAvatar } from '../core/avatar.ts';
 import { BotRegistry, nonce, storageError } from '../core/bot-ownership.ts';
-import { object, onlyKeys, samePersistedValue } from '../core/model.ts';
+import { ConfigError, object, onlyKeys, samePersistedValue } from '../core/model.ts';
 import type { SlackAccounts } from './accounts.ts';
+import { managerVault, type SlackManagerVault } from './manager-vault.ts';
 import { isSlackAccountKey, isSlackAppId, isSlackTeamId, isSlackUserId, slackAccountKey } from './model.ts';
 import { SlackClient, SlackError, type SlackAuthority } from './slack.ts';
 
@@ -58,8 +59,12 @@ async function setIcon(client: SlackClient, authority: SlackAuthority, appId: st
 export class SlackProvision {
   readonly #store: BotRegistry;
   readonly #accounts: SlackAccounts;
+  readonly #profile: string;
+  readonly #vault: SlackManagerVault;
 
-  constructor(agentDir: string, accounts: SlackAccounts) {
+  constructor(agentDir: string, accounts: SlackAccounts, vault: SlackManagerVault = managerVault) {
+    this.#profile = agentDir;
+    this.#vault = vault;
     this.#store = new BotRegistry(agentDir, 'slack', isSlackAccountKey);
     this.#accounts = accounts;
   }
@@ -96,30 +101,52 @@ export class SlackProvision {
   }
 
   async #verify(teamId: string, token: string, authority: SlackAuthority, expected?: Manager) {
-    if (!isSlackTeamId(teamId) || !/^xoxp-[A-Za-z0-9-]{1,4096}$/.test(token)) throw new Error('Provide the Slack workspace ID and manager user token.');
+    if (!isSlackTeamId(teamId) || !/^xoxp-[A-Za-z0-9-]{1,4096}$/.test(token)) throw new ConfigError('Provide the Slack workspace ID and manager user token.');
     const client = new SlackClient(token, 'manager:' + teamId);
     let granted: string[] = [];
-    const auth = await client.request('auth.test', { ...authority, onScopes(values) { granted = values; } });
+    const auth = await client.request('auth.test', { ...authority, onScopes(values) { granted = values; } }).catch(error => {
+      if (error instanceof SlackError && ['invalid_auth', 'token_revoked', 'account_inactive', 'token_expired', 'not_authed'].includes(error.code ?? '')) {
+        throw new ConfigError('Slack manager authentication failed. Verify or replace the manager user token.');
+      }
+      throw error;
+    });
+    authority.fence();
     if (auth.team_id !== teamId || !isSlackUserId(auth.user_id) || auth.bot_id || auth.is_enterprise_install ||
-      (expected && (expected.teamId !== teamId || expected.userId !== auth.user_id))) throw new Error('Slack manager user or workspace mismatch.');
+      (expected && (expected.teamId !== teamId || expected.userId !== auth.user_id))) throw new ConfigError('Slack manager user or workspace mismatch.');
     // Slack checks home-team manager eligibility at create, not at auth.test.
-    if (!scopes.every(scope => granted.includes(scope))) throw new Error('Check manager User Token Scopes and reinstall: ' + scopes.join(', '));
+    if (!scopes.every(scope => granted.includes(scope))) throw new ConfigError('Check manager User Token Scopes and reinstall: ' + scopes.join(', '));
     return { client, manager: { teamId, userId: auth.user_id } };
   }
 
   configure(teamId: string, token: string, signal?: AbortSignal) {
     return this.#locked(signal, async (state, authority) => {
       const { manager } = await this.#verify(teamId, token, authority, state.manager);
-      await this.#save({ ...state, manager }, authority);
+      // Keep the verified vault address reachable for retry/forget even if the
+      // native save is interrupted. Never put the secret in the registry.
+      if (!state.manager) await this.#save({ ...state, manager }, authority);
+      await accessVault(authority, () => this.#vault.save(this.#profile, teamId, token));
       return manager;
     });
   }
 
-  create(name: string, token: string, signal?: AbortSignal) {
+  forget(signal?: AbortSignal) {
+    return this.#locked(signal, async ({ manager }, authority) => {
+      if (!manager) return;
+      await accessVault(authority, () => this.#vault.forget(this.#profile, manager.teamId));
+    });
+  }
+
+  async #authorized(manager: Manager, authority: SlackAuthority) {
+    const token = await accessVault(authority, () => this.#vault.load(this.#profile, manager.teamId));
+    if (!token) throw new ConfigError('No Slack manager credential saved. Save a manager user token first.');
+    return this.#verify(manager.teamId, token, authority, manager);
+  }
+
+  create(name: string, signal?: AbortSignal) {
     return this.#locked(signal, async (state, authority) => {
       const manager = ready(state);
       const manifest = JSON.stringify(slackManifest(name));
-      const { client } = await this.#verify(manager.teamId, token, authority, manager);
+      const { client } = await this.#authorized(manager, authority);
       const intent: SlackIntent = { id: randomUUID(), name, phase: 'creating' };
       await this.#save({ ...state, pending: intent }, authority);
       const created = await this.#mutation(client, 'apps.manifest.create', {
@@ -142,13 +169,13 @@ export class SlackProvision {
     }
   }
 
-  recover(intent: SlackIntent, token: string, signal?: AbortSignal, identifiedAppId?: string) {
+  recover(intent: SlackIntent, signal?: AbortSignal, identifiedAppId?: string) {
     intent = structuredClone(intent);
     return this.#locked(signal, async (state, authority) => {
       const manager = current(state, intent);
       const appId = intent.appId ?? identifiedAppId;
       if (intent.phase === 'deleting' || !isSlackAppId(appId) || state.managed.includes(appId)) throw uncertain();
-      const { client } = await this.#verify(manager.teamId, token, authority, manager);
+      const { client } = await this.#authorized(manager, authority);
       await verifyManaged(client, authority, appId, intent.name);
       const pending = { ...intent, appId };
       if (intent.phase === 'creating') {
@@ -212,11 +239,11 @@ export class SlackProvision {
     return { account, icon };
   }
 
-  delete(appId: string, token: string, signal?: AbortSignal) {
+  delete(appId: string, signal?: AbortSignal) {
     return this.#locked(signal, async (state, authority) => {
       const manager = ready(state);
       if (!state.managed.includes(appId)) throw new Error('Not a managed Slack app.');
-      const { client } = await this.#verify(manager.teamId, token, authority, manager);
+      const { client } = await this.#authorized(manager, authority);
       const name = await verifyManaged(client, authority, appId);
       await this.#remove(state, manager, appId, authority, async held => {
         const pending: SlackIntent = { id: randomUUID(), phase: 'deleting', appId, name };
@@ -270,8 +297,16 @@ const uncertain = () => new Error('Slack outcome unknown. Inspect https://api.sl
 function childToken(value: unknown, prefix: string): value is string {
   return typeof value === 'string' && value.startsWith(prefix) && value.length > prefix.length && /^[!-~]{1,4096}$/.test(value);
 }
+async function accessVault<T>(authority: SlackAuthority, action: () => Promise<T>) {
+  authority.fence();
+  let value: T;
+  try { value = await action(); }
+  catch { throw new ConfigError('Slack manager credential store unavailable. Check OS keychain access or Linux Secret Service.'); }
+  authority.fence();
+  return value;
+}
 function ready(state: State) {
-  if (!state.manager) throw new Error('Configure a Slack manager first.');
+  if (!state.manager) throw new ConfigError('Configure a Slack manager first.');
   if (state.pending) throw new Error('Resolve the pending Slack operation first.');
   return state.manager;
 }
