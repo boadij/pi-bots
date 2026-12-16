@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import test, { type TestContext } from "node:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DiscordClient } from "../extensions/discord/discord.ts";
 import { discordControls } from "../extensions/discord/setup.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { discordSettings, type DiscordControls } from "../extensions/discord/settings.ts";
+import { botVersion } from "../extensions/version.ts";
 import { configurationNotice, operationalStatus, renderStatus, statusDetails } from "../extensions/presentation.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import type { TelegramBotPolicy, TelegramConfig } from "../extensions/telegram/model.ts";
@@ -17,6 +20,29 @@ import { KeybindingsManager, TUI_KEYBINDINGS, isFocusable, type Component } from
 import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
+
+async function loadVersion(dir: string) {
+  mkdirSync(join(dir, "extensions"), { recursive: true });
+  writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module", name: "pi-bots", version: "1.2.3-beta.1" }));
+  const module = join(dir, "extensions/version.ts");
+  copyFileSync(new URL("../extensions/version.ts", import.meta.url), module);
+  return (await import(pathToFileURL(module).href)).botVersion;
+}
+
+test("version uses the linked worktree's HEAD but never an installed package's ancestor", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-bots-version-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], {
+    cwd: dir, encoding: "utf8", env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: dir, GIT_CONFIG_NOSYSTEM: "1" },
+  }).trim();
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "linked");
+  const revision = git("rev-parse", "HEAD").slice(0, 8);
+  git("worktree", "add", "-q", "--detach", "linked");
+  git("commit", "-q", "--allow-empty", "-m", "main");
+  assert.equal(await loadVersion(join(dir, "linked")), "v1.2.3-beta.1 · " + revision);
+  assert.equal(await loadVersion(join(dir, "installed")), "v1.2.3-beta.1");
+});
 
 test("Discord history stays out of Telegram group observations and keeps bot-bound destinations", () => {
   const target = { botId: "101", channelId: "202", messageId: "303" };
@@ -474,10 +500,11 @@ test("Escape preserves unresolved GitHub defaults; accepting blank overrides the
 test("provider selection keeps status visible at constrained heights and changing widths", async () => {
   const { ctx, controller } = fixture([component => {
     // An unrelated long label must not consume the selected row's value column.
-    for (const width of [90, 40, 60]) {
+    for (const width of [90, 40, 32, 60]) {
       const lines = component.render(width);
       assert.ok(lines.length <= 15);
       const screen = stripVTControlCharacters(lines.join("\n"));
+      assert.ok(screen.replace(/\s+/g, " ").includes("Pi Bots settings · " + botVersion));
       assert.match(screen, /Telegram · Current · paused/);
     }
     keys(up)(component);
@@ -487,7 +514,7 @@ test("provider selection keeps status visible at constrained heights and changin
   const rows = [{ id: "github", label: "GitHub with a very long descriptive label", value: "Not configured" },
     { id: "telegram", label: "Telegram", value: "Current · paused" },
     { id: "discord", label: "Discord", value: "Not configured" }];
-  await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows, "telegram");
+  await selectSettingsAction(ctx, controller.signal, "Pi Bots settings · " + botVersion, rows, "telegram");
 });
 
 test("GitHub conversation URLs preserve saved filters and deduplicate repository case", async () => {
@@ -629,7 +656,13 @@ test("GitHub clean exit does not save; explicit discard abandons a dirty draft",
 
 test("GitHub save applies writes without starting the lifecycle; only pending profile edits retry", async () => {
   const { ctx, draft, controller } = fixture([
-    keys(up, up, up, enter), keys(enter), keys(esc), // Change bot writes
+    component => {
+      for (const width of [80, 32, 60]) {
+        const screen = stripVTControlCharacters(component.render(width).join(" ")).replace(/\s+/g, " ");
+        assert.ok(screen.includes("Pi Bots settings › GitHub · No unsaved changes"));
+      }
+      keys(up, up, up, enter)(component);
+    }, keys(enter), keys(esc), // Change bot writes
     keys(down, enter), // Defaults for new bots
     keys(enter), // Default handle
     keys(..."@default", enter),
@@ -649,7 +682,7 @@ test("GitHub save applies writes without starting the lifecycle; only pending pr
   let saves = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => ["named"],
-    lifecycle: { label: () => "Start communication", status: () => "Not configured", saveStarts: () => true,
+    lifecycle: { label: () => "Start communication", saveStarts: () => true,
       run: async () => assert.fail("save must use the save callback") },
     save: async candidate => {
       assert.equal(candidate.writesEnabled, false);

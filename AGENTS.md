@@ -27,7 +27,7 @@ Before changing behavior, read the [principles](docs/principles.md), relevant [a
 | Area | Files and ownership |
 | --- | --- |
 | Pi entry | `extensions/index.ts` registration, composition, lifecycle and model guidance |
-| UI | `extensions/commands.ts` dispatch/configuration/recovery; `extensions/settings.ts` native settings and GitHub drafts; `extensions/presentation.ts` cards, notices, labels, status |
+| UI | `extensions/commands.ts` dispatch/configuration/recovery; `extensions/settings.ts` native settings and GitHub drafts; `extensions/presentation.ts` cards, notices, labels, status; `extensions/version.ts` loaded package identity |
 | Session | `extensions/core/session.ts` lifecycle/writer/serialized mutations; `model.ts` records, validation and digests; `inbox.ts` state, admission, persistence, recovery, preferences |
 | Content | `extensions/core/artifacts.ts` atomic and verified artifacts; `delivery.ts` native submission, fan-in, receipts; `publication.ts` schemas, intents, outcomes |
 | Bot infrastructure | `extensions/core/bot-ownership.ts` protected registration, assignment and operation locks; `avatar.ts` shared avatar generation |

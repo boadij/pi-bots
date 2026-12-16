@@ -1,3 +1,4 @@
+import { botVersion } from "../extensions/version.ts";
 import type { SettingsDraft } from "../extensions/settings.ts";
 import assert from "node:assert/strict";
 import fs, { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -1061,6 +1062,8 @@ test("competing session writer cannot recover publication intents", async t => {
     s.selections.push("Details", 0, "Discard message");
     await s.command("bot-status");
     assert.match(s.notifications.at(-1) ?? "", /Another Pi Bots runtime owns this session/);
+    assert.ok(s.selectionTitles.includes("Bot status · Read only · Pi Bots " + botVersion));
+    assert.ok(s.notifications.at(-1)?.includes("Pi Bots " + botVersion));
     assert.deepEqual(s.confirmationTitles, []);
     assert.equal((await s.inbox.peekState())?.messages.locked.status, "pending");
     assert.equal((await s.inbox.peekState())?.replies.intent.status, "publishing");
@@ -1071,7 +1074,7 @@ test("competing session writer cannot recover publication intents", async t => {
   } finally { await writer.close(); }
   await s.command("bot-config");
   assert.deepEqual(await s.observeState(), { ...saved, replies: { intent: { ...saved.replies.intent, status: "uncertain" } } });
-  assert.ok(s.selectionTitles.some(title => title.startsWith("Pi Bots settings")));
+  assert.ok(s.selectionTitles.includes("Pi Bots settings · " + botVersion));
   assert.equal(h.sent.length, 0);
 });
 
@@ -5519,7 +5522,9 @@ test("Telegram reply authority survives metadata admission while awaiting intent
     const navigationStart = s.selectionTitles.length;
     s.selections.push("Telegram", 0);
     await s.command("bot-config");
-    assert.ok(s.selectionTitles.slice(navigationStart).some(title => title.includes("Listening · 1 send to review")));
+    const botTitle = s.selectionTitles.slice(navigationStart).find(title => title.startsWith("Telegram › "));
+    assert.ok(botTitle);
+    assert.doesNotMatch(botTitle, /Listening|send to review/);
     s.selections.push("Telegram", 0, "Remove from Pi Bots");
     await s.command("bot-config");
     assert.match(s.statuses.at(-1) ?? "", /Bots · 1 send to review/);
