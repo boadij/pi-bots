@@ -1,6 +1,6 @@
 # Telegram
 
-[Home](../README.md) · [Shared behavior and recovery](behavior.md) · [GitHub](github.md)
+[Home](../README.md) · [Shared behavior and recovery](behavior.md) · [GitHub](github.md) · [Discord](discord.md)
 
 Chat with your Pi agent privately or in groups, share files, choose options and receive progress updates. Each connected session uses a dedicated Telegram bot.
 

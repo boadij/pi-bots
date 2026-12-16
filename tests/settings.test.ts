@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DiscordClient } from "../extensions/discord/discord.ts";
+import { discordControls } from "../extensions/discord/setup.ts";
+import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
+import { discordSettings, type DiscordControls } from "../extensions/discord/settings.ts";
+import { configurationNotice, operationalStatus, statusDetails } from "../extensions/presentation.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import type { TelegramBotPolicy, TelegramConfig } from "../extensions/telegram/model.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
@@ -9,6 +17,28 @@ import { KeybindingsManager, TUI_KEYBINDINGS, isFocusable, type Component } from
 import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
+
+test("Discord history stays out of Telegram group observations and keeps bot-bound destinations", () => {
+  const target = { botId: "101", channelId: "202", messageId: "303" };
+  const b = {
+    github: {}, telegram: {}, holds: new Map(),
+    state: {
+      discord: { active: true, config: { botId: target.botId, operatorId: "404", senderIds: [],
+        channels: [{ channelId: target.channelId, mode: "addressed" }], writesEnabled: true, uploadsEnabled: false } },
+      messages: { incoming: { status: "uncertain", source: { provider: "discord", target } } },
+      replies: { outgoing: { provider: "discord", target, status: "uncertain" } },
+    },
+  } as unknown as SessionRuntime;
+  const ctx = { sessionManager: { buildSessionProjection: () => ({ messages: [] }) } } as unknown as ExtensionContext;
+  const notice = configurationNotice(b, ctx)?.message.content ?? "";
+  assert.match(notice, /"reference":"discord:101:202"/);
+  assert.doesNotMatch(notice, /telegramConversation/);
+  const status = operationalStatus(b);
+  assert.equal(status.telegram.history, undefined);
+  assert.equal(status.uncertainReplies.discord, 1);
+  assert.match(status.discord.history ?? "", /1 delivery, 1 send/);
+});
+
 const theme = { fg: (_token: string, value: string) => value, bold: (value: string) => value } as Theme;
 const esc = String.fromCharCode(27);
 const down = esc + "[B";
@@ -45,6 +75,122 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
   };
   return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
 }
+
+function discordSetup(t: TestContext, owner = true) {
+  const dir = mkdtempSync(join(tmpdir(), "pi-discord-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accounts = new DiscordAccounts(dir);
+  const { ctx, completions, controller } = fixture([keys(..."fixture-token", enter)]);
+  const prompts: string[] = [];
+  let accept = false;
+  ctx.ui.confirm = async (title, body) => { prompts.push(title + " " + body); return accept; };
+  const b = { id: "local", state: {}, ctx: { ...ctx, sessionManager: { getSessionFile: () => undefined } },
+    coordinator: { bound: () => true, agentDir: () => dir } } as unknown as SessionRuntime;
+  const controls: DiscordControls = {
+    verify: () => async () => ({ user: { id: "101", username: "Bot", bot: true },
+      application: { id: "102", owner: owner ? { id: "103" } : undefined, flags: 1 << 19 } }),
+    async get(_s, path) {
+      const channel = { id: "201", type: 0, name: "bot", parent_id: "202", guild_id: "200" };
+      if (path.startsWith("/users/@me/guilds?")) return [{ id: "200", name: "Server" }];
+      if (path === "/guilds/200/channels") return [{ id: "202", type: 4, name: "Work" }, channel];
+      if (path === "/guilds/200/threads/active") return { threads: [] };
+      if (path === "/channels/201") return channel;
+      if (path === "/channels/201/permissions/member/101") return { permissions: "3072" };
+      throw new Error("Unexpected access");
+    },
+    async apply(s, active) { b.state!.discord = { config: discordConfig(s), active }; },
+    async disconnect(s) { await accounts.release(s); delete b.state!.discord; },
+    async challenge() { throw new Error("Unexpected pairing"); },
+    async avatar() { throw new Error("Unexpected avatar"); }, async resume() { throw new Error("Unexpected activation"); },
+  };
+  const run = (...actions: string[]) => discordSettings(async (_ctx, _signal, _title, rows) => {
+    const action = actions.shift();
+    if (action) assert.ok(rows.some(row => row.id === action), action);
+    if (action === "201") assert.match(rows.find(row => row.id === action)!.label, /Work › bot/);
+    return action;
+  }, b, controller.signal, controls);
+  return { run, accounts, prompts, completions, b, controls, allow() { accept = true; } };
+}
+
+test("Discord requires explicit scope with the operator; reconnect reuses grants but moves require approval", async t => {
+  const s = discordSetup(t);
+  await s.run("import", "200", "201", "addressed");
+  assert.equal(s.accounts.bindingSnapshot("101").configuration.policy, undefined);
+  assert.equal(s.accounts.reservation("101"), undefined);
+  assert.match(s.prompts[0], /#103.*201.*public threads/s);
+  assert.doesNotMatch(JSON.stringify([s.completions, s.prompts]), /fixture-token/);
+  s.allow();
+  await s.run("101", "200", "201", "all");
+  const config = s.b.state!.discord!.config;
+  assert.deepEqual(config.channels, [{ channelId: "201", guildId: "200", mode: "all" }]);
+  assert.equal(s.b.state!.discord!.active, true);
+  await s.run("disconnect");
+  const count = s.prompts.length;
+  await s.run("101");
+  assert.equal(s.prompts.length, count);
+  assert.notEqual(s.b.state!.discord!.config.assignmentId, config.assignmentId);
+  delete s.b.state!.discord;
+  s.b.id = "another";
+  await s.run("101");
+  assert.match(s.prompts.at(-1)!, /Move/);
+  assert.equal(s.accounts.reservation("101")?.sessionId, "another");
+});
+
+test("Cancelling Discord pairing closes the ready listener without authorizing the candidate", async t => {
+  const s = discordSetup(t, false);
+  const events: string[] = [];
+  s.controls.challenge = async () => {
+    events.push("ready");
+    return {
+      receive: signal => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason))),
+      async close() { events.push("closed"); },
+    };
+  };
+  s.b.ctx.ui.select = async () => { events.push("cancel"); return undefined; };
+  await s.run("import");
+  assert.deepEqual(events, ["ready", "cancel", "closed"]);
+  assert.equal(s.accounts.bindingSnapshot("101").configuration.policy, undefined);
+});
+
+test("Discord pairing only accepts a verified human DM, then closes before asking for authority", async t => {
+  const s = discordSetup(t, false);
+  let stopped = 0;
+  let transport!: Parameters<DiscordClient["gateway"]>[0];
+  t.mock.method(DiscordClient.prototype, "gateway", async (options: typeof transport) => {
+    transport = options;
+    options.dispatch({ t: "READY", sessionId: "fixture", s: 1, d: { user: { bot: true, id: "101" }, application: { id: "102" } } });
+    return { async stop() { stopped++; } };
+  });
+  s.controls.challenge = discordControls(s.b, new AbortController().signal, s.controls).challenge;
+  s.b.ctx.ui.select = async (title, _items, options) => {
+    const content = title.split("\n").at(-1);
+    const send = (id: string, extra = {}) => transport.dispatch({ t: "MESSAGE_CREATE", sessionId: "fixture", s: 2,
+      d: { type: 0, content, author: { id, username: "Sender" }, channel_id: "888", ...extra } });
+    send("401", { guild_id: "200" });
+    send("402", { content: "unrelated" });
+    send("403", { webhook_id: "401" });
+    send("404");
+    return new Promise(resolve => options!.signal!.addEventListener("abort", () => resolve(undefined)));
+  };
+  const get = s.controls.get;
+  s.controls.get = async (snapshot, path) => path === "/channels/888" ? { type: 1, id: "888", recipients: [{ id: "404" }] } : get(snapshot, path);
+  await s.run("import", "dm");
+  assert.equal(stopped, 1);
+  assert.match(s.prompts[0], /Sender · #404/);
+  assert.equal(s.accounts.bindingSnapshot("101").configuration.policy, undefined);
+});
+
+test("A live Discord assignment is not listening until READY; reconnection does not hide coverage limitations", () => {
+  let ready = false;
+  const b = { github: {}, telegram: {}, holds: new Map(),
+    discord: { live: () => true, status: () => ({ ready, restricted: true, coverage: "Missed requests possible" }) },
+    state: { discord: { active: true, config: { botId: "1", operatorId: "2", senderIds: [], channels: [{ channelId: "3", mode: "all" }] } } },
+  } as unknown as SessionRuntime;
+  assert.equal(operationalStatus(b).discord.readiness, "connecting…");
+  ready = true;
+  assert.equal(operationalStatus(b).discord.readiness, "listening");
+  assert.match(statusDetails(b), /Message Content restricted.*Missed requests possible/s);
+});
 
 function telegramAccess(chats: Record<string, string> = {}, senders: Record<string, string> = {}) {
   const owner = { sessionId: "session", assignmentId: crypto.randomUUID() };
@@ -295,7 +441,8 @@ test("provider selection keeps status visible at constrained heights and changin
     keys(esc)(component);
   }], [], 15);
   const rows = [{ id: "github", label: "GitHub with a very long descriptive label", value: "Not configured" },
-    { id: "telegram", label: "Telegram", value: "Current · paused" }];
+    { id: "telegram", label: "Telegram", value: "Current · paused" },
+    { id: "discord", label: "Discord", value: "Not configured" }];
   await selectSettingsAction(ctx, controller.signal, "Pi Bots settings", rows, "telegram");
 });
 

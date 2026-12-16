@@ -1,6 +1,6 @@
 # GitHub
 
-[Home](../README.md) · [Shared behavior and recovery](behavior.md) · [Telegram](telegram.md)
+[Home](../README.md) · [Shared behavior and recovery](behavior.md) · [Telegram](telegram.md) · [Discord](discord.md)
 
 Use GitHub issues, pull requests and Discussions to talk to a Pi session. No GitHub App, webhook or extra server is required.
 

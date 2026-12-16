@@ -1,7 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { matchesBotOwner } from "./bot-ownership.ts";
+import { DiscordAccounts, discordConfig, type DiscordSnapshot } from "../discord/accounts.ts";
+import { DiscordRuntime } from "../discord/runtime.ts";
 import type { Github } from "../github/github.ts";
 import { Inbox, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter } from "./inbox.ts";
-import { hasGitHub, hasTelegram, type ProviderRecord, type ProviderState } from "./model.ts";
+import { ConfigError, samePersistedValue, type ProviderId, hasDiscord, hasGitHub, hasTelegram, type ProviderRecord, type ProviderState } from "./model.ts";
 import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts";
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
@@ -20,6 +23,9 @@ export type SessionRuntime = {
   readonly coordinator: SessionCoordinator;
   github: GitHubRuntime;
   telegram: TelegramRuntime;
+  discord?: DiscordRuntime;
+  discordExecution?: Set<string>;
+  discordOpening?: Promise<void>;
   state?: ProviderState;
   writer?: SessionWriter;
   writerBusy?: SessionWriterBusy;
@@ -27,7 +33,7 @@ export type SessionRuntime = {
   life: AbortController;
   pumpTimer?: ReturnType<typeof setTimeout>;
   lastStatus?: string | null;
-  command?: AbortController & { settled: Promise<void>; operation: BotOperation; provider?: "github" | "telegram" };
+  command?: AbortController & { settled: Promise<void>; operation: BotOperation; provider?: ProviderId };
   blocked: boolean;
   problem?: string;
   holds: Map<string, string>;
@@ -104,9 +110,116 @@ export class SessionCoordinator {
     return this.bound(b);
   }
 
+  private async stopDiscord(b: SessionRuntime) {
+    // Fence immediately, then wait for the retired receiver as well if a
+    // first-transcript rebind was draining it when this stop arrived.
+    const stopped = b.discord?.stop();
+    await Promise.all([stopped, b.discordOpening]);
+  }
+
+  discordControls(b: SessionRuntime, signal: AbortSignal) {
+    const accounts = new DiscordAccounts(this.agentDir());
+    const guard = () => {
+      signal.throwIfAborted();
+      if (!this.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot-config.");
+    };
+    const owns = (snapshot: DiscordSnapshot, assignmentId: string) => matchesBotOwner(snapshot.reservation,
+      { sessionId: b.id, sessionFile: b.file, assignmentId });
+    const apply = async (snapshot: DiscordSnapshot, active: boolean) => {
+      guard();
+      const config = discordConfig(snapshot);
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Discord bot moved. Reopen /bot-config.");
+      await this.stopDiscord(b);
+      await this.serialized(() => accounts.withAuthority(snapshot, async () => {
+        guard();
+        if (!await this.commit(b, { ...this.sessionHistory(b), discord: { active, config } })) {
+          throw new ConfigError("Could not apply Discord settings. Check the saved assignment before reconnecting.");
+        }
+      }, signal));
+      guard();
+      this.clearProviderDiagnostics(b, "discord");
+      if (active) this.startDiscord(b);
+      this.status(b);
+    };
+    const resume = async () => {
+      guard();
+      const config = b.state?.discord?.config;
+      if (!config) throw new ConfigError("Configure a Discord bot first.");
+      const snapshot = accounts.bindingSnapshot(config.botId);
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Discord bot moved. Reopen /bot-config.");
+      if (b.state?.discord?.active && b.discord?.live() && samePersistedValue(config, discordConfig(snapshot))) return;
+      await apply(snapshot, true);
+    };
+    const disconnect = async (snapshot: DiscordSnapshot) => {
+      guard();
+      const config = b.state?.discord?.config;
+      if (!config || config.botId !== snapshot.botId) throw new ConfigError("Discord binding changed. Reopen /bot-config.");
+      await this.stopDiscord(b);
+      await this.serialized(async () => {
+        guard();
+        if (!hasDiscord(b.state) || !samePersistedValue(b.state.discord.config, config)) throw new ConfigError("Discord binding changed.");
+        // Forgetting a displaced session's projection must never release the new owner's bot.
+        if (owns(snapshot, config.assignmentId)) await accounts.release(snapshot, signal);
+        const { discord: _removed, ...state } = b.state;
+        if (!await this.commit(b, state)) throw new ConfigError("Could not remove the Discord binding. Check /bot-status.");
+        b.discord = undefined;
+        this.clearProviderDiagnostics(b, "discord");
+        this.status(b);
+      });
+    };
+    return { apply, disconnect, resume };
+  }
+
+  private startDiscord(b: SessionRuntime) {
+    if (!this.bound(b) || b.blocked || !b.state?.discord?.active) return;
+    const stopped = this.stopDiscord(b);
+    const accounts = new DiscordAccounts(this.agentDir());
+    const runtime = new DiscordRuntime(b, {
+      accounts,
+      wakeDelivery: () => this.schedulePump(b),
+      changed: () => {
+        if (!this.bound(b) || b.discord !== runtime) return;
+        this.status(b);
+        if (runtime.status().ready) this.schedulePump(b);
+      },
+    });
+    b.discordExecution?.clear();
+    b.discord = runtime;
+    const current = () => this.bound(b) && !!b.writer?.fence() && b.discord === runtime && !b.blocked && b.state?.discord?.active;
+    // An old receiver can have admissions awaiting our serializer. Never hold
+    // it while draining the old receiver or opening a new network connection.
+    const open = async () => {
+      await stopped;
+      if (!current()) return;
+      if (b.file) await this.serialized(async () => {
+        if (!current() || !b.file || !hasDiscord(b.state)) return;
+        const { config } = b.state.discord;
+        const snapshot = accounts.bindingSnapshot(config.botId);
+        if (snapshot.reservation?.sessionFile) return;
+        const durable = await b.inbox.peekState();
+        if (!current() || !hasDiscord(durable) || durable.sessionFile !== b.file || !durable.discord.active ||
+          !samePersistedValue(config, durable.discord.config) || !samePersistedValue(config, discordConfig(snapshot))) {
+          throw new ConfigError("Discord binding changed.");
+        }
+        const bound = await accounts.bindSessionFile(snapshot,
+          { sessionId: b.id, sessionFile: b.file, assignmentId: config.assignmentId }, b.life.signal);
+        if (bound.reservation?.sessionFile !== b.file || !samePersistedValue(config, discordConfig(bound))) {
+          throw new ConfigError("Discord owner changed.");
+        }
+      });
+      if (!current()) return;
+      runtime.executing(!!b.discordExecution);
+      await runtime.start();
+    };
+    b.discordOpening = open().catch(() => {
+      if (current()) b.ctx.ui.notify("Discord could not start. Check the saved assignment and registration in /bot-config.", "error");
+    });
+  }
+
   startReceiver(b: SessionRuntime) {
     if (b.state?.github?.active) startPoll(b);
     if (b.state?.telegram?.active && !b.telegram.problem) startTelegram(b);
+    if (b.state?.discord?.active) this.startDiscord(b);
   }
 
   stopAll(b: SessionRuntime) {
@@ -114,6 +227,7 @@ export class SessionCoordinator {
     stopTelegram(b);
     clearTimeout(b.pumpTimer);
     b.pumpTimer = undefined;
+    return this.stopDiscord(b).catch(() => b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error"));
   }
 
   failStorage(b: SessionRuntime) {
@@ -130,6 +244,7 @@ export class SessionCoordinator {
     try {
       if (!await this.claimWriter(b)) return false;
       const file = b.ctx.sessionManager.getSessionFile();
+      const bindDiscord = !b.file && file && b.discord && next.discord?.active;
       if (!b.file && file) {
         // Bind the inbox to the first persisted Pi transcript.
         b.inbox = new Inbox(this.agentDir(), b.id, file);
@@ -138,6 +253,7 @@ export class SessionCoordinator {
       if (b.file) next.sessionFile = b.file;
       await b.inbox.saveState(next);
       b.state = next;
+      if (bindDiscord) this.startDiscord(b);
       return true;
     } catch {
       if (this.bound(b)) this.failStorage(b);
@@ -149,7 +265,7 @@ export class SessionCoordinator {
     return b.state ?? { version: 6, sessionId: b.id, sessionFile: b.file, reactionTargets: {}, messages: {}, replies: {} };
   }
 
-  clearProviderDiagnostics(b: SessionRuntime, provider: "github" | "telegram") {
+  clearProviderDiagnostics(b: SessionRuntime, provider: ProviderId) {
     if (provider === "github") {
       b.github.problem = undefined;
       b.github.feedbackProblem = undefined;
@@ -157,7 +273,7 @@ export class SessionCoordinator {
       b.github.coverage.clear();
       b.github.rejected.clear();
       b.github.unverifiedPublications.clear();
-    } else {
+    } else if (provider === "telegram") {
       b.telegram.problem = undefined;
       b.telegram.visibilityWarnings = undefined;
       b.telegram.feedbackProblems = undefined;
@@ -168,9 +284,12 @@ export class SessionCoordinator {
     for (const [id] of b.holds) if (b.state?.messages[id]?.source.provider === provider) b.holds.delete(id);
   }
 
-  async pauseBinding(b: SessionRuntime, signal?: AbortSignal, provider?: "github" | "telegram") {
-    if (provider !== "github") stopTelegram(b);
-    if (provider !== "telegram") {
+  async pauseBinding(b: SessionRuntime, signal?: AbortSignal, provider?: ProviderId) {
+    if (!provider || provider === "telegram") stopTelegram(b);
+    const stopping = (!provider || provider === "discord") && this.stopDiscord(b).catch(() => {
+      b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error");
+    });
+    if (!provider || provider === "github") {
       stopPoll(b);
       await this.serialized(async () => {
         if (!this.bound(b) || b.blocked || signal?.aborted) return;
@@ -182,24 +301,35 @@ export class SessionCoordinator {
         }
       });
     }
-    if (provider !== "github" && hasTelegram(b.state) && !observeTelegramMove(b)) {
+    if ((!provider || provider === "telegram") && hasTelegram(b.state) && !observeTelegramMove(b)) {
       if (await editTelegramBinding(b, state => ({ ...state, telegram: { ...state.telegram, active: false } }), signal)) {
         b.telegram.problem = undefined;
         b.ctx.ui.notify("Telegram bot paused; reservation and inbox preserved.", "info");
         this.status(b);
       }
     }
-    if (!b.state?.github && !b.state?.telegram) b.ctx.ui.notify("No listener configured.", "info");
+    await stopping;
+    if ((!provider || provider === "discord") && hasDiscord(b.state)) {
+      await this.serialized(async () => {
+        if (signal?.aborted || !hasDiscord(b.state)) return;
+        if (await this.commit(b, { ...b.state, discord: { ...b.state.discord, active: false } })) {
+          b.ctx.ui.notify("Discord bot paused; assignment and inbox preserved.", "info");
+          this.status(b);
+        }
+      });
+    }
+    if (!b.state?.github && !b.state?.telegram && !b.state?.discord) b.ctx.ui.notify("No listener configured.", "info");
   }
 
   async start(ctx: ExtensionContext) {
     if (this.current) {
       const old = this.current;
-      this.stopAll(old);
+      const stopped = this.stopAll(old);
       old.life.abort();
       old.command?.abort();
       await old.command?.settled;
       await settleTelegram(old);
+      await stopped;
       await this.tail;
       await old.writer?.close();
       if (this.current !== old) return;
@@ -275,13 +405,14 @@ export class SessionCoordinator {
   async shutdown(ctx: ExtensionContext) {
     const b = this.current;
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
-    this.stopAll(b);
+    const stopped = this.stopAll(b);
     b.life.abort();
     b.command?.abort();
     this.current = undefined;
     ctx.ui.setStatus("bot", undefined);
     await b.command?.settled;
     await settleTelegram(b);
+    await stopped;
     await this.tail;
     await b.writer?.close();
   }

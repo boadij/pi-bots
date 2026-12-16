@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../extensions/core/inbox.ts";
-import { digest, hasGitHub, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
+import { digest, hasGitHub, isTelegramRecord, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
 import type { Github } from "../extensions/github/github.ts";
 import { contextPreview, isGitHubContext, type IncomingMessage } from "../extensions/github/model.ts";
 import { telegramEventId } from "../extensions/telegram/model.ts";
@@ -271,7 +271,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   const record = async (id: number) => (await snapshot()).messages[recordId(id)];
   const delivered = (id: number) => until(async () => {
     const value = await record(id);
-    if (value?.status !== "delivered" || isGitHubRecord(value)) return;
+    if (value?.status !== "delivered" || !isTelegramRecord(value)) return;
     return value.feedback?.status === "applied" ? value : undefined;
   }, "delivery and feedback " + id);
   const exactEnvelope = async (id: number, body: string) => {
@@ -416,7 +416,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   await resumed.waitForIdle();
   assert.equal(typingSignal?.aborted, true);
   const selectionRecord = await until(async () => Object.values((await snapshot()).messages).find(r =>
-    r.envelopeDigest === digest(selection) && r.status === "delivered" && !isGitHubRecord(r) && r.feedback?.status === "applied"), "selection receipt and keyboard feedback");
+    r.envelopeDigest === digest(selection) && r.status === "delivered" && isTelegramRecord(r) && r.feedback?.status === "applied"), "selection receipt and keyboard feedback");
   const highlighted = structuredClone(published.reply_markup);
   Object.assign(highlighted.inline_keyboard[0][1], { text: "✓ " + choice, style: "success" });
   assert.deepEqual(edits.map(edited => edited.reply_markup), [highlighted]);

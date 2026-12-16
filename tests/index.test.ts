@@ -11,10 +11,12 @@ import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type Ex
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { GithubDestinationRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
+import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
+import { DiscordClient, DiscordError } from "../extensions/discord/discord.ts";
 import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, envelope, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
-import { digest, hasGitHub, hasTelegram, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
+import { digest, hasGitHub, hasTelegram, isTelegramRecord, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
 import { telegramEventId, telegramReactionEventId, updateConversationReception, type TelegramReply } from "../extensions/telegram/model.ts";
 import { type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
 
@@ -246,6 +248,74 @@ function state(id: string, file: string, active: boolean): GitHubTestState {
 
 const customEntry = (content: string, customType = "pi-bots-github") => ({ type: "custom_message", customType, content, display: true });
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("Discord reopens under the first transcript owner and couples typing to executed durable input", async t => {
+  const h = await harness(t);
+  const sessionId = "discord-lifecycle";
+  const s = h.session(sessionId, false);
+  const accounts = new DiscordAccounts(h.dir);
+  const user = { id: "101", username: "local", bot: true };
+  const application = { id: "102", bot: user };
+  await accounts.importToken("test-only", async () => ({ user, application }));
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot(user.id), { sessionId }, {
+    operatorId: "103", senderIds: [], channels: [{ channelId: "201", mode: "all" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false,
+  });
+  await new Inbox(h.dir, sessionId, undefined).saveState({ version: 6, sessionId, messages: {}, replies: {}, reactionTargets: {},
+    discord: { active: true, config: discordConfig(claimed) } });
+  const gateways: Parameters<DiscordClient["gateway"]>[0][] = [];
+  const writes: string[] = [];
+  t.mock.method(DiscordClient.prototype, "gateway", async (options: Parameters<DiscordClient["gateway"]>[0]) => {
+    gateways.push(options);
+    return { stop: async () => {}, presence: () => {} };
+  });
+  t.mock.method(DiscordClient.prototype, "request", async (...[method, path, options]: Parameters<DiscordClient["request"]>) => {
+    options.fence();
+    if (path === "/users/@me") return user;
+    if (path === "/applications/@me") return application;
+    if (path === "/channels/201") return { id: "201", type: 1, recipients: [{ id: "103" }] };
+    writes.push(method + " " + path);
+    if (path === "/channels/201/messages") throw new DiscordError(true);
+  });
+  await s.start();
+  const old = await waitFor(() => gateways[0]);
+  s.bind();
+  await writeFile(s.file, JSON.stringify({ type: "session", id: sessionId }) + "\n");
+  await s.settled();
+  const gateway = await waitFor(() => gateways[1]);
+  assert.ok(old.signal.aborted);
+  assert.deepEqual(accounts.reservation(user.id), { ...claimed.reservation, sessionFile: s.file });
+  gateway.dispatch({ t: "READY", sessionId: "gateway", s: 1, d: { user, application, session_id: "gateway" } });
+  gateway.dispatch({ t: "MESSAGE_CREATE", sessionId: "gateway", s: 2, d: {
+    type: 0, id: "301", channel_id: "201", author: { id: "103" }, content: "Check", mentions: [], attachments: [],
+  } });
+  const sent = await waitFor(() => h.sent[0]);
+  assert.equal(sent.message?.customType, "pi-bots-discord");
+  s.setIdle(false);
+  s.agentStart();
+  s.messageStarted({ ...sent.message, role: "custom" });
+  const entry = customEntry(sent.text, "pi-bots-discord");
+  s.entries.push(entry);
+  await s.messageEnded("custom");
+  assert.equal(writes.length, 0);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  await s.messageEnded("custom");
+  await waitFor(() => writes.includes("POST /channels/201/typing") && writes.some(w => w.includes("/reactions/")));
+  for (let i = 0; i < 2; i++) {
+    const result = await s.reply("one", "response", undefined, "discord:101:201:301");
+    assert.deepEqual(result.structuredContent, { status: "uncertain" });
+  }
+  assert.equal(writes.filter(w => w === "POST /channels/201/messages").length, 1);
+  await s.settled();
+  await s.command("bot-stop");
+  assert.ok(gateway.signal.aborted);
+  assert.equal((await s.inbox.peekState())?.discord?.active, false);
+  const moved = await accounts.claimBinding(accounts.bindingSnapshot(user.id), { sessionId: "replacement" }, claimed.configuration.policy!);
+  s.selections.push("Discord", "Forget stale session binding");
+  await s.command("bot-config");
+  assert.equal((await s.inbox.peekState())?.discord, undefined);
+  assert.deepEqual(accounts.reservation(user.id), moved.reservation);
+});
 
 test("model guidance stays static and appends only meaningful configuration to projected history", async t => {
   const named = { id: "named-id", login: "named" };
@@ -3823,7 +3893,7 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await waitFor(() => reactions === 2);
   await waitFor(async () => {
     const record = (await s.observeState())?.messages["telegram:710:-1001:10"];
-    return record && !isGitHubRecord(record) && record.feedback?.status === "applied" && !s.statuses.at(-1)?.includes("feedback issue");
+    return record && isTelegramRecord(record) && record.feedback?.status === "applied" && !s.statuses.at(-1)?.includes("feedback issue");
   });
   await s.command("bot-status");
   assert.match(s.notifications.at(-1) ?? "", /Unconfirmed delivery feedback: 1/);
@@ -4051,7 +4121,7 @@ for (const stopDuringResponse of [false, true]) test("Telegram feedback preserve
   await s.settled();
   const feedback = async () => {
     const record = (await s.observeState())?.messages["telegram:710:42:50"];
-    return record && !isGitHubRecord(record) ? record.feedback : undefined;
+    return record && isTelegramRecord(record) ? record.feedback : undefined;
   };
   await waitFor(() => calls.length === 1);
   if (stopDuringResponse) await s.command("bot-stop");
@@ -4137,7 +4207,7 @@ test("Telegram native enrollment admits ordinary discussion and disconnects befo
   const saved = await s.inbox.peekState();
   assert.ok(hasTelegram(saved));
   const record = saved.messages["telegram:710:-1001:3"];
-  assert.ok(record && !isGitHubRecord(record));
+  assert.ok(record && isTelegramRecord(record));
   assert.equal(record.source.addressing.kind, "unaddressed");
   assert.equal(record.status, "pending");
   assert.equal(h.sent.length, 0);
@@ -4647,7 +4717,7 @@ test("Telegram startup fan-in charges corrupt files, reuses verified bytes and d
   const deferred = await admit(6, Buffer.from("c"));
   const last = await admit(7);
   const record = saved.messages[corrupt];
-  assert.ok(!isGitHubRecord(record) && record.source.attachment?.status === "available");
+  assert.ok(isTelegramRecord(record) && record.source.attachment?.status === "available");
   await writeFile(s.inbox.exposedFilePath(record.source.attachment.artifact), "x");
 
   await s.start();
@@ -4733,12 +4803,12 @@ test("Telegram acquires eligible files once per message, preserves failed outcom
   await s.settled();
   await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:3"].status === "delivered");
   const failed = (await s.observeState())!.messages["telegram:710:42:3"];
-  assert.ok(!isGitHubRecord(failed));
+  assert.ok(isTelegramRecord(failed));
   assert.equal(failed.status, "delivered");
   assert.equal(failed.feedback, undefined);
   assert.deepEqual(reactions, []);
   const received = saved.messages["telegram:710:42:4"];
-  assert.ok(!isGitHubRecord(received) && received.source.attachment?.status === "available");
+  assert.ok(isTelegramRecord(received) && received.source.attachment?.status === "available");
   const path = s.inbox.exposedFilePath(received.source.attachment.artifact);
   assert.deepEqual((await s.upload("received", { path })).structuredContent,
     { status: "published", registered: true, reference: "telegram:710:42:0:90" });
@@ -4766,7 +4836,7 @@ test("Telegram feedback retries from fresh authority after revoke and regrant du
   t.mock.method(Inbox.prototype, "readFileArtifact", async function (this: Inbox, ...args: Parameters<Inbox["readFileArtifact"]>) {
     const bytes = await read.call(this, ...args);
     const record = (await s.observeState())?.messages["telegram:710:42:7"];
-    if (record && !isGitHubRecord(record) && record.feedback?.status === "attempted") {
+    if (record && isTelegramRecord(record) && record.feedback?.status === "attempted") {
       entered.release();
       await resume.promise;
     }
@@ -5238,7 +5308,7 @@ test("Telegram highlights a button only after its durable Pi receipt", async t =
   const id = "telegram-callback:710:" + digest("query-1");
   await waitFor(async () => {
     const record = (await s.observeState())?.messages[id];
-    return record && !isGitHubRecord(record) && record.feedback?.status === "applied";
+    return record && isTelegramRecord(record) && record.feedback?.status === "applied";
   });
   const callback = click(1) as { callback_query: { message: { reply_markup: { inline_keyboard: { text: string; callback_data: string }[][] } } } };
   const expected = structuredClone(callback.callback_query.message.reply_markup);
@@ -5285,7 +5355,7 @@ for (const failure of ["credential", "storage"]) test("Telegram holds the callba
     ? Response.json({ ok: false, error_code: 401 }, { status: 401 }) : telegramOk(true));
   assert.deepEqual((await s.execute(choiceRequest)).structuredContent, choiceResult);
   const click = await press();
-  if (failure === "storage") t.mock.method(Inbox.prototype, "readTelegramContent", async () => { throw new Error("disk failure"); });
+  if (failure === "storage") t.mock.method(Inbox.prototype, "readContent", async () => { throw new Error("disk failure"); });
   updates.release([click(1), click(2)]);
   await waitFor(async () => {
     await s.command("bot-status");
@@ -6375,7 +6445,7 @@ test("startup reconciles a confirmed Telegram receipt before verification and la
     verification.release();
     await waitFor(async () => {
       const r = (await s.inbox.peekState())?.messages[incoming.id];
-      return r && !isGitHubRecord(r) && r.feedback?.status === "applied";
+      return r && isTelegramRecord(r) && r.feedback?.status === "applied";
     });
     assert.equal(reactions, 1);
     assert.equal(h.sent.length, 0);
@@ -6500,7 +6570,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
       assert.ok(messageId === 8 || messageId === 90);
       assert.deepEqual(body, { chat_id: 42, message_id: messageId, reaction: [{ type: "emoji", emoji: "👀" }] });
       const record = (await s.observeState())?.messages[messageId === 8 ? "telegram:710:42:8" : reactionId];
-      assert.ok(record && !isGitHubRecord(record));
+      assert.ok(record && isTelegramRecord(record));
       assert.equal(record.status, "delivered");
       assert.equal(record.feedback?.status, "attempted", "feedback intent must be durable before the API write");
       eyes.push(messageId);
@@ -6555,7 +6625,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     const current = await s.inbox.peekState();
     assert.ok(current);
     assert.equal(await s.inbox.readArtifact(current.messages["telegram:710:42:8"]), "Proceed");
-    assert.equal(await s.inbox.readTelegramReference(current.messages["telegram:710:42:8"]), parent.text);
+    assert.equal(await s.inbox.readReference(current.messages["telegram:710:42:8"]), parent.text);
     assert.equal(await s.inbox.readArtifact(current.messages[reactionId]), "Exact outgoing Markdown");
     s.selections.push(0, "View message context");
     await s.command("bot-status");
@@ -6589,7 +6659,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     clock.advance(0);
     await waitFor(async () => {
       const record = (await s.observeState())?.messages["telegram:710:42:8"];
-      return record && !isGitHubRecord(record) && record.feedback?.status === "applied";
+      return record && isTelegramRecord(record) && record.feedback?.status === "applied";
     });
     assert.deepEqual(eyes, [8], "an in-memory reaction entry alone is not receipt proof");
     assert.equal((await s.observeState())?.messages[reactionId].status, "dispatching");
@@ -6598,7 +6668,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     clock.advance(0);
     await waitFor(async () => {
       const record = (await s.observeState())?.messages[reactionId];
-      return record && !isGitHubRecord(record) && record.feedback?.status === "applied";
+      return record && isTelegramRecord(record) && record.feedback?.status === "applied";
     });
     assert.deepEqual(eyes, [8, 90]);
     if (standalone) assert.equal(typing[1].aborted, false, "receipt feedback must not wait for typing");
@@ -6607,7 +6677,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     clock.advance(0);
     const final = await s.inbox.peekState();
     const record = final?.messages[reactionId];
-    assert.ok(record && !isGitHubRecord(record));
+    assert.ok(record && isTelegramRecord(record));
     assert.equal(record.status, "delivered");
     assert.deepEqual(record.feedback, { status: "applied" });
     assert.deepEqual(eyes, [8, 90], "a confirmed receipt does not generate repeated writes");
