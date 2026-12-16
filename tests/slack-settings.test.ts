@@ -151,16 +151,21 @@ test("Manager setup masks the saved token; creation and scoped deletion do not p
   const f = setup(t);
   const state: ReturnType<SlackProvision["status"]> = { managed: [] };
   t.mock.method(SlackProvision.prototype, "status", () => state);
-  const configure = t.mock.method(SlackProvision.prototype, "configure", async () => { state.manager = manager; return manager; });
+  const configure = t.mock.method(SlackProvision.prototype, "configure", (async (target) => {
+    assert.equal(typeof target, "function");
+    if (typeof target === "function" && await target({ ...manager, name: "Orbit\nHQ\u202e", url: "https://orbit.example/\x1b[31m" })) {
+      state.manager = manager;
+      return manager;
+    }
+  }) satisfies SlackProvision["configure"]);
   const create = t.mock.method(SlackProvision.prototype, "create", async () => {
     await f.register(); state.managed.push("A1"); return { account, icon: false };
   });
   const remove = t.mock.method(SlackProvision.prototype, "delete", async () => {});
-  f.inputs.push("T1");
   f.secrets.push("xoxp-first");
-  f.answers.push(true);
+  f.answers.push(true, true);
   await f.run("manager", "ready");
-  assert.match(f.screens[0], /native OS credential vault/);
+  assert.ok(f.prompts.includes("Save manager token in OS vault? Workspace: Orbit HQ\nURL: https://orbit.example/\nWorkspace ID: T1\nOperator: U2"));
   f.prompts.length = 0;
   f.edits.push(["\x15", "\x1b[200~Orbit\x1b[201~", "\r"]);
   await f.run("create");
@@ -244,7 +249,7 @@ test("Manager replacement stays scoped; forgetting requires confirmation and lea
   assert.equal(f.screens.length, 0);
   f.secrets.push("xoxp-replacement");
   await f.run("manager", "replace");
-  assert.deepEqual(configure.mock.calls[0].arguments.slice(0, 2), ["T1", "xoxp-replacement"]);
+  assert.deepEqual(configure.mock.calls[0].arguments.slice(0, 2), [manager, "xoxp-replacement"]);
   assert.deepEqual(f.b.state?.slack, before);
   assert.doesNotMatch(f.screens.join(" "), /xoxp-replacement/);
 });

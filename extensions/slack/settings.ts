@@ -5,7 +5,7 @@ import type { SessionCoordinator, SessionRuntime } from "../core/session.ts";
 import { oneLine, slackBotLabel } from "../presentation.ts";
 import { promptSecret, promptText, waitForPairing, type selectSettingsAction, type SettingsRow } from "../settings.ts";
 import { SlackAccounts, type SlackSnapshot } from "./accounts.ts";
-import { isSlackAppId, isSlackChannelId, isSlackTeamId, isSlackUserId, slackAccountKey, type SlackPolicy } from "./model.ts";
+import { isSlackAppId, isSlackChannelId, isSlackUserId, slackAccountKey, type SlackPolicy } from "./model.ts";
 import { SlackProvision, slackManagerManifest, type SlackIntent } from "./provision.ts";
 
 export type SlackControls = ReturnType<SessionCoordinator["slackControls"]>;
@@ -70,12 +70,15 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
       }
     } else if (!await choose("Create a manager at https://api.slack.com/apps", [{ id: "ready", label: "Verify workspace manager",
       description: "Enable manager support and install with User Token Scopes: " + slackManagerManifest.oauth_config.scopes.user.join(", ") }])) return;
-    const team = manager?.teamId ?? await input("Slack workspace ID (T…)");
-    if (!team) return;
-    if (!isSlackTeamId(team)) throw new ConfigError("Use the Slack workspace ID beginning with T.");
-    const token = await secret("Slack manager user token (xoxp) · " + team + " · Saved in the native OS credential vault for future app management");
+    const token = await secret("Slack manager user token (xoxp) · " + (manager ? manager.teamId + " · Replace in OS vault" : "Verify before saving"));
     if (!token) return;
-    await provision.configure(team, token, signal);
+    const saved = await provision.configure(manager ?? (({ teamId, userId, name, url }) => {
+      const workspace = clean(name).trim(), address = clean(url).trim();
+      if (!workspace || !address) throw new ConfigError("Slack did not identify the workspace name and URL.");
+      return confirm("Save manager token in OS vault?", "Workspace: " + workspace + "\nURL: " + address +
+        "\nWorkspace ID: " + teamId + "\nOperator: " + userId);
+    }), token, signal);
+    if (!saved) return;
     guard();
     ctx.ui.notify("Manager verified and token saved in the OS vault. Slack checks manager eligibility on creation.", "info");
   }
