@@ -25,6 +25,7 @@ export type SlackOperation = {
   bot: SlackClient;
   app: SlackClient;
   download(input: Parameters<typeof downloadSlackFile>[2], maxBytes: number, authority: SlackAuthority): ReturnType<typeof downloadSlackFile>;
+  enroll(channelId: string, authority: SlackAuthority, apply: (config: SlackConfig) => Promise<void>): Promise<void>;
   fence(): boolean;
   close(): Promise<void>;
 };
@@ -81,6 +82,15 @@ function channelChoice(value: unknown, teamId: string) {
     (c.is_private ? !c.is_member || (c.is_channel !== true && c.is_group !== true) :
       !c.id.startsWith('C') || c.is_channel !== true || c.is_group)) return;
   return { id: c.id, name: c.name, private: c.is_private, join: !c.is_member };
+}
+
+export async function verifyPublicInvitation(bot: SlackClient, config: SlackConfig, channelId: string, authority: SlackAuthority) {
+  const sender = await verifySlackSender(bot, config, { user: config.operatorId }, authority);
+  if (!sender || sender.senderBot) return false;
+  const { channel } = await bot.request('conversations.info', { ...authority, body: { channel: channelId } });
+  authority.fence();
+  const choice = channelChoice(channel, config.teamId);
+  return choice?.id === channelId && !choice.private && !choice.join;
 }
 
 export async function verifySlackAccess(bot: SlackClient, config: SlackIdentity & { operatorId: string }, channelId: string,
@@ -206,7 +216,7 @@ export class SlackAccounts {
       check();
       return result;
     };
-    return { bot, app: new SlackClient(credential.appToken, key), authority: { signal, fence }, download };
+    return { snapshot, bot, app: new SlackClient(credential.appToken, key), authority: { signal, fence }, download };
   }
 
   connect(snapshot: SlackSnapshot, signal?: AbortSignal) {
@@ -351,8 +361,10 @@ export class SlackAccounts {
 
   #save(current: SlackSnapshot, policy: SlackPolicy) {
     const key = slackAccountKey(current);
-    if (current.configuration.policy && samePersistedValue(current.configuration.policy, policy)) return;
-    this.#store.write('config-' + key, { key, revision: randomUUID(), policy }, true);
+    if (current.configuration.policy && samePersistedValue(current.configuration.policy, policy)) return current.configuration;
+    const configuration = { revision: randomUUID(), policy };
+    this.#store.write('config-' + key, { key, ...configuration }, true);
+    return configuration;
   }
 
   async claimBinding(snapshot: SlackSnapshot, destination: Omit<SlackOwner, 'assignmentId'>, policy: SlackPolicy,
@@ -415,9 +427,18 @@ export class SlackAccounts {
     snapshot = structuredClone(snapshot);
     const lock = await this.withAuthority(snapshot, () => this.#store.operationLock('runtime-' + slackAccountKey(snapshot)), signal);
     try {
-      const { bot, app, authority, download } = this.#clients(snapshot, signal, lock.fence);
+      const { bot, app, authority, download, snapshot: held } = this.#clients(snapshot, signal, lock.fence);
       const verified = await verifyBot(bot, authority, snapshot);
-      return { identity: verified, bot, app, download, close: lock.close, fence() {
+      const enroll: SlackOperation['enroll'] = (channelId, caller, apply) => this.withAuthority(held, async () => {
+        const policy = held.configuration.policy!;
+        if (!isSlackChannelId(channelId) || !channelId.startsWith('C') || policy.channels.some(c => c.channelId === channelId)) throw changed();
+        caller.fence();
+        authority.fence();
+        // Advance only our own operation's fence. A crash before session commit leaves a fail-closed mismatch.
+        held.configuration = this.#save(held, { ...policy, channels: [...policy.channels, { channelId, mode: 'addressed' }] });
+        await apply(slackConfig(held));
+      }, caller.signal);
+      return { identity: verified, bot, app, download, enroll, close: lock.close, fence() {
         try { authority.fence(); return true; } catch { return false; }
       } };
     } catch (error) { await lock.close(); throw error; }

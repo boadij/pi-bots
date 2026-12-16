@@ -374,7 +374,7 @@ export class SessionCoordinator {
     this.status(b);
   }
 
-  async commit(b: SessionRuntime, next: ProviderState): Promise<boolean> {
+  async commit(b: SessionRuntime, next: ProviderState, fence?: () => void): Promise<boolean> {
     if (!this.bound(b) || b.blocked) return false;
     try {
       if (!await this.claimWriter(b)) return false;
@@ -387,7 +387,7 @@ export class SessionCoordinator {
         b.file = file;
       }
       if (b.file) next.sessionFile = b.file;
-      await b.inbox.saveState(next);
+      await b.inbox.saveState(next, fence);
       b.state = next;
       if (bindDiscord) this.startDiscord(b);
       if (bindSlack) this.startSlack(b);

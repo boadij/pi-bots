@@ -80,7 +80,7 @@ async function fixture(t: TestContext, extraChannels: string[] = []) {
   let wake = deferred(), problem = deferred();
   async function start() {
     const runtime = new SlackRuntime(b, { accounts: { bindingSnapshot: () => snapshot, async open() {
-      return { identity, bot, app: bot, fence: () => control.current, async close() { control.closed++; },
+      return { identity, bot, app: bot, async enroll() { throw new Error("Unexpected enrollment"); }, fence: () => control.current, async close() { control.closed++; },
         async download({ name }, _, authority) {
           authority.fence();
           if (control.failDownload) throw new SlackError();

@@ -7,7 +7,7 @@ import { SessionCoordinator, type SessionRuntime } from "../extensions/core/sess
 import { hasSlack } from "../extensions/core/model.ts";
 import { SlackAccounts } from "../extensions/slack/accounts.ts";
 import { slackEventId } from "../extensions/slack/model.ts";
-import { SlackClient } from "../extensions/slack/slack.ts";
+import { SlackClient, SlackError } from "../extensions/slack/slack.ts";
 
 function deferred() {
   let resolve!: () => void;
@@ -15,20 +15,26 @@ function deferred() {
   return { promise, resolve };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, realReceiver = false) {
   const dir = mkdtempSync(join(tmpdir(), "pi-bots-slack-session-"));
   const accounts = new SlackAccounts(dir);
   const snapshot = () => accounts.bindingSnapshot("T1-A1");
-  t.mock.method(SlackClient.prototype, "request", async (method: string) => {
+  const native = { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false },
+    channel: { id: "C1", name: "public", is_member: true, is_private: false, is_archived: false, is_shared: false,
+      is_im: false, is_mpim: false, is_channel: true }, beforeInfo: async () => {} };
+  t.mock.method(SlackClient.prototype, "request", async (method: string, options: { body?: { channel?: string } }) => {
     switch (method) {
       case "auth.test": return { team_id: "T1", bot_id: "B1", user_id: "U1" };
       case "bots.info": return { bot: { id: "B1", app_id: "A1", user_id: "U1", deleted: false, name: "Orbit" } };
-      case "users.info": return { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false } };
-      case "conversations.info": return { channel: { id: "D1", is_im: true, is_archived: false, user: "U2" } };
+      case "users.info": return { user: native.user };
+      case "conversations.info":
+        if (options.body?.channel !== "D1") { await native.beforeInfo(); return { channel: native.channel }; }
+        return { channel: { id: "D1", is_im: true, is_archived: false, user: "U2" } };
       default: throw new Error("Unexpected request");
     }
   });
-  t.mock.method(SlackClient.prototype, "socket", async () => ({ async stop() {} }));
+  let socket!: Parameters<SlackClient["socket"]>[0];
+  t.mock.method(SlackClient.prototype, "socket", async (options: typeof socket) => { socket = options; return { async stop() {} }; });
   let file: string | undefined;
   const ctx = { cwd: dir, sessionManager: { getSessionId: () => "one", getSessionFile: () => file },
     ui: { notify() {}, setStatus() {} } } as unknown as SessionRuntime["ctx"];
@@ -46,7 +52,7 @@ async function fixture(t: TestContext) {
     async start() { starts.push(snapshot().reservation?.sessionFile); }
     stop() { this.closing = true; return drain; }
   }
-  const coordinator = new SessionCoordinator({} as never, () => dir, () => ({} as never), undefined, Receiver);
+  const coordinator = new SessionCoordinator({} as never, () => dir, () => ({} as never), undefined, realReceiver ? undefined : Receiver);
   t.after(async () => {
     await coordinator.shutdown(ctx);
     rmSync(dir, { recursive: true, force: true });
@@ -62,13 +68,113 @@ async function fixture(t: TestContext) {
   file = join(dir, "one.jsonl");
   assert.ok(await coordinator.serialized(() => coordinator.commit(b, { ...b.state! })));
   await b.slackOpening;
-  assert.deepEqual(starts, [file]);
-  return { b, ctx, coordinator, accounts, controls, starts, snapshot, file, delayStop() {
+  if (!realReceiver) assert.deepEqual(starts, [file]);
+  const invite = async (inner = {}, outer = {}, ack = async () => {}) => socket.dispatch({ type: "events_api", envelope_id: "env", ack,
+    body: { type: "event_callback", api_app_id: "A1", team_id: "T1", event_id: "Ev1", event: {
+      type: "member_joined_channel", team: "T1", user: "U1", inviter: "U2", channel: "C1", channel_type: "C",
+      event_ts: (Date.now() / 1000).toFixed(6), ...inner }, ...outer } });
+  return { b, ctx, coordinator, accounts, controls, starts, snapshot, file, native, invite, delayStop() {
     const stopping = deferred();
     drain = stopping.promise;
     return stopping.resolve;
   } };
 }
+
+test("verified operator invitation grants addressed access once on the same live receiver", async t => {
+  const { b, invite, snapshot } = await fixture(t, true);
+  const receiver = b.slack;
+  const before = snapshot().configuration.policy!;
+  await invite();
+  const saved = snapshot().configuration;
+  assert.deepEqual(saved.policy, { ...before, channels: [...before.channels, { channelId: "C1", mode: "addressed" }] });
+  assert.equal((await b.inbox.peekState())?.slack?.config.policyRevision, saved.revision);
+  await invite();
+  await invite({}, { event_id: "Ev2" });
+  assert.deepEqual(snapshot().configuration, saved);
+  assert.equal(b.slack, receiver);
+  assert.ok(receiver?.live());
+});
+
+test("membership, unrelated invitations and unverified users or public visibility grant nothing", async t => {
+  const { invite, snapshot, native } = await fixture(t, true);
+  const before = snapshot().configuration;
+  for (const outer of [{ api_app_id: "A2" }, { team_id: "T2" }, { event_id: "" }, { is_ext_shared_channel: true }]) await invite({}, outer);
+  for (const inner of [{ inviter: undefined }, { inviter: "U3" }, { team: "T2" }, { user: "U3" }, { event_ts: "1000000000.000000" }]) await invite(inner);
+  native.user.is_bot = true;
+  await invite();
+  native.user.is_bot = false;
+  native.user.team_id = "T2";
+  await invite();
+  native.user.team_id = "T1";
+  for (const flag of ["is_member", "is_private", "is_shared", "is_archived"] as const) {
+    native.channel[flag] = !native.channel[flag];
+    await invite();
+    native.channel[flag] = !native.channel[flag];
+  }
+  assert.deepEqual(snapshot().configuration, before);
+});
+
+test("transient invitation checks withhold ACK without disconnecting; invalid and durable outcomes ACK", async t => {
+  const { b, invite, native, snapshot } = await fixture(t, true);
+  const before = snapshot().configuration;
+  let acknowledgments = 0;
+  const ack = async () => { acknowledgments++; };
+  native.beforeInfo = async () => { throw new SlackError(false, "ratelimited", 429); };
+  await invite({}, {}, ack);
+  assert.equal(acknowledgments, 0);
+  assert.deepEqual(snapshot().configuration, before);
+  assert.ok(b.slack?.live());
+  await invite({ inviter: "U3" }, {}, ack);
+  await invite({ event_ts: "1000000000.000000" }, {}, ack);
+  native.beforeInfo = async () => { throw new SlackError(false, "channel_not_found"); };
+  await invite({}, {}, ack);
+  assert.equal(acknowledgments, 3);
+  native.beforeInfo = async () => {};
+  await invite({}, {}, async () => {
+    assert.notEqual(snapshot().configuration.revision, before.revision);
+    assert.equal((await b.inbox.peekState())?.slack?.config.policyRevision, snapshot().configuration.revision);
+    await ack();
+  });
+  assert.equal(acknowledgments, 4);
+});
+
+test("invitation does not discard staged work or change an existing all-messages grant", async t => {
+  const { b, accounts, controls, invite, snapshot } = await fixture(t, true);
+  const before = snapshot();
+  await stage(b);
+  await invite({}, {}, async () => assert.fail("pending stages prevent enrollment and ACK"));
+  assert.deepEqual(snapshot().configuration, before.configuration);
+  assert.deepEqual((await b.inbox.peekState())?.slackStages, b.state?.slackStages);
+  const policy = before.configuration.policy!;
+  const revised = await accounts.savePolicy(before, { ...policy, channels: [...policy.channels, { channelId: "C1", mode: "all" }] });
+  await controls.apply(revised, true);
+  await b.slackOpening;
+  await invite();
+  assert.deepEqual(snapshot().configuration, revised.configuration);
+});
+
+test("interrupted invitation commit leaves mismatched session fenced until explicit resume", async t => {
+  const { b, snapshot, invite } = await fixture(t, true);
+  const before = snapshot().configuration;
+  t.mock.method(b.inbox, "saveState", async () => { throw new Error("storage unavailable"); });
+  await assert.rejects(async () => invite());
+  assert.notEqual(snapshot().configuration.revision, before.revision);
+  assert.equal((await b.inbox.peekState())?.slack?.config.policyRevision, before.revision);
+  assert.ok(b.blocked);
+  assert.ok(!b.slack?.live());
+});
+
+test("invitation cannot overwrite policy revised during native checks", async t => {
+  const { b, accounts, invite, snapshot, native } = await fixture(t, true);
+  const before = snapshot();
+  native.beforeInfo = async () => {
+    await accounts.savePolicy(before, { ...before.configuration.policy!, writesEnabled: false });
+  };
+  await assert.rejects(async () => invite());
+  assert.equal(snapshot().configuration.policy!.writesEnabled, false);
+  assert.deepEqual(snapshot().configuration.policy!.channels, before.configuration.policy!.channels);
+  assert.equal((await b.inbox.peekState())?.slack?.config.policyRevision, before.configuration.revision);
+});
 
 async function stage(b: SessionRuntime, eventId = "Ev1") {
   assert.ok(hasSlack(b.state));

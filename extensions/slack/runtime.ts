@@ -4,9 +4,9 @@ import { sameAssignment } from "../core/bot-ownership.ts";
 import { digest, fileArtifact, hasSlack, isSlackRecord, object, safeFileName, samePersistedValue, type SlackStage, type SlackState } from "../core/model.ts";
 import { prepareLocalFile, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
 import type { SessionRuntime } from "../core/session.ts";
-import { slackConfig, verifySlackAccess, verifySlackSender, type SlackAccounts, type SlackOperation } from "./accounts.ts";
+import { slackConfig, verifyPublicInvitation, verifySlackAccess, verifySlackSender, type SlackAccounts, type SlackOperation } from "./accounts.ts";
 import { prepareSlackMessage, uploadSlackFile } from "./content.ts";
-import { authorizedSlackIntent, isSlackEventId, isSlackFileId, isSlackTs, isSlackUserId, matchesSlackDelivery,
+import { authorizedSlackIntent, isSlackChannelId, isSlackEventId, isSlackFileId, isSlackTs, isSlackUserId, matchesSlackDelivery,
   resolveSlackDestination, slackAccountKey, slackButtonId, slackEventId, slackPublication, slackReference, slackReplyTarget,
   validSlackMessageTarget, type SlackAttachment, type SlackConfig, type SlackMessageTarget, type SlackRecord,
   type SlackReply, type SlackSource } from "./model.ts";
@@ -219,7 +219,53 @@ export class SlackRuntime {
     } finally { this.#opening.abort(); await this.#operation?.close(); }
   }
 
+  // A redelivery from before this receiver (e.g. after local revocation) cannot grant access.
+  readonly #startedAt = Date.now();
+
+  async #invitation({ type, body }: SlackEnvelope) {
+    const { b } = this;
+    const current = this.#config;
+    const { event } = body;
+    if (type !== "events_api" || body.type !== "event_callback" || body.api_app_id !== current.appId ||
+      body.team_id !== current.teamId || body.is_ext_shared_channel || body.is_enterprise_install || !isSlackEventId(body.event_id) ||
+      !object(event) || event.team !== current.teamId || event.user !== current.userId || event.inviter !== current.operatorId ||
+      !isSlackTs(event.event_ts) || Number(event.event_ts) * 1000 < this.#startedAt || event.channel_type !== "C") return true;
+    const channelId = event.channel;
+    if (!isSlackChannelId(channelId) || !channelId.startsWith("C") || current.channels.some(c => c.channelId === channelId)) return true;
+    const authority = this.#authority();
+    // Bound native verification (including rate-limit waits), not an in-progress durable commit.
+    const verification = this.#authority(AbortSignal.any([authority.signal, AbortSignal.timeout(2500)]));
+    try {
+      if (!await verifyPublicInvitation(this.#operation!.bot, current, channelId, verification)) return true;
+      await b.coordinator.serialized(async () => {
+        authority.fence();
+        if (current !== this.#config || this.#config.channels.some(c => c.channelId === channelId)) return;
+        // Never discard or re-authorize pending content under a broader policy.
+        if (Object.keys(b.state!.slackStages ?? {}).length) throw new SlackError();
+        await this.#operation!.enroll(channelId, authority, async config => {
+          const next = { ...b.state!, slack: { active: true, config } };
+          if (!await b.coordinator.commit(b, next, authority.fence)) throw new SlackError();
+          this.#config = config;
+        });
+      });
+      this.options.changed();
+      return true;
+    } catch (error) {
+      if (error instanceof SlackError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.code ?? "")) return true;
+      if (this.live()) this.#warn("Could not apply Slack invitation. Check Conversations in /bot-config.");
+      // Withhold ACK without throwing through the socket and forcing a reconnect. Redelivery is not guaranteed.
+      return false;
+    }
+  }
+
   async #dispatch(envelope: SlackEnvelope) {
+    if (object(envelope.body.event) && envelope.body.event.type === "member_joined_channel") {
+      this.#authority().fence();
+      const acknowledge = await this.#invitation(envelope);
+      this.#authority().fence();
+      if (acknowledge) await envelope.ack();
+      return;
+    }
     const { b } = this;
     const pending = await b.coordinator.serialized(async () => {
       if (!this.live() || !hasSlack(b.state)) throw new SlackError();

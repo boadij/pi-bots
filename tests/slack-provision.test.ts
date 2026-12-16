@@ -268,14 +268,29 @@ test('recovery checks the complete managed manifest before any installation', as
     { settings: { ...settings, event_subscriptions: { bot_events: ['message.im'] } } },
     { oauth_config: { scopes: { ...oauth_config.scopes, user: ['chat:write'] } } },
     { oauth_config: { scopes: { bot: [...oauth_config.scopes.bot, 'channels:join'] } } },
+    { oauth_config: { scopes: { bot: oauth_config.scopes.bot.filter(scope => scope !== 'channels:join') } } },
   ]) {
     native.manifest = { ...manifest, ...change };
     await assert.rejects(restart().recover(pending, undefined, 'A1'), /mismatch/);
   }
   assert.ok(!calls.includes('apps.managedInstall'));
-  settings.event_subscriptions.bot_events.reverse();
+  assert.ok(settings.event_subscriptions.bot_events.includes('member_joined_channel'));
   assert.ok(oauth_config.scopes.bot.includes('channels:join'));
-  oauth_config.scopes.bot = oauth_config.scopes.bot.filter(scope => scope !== 'channels:join').reverse();
+  native.manifest = manifest;
+  assert.equal((await provision.recover(pending, undefined, 'A1')).account.appId, 'A1');
+});
+
+for (const selector of [true, false]) test('recover exact ' + (selector ? 'selector' : 'pre-selector') + ' manifest', async t => {
+  const { provision, native, failures } = fixture(t);
+  await provision.configure(undefined, token, approve);
+  failures.set('apps.manifest.create', new SlackError(true));
+  await assert.rejects(provision.create('Orbit'), /unknown/);
+  const pending = provision.status().pending!;
+  const manifest = slackManifest('Orbit');
+  const { event_subscriptions } = manifest.settings;
+  event_subscriptions.bot_events = event_subscriptions.bot_events.filter(e => e !== 'member_joined_channel').reverse();
+  const { scopes } = manifest.oauth_config;
+  if (!selector) scopes.bot = scopes.bot.filter(scope => scope !== 'channels:join').reverse();
   native.manifest = manifest;
   assert.equal((await provision.recover(pending, undefined, 'A1')).account.appId, 'A1');
 });

@@ -35,7 +35,7 @@ Native Pi message (startup or steering)
 Confirmed delivery → eligible platform feedback
 ```
 
-[Slack Socket Mode](slack.md#reception-and-recovery) stages candidate events before acknowledgment, then checks access before admission. Acknowledgment is not delivery. [Slack access checks](slack.md#channel-access-and-removal) also apply to queued delivery and publication. Pi Bots persists accepted content and provenance before delivery. [Discord Gateway resume](discord.md#status-and-troubleshooting) is not a durable reception cursor. Newly eligible scope starts fresh; unchanged scope retains its cutoff. Narrowing scope holds excluded pending work rather than deleting it.
+[Slack Socket Mode](slack.md#reception-and-recovery) stages candidate messages, reactions and button selections before acknowledgment, then checks access before admission. [Verified Slack operator invitations](slack.md#who-can-reach-pi) can add addressed-only public channels; they are policy changes, not messages to Pi. Acknowledgment is not delivery. [Slack access checks](slack.md#channel-access-and-removal) also apply to queued delivery and publication. Pi Bots persists accepted content and provenance before delivery. [Discord Gateway resume](discord.md#status-and-troubleshooting) is not a durable reception cursor. Newly eligible scope starts fresh; unchanged scope retains its cutoff. Narrowing scope holds excluded pending work rather than deleting it.
 
 A human request can start Pi inference or steer an active run at Pi's safe boundaries after the current assistant response and its tool calls. Pi's native steering mode applies; no tool is interrupted. Standalone compaction and other non-agent busy states defer submission.
 

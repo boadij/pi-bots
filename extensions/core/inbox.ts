@@ -544,11 +544,11 @@ export class Inbox {
     }
   }
 
-  async saveState(state: ProviderState): Promise<void> {
+  async saveState(state: ProviderState, fence?: () => void): Promise<void> {
     this.validate(state);
     const stored = await this.peekState();
     this.checkHistory(state, stored);
-    await this.writeState(state, this.sessionFile);
+    await this.writeState(state, this.sessionFile, fence);
     if (this.sessionFile !== undefined) state.sessionFile = this.sessionFile;
   }
 

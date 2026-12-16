@@ -28,7 +28,7 @@ export function slackManifest(name: string) {
     oauth_config: { scopes: { bot: ['chat:write', 'assistant:write', 'users:read', 'im:read', 'im:write', 'im:history',
       'channels:read', 'channels:join', 'channels:history', 'groups:read', 'groups:history', 'files:read', 'files:write', 'reactions:read', 'reactions:write'] } },
     settings: { socket_mode_enabled: true, interactivity: { is_enabled: true },
-      event_subscriptions: { bot_events: ['message.im', 'message.channels', 'message.groups', 'reaction_added', 'reaction_removed'] } },
+      event_subscriptions: { bot_events: ['message.im', 'message.channels', 'message.groups', 'reaction_added', 'reaction_removed', 'member_joined_channel'] } },
   };
 }
 
@@ -339,7 +339,11 @@ async function verifyManaged(client: SlackClient, authority: SlackAuthority, app
   if (expectedName !== undefined) {
     const actual = canonical(manifest), expected = slackManifest(expectedName);
     if (!samePersistedValue(actual, canonical(expected))) {
-      // An unresolved create may predate optional public-channel joining.
+      // Selector apps had channels:join but no invitation subscription.
+      const events = expected.settings.event_subscriptions;
+      events.bot_events = events.bot_events.filter(event => event !== 'member_joined_channel');
+      if (samePersistedValue(actual, canonical(expected))) return name;
+      // Pre-selector apps had neither. Invitation events without channels:join were never generated.
       expected.oauth_config.scopes.bot = expected.oauth_config.scopes.bot.filter(scope => scope !== 'channels:join');
       if (!samePersistedValue(actual, canonical(expected))) throw new Error('Slack managed application mismatch.');
     }
