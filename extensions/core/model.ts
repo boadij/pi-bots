@@ -1,3 +1,4 @@
+import type { SlackBinding, SlackRecord, SlackReply, SlackMessageTarget } from "../slack/model.ts";
 import type { DiscordRecord, DiscordReply, DiscordBinding } from "../discord/model.ts";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
@@ -20,9 +21,9 @@ export type RecordBase = {
   deliveredAt?: string;
   envelopeDigest?: string;
 };
-export type ProviderRecord = GitHubRecord | TelegramRecord | DiscordRecord;
+export type ProviderRecord = GitHubRecord | TelegramRecord | DiscordRecord | SlackRecord;
 export type ProviderId = ProviderRecord["source"]["provider"];
-export type ProviderReply = GitHubReply | TelegramReply | DiscordReply;
+export type ProviderReply = GitHubReply | TelegramReply | DiscordReply | SlackReply;
 type SessionHistory = {
   sessionId: string;
   sessionFile?: string;
@@ -35,7 +36,32 @@ export type ProviderState = SessionHistory & {
   github?: GitHubBinding;
   telegram?: TelegramBinding;
   discord?: DiscordBinding;
+  slack?: SlackBinding;
+  slackStages?: Record<string, SlackStage>;
 };
+// Normalized but not yet verified; never part of delivery or publication history.
+export type SlackStage = {
+  id: string;
+  assignmentId: string;
+  policyRevision: string;
+  credentialGeneration: string;
+  target: SlackMessageTarget;
+  actor: {
+    user?: string;
+    team?: string;
+    bot_id?: string;
+    app_id?: string;
+    subtype?: "bot_message" | "file_share" | "thread_broadcast";
+    bot_profile?: { id: string; app_id?: string; team_id?: string };
+  };
+} & (
+  | { kind: "message"; eventId: string; addressed: boolean; body: string; fileIds?: string[] }
+  | { kind: "reaction"; eventId: string; emoji: string; transition: "add" | "remove" }
+  | { kind: "interaction"; actionTs: string; actionId: string }
+);
+export type SlackState = ProviderState & { slack: SlackBinding };
+export const hasSlack = (state: ProviderState | undefined): state is SlackState => !!state?.slack;
+export const isSlackRecord = (record: ProviderRecord): record is SlackRecord => record.source.provider === "slack";
 export type DiscordState = ProviderState & { discord: DiscordBinding };
 export const hasDiscord = (state: ProviderState | undefined): state is DiscordState => !!state?.discord;
 export const isDiscordRecord = (record: ProviderRecord): record is DiscordRecord => record.source.provider === "discord";

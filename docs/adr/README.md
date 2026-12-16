@@ -2,7 +2,7 @@
 
 # Architecture decisions
 
-Why Pi Bots works the way it does. For current operational contracts, see [shared behavior](../behavior.md), [GitHub](../github.md), [Telegram](../telegram.md) and [Discord](../discord.md). For decision-making priorities, see [principles](../principles.md).
+Why Pi Bots works the way it does. For current operational contracts, see [shared behavior](../behavior.md), [GitHub](../github.md), [Telegram](../telegram.md), [Discord](../discord.md) and [Slack](../slack.md). For decision-making priorities, see [principles](../principles.md).
 
 ## Effective architecture
 
@@ -17,10 +17,14 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0037: Model context and conversational participation](0037-model-context-and-conversational-participation.md) | How does an agent gain context without needless inference or authority? |
 | <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, and how do group access and moves work? |
 | [0039: Discord authority and transport](0039-discord-authority-and-transport.md) | Why a dedicated bot, runtime-local resume and separate Gateway and HTTPS boundaries? |
+| [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
+| [0042: Slack manager profile storage](0042-slack-manager-profile-storage.md) | How is manager authority reused separately from bot credentials, and who protects it at rest? |
 
 <a name="superseded"></a>
 
 ## Historical decisions
+
+[0041: Slack manager credential storage](0041-slack-manager-credential-storage.md) was superseded by [0042](0042-slack-manager-profile-storage.md).
 
 Original ADRs retain their original status, rationale, amendments, links and provenance. Their current-decision pointers identify the corresponding consolidation, not a retroactive change to history. Initial records were reconstructed from implementation, tests and merged history at [v0.6.1 / da95770](https://github.com/boadij/pi-bots/tree/da957709025e32dd5969784dc06e3f38c09a97d7).
 
@@ -66,4 +70,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0040), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0043), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

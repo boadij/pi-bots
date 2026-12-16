@@ -5,6 +5,7 @@ import {
   type BotLockInfo as TelegramLockInfo, type BotOwner as TelegramOwner,
   nonce, ownerOf, sameAssignment, sameBinding, sameCredential, storageError,
 } from '../core/bot-ownership.ts';
+import { suggestBotName } from '../core/bot-name.ts';
 import { samePersistedValue } from '../core/model.ts';
 import { Inbox } from '../core/inbox.ts';
 import { validTelegramBotConfiguration, type TelegramBotConfiguration, type TelegramBotPolicy } from './model.ts';
@@ -31,12 +32,6 @@ export type TelegramOperation = {
 };
 
 const positiveId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
-const managedBotNames = [
-  'Atlas', 'Nova', 'Orbit', 'Pixel', 'Echo', 'Cosmo', 'Comet', 'Pico',
-  'Nimbus', 'Sparky', 'Byte', 'Rocket', 'Zephyr', 'Pebble', 'Astro', 'Quark',
-  'Flux', 'Pulsar', 'Nexus', 'Scout', 'Milo', 'Ziggy', 'Pip', 'Tango',
-  'Bit', 'Hex', 'Cherry', 'Apple', 'Berry', 'Prime', 'Vector', 'Arc', 'Axis', 'Tau', 'Ion',
-];
 const username = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value);
 const validToken = (value: unknown): value is string => typeof value === 'string' && /^\d{1,16}:[A-Za-z0-9_-]{1,128}$/.test(value);
 function publicAccount({ botId, username, name, role, managerCreatorId, needsAttention }: Credential): TelegramAccount {
@@ -514,12 +509,12 @@ export class TelegramAccounts {
 
   managedBotLink(operation: TelegramOperation, suggestedUsername?: string, name?: string): string {
     this.#manager(operation);
-    const nickname = managedBotNames[randomInt(managedBotNames.length)];
+    const { nickname, displayName } = suggestBotName();
     suggestedUsername ??= 'pi_bots_' + nickname.toLowerCase() + '_' + randomInt(36 ** 5).toString(36).padStart(5, '0') + '_bot';
     if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
     // Telegram's web redirect can fail without prefilled registration details.
     const url = new URL('https://t.me/newbot/' + operation.identity.username + '/' + suggestedUsername);
-    url.searchParams.set('name', name ?? nickname + ' · Pi Bots');
+    url.searchParams.set('name', name ?? displayName);
     return url.href;
   }
 

@@ -6,16 +6,18 @@ import { envelope, readGlobalSettings, saveGlobalSettings, SessionWriterBusy } f
 import { discordControls } from "./discord/setup.ts";
 import { discordSettings, type DiscordLifecycleFactory } from "./discord/settings.ts";
 import { discordFiles, discordReference } from "./discord/model.ts";
-import { isDiscordRecord, isTelegramRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
+import { slackFiles } from "./slack/model.ts";
+import { slackSettings } from "./slack/settings.ts";
+import { isSlackRecord, isDiscordRecord, isTelegramRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
 import { telegramFiles, telegramReference } from "./telegram/model.ts";
 import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
 import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/session.ts";
-import { githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
-import { stopTelegram, telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
+import { githubState, removeGitHub, githubConfiguration } from "./github/runtime.ts";
+import { telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
 import { botVersion } from "./version.ts";
-import { discordBotLabel, discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
+import { slackBotLabel, slackMessageSummary, slackReplyDestination, discordBotLabel, discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
 function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): SettingsDraft & { defaultSenderPending: boolean } {
@@ -31,6 +33,7 @@ function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): Sett
 }
 
 function incomingLabel(r: ProviderRecord) {
+  if (isSlackRecord(r)) return slackMessageSummary(r.source).label;
   if (isDiscordRecord(r)) return discordMessageSummary(r.source).label;
   if (isTelegramRecord(r)) return telegramMessageSummary(r.source).label + " · " + telegramReference(r.source.target);
   if (isGitHubContext(r)) return "context by @" + r.source.snapshot.author.login + " · " + r.source.url;
@@ -61,6 +64,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     });
     for (const reply of replies) {
       const destination = reply.provider === "telegram" ? telegramReference(reply.target) :
+        reply.provider === "slack" ? slackReplyDestination(reply) :
         reply.provider === "discord" ? discordReference(reply.target) :
         reply.handle + " · " + reply.repository.nameWithOwner + " " + reply.thread.kind + " #" + reply.thread.number + " · " + reply.destinationId;
       labels.push("Send unconfirmed · " + destination);
@@ -100,7 +104,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     const r = records[index];
     if (b.state?.messages[r.messageId] !== r) continue;
     const inspectContext = "View message context";
-    const actions = [inspect, ...(isDiscordRecord(r) || isTelegramRecord(r) && (r.source.reference || r.source.attachment) ? [inspectContext] : [])];
+    const actions = [inspect, ...(isSlackRecord(r) || isDiscordRecord(r) || isTelegramRecord(r) && (r.source.reference || r.source.attachment) ? [inspectContext] : [])];
     const canEdit = writable();
     if (canEdit && r.status !== "dispatching") actions.push("Discard message");
     if (canEdit && r.status === "uncertain") actions.push("Retry delivery");
@@ -112,8 +116,8 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
         const body = await b.inbox.readArtifact(r);
         const artifact = b.inbox.exposedPath(r);
         let text = body;
-        if (action === inspectContext && (isTelegramRecord(r) || isDiscordRecord(r))) {
-          const files = isTelegramRecord(r) ? telegramFiles(r.source) : discordFiles(r.source);
+        if (action === inspectContext && (isTelegramRecord(r) || isDiscordRecord(r) || isSlackRecord(r))) {
+          const files = isTelegramRecord(r) ? telegramFiles(r.source) : isSlackRecord(r) ? slackFiles(r.source) : discordFiles(r.source);
           for (const [index, ref] of files.entries()) {
             if (!live()) return;
             if (!index || !samePersistedValue(files[0], ref)) await b.inbox.readFileArtifact(ref, ref.size);
@@ -178,7 +182,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       const previous = b.command;
       // A pause already in progress must finish before reopening settings.
       if (previous.operation !== "stop") previous.abort();
-      if (op === "stop") { stopPoll(b); stopTelegram(b); b.discord?.stop(); }
+      if (op === "stop") void coordinator.stopAll(b);
       ctx.ui.notify(previous.operation === "stop" ? "Waiting for bot to pause…" : "Cancelling previous bot command…", "info");
       await previous.settled;
       if (!coordinator.bound(b) || blocked()) return;
@@ -268,7 +272,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       // A replaced configuration may have cancelled a paused-for-edit receiver.
       if (replaced && op === "config" && b.state?.telegram?.active) startTelegram(b);
       if (op === "activate") {
-        const hasOther = !!(b.state?.telegram || b.state?.discord);
+        const hasOther = !!(b.state?.telegram || b.state?.discord || b.state?.slack);
         const s = githubState(b);
         if (s?.github.active && b.github.poll && !b.github.poll.signal.aborted && (!arg || arg === s.github.config.handle) && (arg || !hasOther)) {
           ctx.ui.notify("Already active as " + s.github.config.handle + " · " + (operationalStatus(b).github.label ?? "active") + "; see /bot-status.", "info");
@@ -301,6 +305,11 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           try { await discord(b, signal).resume(); }
           catch (error) { if (live()) ctx.ui.notify(error instanceof ConfigError ? error.message : "Unable to resume Discord. Check /bot-status.", "error"); }
         }
+        if (!arg && b.state?.slack && live()) {
+          command.provider = "slack";
+          try { await coordinator.slackControls(b, signal).resume(); }
+          catch (error) { if (live()) ctx.ui.notify(error instanceof ConfigError ? error.message : "Unable to resume Slack. Check /bot-status.", "error"); }
+        }
         return;
       }
       const profile = coordinator.agentDir();
@@ -324,9 +333,17 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
           ...(discord ? [{ id: "discord", label: "Discord", value: (b.state?.discord ? discordBotLabel(b, b.state.discord.config.botId) + " · " +
             settingsStatus(b, "discord") : "Not configured") + " ›" }] : []),
-        ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : b.state?.discord ? "discord" : undefined));
+          { id: "slack", label: "Slack", value: (b.state?.slack ? slackBotLabel(b, b.state.slack.config) + " · " +
+            settingsStatus(b, "slack") : "Not configured") + " ›" },
+        ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : b.state?.discord ? "discord" : b.state?.slack ? "slack" : undefined));
         guard();
         selectedProvider = provider;
+        if (provider === "slack") {
+          command.provider = "slack";
+          await slackSettings(selectAction, b, signal, coordinator.slackControls(b, signal));
+          command.provider = undefined;
+          continue;
+        }
         if (provider === "discord" && discord) {
           command.provider = "discord";
           await discordSettings(selectAction, b, signal, discordControls(b, signal, discord(b, signal)));

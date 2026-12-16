@@ -1,10 +1,13 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesBotOwner } from "./bot-ownership.ts";
+import { BotRegistry, matchesBotOwner, type BotOwner } from "./bot-ownership.ts";
 import { DiscordAccounts, discordConfig, type DiscordSnapshot } from "../discord/accounts.ts";
 import { DiscordRuntime } from "../discord/runtime.ts";
+import { SlackRuntime } from "../slack/runtime.ts";
+import { SlackAccounts, slackConfig, type SlackSnapshot } from "../slack/accounts.ts";
+import { isSlackAccountKey, slackAccountKey } from "../slack/model.ts";
 import type { Github } from "../github/github.ts";
 import { Inbox, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter } from "./inbox.ts";
-import { ConfigError, samePersistedValue, type ProviderId, hasDiscord, hasGitHub, hasTelegram, type ProviderRecord, type ProviderState } from "./model.ts";
+import { ConfigError, samePersistedValue, type ProviderId, hasSlack, hasDiscord, hasGitHub, hasTelegram, type ProviderRecord, type ProviderState } from "./model.ts";
 import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts";
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
@@ -13,6 +16,9 @@ import {
 } from "../telegram/runtime.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
+
+type SlackReceiver = Pick<SlackRuntime, "deliveryAccess" | "status" | "live" | "start" | "stop" | "executing" | "activity" | "wakeFeedback" | "publish">;
+type SlackConstructor = new (b: SessionRuntime, options: { accounts: SlackAccounts; wakeDelivery(): void; changed(): void }) => SlackReceiver;
 
 export type BotOperation = "activate" | "config" | "status" | "stop";
 export type SessionRuntime = {
@@ -23,6 +29,11 @@ export type SessionRuntime = {
   readonly coordinator: SessionCoordinator;
   github: GitHubRuntime;
   telegram: TelegramRuntime;
+  slack?: SlackReceiver;
+  slackExecution?: Set<string>;
+  slackDeliveryDenied?: Set<string>;
+  slackOpening?: Promise<void>;
+  slackStopping?: Promise<void>;
   discord?: DiscordRuntime;
   discordExecution?: Set<string>;
   discordOpening?: Promise<void>;
@@ -48,7 +59,11 @@ export class SessionCoordinator {
   private readonly createGithub: (cwd: string) => Github;
   private readonly telegramFetch?: typeof fetch;
 
-  constructor(pi: ExtensionAPI, agentDir: () => string, createGithub: (cwd: string) => Github, telegramFetch?: typeof fetch) {
+  private readonly Slack: SlackConstructor;
+
+  constructor(pi: ExtensionAPI, agentDir: () => string, createGithub: (cwd: string) => Github, telegramFetch?: typeof fetch,
+    Slack: SlackConstructor = SlackRuntime) {
+    this.Slack = Slack;
     this.pi = pi;
     this.agentDir = agentDir;
     this.createGithub = createGithub;
@@ -108,6 +123,85 @@ export class SessionCoordinator {
       b.writer = writer;
     }
     return this.bound(b);
+  }
+
+  private stopSlack(b: SessionRuntime) {
+    if (b.slackStopping) return b.slackStopping;
+    const runtime = b.slack;
+    b.slackExecution?.clear();
+    // stop() fences new work synchronously. Keep the retiring operation attached
+    // for status cleanup and confirmed receipts until both startup and stop settle.
+    return b.slackStopping = Promise.allSettled([runtime?.stop(), b.slackOpening]).then(results => {
+      if (b.slack === runtime) b.slack = undefined;
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    });
+  }
+
+  slackControls(b: SessionRuntime, signal: AbortSignal) {
+    const dir = this.agentDir();
+    const accounts = new SlackAccounts(dir);
+    const guard = () => {
+      signal.throwIfAborted();
+      if (!this.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot-config.");
+    };
+    const owns = (snapshot: SlackSnapshot, assignmentId: string) => matchesBotOwner(snapshot.reservation,
+      { sessionId: b.id, sessionFile: b.file, assignmentId });
+    const apply = async (snapshot: SlackSnapshot, active: boolean) => {
+      guard();
+      snapshot = structuredClone(snapshot);
+      const config = slackConfig(snapshot);
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Slack bot moved. Reopen /bot-config.");
+      await this.stopSlack(b);
+      await this.serialized(() => accounts.withAuthority(snapshot, async () => {
+        guard();
+        const next = { ...this.sessionHistory(b), slack: { active, config } };
+        if (!samePersistedValue(b.state?.slack?.config ?? {}, config)) delete next.slackStages;
+        if (!await this.commit(b, next)) {
+          throw new ConfigError("Could not apply Slack settings. Check the saved assignment before reconnecting.");
+        }
+      }, signal));
+      guard();
+      this.clearProviderDiagnostics(b, "slack");
+      if (active) this.startSlack(b);
+      this.status(b);
+    };
+    const resume = async () => {
+      guard();
+      const config = b.state?.slack?.config;
+      if (!config) throw new ConfigError("Configure a Slack bot first.");
+      const snapshot = accounts.bindingSnapshot(slackAccountKey(config));
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Slack bot moved. Reopen /bot-config.");
+      if (b.state?.slack?.active && b.slack?.live() && samePersistedValue(config, slackConfig(snapshot))) return;
+      await apply(snapshot, true);
+    };
+    const disconnect = async (snapshot: SlackSnapshot | undefined) => {
+      guard();
+      snapshot = structuredClone(snapshot);
+      const config = b.state?.slack?.config;
+      if (!config || (snapshot && slackAccountKey(config) !== slackAccountKey(snapshot))) throw new ConfigError("Slack binding changed. Reopen /bot-config.");
+      const key = slackAccountKey(config);
+      const verifyAbsent = () => {
+        if (accounts.reservation(key) || accounts.list().some(bot => slackAccountKey(bot) === key)) {
+          throw new ConfigError("Slack registration or assignment exists. Reopen /bot-config.");
+        }
+      };
+      if (!snapshot) verifyAbsent();
+      await this.stopSlack(b);
+      const detach = async () => {
+        guard();
+        if (!b.writer?.fence() || !hasSlack(b.state) || !samePersistedValue(b.state.slack.config, config)) throw new ConfigError("Slack binding changed.");
+        // Forgetting a displaced session's projection must never release the new owner's bot.
+        if (!snapshot) verifyAbsent();
+        else if (owns(snapshot, config.assignmentId)) await accounts.release(snapshot, signal);
+        const { slack: _removed, slackStages: _stages, ...state } = b.state;
+        if (!await this.commit(b, state)) throw new ConfigError("Could not remove the Slack binding. Check /bot-status.");
+      };
+      // Keep removal and re-registration from racing the final absence check and local commit.
+      await this.serialized(() => snapshot ? detach() : new BotRegistry(dir, "slack", isSlackAccountKey).mutateRuntime(detach, signal));
+      this.clearProviderDiagnostics(b, "slack");
+      this.status(b);
+    };
+    return { apply, disconnect, resume };
   }
 
   private async stopDiscord(b: SessionRuntime) {
@@ -185,41 +279,73 @@ export class SessionCoordinator {
     });
     b.discordExecution?.clear();
     b.discord = runtime;
-    const current = () => this.bound(b) && !!b.writer?.fence() && b.discord === runtime && !b.blocked && b.state?.discord?.active;
-    // An old receiver can have admissions awaiting our serializer. Never hold
-    // it while draining the old receiver or opening a new network connection.
-    const open = async () => {
+    b.discordOpening = this.openReceiver(b, "discord", runtime, stopped,
+      config => accounts.bindingSnapshot(config.botId), discordConfig, accounts);
+  }
+
+  private startSlack(b: SessionRuntime) {
+    if (!this.bound(b) || b.blocked || !b.state?.slack?.active || b.slack) return;
+    b.slackStopping = undefined;
+    if (!b.file) return;
+    b.slackExecution?.clear();
+    const accounts = new SlackAccounts(this.agentDir());
+    const runtime = new this.Slack(b, {
+      accounts,
+      wakeDelivery: () => { if (b.slack === runtime) this.schedulePump(b); },
+      changed: () => {
+        if (!this.bound(b) || b.slack !== runtime) return;
+        this.status(b);
+        if (runtime.status().ready) this.schedulePump(b);
+      },
+    });
+    b.slackDeliveryDenied = undefined;
+    b.slack = runtime;
+    b.slackOpening = this.openReceiver(b, "slack", runtime, undefined,
+      config => accounts.bindingSnapshot(slackAccountKey(config)), slackConfig, accounts);
+  }
+
+  private async openReceiver<P extends "discord" | "slack", S extends { reservation?: BotOwner }>(
+    b: SessionRuntime, provider: P, runtime: DiscordRuntime | SlackReceiver, stopped: Promise<void> | undefined,
+    snapshotFor: (config: NonNullable<ProviderState[P]>["config"]) => S, configFor: (snapshot: S) => object,
+    accounts: { bindSessionFile(snapshot: S, owner: BotOwner & { sessionFile: string }, signal: AbortSignal): Promise<S> },
+  ) {
+    const current = () => this.bound(b) && !!b.writer?.fence() && b[provider] === runtime &&
+      (provider !== "slack" || !b.slackStopping) && !b.blocked && b.state?.[provider]?.active;
+    // Old admissions may await the serializer. Drain and open outside it.
+    try {
       await stopped;
       if (!current()) return;
       if (b.file) await this.serialized(async () => {
-        if (!current() || !b.file || !hasDiscord(b.state)) return;
-        const { config } = b.state.discord;
-        const snapshot = accounts.bindingSnapshot(config.botId);
+        const config = b.state?.[provider]?.config;
+        if (!current() || !b.file || !config) return;
+        const snapshot = snapshotFor(config);
         if (snapshot.reservation?.sessionFile) return;
         const durable = await b.inbox.peekState();
-        if (!current() || !hasDiscord(durable) || durable.sessionFile !== b.file || !durable.discord.active ||
-          !samePersistedValue(config, durable.discord.config) || !samePersistedValue(config, discordConfig(snapshot))) {
-          throw new ConfigError("Discord binding changed.");
+        const binding = durable?.[provider];
+        if (!current() || durable?.sessionFile !== b.file || !binding?.active ||
+          !samePersistedValue(config, binding.config) || !samePersistedValue(config, configFor(snapshot))) {
+          throw new ConfigError("Bot binding changed.");
         }
         const bound = await accounts.bindSessionFile(snapshot,
           { sessionId: b.id, sessionFile: b.file, assignmentId: config.assignmentId }, b.life.signal);
-        if (bound.reservation?.sessionFile !== b.file || !samePersistedValue(config, discordConfig(bound))) {
-          throw new ConfigError("Discord owner changed.");
+        if (bound.reservation?.sessionFile !== b.file || !samePersistedValue(config, configFor(bound))) {
+          throw new ConfigError("Bot owner changed.");
         }
       });
       if (!current()) return;
-      runtime.executing(!!b.discordExecution);
+      runtime.executing(!!b[`${provider}Execution`]);
       await runtime.start();
-    };
-    b.discordOpening = open().catch(() => {
-      if (current()) b.ctx.ui.notify("Discord could not start. Check the saved assignment and registration in /bot-config.", "error");
-    });
+    } catch {
+      const name = provider === "discord" ? "Discord" : "Slack";
+      if (current()) b.ctx.ui.notify(name + " could not start. Check the saved assignment and registration in /bot-config.", "error");
+    }
   }
 
   startReceiver(b: SessionRuntime) {
     if (b.state?.github?.active) startPoll(b);
     if (b.state?.telegram?.active && !b.telegram.problem) startTelegram(b);
     if (b.state?.discord?.active) this.startDiscord(b);
+    if (b.state?.slack?.active) this.startSlack(b);
   }
 
   stopAll(b: SessionRuntime) {
@@ -227,7 +353,16 @@ export class SessionCoordinator {
     stopTelegram(b);
     clearTimeout(b.pumpTimer);
     b.pumpTimer = undefined;
-    return this.stopDiscord(b).catch(() => b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error"));
+    return this.stopReceivers(b);
+  }
+
+  private async stopReceivers(b: SessionRuntime, provider?: ProviderId) {
+    await Promise.all([
+      (!provider || provider === "discord") && this.stopDiscord(b).catch(() =>
+        b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error")),
+      (!provider || provider === "slack") && this.stopSlack(b).catch(() =>
+        b.ctx.ui.notify("Slack shutdown failed. Check bot ownership before reconnecting.", "error")),
+    ]);
   }
 
   failStorage(b: SessionRuntime) {
@@ -239,11 +374,12 @@ export class SessionCoordinator {
     this.status(b);
   }
 
-  async commit(b: SessionRuntime, next: ProviderState): Promise<boolean> {
+  async commit(b: SessionRuntime, next: ProviderState, fence?: () => void): Promise<boolean> {
     if (!this.bound(b) || b.blocked) return false;
     try {
       if (!await this.claimWriter(b)) return false;
       const file = b.ctx.sessionManager.getSessionFile();
+      const bindSlack = !b.file && file && !b.slackStopping && next.slack?.active;
       const bindDiscord = !b.file && file && b.discord && next.discord?.active;
       if (!b.file && file) {
         // Bind the inbox to the first persisted Pi transcript.
@@ -251,9 +387,10 @@ export class SessionCoordinator {
         b.file = file;
       }
       if (b.file) next.sessionFile = b.file;
-      await b.inbox.saveState(next);
+      await b.inbox.saveState(next, fence);
       b.state = next;
       if (bindDiscord) this.startDiscord(b);
+      if (bindSlack) this.startSlack(b);
       return true;
     } catch {
       if (this.bound(b)) this.failStorage(b);
@@ -286,9 +423,7 @@ export class SessionCoordinator {
 
   async pauseBinding(b: SessionRuntime, signal?: AbortSignal, provider?: ProviderId) {
     if (!provider || provider === "telegram") stopTelegram(b);
-    const stopping = (!provider || provider === "discord") && this.stopDiscord(b).catch(() => {
-      b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error");
-    });
+    const stopping = this.stopReceivers(b, provider);
     if (!provider || provider === "github") {
       stopPoll(b);
       await this.serialized(async () => {
@@ -309,22 +444,28 @@ export class SessionCoordinator {
       }
     }
     await stopping;
-    if ((!provider || provider === "discord") && hasDiscord(b.state)) {
+    for (const key of ["discord", "slack"] as const) {
+      if ((provider && provider !== key) || !b.state?.[key]) continue;
       await this.serialized(async () => {
-        if (signal?.aborted || !hasDiscord(b.state)) return;
-        if (await this.commit(b, { ...b.state, discord: { ...b.state.discord, active: false } })) {
-          b.ctx.ui.notify("Discord bot paused; assignment and inbox preserved.", "info");
+        if (signal?.aborted || !b.state?.[key]) return;
+        if (await this.commit(b, { ...b.state, [key]: { ...b.state[key], active: false } })) {
+          const name = key === "discord" ? "Discord" : "Slack";
+          b.ctx.ui.notify(name + " bot paused; assignment and inbox preserved.", "info");
           this.status(b);
         }
       });
     }
-    if (!b.state?.github && !b.state?.telegram && !b.state?.discord) b.ctx.ui.notify("No listener configured.", "info");
+    if (!b.state?.github && !b.state?.telegram && !b.state?.discord && !b.state?.slack) b.ctx.ui.notify("No listener configured.", "info");
   }
 
   async start(ctx: ExtensionContext) {
     if (this.current) {
       const old = this.current;
       const stopped = this.stopAll(old);
+      if (old.slack) {
+        old.command?.abort();
+        await stopped;
+      }
       old.life.abort();
       old.command?.abort();
       await old.command?.settled;
@@ -406,9 +547,13 @@ export class SessionCoordinator {
     const b = this.current;
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
     const stopped = this.stopAll(b);
+    if (b.slack) {
+      b.command?.abort();
+      await stopped;
+    }
     b.life.abort();
     b.command?.abort();
-    this.current = undefined;
+    if (this.current === b) this.current = undefined;
     ctx.ui.setStatus("bot", undefined);
     await b.command?.settled;
     await settleTelegram(b);

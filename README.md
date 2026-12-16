@@ -5,8 +5,8 @@
 </p>
 
 <h3 align="center">Give your Pi agents a voice.</h3>
-<p align="center">Talk to your <a href="https://github.com/earendil-works/pi">Pi</a> agents from GitHub, Telegram and Discord, even while they're working. No additional infrastructure.</p>
-<p align="center"><a href="#quick-start">Get started</a> · <a href="docs/github.md">GitHub</a> · <a href="docs/telegram.md">Telegram</a> · <a href="docs/discord.md">Discord</a></p>
+<p align="center">Talk to your <a href="https://github.com/earendil-works/pi">Pi</a> agents from GitHub, Telegram, Discord and Slack, even while they're working. No additional infrastructure.</p>
+<p align="center"><a href="#quick-start">Get started</a> · <a href="docs/github.md">GitHub</a> · <a href="docs/telegram.md">Telegram</a> · <a href="docs/discord.md">Discord</a> · <a href="docs/slack.md">Slack</a></p>
 
 ## See it in action
 
@@ -62,6 +62,12 @@ Use [the Telegram guide](docs/telegram.md) for groups, forwards, files and inlin
 
 See the [Discord guide](docs/discord.md) for installation, DMs, threads and the Message Content setting for broader conversations.
 
+### Slack
+
+1. [Set up a private workspace manager](docs/slack.md#workspace-manager) once, or bring a dedicated Slack app.
+2. In a saved Pi session, open `/bot-config` → **Slack** to create or import a bot. Review the operator and DM, then confirm the connection to activate it.
+3. Message the bot in Slack. To use a channel, [select and authorize it in Pi](docs/slack.md#who-can-reach-pi). Invite the bot to private channels first.
+
 Keep Pi running; terminated sessions cannot receive requests. All connections to the same session share model context, not separate privacy boundaries.
 
 ## Multiple bots
@@ -74,7 +80,7 @@ Give independent Pi sessions their own identities, instructions and models:
 | `/bot @reviewer` | `@reviewer Check the patch for edge cases.` |
 | `/bot @release` | `@release Draft the release notes.` |
 
-Use a separate bot per session on Telegram and Discord. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
+Use a separate bot per session on Telegram, Discord and Slack. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
 
 ## Controls
 
@@ -95,6 +101,7 @@ Use a separate bot per session on Telegram and Discord. Work with Pi Bots on its
 | Connect a repository, address an agent or follow a thread | [GitHub](docs/github.md) |
 | Pair a bot, converse in groups or send files | [Telegram](docs/telegram.md) |
 | Connect a server, follow threads or chat privately | [Discord](docs/discord.md) |
+| Create a workspace bot or import a Socket Mode app | [Slack](docs/slack.md) |
 | Understand deliveries, troubleshoot or upgrade | [Behavior and recovery](docs/behavior.md) |
 | Develop Pi Bots or understand its design | [Contributor guide](https://github.com/boadij/pi-bots/blob/main/AGENTS.md) · [Principles](https://github.com/boadij/pi-bots/blob/main/docs/principles.md) · [Architecture decisions](https://github.com/boadij/pi-bots/blob/main/docs/adr/README.md) |
 

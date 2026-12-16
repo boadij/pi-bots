@@ -2,8 +2,9 @@ import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { contextPreview, githubFiles, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
+import { matchesSlackDelivery, slackFiles } from "../slack/model.ts";
 import { discordFiles, matchesDiscordDelivery } from "../discord/model.ts";
-import { digest, isDiscordRecord, isTelegramRecord, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
+import { digest, isSlackRecord, isDiscordRecord, isTelegramRecord, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
 import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles, telegramFeedbackRecords } from "../telegram/model.ts";
 import type { SessionRuntime } from "./session.ts";
 import { queueGitHubFeedback } from "../github/runtime.ts";
@@ -19,7 +20,8 @@ const fanInFileBytes = 20_000_000;
 export const githubMessageType = "pi-bots-github";
 export const telegramMessageType = "pi-bots-telegram";
 export const discordMessageType = "pi-bots-discord";
-const messageTypes = { github: githubMessageType, telegram: telegramMessageType, discord: discordMessageType };
+export const slackMessageType = "pi-bots-slack";
+const messageTypes = { slack: slackMessageType, github: githubMessageType, telegram: telegramMessageType, discord: discordMessageType };
 const messageType = (record: ProviderRecord) => messageTypes[record.source.provider];
 
 function hasPersistedTranscript(file: string | undefined): boolean {
@@ -91,6 +93,7 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   let newlyUncertain = false;
   let queuedGitHubFeedback = false;
   let queuedDiscordFeedback = false;
+  let queuedSlackFeedback = false;
   for (const r of outstanding) {
     if (native.has(r) && persisted.has(r)) {
       const delivered = { ...r, status: "delivered" as const, deliveredAt: new Date().toISOString() };
@@ -100,6 +103,10 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
         matchesDiscordDelivery(record.source, s.discord.config)) {
         record = { ...record, feedback: { status: "pending" } };
         queuedDiscordFeedback = true;
+      } else if (isSlackRecord(record) && record.source.kind === "message" && s.slack?.active && s.slack.config.writesEnabled &&
+        matchesSlackDelivery(record.source, s.slack.config)) {
+        record = { ...record, feedback: { status: "pending" } };
+        queuedSlackFeedback = true;
       }
       (messages ??= { ...s.messages })[r.messageId] = record;
       if (isGitHubRecord(record) && record.feedback) queuedGitHubFeedback = true;
@@ -117,7 +124,10 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
       const record = messages[prior.messageId];
       if (isDiscordRecord(record) && record.status === "delivered" && !isPassiveDelivery(record) &&
         b.discordExecution?.delete(record.deliveryId)) b.discord?.activity(record);
+      if (isSlackRecord(record) && record.status === "delivered" && !isPassiveDelivery(record) &&
+        b.slackExecution?.delete(record.deliveryId)) b.slack?.activity(record);
     }
+    if (queuedSlackFeedback) b.slack?.wakeFeedback();
     if (queuedDiscordFeedback) b.discord?.wakeFeedback();
     if (queuedGitHubFeedback) b.github.wakeFeedback?.();
     if (newlyUncertain) b.ctx.ui.notify("Pi did not confirm a bot delivery. Inspect /bot-status; it will not be replayed automatically.", "warning");
@@ -195,10 +205,19 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   let firstFile = true;
   const verified = new Set<string>();
   const discord = b.discord;
+  const slack = b.slack;
+  // A pump holds session serialization. Bound both fast denials and cooldowns.
+  // Only denials carry over to a continuation; never reuse positive authority.
+  const denied = b.slackDeliveryDenied ?? new Set<string>();
+  const allowed = new Set<string>();
+  let slackBudget: AbortSignal | undefined;
+  let slackChecks = 4;
+  let deferredSlack = false;
   const run = b.telegram.run;
   const live = (r: ProviderRecord) => b.coordinator.bound(b) && !b.blocked && (isGitHubRecord(r)
     ? !!s.github?.active && b.github.poll === poll && b.github.verification === "verified" && b.github.authEpoch === authEpoch
     : isTelegramRecord(r) ? !!s.telegram?.active && telegramLive(b, run)
+    : isSlackRecord(r) ? !!s.slack?.active && !!slack && b.slack === slack && slack.live()
     : !!s.discord?.active && !!discord && b.discord === discord && discord.live());
   const holdArtifact = (r: ProviderRecord) => {
     if (!live(r)) return;
@@ -245,6 +264,17 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       continue;
     }
     if (!live(r)) continue;
+    if (isSlackRecord(r)) {
+      const { channelId } = r.source.target;
+      if (denied.has(channelId)) {
+        b.holds.set(r.messageId, "Slack conversation access not verified");
+        continue;
+      }
+      if (!allowed.has(channelId) && (!slackChecks || slackBudget?.aborted)) {
+        deferredSlack = true;
+        continue;
+      }
+    }
     // ponytail: bound associated artifact I/O, not only successful submissions.
     const bounded = !!startup || steering && selected.length > 0;
     if (bounded && (remainingChecks-- <= 0 || bytes >= fanInBytes)) break;
@@ -264,6 +294,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     if (!live(r)) continue;
     const eligible = githubContext(r) ? matchesContext(r.source, s.github!) :
       isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, s.replies) :
+      isSlackRecord(r) ? matchesSlackDelivery(r.source, s.slack!.config) :
       isDiscordRecord(r) ? matchesDiscordDelivery(r.source, s.discord!.config) :
       matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames);
     if (!eligible) {
@@ -281,12 +312,13 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     const text = envelope(r, isGitHubRecord(r) ? s.github!.config.handle : "", body, path, referenceBody,
       ref => b.inbox.exposedFilePath(ref), b.inbox.referencePath(r));
     const size = Buffer.byteLength(text);
-    if (size > inlineLimit && (isDiscordRecord(r) || isTelegramRecord(r) && (r.source.reference || r.source.forwardedFrom))) {
+    if (size > inlineLimit && (isSlackRecord(r) || isDiscordRecord(r) || isTelegramRecord(r) && (r.source.reference || r.source.forwardedFrom))) {
       b.holds.set(r.messageId, "over 128 KiB contextual envelope limit");
       continue;
     }
     if (bounded && bytes + size > fanInBytes) break;
-    const refs = isGitHubRecord(r) ? githubFiles(r.source) : isTelegramRecord(r) ? telegramFiles(r.source) : discordFiles(r.source);
+    const refs = isGitHubRecord(r) ? githubFiles(r.source) : isTelegramRecord(r) ? telegramFiles(r.source) :
+      isSlackRecord(r) ? slackFiles(r.source) : discordFiles(r.source);
     if (refs.length) {
       const files = new Map(refs.map(ref => [ref.digest + ":" + ref.size + ":" + ref.fileName, ref]));
       for (const key of files.keys()) if (verified.has(key)) files.delete(key);
@@ -308,6 +340,27 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
         continue;
       }
     }
+    if (isSlackRecord(r)) {
+      const { channelId } = r.source.target;
+      // Share a check only within this batch. Leave unavailable channels pending
+      // for a future wake, without blocking selection of unrelated work.
+      if (!allowed.has(channelId)) {
+        slackBudget ??= AbortSignal.timeout(5000);
+        if (slackBudget.aborted) {
+          deferredSlack = true;
+          continue;
+        }
+        slackChecks--;
+        const access = await slack!.deliveryAccess(channelId, slackBudget);
+        if (!live(r) || !canSubmit()) continue;
+        if (!access) {
+          denied.add(channelId);
+          b.holds.set(r.messageId, "Slack conversation access not verified");
+          continue;
+        }
+        allowed.add(channelId);
+      }
+    }
     b.holds.delete(r.messageId);
     bytes += size;
     const attempt: ProviderRecord = { ...r, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
@@ -315,6 +368,12 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     selected.push({ record: r, attempt, text, bodyStart: text.length - renderedBody.length });
     if (!startup && !steering) break;
     includeContext(r);
+  }
+  // Each continuation skips the channels already denied in this sweep. Once
+  // no unchecked work remains, only an independent wake retries those holds.
+  if (slack && b.slack === slack) {
+    b.slackDeliveryDenied = deferredSlack ? denied : undefined;
+    if (deferredSlack && slack.live() && canSubmit()) schedulePump(b);
   }
   // Both pump and startup hold serialization through submission. Reception edits share
   // that queue; local binding edits also invalidate the listener checked by live().

@@ -118,11 +118,14 @@ export class BotRegistry {
   readonly #base: string;
   readonly root: string;
   readonly #validId: (id: unknown) => boolean;
+  readonly #pathId: (id: string) => boolean;
 
-  constructor(agentDir: string, provider: 'telegram' | 'discord', validId: (id: unknown) => boolean) {
+  constructor(agentDir: string, provider: 'telegram' | 'discord' | 'slack', validId: (id: unknown) => boolean) {
     this.#base = join(agentDir, 'pi-bots');
     this.root = join(this.#base, provider);
     this.#validId = validId;
+    // Numeric registries discover even out-of-range IDs so damaged assignments fail closed.
+    this.#pathId = provider === 'slack' ? validId : id => /^[1-9]\d*$/.test(id);
   }
 
   read(name: string, configuration = false) {
@@ -158,6 +161,7 @@ export class BotRegistry {
   }
 
   removeConfiguration(botId: string) {
+    if (!this.#validId(botId)) throw new Error('Invalid bot ID.');
     try { unlinkSync(join(this.root, 'config-' + botId)); }
     catch (error) {
       if (absent(error)) return;
@@ -219,17 +223,21 @@ export class BotRegistry {
   // Ownership must remain inspectable even when an account credential is missing or damaged.
   reservations(): { botId: string; reservation: BotOwner }[] {
     this.ensure();
-    return readdirSync(this.root).filter(name => /^owner-[1-9]\d*$/.test(name)).sort().flatMap(name => {
+    return readdirSync(this.root).filter(name => name.startsWith('owner-') && this.#pathId(name.slice(6))).sort().flatMap(name => {
       const botId = name.slice(6);
       const reservation = this.reservation(botId);
       return reservation ? [{ botId, reservation }] : [];
     });
   }
 
+  #operationName(name: string) {
+    return name === 'management.lock' || (name.startsWith('runtime-') && this.#pathId(name.slice(8)));
+  }
+
   // These are held locks, not proof of stale processes. Never recover based on PID or age alone.
   staleLocks(): BotLockInfo[] {
     this.ensure();
-    return readdirSync(this.root).filter(name => /^(registry\.lock|management\.lock|runtime-[1-9]\d*)$/.test(name))
+    return readdirSync(this.root).filter(name => name === 'registry.lock' || this.#operationName(name))
       .flatMap(name => this.lockInfo(name) ?? []);
   }
 
@@ -244,11 +252,12 @@ export class BotRegistry {
       this.delete(name);
     };
     if (name === 'registry.lock') { this.ensure(); recover(); }
-    else if (/^(management\.lock|runtime-[1-9]\d*)$/.test(name)) this.mutate(recover);
+    else if (this.#operationName(name)) this.mutate(recover);
     else throw new Error('Invalid bot lock name.');
   }
 
   operationLock(name: string, stillOwned: () => boolean = () => true) {
+    if (!this.#operationName(name)) throw new Error('Invalid bot lock name.');
     const lock = this.#lock(name);
     let closed = false;
     return {
@@ -270,6 +279,7 @@ export class BotRegistry {
 
   /** Validate and commit under the same registry lock, allowing only local validation between. */
   prepareClaim(botId: string, next: BotOwner, snapshot: { reservation?: BotOwner; lock?: BotLockInfo }, replace?: string) {
+    if (replace && !this.#validId(replace)) throw new Error('Invalid bot ID.');
     const observed = snapshot.reservation;
     const actual = this.reservation(botId);
     if (!sameAssignment(actual, observed)) throw new BotOwnershipError('Bot assignment changed. Select it again.');

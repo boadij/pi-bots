@@ -1,7 +1,7 @@
 {
   "name": "pi-bots",
   "version": "0.13.0",
-  "description": "Connect your Pi coding agents to GitHub, Telegram and Discord. Send requests, receive replies, exchange files and interact remotely without additional infrastructure. 🤖 Beep Boop!",
+  "description": "Connect your Pi coding agents to GitHub, Telegram, Discord and Slack. Send requests, receive replies, exchange files and interact remotely without additional infrastructure. 🤖 Beep Boop!",
   "type": "module",
   "license": "Apache-2.0",
   "author": "boadij",
@@ -27,6 +27,8 @@
     "telegram-bot",
     "discord",
     "discord-bot",
+    "slack",
+    "slack-bot",
     "bot",
     "remote-agent",
     "remote-control",
@@ -37,7 +39,8 @@
     "docs/behavior.md",
     "docs/github.md",
     "docs/telegram.md",
-    "docs/discord.md"
+    "docs/discord.md",
+    "docs/slack.md"
   ],
   "scripts": {
     "test": "node --experimental-strip-types --test",
@@ -51,6 +54,7 @@
   },
   "dependencies": {
     "@discordjs/ws": "2.0.4",
+    "@slack/socket-mode": "3.2.0",
     "jpeg-js": "0.4.4"
   },
   "peerDependencies": {

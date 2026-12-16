@@ -5,7 +5,9 @@ import { discordFiles, discordReference } from "../discord/model.ts";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { sameReplyRequest } from "./inbox.ts";
-import { digest, safeFileName, isTelegramRecord, isDiscordRecord, type GitHubState, type ProviderId, type ProviderReply } from "./model.ts";
+import { digest, safeFileName, isTelegramRecord, isDiscordRecord, isSlackRecord, type GitHubState, type ProviderId, type ProviderReply } from "./model.ts";
+import { authorizedSlackIntent, isSlackFileId, slackFiles, slackReference, validSlackReply,
+  type SlackFileTarget, type SlackMessageTarget, type SlackReply } from "../slack/model.ts";
 import { telegramReference } from "../telegram/model.ts";
 import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
@@ -16,7 +18,7 @@ const attachment = Type.Object({
 export type AttachmentInput = Static<typeof attachment>;
 const buttons = Type.Array(
   Type.Array(Type.String({ minLength: 1, maxLength: 160 }), { minItems: 1, maxItems: 16 }),
-  { minItems: 1, maxItems: 8, description: "Distinct plain-text choices. Telegram: up to 16 labels, each 1–64 Unicode code points. Discord: up to 5 rows of 5, each label up to 80 characters." },
+  { minItems: 1, maxItems: 8, description: "Distinct plain-text choices. Telegram: up to 16 labels, each 1–64 Unicode code points. Discord: up to 5 rows of 5, each label up to 80 characters. Slack: up to 5 rows, 16 labels per row and 25 total, each 1–75 Unicode code points. Slack buttons cannot accompany a file." },
 );
 export const sendParameters = Type.Object({
   destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or bot-bound reply or conversation reference." }),
@@ -59,7 +61,7 @@ export async function prepareLocalFile(b: SessionRuntime, ctx: ExtensionContext,
   catch { throw new WritePreparationError("attachment_rejected"); }
   for (const record of Object.values(b.state!.messages)) {
     const files = isTelegramRecord(record) && record.source.attachment?.status === "available" ? [record.source.attachment.artifact] :
-      isDiscordRecord(record) ? discordFiles(record.source) : [];
+      isDiscordRecord(record) ? discordFiles(record.source) : isSlackRecord(record) ? slackFiles(record.source) : [];
     const ref = files.find(item => b.inbox.exposedFilePath(item) === path);
     if (!ref) continue;
     if (ref.size > max) throw new RangeError("Attachment exceeds the native file limit");
@@ -86,8 +88,13 @@ export async function prepareLocalFile(b: SessionRuntime, ctx: ExtensionContext,
 export function destinationProvider(destination: unknown): ProviderId | undefined {
   if (typeof destination !== "string") return;
   if (destination.startsWith("telegram:")) return "telegram";
+  if (destination.startsWith("slack:")) return "slack";
   if (destination.startsWith("discord:")) return "discord";
   if (destination.startsWith("https://github.com/")) return "github";
+}
+
+function slackResultReference(result: SlackMessageTarget | SlackFileTarget) {
+  return slackReference(result) + ":" + ("ts" in result ? result.ts : result.fileId);
 }
 
 export const sendOutput = Type.Union([
@@ -142,8 +149,18 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     rate_limited: "Discord rate limited the operation before publication.",
     write_rejected: "Discord definitively rejected the message.",
   };
+  const slackProblems: Partial<Record<ReplyFailureReason, string>> = {
+    not_authorized: "Slack writes require an active verified assignment. Files also require upload permission.",
+    authority_changed: "Slack write authority changed before submission.",
+    invalid_request: "Expected a Slack destination, valid message, file or choice layout.",
+    destination_rejected: "The Slack destination is unavailable or outside the current authorized scope.",
+    verification_failed: "Could not verify the Slack assignment, destination or attachment.",
+    rate_limited: "Slack rate limited the operation before publication.",
+    write_rejected: "Slack definitively rejected the publication.",
+  };
   const failed = (reason: ReplyFailureReason, detail?: string) => sendResult({ status: "failed", reason },
-    detail ?? (provider === "telegram" ? telegramProblems[reason] : provider === "discord" ? discordProblems[reason] : undefined) ?? replyFailureMessages[reason]);
+    detail ?? (provider === "telegram" ? telegramProblems[reason] : provider === "discord" ? discordProblems[reason] :
+      provider === "slack" ? slackProblems[reason] : undefined) ?? replyFailureMessages[reason]);
   const uncertain = () => sendResult({ status: "uncertain" },
     "The message may have been published. Inspect the external conversation before issuing a new call; this call will not repost.");
   const candidate = coordinator.current;
@@ -166,7 +183,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       if (telegram && binding?.telegram.movedAssignment === telegram.assignmentId) {
         detail = "This Telegram connection was moved or replaced.";
       } else if (binding?.state?.[provider]?.config.writesEnabled === false) {
-        detail = ({ telegram: "Telegram", github: "GitHub", discord: "Discord" })[provider] + " outgoing messages are disabled for this session.";
+        detail = ({ telegram: "Telegram", github: "GitHub", discord: "Discord", slack: "Slack" })[provider] + " outgoing messages are disabled for this session.";
       }
     }
     return coordinator.serialized(async () => withoutFingerprint(reason, detail));
@@ -177,6 +194,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     catch (error) { return withoutFingerprint(failure(error)); }
     if (intent.id !== toolCallId || intent.provider !== provider || intent.status !== "publishing" ||
       (intent.provider !== "github" && (body === undefined || digest(body) !== intent.bodyDigest))) return withoutFingerprint("invalid_request");
+    if (intent.provider === "slack" && (intent.fileId !== undefined || !validSlackReply(intent, toolCallId))) return withoutFingerprint("invalid_request");
     const state = b.state!;
     const prior = previous();
     if (prior) {
@@ -185,6 +203,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       const request = prior.provider === "github" && intent.provider === "github" ? { ...intent, accountId: prior.accountId } : intent;
       if (!sameReplyRequest(prior, request)) return withoutFingerprint("call_id_conflict");
       if (prior.status === "published") return published(prior.provider === "github" ? prior.url :
+        prior.provider === "slack" ? slackResultReference(prior.result) :
         prior.provider === "telegram" ? telegramReference(prior.result) : discordReference(prior.result), true);
       if (prior.status === "failed") return failed("previously_failed");
       return uncertain();
@@ -212,7 +231,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
   async function submit<T>(b: SessionRuntime, intent: Exclude<ProviderReply, { status: "published" }>, sameSession: () => boolean,
     check: () => void | Promise<void>, send: () => Promise<T>, classify: (error: unknown, submitting: boolean) => ReplyFailureReason | undefined | Promise<ReplyFailureReason | undefined>,
     complete: (result: T) => ProviderReply, present: (result: T, registered: boolean) => ReturnType<typeof sendResult>,
-    reactionTarget?: (result: T) => GitHubState["reactionTargets"][string]) {
+    reactionTarget?: (result: T) => GitHubState["reactionTargets"][string], currentIntent = () => intent) {
     if (intent.id !== toolCallId || intent.provider !== provider || intent.status !== "publishing" ||
       b !== binding || previous() !== intent) return withoutFingerprint("invalid_request");
     let submitting = false;
@@ -223,11 +242,35 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       result = await send();
     } catch (error) {
       const reason = await classify(error, submitting);
-      await registerReplyOutcome(b, sameSession, intent, { ...intent, status: reason ? "failed" : "uncertain" });
+      const pending = currentIntent();
+      await registerReplyOutcome(b, sameSession, pending, { ...pending, status: reason ? "failed" : "uncertain" });
       return reason ? failed(reason) : uncertain();
     }
-    const registered = await registerReplyOutcome(b, sameSession, intent, complete(result), reactionTarget?.(result));
+    const registered = await registerReplyOutcome(b, sameSession, currentIntent(), complete(result), reactionTarget?.(result));
     return present(result, registered);
   }
-  return { reject, reserve, submit };
+  function submitSlack(b: SessionRuntime, intent: Exclude<SlackReply, { status: "published" }>, sameSession: () => boolean,
+    check: () => void | Promise<void>, send: (allocated: (fileId: string) => Promise<void>) => Promise<SlackMessageTarget | SlackFileTarget>,
+    classify: Parameters<typeof submit>[5]) {
+    let pending = intent;
+    const invalidReceipt = new Error("Unconfirmed Slack publication");
+    const allocationFailed = new Error("Could not register Slack file allocation");
+    // The upload capability is ephemeral; persist only the native ID, before sharing.
+    const allocated = async (fileId: string) => {
+      if (!intent.attachment || pending.fileId || !isSlackFileId(fileId)) throw allocationFailed;
+      const next = { ...intent, fileId };
+      if (!await registerReplyOutcome(b, () => sameSession() && authorizedSlackIntent(b.state!, next), intent, next)) {
+        throw allocationFailed;
+      }
+      pending = next;
+    };
+    return submit(b, intent, sameSession, check, async () => {
+      const result = await send(allocated);
+      const outcome = { ...pending, status: "published" as const, publishedAt: new Date().toISOString(), result };
+      if (!validSlackReply(outcome, toolCallId)) throw invalidReceipt;
+      return outcome;
+    }, (error, submitting) => error === invalidReceipt ? undefined : error === allocationFailed ? "storage_failed" : classify(error, submitting),
+    outcome => outcome, ({ result }, registered) => published(slackResultReference(result), registered), undefined, () => pending);
+  }
+  return { reject, reserve, submit, submitSlack };
 }
