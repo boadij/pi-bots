@@ -14,6 +14,7 @@ import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/se
 import { githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
 import { stopTelegram, telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
+import { botVersion } from "./version.ts";
 import { discordBotLabel, discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
@@ -65,7 +66,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
       labels.push("Send unconfirmed · " + destination);
     }
     const options = labels.map((label, i) => (i + 1) + ". " + oneLine(label).replace(/\p{Bidi_Control}/gu, ""));
-    const summary = "Bot status" + (writable() ? "" : " · Read only");
+    const summary = "Bot status" + (writable() ? "" : " · Read only") + " · Pi Bots " + botVersion;
     const choice = await ctx.ui.select(summary, [...options, "Details", "Close"], { signal });
     if (!live() || !choice || choice === "Close") return;
     if (choice === "Details") { ctx.ui.notify(statusDetails(b), "info"); continue; }
@@ -318,7 +319,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
               settingsStatus(b, "telegram") : "Moved");
           } catch { telegramLabel = "Attention required"; }
         }
-        const provider = await selectAction(ctx, signal, "Pi Bots settings", [
+        const provider = await selectAction(ctx, signal, "Pi Bots settings · " + botVersion, [
           { id: "github", label: "GitHub", value: (github ? github.github.config.handle + " · " + settingsStatus(b, "github") : "Not configured") + " ›" },
           { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
           ...(discord ? [{ id: "discord", label: "Discord", value: (b.state?.discord ? discordBotLabel(b, b.state.discord.config.botId) + " · " +
@@ -355,7 +356,6 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           } : undefined,
           lifecycle: {
             label: () => githubState(b)?.github.active ? "Pause communication" : githubState(b) ? "Resume communication" : "Start communication",
-            status: () => !githubState(b) ? "Not configured" : settingsStatus(b, "github"),
             saveStarts: () => !githubState(b),
             run: async candidate => {
               guard();
