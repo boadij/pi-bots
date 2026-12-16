@@ -7,6 +7,8 @@ import { discordEventId, discordButtonId, discordFiles, resolveDiscordDestinatio
 import { isPassiveDelivery, matchesStartup } from "../extensions/core/delivery.ts";
 import { destinationProvider } from "../extensions/core/publication.ts";
 import fs, { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -2009,27 +2011,60 @@ test("bot availability observes the matching assignment without changing state o
   paused.telegram.active = false;
   const { botId, assignmentId } = paused.telegram.config;
   const owner = { sessionId, sessionFile, assignmentId };
-  let reservation = owner;
-  const availability = () => Inbox.botAvailability(dir, "telegram", botId, owner, () => reservation, false);
-  assert.equal(await availability(), "Unknown");
+  const filelessOwner = { sessionId, assignmentId };
+  let reservation: typeof owner | typeof filelessOwner = owner;
+  const availability = (observed: typeof owner | typeof filelessOwner = owner) =>
+    Inbox.botAvailability(dir, "telegram", botId, observed, () => reservation, false);
+  assert.equal(await availability(), "Unknown"); // No persisted assignment evidence yet.
   assert.equal(await Inbox.botAvailability(dir, "telegram", botId, undefined, () => undefined, true), "In use");
   await inbox.saveState(paused);
-  assert.equal(await availability(), "Unknown"); // Pi has not written its transcript yet.
-  await writeFile(sessionFile, "transcript fixture");
   const original = await readFile(statePath);
-  const writer = await inbox.claimWriter();
+  const lock = join(sessionDir, "writer.lock");
+  let writer = await inbox.claimWriter();
   try {
+    // Before the first message: Pi has a session-file path but no transcript yet.
     assert.equal(await availability(), "In use");
+    // A reservation not yet strengthened with a session-file path is consistent.
+    reservation = filelessOwner;
+    assert.equal(await availability(filelessOwner), "In use");
+    reservation = owner;
+    // Assignment identity mismatch is ambiguous.
     reservation = { ...owner, assignmentId: crypto.randomUUID() };
     assert.equal(await availability(), "Unknown");
     reservation = owner;
+    assert.equal(await availability({ ...owner, sessionFile: join(dir, "different.jsonl") }), "Unknown");
     assert.equal(writer.fence(), true);
   } finally { await writer.close(); }
+  // Message-free normal exit (also the writer release a session switch performs
+  // before any transcript exists): the assignment remains but is available.
   assert.equal(await availability(), "Available");
-  const lock = join(sessionDir, "writer.lock");
+  // Message-free forced termination: a verified-dead writer PID is available.
+  writer = await inbox.claimWriter();
+  const dead = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await once(dead, "exit");
+  assert.ok(dead.pid);
+  const nonce = (await readdir(lock))[0];
+  await writeFile(join(lock, nonce), JSON.stringify({ nonce, pid: dead.pid }));
+  assert.equal(await availability(), "Available");
+  await writer.close();
+  // Resume, then the first message persists a transcript: still in use.
+  writer = await inbox.claimWriter();
+  try {
+    assert.equal(await availability(), "In use");
+    await writeFile(sessionFile, "transcript fixture");
+    assert.equal(await availability(), "In use");
+    assert.equal(writer.fence(), true);
+    assert.deepEqual(await readFile(statePath), original);
+  } finally { await writer.close(); }
+  assert.equal(await availability(), "Available");
+  // Interrupted (empty) and malformed writer locks are ambiguous.
   await mkdir(lock);
   assert.equal(await availability(), "Unknown");
   assert.deepEqual(await readdir(lock), []);
+  await rm(lock, { recursive: true });
+  await mkdir(lock);
+  await writeFile(join(lock, "bogus"), "not a writer marker");
+  assert.equal(await availability(), "Unknown");
   assert.deepEqual(await readFile(statePath), original);
   await writeFile(statePath, "{");
   assert.equal(await availability(), "Unknown");
