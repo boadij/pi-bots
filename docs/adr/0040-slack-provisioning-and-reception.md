@@ -30,7 +30,11 @@ New provisioning requires fresh manager authority; existing bots do not. The inb
 
 ## Evidence
 
-A live observer received the bot’s own public-channel invitation with matching workspace and operator provenance. It made no authorization change. This establishes event delivery in that case, not reliable redelivery or end-to-end enrollment; live acceptance of the full path remains pending.
+A live observer received the bot’s own public-channel invitation with matching workspace and operator provenance. It made no authorization change.
+
+In subsequent live acceptance at `cd7ad4875f512ce3a826eb2b2847407b828d52a3`, a verified operator’s public-channel invitation to a managed bot created an **Addressed only** grant that persisted across restart. After removal, `bot_send` returned `destination_rejected` without a publication receipt. After an explicit public rejoin, the reopened selector showed **Joined** and **Conversations** retained the addressed-only grant. This run did not separately verify the queued-delivery fence. Private channels still require authorization through the selector.
+
+The operator disconnected and deleted only the tested app through Pi Bots. Reopening the bot list showed no registered or managed apps and no pending operation. Deletion was not independently verified with a remote query.
 
 A raw WebSocket shutdown failure does not establish an SDK limitation. With `@slack/socket-mode@3.2.0`, controlled shutdown during connection, refresh and reconnect prevented late sockets, and live SDK shutdown left a second bot running. Unlike [Discord](0039-discord-authority-and-transport.md), this does not justify a worker. Pending HTTP requests can still settle after disconnect; retain the shutdown fence and recheck lifecycle behavior on upgrades.
 
