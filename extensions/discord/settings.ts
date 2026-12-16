@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { matchesBotOwner } from "../core/bot-ownership.ts";
+import { Inbox } from "../core/inbox.ts";
 import { ConfigError, object } from "../core/model.ts";
 import type { SessionRuntime } from "../core/session.ts";
 import { discordName as clean } from "../presentation.ts";
@@ -316,6 +317,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
     }
   }
 
+  let selectedBot: string | undefined;
   try {
     for (;;) {
       guard();
@@ -332,12 +334,22 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
         return;
       }
       const bots = accounts.list();
+      const locks = (() => { try { return accounts.staleLocks(true); } catch { return undefined; } })();
+      const rows = await Promise.all(bots.map(async a => {
+        const id = a.botId;
+        const reservation = () => accounts.reservation(id, { readOnly: true });
+        const value = locks ? await Inbox.botAvailability(coordinator.agentDir(), "discord", id, reservation(), reservation,
+          locks.some(lock => lock.name === "runtime-" + id)) : "Unknown";
+        return { id, label: listLabel(a, bots), value };
+      }));
+      rows.sort((a, b) => Number(b.value === "Available") - Number(a.value === "Available"));
       const id = await choose("Bots", [
-        ...bots.map(a => ({ id: a.botId, label: listLabel(a, bots), value: accounts.reservation(a.botId) ? "Assigned" : "Available" })),
+        ...rows,
         { id: "import", label: "Import bot", description: "Create a bot in Discord Developer Portal and enable Message Content for full reception." },
         ...(bots.some(a => !accounts.reservation(a.botId)) ? [{ id: "manage", label: "Manage disconnected bots" }] : []),
-      ]);
+      ], selectedBot);
       if (!id) return;
+      selectedBot = id;
       if (id === "manage") { await manage(); continue; }
       const s = id === "import" ? await token() : accounts.bindingSnapshot(id);
       if (s) await connect(s);

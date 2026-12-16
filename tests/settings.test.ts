@@ -347,7 +347,9 @@ test("Outgoing feedback blocks typing and files without clearing their settings"
   assert.deepEqual(saved, [{ ...config, writesEnabled: true }, config]);
 });
 
-test("Disconnected Telegram settings edit only registered policy and become read-only after a move", async () => {
+test("Disconnected Telegram settings edit only registered policy and become read-only after a move", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "telegram-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const at = new Date().toISOString();
   const { b, config, saved } = telegramAccess({ "22": at }, { "22": at });
   let policy: TelegramBotPolicy = { botId: config.botId, chats: config.chats, senders: config.senders, writesEnabled: true };
@@ -355,13 +357,15 @@ test("Disconnected Telegram settings edit only registered policy and become read
   let revision = crypto.randomUUID();
   const snapshot = () => ({ configuration: { policy, revision }, reservation });
   Object.assign(b.coordinator.registry(), {
-    reservations: () => [], reservation: () => reservation, previewBinding: snapshot, bindingSnapshot: snapshot,
+    reservations: () => reservation ? [{ botId: config.botId, reservation }] : [], reservation: () => reservation,
+    previewBinding: snapshot, bindingSnapshot: snapshot,
     saveUnassigned: (_id: string, observed: ReturnType<typeof snapshot>, next: TelegramBotPolicy) => {
       assert.equal(observed.configuration.revision, revision);
       policy = next;
       revision = crypto.randomUUID();
     },
   });
+  Object.assign(b.coordinator, { agentDir: () => dir });
   b.state = undefined;
   const actions = [config.botId, "outgoing", "writes", "block", undefined, "senders", "22", "remove", "remove"];
   const available: string[] = [];

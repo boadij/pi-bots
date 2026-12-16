@@ -3,6 +3,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { link, lstat, mkdir, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { lstatSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { sameAssignment, type BotOwner } from "./bot-ownership.ts";
 import {
   type RecordBase, type ProviderRecord, type ProviderReply, type ProviderState, type GitHubState, type TelegramState,
   type FileArtifact, fileArtifact, validFileArtifact, safeFileName,
@@ -25,7 +26,7 @@ import {
 import {
   authorizedSlackIntent, slackEnvelope, slackFiles, matchesSlackDelivery, validSlackReply, slackEventId,
   validateSlackBinding, validateSlackRecord, validSlackSource, type SlackSource, slackReference, type SlackConfig, classifySlackSender,
-  isSlackFileId, isSlackEventId, isSlackTs, validSlackMessageTarget, isSlackUserId, isSlackBotId, isSlackAppId,
+  slackAccountKey, isSlackFileId, isSlackEventId, isSlackTs, validSlackMessageTarget, isSlackUserId, isSlackBotId, isSlackAppId,
 } from "../slack/model.ts";
 import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.ts";
 import {
@@ -210,6 +211,47 @@ export class Inbox {
     if (!object(value) || !onlyKeys(value, "nonce", "pid") || value.nonce !== nonce ||
         typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0) throw new Error("Invalid session writer lock");
     return { nonce, pid: value.pid };
+  }
+
+  /** Advisory selector status only; never use it to authorize a move or recovery. */
+  static async botAvailability(agentDir: string, provider: "telegram" | "discord" | "slack", botId: string,
+    owner: BotOwner | undefined, reservation: () => BotOwner | undefined, held: boolean): Promise<"Available" | "In use" | "Unknown"> {
+    try {
+      if (!owner) return reservation() ? "Unknown" : held ? "In use" : "Available";
+      if (!owner.sessionFile) return "Unknown";
+      const inbox = new Inbox(agentDir, owner.sessionId, owner.sessionFile);
+      if (!await inbox.directoriesReady(false)) return "Unknown";
+      const transcript = await lstat(owner.sessionFile, { bigint: true });
+      if (!transcript.isFile()) return "Unknown";
+      const directory = inbox.directories.at(-1)!;
+      const before = await lstat(directory, { bigint: true });
+      const stateFile = await lstat(inbox.statePath, { bigint: true });
+      const state = await inbox.peekState();
+      const config = state?.[provider]?.config;
+      if (state?.sessionFile !== owner.sessionFile || config?.assignmentId !== owner.assignmentId ||
+          (provider === "telegram" && !state.telegram?.activatedAt) ||
+          ("appId" in config ? slackAccountKey(config) : config.botId) !== botId) return "Unknown";
+      const writer = await inbox.writerInfo();
+      let status: "Available" | "In use" = "Available";
+      if (writer) {
+        if (writer.pid > 0x7fffffff) return "Unknown";
+        try { process.kill(writer.pid, 0); status = "In use"; }
+        catch (error) { if (!errorCode(error, "ESRCH")) return "Unknown"; }
+      } else {
+        // writerInfo also returns undefined for an interrupted (empty) lock.
+        try { await lstat(inbox.writerPath); return "Unknown"; }
+        catch (error) { if (!errorCode(error, "ENOENT")) return "Unknown"; }
+      }
+      if (!isDeepStrictEqual(writer, await inbox.writerInfo()) ||
+          !sameFile(transcript, await lstat(owner.sessionFile, { bigint: true }))) return "Unknown";
+      const updatedState = await lstat(inbox.statePath, { bigint: true });
+      const after = await lstat(directory, { bigint: true });
+      // State commits and lock installation/removal change the session directory.
+      if (!after.isDirectory() || before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs ||
+          !sameFile(stateFile, updatedState) || stateFile.ctimeNs !== updatedState.ctimeNs ||
+          !sameAssignment(owner, reservation())) return "Unknown";
+      return status;
+    } catch { return "Unknown"; }
   }
 
   private async releaseWriter(nonce: string): Promise<void> {

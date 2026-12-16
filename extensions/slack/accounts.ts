@@ -132,7 +132,7 @@ export class SlackAccounts {
 
   reservation(key: string, options?: { readOnly?: boolean }) { return this.#store.reservation(key, options); }
   reservations() { return this.#store.reservations(); }
-  staleLocks() { return this.#store.staleLocks(); }
+  staleLocks(readOnly = false) { return this.#store.staleLocks(readOnly); }
   recoverLock(lock: BotLockInfo, owner?: SlackOwner) { this.#store.recoverLock(lock, owner); }
 
   bindingSnapshot(key: string): SlackSnapshot {

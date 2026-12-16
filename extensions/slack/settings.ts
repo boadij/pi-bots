@@ -1,5 +1,6 @@
 import { suggestBotName } from "../core/bot-name.ts";
 import { matchesBotOwner } from "../core/bot-ownership.ts";
+import { Inbox } from "../core/inbox.ts";
 import { ConfigError } from "../core/model.ts";
 import type { SessionCoordinator, SessionRuntime } from "../core/session.ts";
 import { oneLine, slackBotLabel } from "../presentation.ts";
@@ -307,6 +308,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     return provision.create(name, signal);
   }
 
+  let selectedBot: string | undefined;
   try {
     for (;;) {
       guard();
@@ -332,16 +334,25 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
         return;
       }
       const { manager, managed, pending } = provision.status();
+      const locks = (() => { try { return accounts.staleLocks(true); } catch { return undefined; } })();
+      const rows = await Promise.all(bots.map(async a => {
+        const id = slackAccountKey(a);
+        const reservation = () => accounts.reservation(id, { readOnly: true });
+        const value = locks ? await Inbox.botAvailability(dir, "slack", id, reservation(), reservation,
+          locks.some(lock => lock.name === "runtime-" + id)) : "Unknown";
+        return { id, label: clean(a.name), description: a.teamId + " / " + a.appId, value };
+      }));
+      rows.sort((a, b) => Number(b.value === "Available") - Number(a.value === "Available"));
       const id = await choose("Bots", [
-        ...bots.map(a => ({ id: slackAccountKey(a), label: clean(a.name), description: a.teamId + " / " + a.appId,
-          value: accounts.reservation(slackAccountKey(a)) ? "Assigned" : "Available" })),
+        ...rows,
         ...(pending ? [{ id: "recover", label: pending.phase === "approval" ? "Review approval" : "Resolve pending operation", value: clean(pending.name) }] :
           manager ? [{ id: "create", label: "Create new bot", value: manager.teamId }] : []),
         { id: "manager", label: manager ? "Workspace manager" : "Configure workspace manager", value: manager?.teamId },
         { id: "import", label: "Import bot", description: "Use bot and app-level tokens for a Socket Mode app." },
         ...(!pending && managed.length ? [{ id: "delete", label: "Delete managed Slack app" }] : []),
-      ]);
+      ], selectedBot);
       if (!id) return;
+      selectedBot = id;
       if (id === "manager") { await workspaceManager(); continue; }
       if (id === "delete" && manager) { await removeApp(manager.teamId, managed); continue; }
       let snapshot: SlackSnapshot | undefined;

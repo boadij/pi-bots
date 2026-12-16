@@ -95,7 +95,7 @@ export class DiscordAccounts {
 
   reservation(botId: string, options?: { readOnly?: boolean }) { return this.#store.reservation(botId, options); }
   reservations() { return this.#store.reservations(); }
-  staleLocks() { return this.#store.staleLocks(); }
+  staleLocks(readOnly = false) { return this.#store.staleLocks(readOnly); }
   recoverLock(lock: BotLockInfo, owner?: DiscordOwner) { this.#store.recoverLock(lock, owner); }
 
   bindingSnapshot(botId: string): DiscordSnapshot {

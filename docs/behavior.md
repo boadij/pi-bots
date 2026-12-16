@@ -18,6 +18,8 @@ One Pi session can have independent GitHub, Telegram, Discord and Slack connecti
 
 Independent sessions may use the same working directory. Opening the same transcript in multiple processes is unsupported. An exclusive, profile-local session writer protects inbox operations. A competing runtime cannot recover, admit, deliver or publish. Shared storage failure fences all providers; individual provider failures need not.
 
+In the Telegram, Discord and Slack bot selectors, **Available** can include a bot assigned to a stopped session. The assignment remains until explicitly moved or disconnected. Availability is a local advisory observation, not a transfer or recovery check. A running session can show **In use** even when its bot is paused or offline.
+
 Connected providers share model context, **not separate confidentiality compartments**. Requests on one can influence later responses. Nothing is automatically forwarded; only an intentional [publication](#publishing-messages) sends a reply.
 
 ## Delivery

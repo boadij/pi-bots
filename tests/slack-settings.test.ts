@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -7,6 +7,7 @@ import { stripVTControlCharacters } from "node:util";
 import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { ConfigError } from "../extensions/core/model.ts";
+import { Inbox } from "../extensions/core/inbox.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { selectSettingsAction } from "../extensions/settings.ts";
 import { SlackAccounts, slackConfig } from "../extensions/slack/accounts.ts";
@@ -99,7 +100,7 @@ function setup(t: TestContext) {
   }, b, signal, controls);
   const view = () => slackSettings(selectSettingsAction, b, signal, controls);
   const register = () => accounts.importTokens("xoxb-test", "xapp-test");
-  return { accounts, b, run, register, view, prompts, secrets, inputs, answers, screens, edits, native, navigation };
+  return { accounts, b, controls, run, register, view, prompts, secrets, inputs, answers, screens, edits, native, navigation };
 }
 
 test("Slack import masks both tokens, waits for a DM and requires confirmation before assignment", async t => {
@@ -182,9 +183,22 @@ test("Slack move is explicit, paused grants verify membership and local removal 
   const f = setup(t);
   await f.register();
   const s = f.accounts.bindingSnapshot("T1-A1");
-  await f.accounts.claimBinding(s, { sessionId: "other" }, await f.accounts.pair(s, "U2"));
-  await f.run("T1-A1");
-  assert.equal(f.accounts.reservation("T1-A1")?.sessionId, "other");
+  const dir = f.b.coordinator.agentDir();
+  const sessionId = "other", sessionFile = join(dir, "other.jsonl");
+  writeFileSync(sessionFile, "transcript fixture");
+  const assigned = await f.accounts.claimBinding(s, { sessionId, sessionFile }, await f.accounts.pair(s, "U2"));
+  await new Inbox(dir, sessionId, sessionFile).saveState({ version: 6, sessionId, sessionFile,
+    reactionTargets: {}, messages: {}, replies: {}, slack: { config: slackConfig(assigned), active: false } });
+  let selectAssigned = true;
+  await slackSettings(async (_ctx, _signal, title, rows, selected) => {
+    assert.match(title, /Bots$/);
+    assert.equal(rows.find(row => row.id === "T1-A1")?.value, "Available");
+    if (!selectAssigned) { assert.equal(selected, "T1-A1"); return; }
+    selectAssigned = false;
+    return "T1-A1";
+  }, f.b, new AbortController().signal, f.controls);
+  assert.match(f.prompts.at(-1)!, /Move/);
+  assert.deepEqual(f.accounts.reservation("T1-A1"), assigned.reservation);
   f.answers.push(true, true, true);
   await f.run("T1-A1");
   assert.equal(f.accounts.reservation("T1-A1")?.sessionId, "local");
