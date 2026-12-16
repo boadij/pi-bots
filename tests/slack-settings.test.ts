@@ -151,9 +151,9 @@ test("Manager setup masks the saved token; creation and scoped deletion do not p
   const f = setup(t);
   const state: ReturnType<SlackProvision["status"]> = { managed: [] };
   t.mock.method(SlackProvision.prototype, "status", () => state);
-  const configure = t.mock.method(SlackProvision.prototype, "configure", (async (target) => {
-    assert.equal(typeof target, "function");
-    if (typeof target === "function" && await target({ ...manager, name: "Orbit\nHQ\u202e", url: "https://orbit.example/\x1b[31m" })) {
+  const configure = t.mock.method(SlackProvision.prototype, "configure", (async (expected, _token, confirm) => {
+    assert.equal(expected, undefined);
+    if (await confirm({ ...manager, name: "Orbit\nHQ\u202e", url: "https://orbit.example/\x1b[31m" })) {
       state.manager = manager;
       return manager;
     }
@@ -165,7 +165,7 @@ test("Manager setup masks the saved token; creation and scoped deletion do not p
   f.secrets.push("xoxp-first");
   f.answers.push(true, true);
   await f.run("manager", "ready");
-  assert.ok(f.prompts.includes("Save manager token in OS vault? Workspace: Orbit HQ\nURL: https://orbit.example/\nWorkspace ID: T1\nOperator: U2"));
+  assert.ok(f.prompts.includes("Save manager token in Pi profile? Workspace: Orbit HQ\nURL: https://orbit.example/\nWorkspace ID: T1\nOperator: U2"));
   f.prompts.length = 0;
   f.edits.push(["\x15", "\x1b[200~Orbit\x1b[201~", "\r"]);
   await f.run("create");
@@ -259,9 +259,9 @@ test("Pending recovery surfaces manager credential guidance without another secr
   const pending: SlackIntent = { phase: "approval", id: "pending", name: "Orbit", appId: "A1" };
   t.mock.method(SlackProvision.prototype, "status", () => ({ manager, managed: [], pending }));
   const recover = t.mock.method(SlackProvision.prototype, "recover", async () => {
-    throw new ConfigError("Unlock the native credential store and retry.");
+    throw new ConfigError("Replace manager token and retry.");
   });
-  await assert.rejects(f.run("recover", "recover"), /Unlock the native credential store/);
+  await assert.rejects(f.run("recover", "recover"), /Replace manager token/);
   assert.ok(recover.mock.calls[0].arguments[1] instanceof AbortSignal);
   assert.equal(recover.mock.calls[0].arguments[2], "A1");
   assert.equal(f.screens.length, 0);

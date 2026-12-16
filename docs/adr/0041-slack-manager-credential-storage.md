@@ -1,6 +1,6 @@
 # 0041: Slack manager credential storage
 
-**Status:** Accepted. Supersedes only the memory-only manager token decision in [0040](0040-slack-provisioning-and-reception.md).
+**Status:** Superseded by [0042](0042-slack-manager-profile-storage.md). Originally superseded only the memory-only manager token decision in [0040](0040-slack-provisioning-and-reception.md).
 
 ## Context
 

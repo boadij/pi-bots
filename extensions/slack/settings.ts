@@ -58,29 +58,29 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
       const target = manager.teamId + " · " + manager.userId;
       const action = await choose("Workspace manager · " + target, [
         { id: "replace", label: "Replace manager token", description: "Restore or update access for this workspace and user." },
-        { id: "forget", label: "Forget manager token", description: "Remove the saved token from the OS credential vault." },
+        { id: "forget", label: "Forget manager token", description: "Remove the saved token from this Pi profile." },
       ]);
       if (!action) return;
       if (action === "forget") {
-        if (!await confirm("Forget manager token for " + target + "?", "Remove only the OS vault credential. No Slack apps or tokens will be revoked. Existing bots and assignments stay unchanged. Replace the token to manage apps again.")) return;
+        if (!await confirm("Forget manager token for " + target + "?", "Remove only the manager token from this Pi profile. No Slack apps or tokens will be revoked. Existing bots and assignments stay unchanged. Replace the token to manage apps again.")) return;
         await provision.forget(signal);
         guard();
-        ctx.ui.notify("Manager token forgotten. Existing bots are unchanged.", "info");
+        ctx.ui.notify("Manager token removed from this Pi profile. Existing bots are unchanged.", "info");
         return;
       }
     } else if (!await choose("Create a manager at https://api.slack.com/apps", [{ id: "ready", label: "Verify workspace manager",
       description: "Enable manager support and install with User Token Scopes: " + slackManagerManifest.oauth_config.scopes.user.join(", ") }])) return;
-    const token = await secret("Slack manager user token (xoxp) · " + (manager ? manager.teamId + " · Replace in OS vault" : "Verify before saving"));
+    const token = await secret("Slack manager user token (xoxp) · " + (manager ? manager.teamId + " · Replace in Pi profile" : "Verify before saving"));
     if (!token) return;
-    const saved = await provision.configure(manager ?? (({ teamId, userId, name, url }) => {
+    const saved = await provision.configure(manager, token, ({ teamId, userId, name, url }) => {
       const workspace = clean(name).trim(), address = clean(url).trim();
       if (!workspace || !address) throw new ConfigError("Slack did not identify the workspace name and URL.");
-      return confirm("Save manager token in OS vault?", "Workspace: " + workspace + "\nURL: " + address +
+      return confirm(manager ? "Replace manager token in Pi profile?" : "Save manager token in Pi profile?", "Workspace: " + workspace + "\nURL: " + address +
         "\nWorkspace ID: " + teamId + "\nOperator: " + userId);
-    }), token, signal);
+    }, signal);
     if (!saved) return;
     guard();
-    ctx.ui.notify("Manager verified and token saved in the OS vault. Slack checks manager eligibility on creation.", "info");
+    ctx.ui.notify("Manager verified and token saved in this Pi profile. Slack checks manager eligibility on creation.", "info");
   }
 
   async function recover(team: string, pending: SlackIntent) {
