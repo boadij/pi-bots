@@ -82,6 +82,7 @@ async function fixture(t: TestContext) {
   const dispatch = (t: string, d: unknown, s = 1, sessionId = "session") => gateway.dispatch({ t, d, s, sessionId });
   dispatch("READY", { user: bot, application, session_id: "session" });
   assert.equal(runtime.status().ready, true);
+  assert.deepEqual(runtime.status().identity, { botId: bot.id, username: bot.username });
   const publish = () => runtime.publish(replyTransaction(coordinator, ctx, "call", "discord"), ctx, "call",
     { destination: "discord:10:20", body: "Choose", buttons: [["Yes"]] });
   return { runtime, b, accounts, inbox, config, events, calls, bodies, dispatch, gateway, presence, publish };

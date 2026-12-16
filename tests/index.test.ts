@@ -695,6 +695,7 @@ test("defers non-agent busy states and confirms exact receipt outside the active
   await session.command("bot", "@bot");
   await waitFor(async () => (await session.state())?.messages.msg);
   assert.deepEqual(Object.keys((await session.state())!.messages), ["msg"]);
+  await waitFor(() => session.statuses.at(-1) === "● GH · 1 pending @bot");
   assert.equal(h.sent.length, 0);
   const path = join(h.dir, "pi-bots", "files", "startup-recovery.md");
   session.selections.push(0, "View message");

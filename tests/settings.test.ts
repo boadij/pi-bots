@@ -7,7 +7,7 @@ import { DiscordClient } from "../extensions/discord/discord.ts";
 import { discordControls } from "../extensions/discord/setup.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { discordSettings, type DiscordControls } from "../extensions/discord/settings.ts";
-import { configurationNotice, operationalStatus, statusDetails } from "../extensions/presentation.ts";
+import { configurationNotice, operationalStatus, renderStatus, statusDetails } from "../extensions/presentation.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import type { TelegramBotPolicy, TelegramConfig } from "../extensions/telegram/model.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
@@ -178,6 +178,50 @@ test("Discord pairing only accepts a verified human DM, then closes before askin
   assert.equal(stopped, 1);
   assert.match(s.prompts[0], /Sender · #404/);
   assert.equal(s.accounts.bindingSnapshot("101").configuration.policy, undefined);
+});
+
+test("Discord status uses the matching live name, registered name, then ID", async t => {
+  const { b, allow, run } = discordSetup(t);
+  allow();
+  await run("import", "200", "201", "all");
+  let identity = { botId: "999", username: "Other" };
+  Object.assign(b, { github: {}, telegram: {}, holds: new Map(), discord: { live: () => true, status: () => ({ identity, ready: true }) } });
+  b.ctx.ui.setStatus = () => {};
+  const check = (name: string) => {
+    renderStatus(b);
+    assert.ok(b.lastStatus?.endsWith(" " + name), b.lastStatus ?? "missing footer");
+    assert.ok(statusDetails(b).includes(" · " + name + "\n"));
+  };
+  check("Bot");
+  identity = { botId: "101", username: "Fresh" };
+  check("Fresh");
+  identity = { botId: "999", username: "Other" };
+  t.mock.method(b.coordinator, "agentDir", () => { throw new Error("Unavailable"); });
+  check("#101");
+});
+
+test("Discord selection shows the name and bot settings retain the ID across resize", async t => {
+  const { b, accounts, controls, allow, run } = discordSetup(t);
+  await accounts.importToken("fixture-token", controls.verify());
+  const view = (detail: boolean) => (component: Component) => {
+    for (const width of [90, 40, 60]) {
+      const lines = component.render(width);
+      assert.ok(lines.length <= 15);
+      const screen = stripVTControlCharacters(lines.join("\n"));
+      if (detail) assert.match(screen, /Bot · #101/);
+      else {
+        assert.match(screen, /Bot · Available/);
+        assert.doesNotMatch(screen, /#101/);
+      }
+    }
+    keys(esc)(component);
+  };
+  const { ctx, controller } = fixture([view(false), view(true)], [], 15);
+  Object.assign(b.ctx.ui, { custom: ctx.ui.custom });
+  await discordSettings(selectSettingsAction, b, controller.signal, controls);
+  allow();
+  await run("101", "200", "201", "all");
+  await discordSettings(selectSettingsAction, b, controller.signal, controls);
 });
 
 test("A live Discord assignment is not listening until READY; reconnection does not hide coverage limitations", () => {

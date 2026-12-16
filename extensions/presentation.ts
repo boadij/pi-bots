@@ -1,6 +1,7 @@
 import { getMarkdownTheme, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isGitHubContextSource, matchesScope, reactionEmoji, type GitHubRecord } from "./github/model.ts";
+import { DiscordAccounts } from "./discord/accounts.ts";
 import { discordReference, type DiscordRecord } from "./discord/model.ts";
 import { isGitHubRecord, isTelegramRecord, type ProviderId, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
 import {
@@ -21,6 +22,19 @@ function displayText(text: string): string {
 }
 
 export const oneLine = (text: string) => displayText(text).replace(/\s+/gu, " ").trim();
+export const discordName = (name: string) => oneLine(name).replace(/\p{Bidi_Control}/gu, "").trim();
+
+export function discordBotLabel(b: SessionRuntime, botId: string, gateway = b.discord?.status()) {
+  const identity = gateway?.identity;
+  const live = identity?.botId === botId && discordName(identity.username);
+  if (live) return live;
+  try {
+    const registered = discordName(new DiscordAccounts(b.coordinator.agentDir()).username(botId) ?? "");
+    if (registered) return registered;
+  } catch { /* Missing credentials must not prevent status rendering. */ }
+  return "#" + botId;
+}
+
 export function telegramBotLabel(bot: { botId: string; name?: string; username?: string }, withUsername = false): string {
   const name = oneLine(bot.name ?? "").replace(/\p{Bidi_Control}/gu, "").trim();
   const handle = bot.username ? "@" + bot.username : "";
@@ -385,7 +399,7 @@ export function statusDetails(b: SessionRuntime): string {
   if (b.state?.discord) {
     const { config } = b.state.discord;
     const { gateway } = operational;
-    parts.push("Discord: " + operational.discord.readiness + " · Bot #" + config.botId +
+    parts.push("Discord: " + operational.discord.readiness + " · " + discordBotLabel(b, config.botId, gateway) +
       (gateway?.restricted ? "\nMessage Content restricted: expect DMs and explicit mentions, not full reply or peer context." : "") +
       (gateway?.problem ? "\n" + gateway.problem : "") +
       (gateway?.coverage ? "\n" + gateway.coverage : "") +
@@ -446,7 +460,7 @@ export function renderStatus(b: SessionRuntime) {
     }
     parts.push(render("TG", name, operational.telegram));
   }
-  if (s?.discord) parts.push(render("DC", compact ? undefined : "#" + s.discord.config.botId, operational.discord));
+  if (s?.discord) parts.push(render("DC", compact ? undefined : discordBotLabel(b, s.discord.config.botId, operational.gateway), operational.discord));
   const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
   if (b.lastStatus === (status ?? null)) return;
   b.ctx.ui.setStatus("bot", status);
