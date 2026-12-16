@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.14.0](https://github.com/boadij/pi-bots/compare/v0.13.0...v0.14.0) (2026-12-16)
+
+
+### Features
+
+* add Discord communication provider ([#171](https://github.com/boadij/pi-bots/issues/171)) ([ba75428](https://github.com/boadij/pi-bots/commit/ba75428e23d7a447d59dd528a51b77b43647723c))
+* add Slack provider with automatic bot provisioning ([#173](https://github.com/boadij/pi-bots/issues/173)) ([3f93100](https://github.com/boadij/pi-bots/commit/3f931001fce7cde8568b8ca0c7a48f76f2c35228))
+* **settings:** show bot version and remove stale status ([#174](https://github.com/boadij/pi-bots/issues/174)) ([48ae620](https://github.com/boadij/pi-bots/commit/48ae6201201096eb9e71231761ae5b32227bb088))
+
+
+### Fixes
+
+* **discord:** show bot names in status and settings ([#172](https://github.com/boadij/pi-bots/issues/172)) ([99bcea5](https://github.com/boadij/pi-bots/commit/99bcea5837335a985fed14b827867a9e6fd72e2e))
+
+
+### Documentation
+
+* establish operator responsibility for deployment compliance ([#168](https://github.com/boadij/pi-bots/issues/168)) ([c2f63f2](https://github.com/boadij/pi-bots/commit/c2f63f221bc1851a0576bb89dabae6168174b4d3))
+* redesign documentation around user workflows and effective architecture ([#170](https://github.com/boadij/pi-bots/issues/170)) ([142ebb2](https://github.com/boadij/pi-bots/commit/142ebb24db438dcc396c8e1145871f561074b820))
+
 ## [0.13.0](https://github.com/boadij/pi-bots/compare/v0.12.0...v0.13.0) (2026-12-15)
 
 
