@@ -116,7 +116,10 @@ export class DiscordRuntime {
   }
 
   status() {
-    return { ready: this.#ready && this.live(), restricted: this.#operation?.identity.messageContent === false,
+    const live = this.live();
+    const identity = live ? this.#operation?.identity : undefined;
+    return { ready: this.#ready && live, identity: identity && { botId: identity.botId, username: identity.username },
+      restricted: this.#operation?.identity.messageContent === false,
       coverage: this.#coverage, problem: this.#problem };
   }
 

@@ -14,7 +14,7 @@ import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/se
 import { githubState, stopPoll, removeGitHub, githubConfiguration } from "./github/runtime.ts";
 import { stopTelegram, telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
-import { discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
+import { discordBotLabel, discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
 function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): SettingsDraft & { defaultSenderPending: boolean } {
@@ -321,7 +321,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         const provider = await selectAction(ctx, signal, "Pi Bots settings", [
           { id: "github", label: "GitHub", value: (github ? github.github.config.handle + " · " + settingsStatus(b, "github") : "Not configured") + " ›" },
           { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
-          ...(discord ? [{ id: "discord", label: "Discord", value: (b.state?.discord ? "#" + b.state.discord.config.botId + " · " +
+          ...(discord ? [{ id: "discord", label: "Discord", value: (b.state?.discord ? discordBotLabel(b, b.state.discord.config.botId) + " · " +
             settingsStatus(b, "discord") : "Not configured") + " ›" }] : []),
         ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : b.state?.discord ? "discord" : undefined));
         guard();

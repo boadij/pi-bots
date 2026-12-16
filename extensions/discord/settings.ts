@@ -2,9 +2,9 @@ import { randomBytes } from "node:crypto";
 import { matchesBotOwner } from "../core/bot-ownership.ts";
 import { ConfigError, object } from "../core/model.ts";
 import type { SessionRuntime } from "../core/session.ts";
-import { oneLine } from "../presentation.ts";
+import { discordName as clean } from "../presentation.ts";
 import { promptSecret, waitForPairing, type selectSettingsAction, type SettingsRow } from "../settings.ts";
-import { DiscordAccounts, type DiscordSnapshot, type DiscordVerify, type DiscordIdentity } from "./accounts.ts";
+import { DiscordAccounts, type DiscordAccount, type DiscordSnapshot, type DiscordVerify, type DiscordIdentity } from "./accounts.ts";
 import { discordAccess, discordConversation, type DiscordConversation } from "./access.ts";
 import { generateDiscordAvatar } from "./avatar.ts";
 import { isDiscordSnowflake, type DiscordPolicy, type DiscordGrant } from "./model.ts";
@@ -26,8 +26,12 @@ export type DiscordControls = {
 export type DiscordLifecycle = Pick<DiscordControls, "apply" | "disconnect" | "resume">;
 export type DiscordLifecycleFactory = (b: SessionRuntime, signal: AbortSignal) => DiscordLifecycle;
 
-const clean = (s: string) => oneLine(s).replace(/\p{Bidi_Control}/gu, "");
 const label = (s: { username: string; botId: string }) => clean(s.username) + " · #" + s.botId;
+const listLabel = (bot: DiscordAccount, peers: readonly DiscordAccount[]) => {
+  const name = clean(bot.username);
+  if (!name) return "#" + bot.botId;
+  return peers.some(peer => peer.botId !== bot.botId && clean(peer.username) === name) ? label(bot) : name;
+};
 const modeLabel = (mode: DiscordGrant["mode"]) => mode === "all" ? "Entire conversation" : "Addressed only";
 const installPermissions = [6n, 10n, 11n, 15n, 16n, 38n].reduce((bits, bit) => bits | (1n << bit), 0n);
 
@@ -301,7 +305,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
 
   async function manage() {
     const available = accounts.list().filter(a => !accounts.reservation(a.botId));
-    const id = await choose("Disconnected bots", available.map(a => ({ id: a.botId, label: label(a) })));
+    const id = await choose("Disconnected bots", available.map(a => ({ id: a.botId, label: listLabel(a, available) })));
     if (!id) return;
     const s = accounts.bindingSnapshot(id);
     if (s.reservation) return;
@@ -329,7 +333,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
       }
       const bots = accounts.list();
       const id = await choose("Bots", [
-        ...bots.map(a => ({ id: a.botId, label: label(a), value: accounts.reservation(a.botId) ? "Assigned" : "Available" })),
+        ...bots.map(a => ({ id: a.botId, label: listLabel(a, bots), value: accounts.reservation(a.botId) ? "Assigned" : "Available" })),
         { id: "import", label: "Import bot", description: "Create a bot in Discord Developer Portal and enable Message Content for full reception." },
         ...(bots.some(a => !accounts.reservation(a.botId)) ? [{ id: "manage", label: "Manage disconnected bots" }] : []),
       ]);

@@ -80,6 +80,11 @@ export class DiscordAccounts {
     return { botId, applicationId, username, token, generation };
   }
 
+  username(botId: string) {
+    this.#store.ensure(true);
+    return this.#credential(botId)?.username;
+  }
+
   list(): DiscordAccount[] {
     this.#store.ensure();
     return readdirSync(this.#store.root).filter(name => name.startsWith('account-')).sort().flatMap(name => {
