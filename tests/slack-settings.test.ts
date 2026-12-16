@@ -171,7 +171,7 @@ test("Manager setup masks the saved token; creation and scoped deletion do not p
   await f.run("create");
   for (const screen of f.screens.slice(3)) {
     assert.match(screen, /New Slack app · T1/);
-    assert.match(screen, /[A-Z][a-z]+ Pi Bots/);
+    assert.match(screen, /[A-Z][a-z]+ - Pi Bots/);
     assert.match(screen, /Enter Create and install/);
   }
   assert.equal(create.mock.calls[0].arguments[0], "Orbit");
@@ -209,7 +209,7 @@ test("Managed creation stops on cancel or invalid input; declining access leaves
   assert.deepEqual(f.prompts.splice(0), ["Slack › Bots", "Edit name"]);
   assert.equal(create.mock.callCount(), 0);
   await f.run("create");
-  assert.match(create.mock.calls[0].arguments[0] ?? "", /^[A-Z][a-z]+ Pi Bots$/);
+  assert.match(create.mock.calls[0].arguments[0] ?? "", /^[A-Z][a-z]+ - Pi Bots$/);
   assert.match(f.prompts[2], /^Connect .*Operator: U2/s);
   assert.deepEqual(f.prompts, ["Slack › Bots", "Edit name", f.prompts[2], "Slack › Bots"]);
   assert.equal(f.b.state?.slack, undefined);
