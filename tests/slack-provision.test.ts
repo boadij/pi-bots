@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { BotRegistry } from '../extensions/core/bot-ownership.ts';
+import { isSlackAccountKey } from '../extensions/slack/model.ts';
+import { SlackAccounts } from '../extensions/slack/accounts.ts';
+import { SlackProvision, slackManagerManifest, slackManifest } from '../extensions/slack/provision.ts';
+import { SlackClient, SlackError } from '../extensions/slack/slack.ts';
+
+const token = 'xoxp-fixture';
+const manager = { teamId: 'T1', userId: 'U2' };
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-slack-provision-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const accounts = new SlackAccounts(dir);
+  const restart = () => new SlackProvision(dir, accounts);
+  const provision = restart();
+  const calls: string[] = [];
+  const failures = new Map<string, SlackError>();
+  const native = { manifest: undefined as unknown, user: 'U2', scopes: slackManagerManifest.oauth_config.scopes.user, name: 'Orbit', appId: 'A1', icon: false };
+  t.mock.method(SlackClient.prototype, 'request', (async (method, options) => {
+    options.fence();
+    calls.push(method);
+    const failure = failures.get(method);
+    if (failure) throw failure;
+    switch (method) {
+      case 'auth.test':
+        if (!options.onScopes) return { team_id: 'T1', bot_id: 'B1', user_id: 'U1' };
+        options.onScopes(native.scopes);
+        return { team_id: 'T1', user_id: native.user };
+      case 'apps.manifest.create':
+        assert.equal(restart().status().pending?.phase, 'creating');
+        assert.equal(options.body?.manifest, JSON.stringify(slackManifest('Orbit')));
+        return { app_id: 'A1' };
+      case 'apps.manifest.export':
+        assert.equal(options.body?.app_id, 'A1');
+        return { manifest: native.manifest ?? slackManifest(native.name) };
+      case 'apps.managedInstall':
+        assert.deepEqual(options.body, { app_id: 'A1', team_id: 'T1' });
+        assert.equal(restart().status().pending?.appId, 'A1');
+        assert.equal(restart().status().pending?.phase, 'install');
+        return { api_access_tokens: { bot_access_token: 'xoxb-fixture', app_level_token: 'xapp-fixture' } };
+      case 'bots.info': return { bot: { id: 'B1', app_id: native.appId, user_id: 'U1', deleted: false, name: 'Orbit' } };
+      case 'apps.icon.set':
+        native.icon = !!options.prepared?.bytes.includes('image/jpeg') && !!options.prepared.bytes.includes('A1');
+        return {};
+      case 'apps.manifest.delete':
+        assert.equal(restart().status().pending?.phase, 'deleting');
+        assert.ok(accounts.bindingSnapshot('T1-A1').lock);
+        return {};
+      default: throw new Error('Unexpected request');
+    }
+  }) satisfies SlackClient['request']);
+  t.mock.method(SlackClient.prototype, 'socket', (async options => {
+    options.fence();
+    assert.equal(options.appId, 'A1');
+    return { async stop() {} };
+  }) satisfies SlackClient['socket']);
+  const registry = new BotRegistry(dir, 'slack', isSlackAccountKey);
+  return { provision, accounts, restart, native, calls, failures, registry, root: join(dir, 'pi-bots', 'slack') };
+}
+
+test('manager requires matching user, workspace and user scopes; no manager token on disk', async t => {
+  const { provision, native, root, restart } = fixture(t);
+  await assert.rejects(provision.configure('T1', 'xoxb-fixture'));
+  await assert.rejects(provision.configure('T2', token));
+  native.scopes = ['app_configurations:write'];
+  await assert.rejects(provision.configure('T1', token), /Scopes/);
+  assert.equal(provision.status().manager, undefined);
+  native.scopes = slackManagerManifest.oauth_config.scopes.user;
+  assert.deepEqual(await provision.configure('T1', token), manager);
+  native.user = 'U3';
+  await assert.rejects(restart().create('Orbit', token), /mismatch/);
+  native.user = 'U2';
+  const { account, icon } = await restart().create('Orbit', token);
+  assert.equal(account.appId, 'A1');
+  assert.ok(icon && native.icon);
+  assert.deepEqual(restart().status().managed, ['A1']);
+  for (const file of readdirSync(root)) {
+    const bytes = readFileSync(join(root, file), 'utf8');
+    assert.ok(!bytes.includes(token));
+    if (!file.startsWith('account-')) assert.doesNotMatch(bytes, /xoxb-|xapp-/);
+  }
+  const { features } = slackManifest('Orbit');
+  assert.ok(features.agent_view.agent_description);
+  assert.deepEqual(features.app_home, { messages_tab_enabled: true, messages_tab_read_only_enabled: false, agent_tasks_enabled: false });
+});
+
+test('uncertain create blocks replay; recovery requires exact manager-scoped export and verified bot', async t => {
+  const { provision, native, calls, failures, restart, accounts } = fixture(t);
+  await provision.configure('T1', token);
+  failures.set('apps.manifest.create', new SlackError(false, 'invalid_manager_app'));
+  await assert.rejects(provision.create('Orbit', token), /invalid_manager_app/);
+  assert.equal(provision.status().pending, undefined);
+  failures.set('apps.manifest.create', new SlackError(true));
+  await assert.rejects(provision.create('Orbit', token), /unknown/);
+  await assert.rejects(restart().create('Orbit', token), /pending/);
+  const intent = provision.status().pending!;
+  native.name = 'Other';
+  await assert.rejects(restart().recover(intent, token, undefined, 'A1'), /mismatch/);
+  native.name = 'Orbit';
+  native.appId = 'A2';
+  await assert.rejects(provision.recover(intent, token, undefined, 'A1'), /matching/);
+  assert.deepEqual(accounts.list(), []);
+  const registration = restart().status().pending!;
+  assert.equal(registration.phase, 'register');
+  await assert.rejects(provision.resolve(intent), /changed/);
+  native.appId = 'A1';
+  assert.equal((await restart().recover(registration, token)).account.appId, 'A1');
+  assert.equal(calls.filter(method => method === 'apps.managedInstall').length, 1);
+  assert.equal(calls.filter(method => method === 'apps.manifest.create').length, 2);
+  assert.ok(!calls.includes('apps.manifest.delete'));
+});
+
+test('uncertain installation and missing staged credentials require exact import, never another install', async t => {
+  const { provision, restart, accounts, failures, calls } = fixture(t);
+  await provision.configure('T1', token);
+  failures.set('apps.managedInstall', new SlackError(true));
+  await assert.rejects(provision.create('Orbit', token), /unknown/);
+  const intent = restart().status().pending!;
+  assert.equal(intent.phase, 'install');
+  failures.clear();
+  await assert.rejects(restart().recover(intent, token), /Import.*A1/);
+  await accounts.importTokens('xoxb-fixture', 'xapp-fixture');
+  assert.equal((await restart().recover(intent, token)).account.appId, 'A1');
+  assert.equal(calls.filter(method => method === 'apps.managedInstall').length, 1);
+});
+
+test('credentials survive failed verification in isolated staging and disappear after registration', async t => {
+  const { provision, restart, accounts, failures, calls, registry, root } = fixture(t);
+  await provision.configure('T1', token);
+  failures.set('bots.info', new SlackError(false, 'ratelimited'));
+  await assert.rejects(provision.create('Orbit', token), /ratelimited/);
+  const intent = restart().status().pending!;
+  const stage = 'staged-' + intent.id;
+  assert.deepEqual(registry.read(stage), { botToken: 'xoxb-fixture', appToken: 'xapp-fixture' });
+  assert.doesNotMatch(readFileSync(join(root, 'manager'), 'utf8'), /xoxb-|xapp-|xoxp-/);
+  assert.deepEqual(accounts.list(), []);
+  failures.clear();
+  await restart().recover(intent, token);
+  assert.equal(registry.read(stage), undefined);
+  assert.equal(calls.filter(method => method === 'apps.managedInstall').length, 1);
+});
+
+test('recovery checks the complete managed manifest before any installation', async t => {
+  const { provision, native, calls, failures, restart } = fixture(t);
+  await provision.configure('T1', token);
+  failures.set('apps.manifest.create', new SlackError(true));
+  await assert.rejects(provision.create('Orbit', token), /unknown/);
+  const pending = restart().status().pending!;
+  const manifest = slackManifest('Orbit');
+  const { features, settings, oauth_config } = manifest;
+  for (const change of [
+    { features: { ...features, app_home: { ...features.app_home, agent_tasks_enabled: true } } },
+    { features: { ...features, app_home: { ...features.app_home, agent_tasks_enabled: undefined } } },
+    { features: { ...features, app_home: { ...features.app_home, messages_tab_read_only_enabled: true } } },
+    { features: { ...features, agent_view: undefined } },
+    { settings: { ...settings, interactivity: { is_enabled: false } } },
+    { settings: { ...settings, socket_mode_enabled: false } },
+    { settings: { ...settings, event_subscriptions: { bot_events: ['message.im'] } } },
+    { oauth_config: { scopes: { ...oauth_config.scopes, user: ['chat:write'] } } },
+    { oauth_config: { scopes: { bot: [...oauth_config.scopes.bot, 'channels:join'] } } },
+  ]) {
+    native.manifest = { ...manifest, ...change };
+    await assert.rejects(restart().recover(pending, token, undefined, 'A1'), /mismatch/);
+  }
+  assert.ok(!calls.includes('apps.managedInstall'));
+  settings.event_subscriptions.bot_events.reverse();
+  oauth_config.scopes.bot.reverse();
+  native.manifest = manifest;
+  assert.equal((await provision.recover(pending, token, undefined, 'A1')).account.appId, 'A1');
+});
+
+test('approval and cosmetic failure preserve the original app; uncertain delete preserves registration', async t => {
+  const { provision, failures, restart, accounts, registry, calls } = fixture(t);
+  await provision.configure('T1', token);
+  failures.set('apps.managedInstall', new SlackError(false, 'app_approval_request_pending'));
+  await assert.rejects(provision.create('Orbit', token), /admin approval.*apps\/A1\/oauth.*resume recovery/);
+  const pending = restart().status().pending!;
+  assert.equal(pending.phase, 'approval');
+  failures.clear();
+  failures.set('apps.icon.set', new SlackError(true));
+  assert.equal((await restart().recover(pending, token)).icon, false);
+  await assert.rejects(provision.delete('A2', token), /Not a managed/);
+  const lock = registry.operationLock('runtime-T1-A1');
+  await assert.rejects(provision.delete('A1', token), /claimed/);
+  assert.ok(!calls.includes('apps.manifest.delete'));
+  await lock.close();
+  failures.set('apps.manifest.delete', new SlackError(true));
+  await assert.rejects(provision.delete('A1', token), /unknown/);
+  assert.equal(accounts.list().length, 1);
+  const deletion = restart().status().pending!;
+  assert.equal(deletion.phase, 'deleting');
+  failures.clear();
+  await assert.rejects(provision.delete('A1', token), /pending/);
+  await provision.resolve(deletion, undefined, true);
+  await provision.delete('A1', token);
+  assert.deepEqual(accounts.list(), []);
+  assert.deepEqual(restart().status().managed, []);
+});

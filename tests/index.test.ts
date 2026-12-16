@@ -13,6 +13,8 @@ import { GithubDestinationRejected, GithubError, GithubWriteRejected, Github, ty
 import { Check } from "typebox/value";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { DiscordClient, DiscordError } from "../extensions/discord/discord.ts";
+import { SlackAccounts, slackConfig } from "../extensions/slack/accounts.ts";
+import { SlackClient } from "../extensions/slack/slack.ts";
 import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, envelope, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
@@ -248,6 +250,81 @@ function state(id: string, file: string, active: boolean): GitHubTestState {
 
 const customEntry = (content: string, customType = "pi-bots-github") => ({ type: "custom_message", customType, content, display: true });
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
+
+test("Slack resumes without GitHub, tracks executed durable requests and publishes in the original thread", async t => {
+  const h = await harness(t);
+  const sessionId = "slack-lifecycle";
+  const s = h.session(sessionId);
+  const accounts = new SlackAccounts(h.dir);
+  const ts = "1780000000.000001", replyTs = "1780000000.000002";
+  const statuses: unknown[] = [];
+  const sockets: Parameters<SlackClient["socket"]>[0][] = [];
+  t.mock.method(SlackClient.prototype, "socket", async (options: Parameters<SlackClient["socket"]>[0]) => {
+    sockets.push(options);
+    return { async stop() {} };
+  });
+  t.mock.method(SlackClient.prototype, "request", async (...[method, options]: Parameters<SlackClient["request"]>) => {
+    options.fence();
+    switch (method) {
+      case "auth.test": return { team_id: "T1", bot_id: "B1", user_id: "U1" };
+      case "bots.info": return { bot: { id: "B1", app_id: "A1", user_id: "U1", deleted: false, name: "Orbit" } };
+      case "users.info": return { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false } };
+      case "conversations.info": return { channel: { id: "D1", is_im: true, is_archived: false, user: "U2" } };
+      case "reactions.add": return {};
+      case "assistant.threads.setStatus": statuses.push(options.body?.status); return {};
+      case "chat.postMessage": return { channel: options.body?.channel, ts: replyTs,
+        message: { ts: replyTs, bot_id: "B1", thread_ts: options.body?.thread_ts } };
+      default: throw new Error(method);
+    }
+  });
+  await accounts.importTokens("xoxb-fixture", "xapp-fixture", {});
+  sockets.length = 0;
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot("T1-A1"), { sessionId, sessionFile: s.file }, {
+    operatorId: "U2", senderIds: [], channels: [{ channelId: "D1", mode: "addressed" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: true,
+  });
+  await s.inbox.saveState({ version: 6, sessionId, sessionFile: s.file, messages: {}, replies: {}, reactionTargets: {},
+    slack: { active: false, config: slackConfig(claimed) } });
+  await writeFile(s.file, JSON.stringify({ type: "session", id: sessionId }) + "\n");
+  await s.start();
+  await s.command("bot");
+  const socket = await waitFor(() => sockets[0]);
+  assert.equal(h.pinCalls(), 0);
+  await socket.dispatch({ type: "events_api", envelope_id: "env", async ack() {}, body: {
+    type: "event_callback", api_app_id: "A1", team_id: "T1", event_id: "Ev1",
+    event: { type: "message", channel: "D1", user: "U2", text: "Check", ts },
+  } });
+  const sent = await waitFor(() => h.sent[0]);
+  assert.equal(sent.message?.customType, "pi-bots-slack");
+  assert.ok(h.renderers.has("pi-bots-slack"));
+  const destination = "slack:T1:A1:D1:" + ts;
+  assert.ok(sent.text.includes(destination));
+  s.setIdle(false);
+  s.selections.push(0, "View message context");
+  await s.command("bot-status");
+  assert.ok(s.edited[0]?.body.includes(destination));
+  s.agentStart();
+  s.messageStarted({ ...sent.message, role: "custom" });
+  const entry = customEntry(sent.text, "pi-bots-slack");
+  s.entries.push(entry);
+  await s.messageEnded("custom");
+  assert.deepEqual(statuses, []);
+  await appendFile(s.file, JSON.stringify(entry) + "\n");
+  await s.messageEnded("custom");
+  await waitFor(() => statuses[0]);
+  const result = await s.execute({ destination, body: "Choose", buttons: [["Yes", "No"]] });
+  assert.deepEqual(result.structuredContent, { status: "published", registered: true, reference: destination + ":" + replyTs });
+  await s.settled();
+  await waitFor(() => statuses[1] === "");
+  await s.command("bot-stop");
+  assert.ok(socket.signal.aborted);
+  assert.equal((await s.inbox.peekState())?.slack?.active, false);
+  s.selections.push("Slack", "Disconnect from session");
+  await s.command("bot-config");
+  const history = await s.inbox.peekState();
+  assert.equal(history?.slack, undefined);
+  assert.equal(history?.replies.validation?.status, "published");
+});
 
 test("Discord reopens under the first transcript owner and couples typing to executed durable input", async t => {
   const h = await harness(t);

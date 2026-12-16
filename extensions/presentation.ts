@@ -1,6 +1,8 @@
 import { getMarkdownTheme, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
 import { REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isGitHubContextSource, matchesScope, reactionEmoji, type GitHubRecord } from "./github/model.ts";
+import { SlackAccounts } from "./slack/accounts.ts";
+import { slackAccountKey, slackReference, slackReplyTarget, validSlackSource, type SlackIdentity, type SlackReply, type SlackSource } from "./slack/model.ts";
 import { DiscordAccounts } from "./discord/accounts.ts";
 import { discordReference, type DiscordRecord } from "./discord/model.ts";
 import { isGitHubRecord, isTelegramRecord, type ProviderId, type GitHubState, type ProviderRecord, hasGitHub, hasTelegram, type TelegramState } from "./core/model.ts";
@@ -33,6 +35,17 @@ export function discordBotLabel(b: SessionRuntime, botId: string, gateway = b.di
     if (registered) return registered;
   } catch { /* Missing credentials must not prevent status rendering. */ }
   return "#" + botId;
+}
+
+export function slackBotLabel(b: SessionRuntime, config: SlackIdentity) {
+  const key = slackAccountKey(config);
+  try {
+    const account = new SlackAccounts(b.coordinator.agentDir()).list().find(a => slackAccountKey(a) === key &&
+      a.botId === config.botId && a.userId === config.userId);
+    const name = oneLine(account?.name ?? "").replace(/\p{Bidi_Control}/gu, "").trim();
+    if (name) return name;
+  } catch { /* Missing credentials must not prevent status rendering. */ }
+  return key;
 }
 
 export function telegramBotLabel(bot: { botId: string; name?: string; username?: string }, withUsername = false): string {
@@ -119,7 +132,7 @@ function githubCard(source: GithubMessageDetails["source"] | undefined) {
 }
 
 function messageRenderer<T extends { bodyStart: number }>(heading: string,
-  card: (details: T | undefined) => { label: string; title: string; plainText?: boolean } | undefined): MessageRenderer<T> {
+  card: (details: T | undefined) => { label: string; title: string; plainText?: boolean; wrapLabel?: boolean } | undefined): MessageRenderer<T> {
   return ({ content, details }, options, theme) => {
     const metadata = card(details);
     const bodyStart = details?.bodyStart;
@@ -133,7 +146,10 @@ function messageRenderer<T extends { bodyStart: number }>(heading: string,
       const box = new Box(options.outputPad, 1, line => theme.bg("customMessageBg", line));
       const hint = options.keyHint("app.tools.expand", expanded ? "to collapse" : "to expand");
       box.addChild(new TruncatedText(theme.fg("customMessageLabel", theme.bold(heading)) + (hint ? "  " + hint : ""), 0, 0));
-      if (valid) box.addChild(new TruncatedText(theme.fg("customMessageLabel", metadata.label), 0, 0));
+      if (valid) {
+        const Label = metadata.wrapLabel ? Text : TruncatedText;
+        box.addChild(new Label(theme.fg("customMessageLabel", metadata.label), 0, 0));
+      }
       const color = (line: string) => theme.fg("customMessageText", line);
       const body = valid ? text.slice(bodyStart) : text;
       if (!expanded) {
@@ -185,6 +201,10 @@ function configurationSummary(content: string): string[] | undefined {
       const threads = binding.threads === "all" ? "All threads" : "Restricted threads: " + binding.threads.length;
       lines.push("GitHub · " + binding.handle + " · Account: " + binding.account,
         binding.repositories.join(", ") + " · " + threads, capabilities);
+    } else if (binding.platform === "Slack" && typeof binding.teamId === "string" && typeof binding.appId === "string" &&
+        typeof binding.botId === "string" && Array.isArray(destinations)) {
+      lines.push("Slack · " + binding.teamId + " · " + binding.appId + " · Bot " + binding.botId,
+        "Authorized conversations: " + destinations.length, capabilities);
     } else if (binding.platform === "Discord" && typeof binding.botId === "string" && Array.isArray(destinations)) {
       lines.push("Discord · Bot #" + binding.botId, "Authorized conversations: " + destinations.length, capabilities);
     } else if (binding.platform === "Telegram" && typeof binding.botId === "string" &&
@@ -231,9 +251,9 @@ export const renderConfigurationNotice: MessageRenderer = ({ content }, options,
 export function operationalStatus(b: SessionRuntime) {
   const s = b.state;
   const inbox = { pending: 0, dispatching: 0, delivered: 0, uncertain: 0, discarded: 0 };
-  const pending = { github: 0, telegram: 0, discord: 0 };
-  const deliveries = { github: 0, telegram: 0, discord: 0 };
-  const sends = { github: 0, telegram: 0, discord: 0 };
+  const pending = { github: 0, telegram: 0, discord: 0, slack: 0 };
+  const deliveries = { github: 0, telegram: 0, discord: 0, slack: 0 };
+  const sends = { github: 0, telegram: 0, discord: 0, slack: 0 };
   const gh = s?.github;
   let held = 0;
   for (const record of Object.values(s?.messages ?? {})) {
@@ -248,7 +268,7 @@ export function operationalStatus(b: SessionRuntime) {
   }
   const replies = { published: 0, publishing: 0, failed: 0, uncertain: 0 };
   let unreviewed = 0;
-  const uncertainReplies = { github: 0, telegram: 0, discord: 0 };
+  const uncertainReplies = { github: 0, telegram: 0, discord: 0, slack: 0 };
   for (const reply of Object.values(s?.replies ?? {})) {
     replies[reply.status]++;
     if (reply.status === "uncertain") {
@@ -291,11 +311,16 @@ export function operationalStatus(b: SessionRuntime) {
   const dcReadiness = !dc ? "not configured" : !dc.active ? "paused" : !b.discord?.live() ? "not verified" :
     !gateway?.ready ? "connecting…" : !dc.config.channels.length ? "no conversations" : "listening";
   const discord = provider("discord", dcReadiness, undefined, gateway?.problem ? "attention required" : gateway?.restricted ? "limited visibility" : undefined);
+  const sl = s?.slack;
+  const socket = b.slack?.status();
+  const slReadiness = !sl ? "not configured" : !sl.active ? "paused" : !b.slack?.live() ? "not verified" :
+    !socket?.ready ? "connecting…" : !sl.config.channels.length ? "no conversations" : "listening";
+  const slack = provider("slack", slReadiness, undefined, socket?.problem ? "attention required" : undefined);
   const telegram = provider("telegram", tgReadiness, b.telegram.problem, feedbackIssue ? "feedback issue" : limited ? "limited visibility" : undefined);
   return {
-    github, telegram, discord, gateway,
+    github, telegram, discord, gateway, slack, socket,
     sharedBlocked: !!b.problem || (tgMoved && b.telegram.problem?.kind === "blocked"),
-    sharedHistory: [!gh && github.history, (!tg || tgMoved) && telegram.history, !dc && discord.history].filter(Boolean).join(" · "),
+    sharedHistory: [!gh && github.history, (!tg || tgMoved) && telegram.history, !dc && discord.history, !sl && slack.history].filter(Boolean).join(" · "),
     tgMoved,
     inbox, replies, uncertainReplies, unreviewed, held,
   };
@@ -310,8 +335,9 @@ export function settingsStatus(b: SessionRuntime, provider: ProviderId) {
   return readinessLabel(operationalStatus(b)[provider]);
 }
 
-export function statusSummary(b: SessionRuntime, { github, telegram, discord, inbox } = operationalStatus(b)) {
+export function statusSummary(b: SessionRuntime, { github, telegram, discord, slack, inbox } = operationalStatus(b)) {
   return "GitHub: " + readinessLabel(github) + " · Telegram: " + readinessLabel(telegram) + " · Discord: " + readinessLabel(discord) +
+    (b.state?.slack || slack.history ? " · Slack: " + readinessLabel(slack) : "") +
     (inbox.pending ? " · " + inbox.pending + " pending" : "") + (inbox.dispatching ? " · " + inbox.dispatching + " dispatching" : "");
 }
 
@@ -322,6 +348,7 @@ function historyDetails({ inbox, replies, uncertainReplies, unreviewed }: Return
     replies.failed + " failed, " + replies.uncertain + " uncertain" +
     (replies.uncertain ? "\nUncertain replies: GitHub " + uncertainReplies.github + ", Telegram " + uncertainReplies.telegram +
       (uncertainReplies.discord ? ", Discord " + uncertainReplies.discord : "") +
+      (uncertainReplies.slack ? ", Slack " + uncertainReplies.slack : "") +
       "; " + unreviewed + " to review. Inspect the external conversation before issuing another reply." : "") +
     (inbox.uncertain ? "\nInspect uncertain deliveries in /bot-status; retries may execute them again." : "");
 }
@@ -410,6 +437,19 @@ export function statusDetails(b: SessionRuntime): string {
       "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled) +
       "\nShare session activity: " + outgoingPermissionLabel(config.activityEnabled));
   }
+  if (b.state?.slack) {
+    const { config } = b.state.slack;
+    const { socket } = operational;
+    parts.push("Slack: " + operational.slack.readiness + " · " + slackBotLabel(b, config) +
+      "\nWorkspace: " + config.teamId + " · App: " + config.appId + " · Bot: " + config.botId + " · User: " + config.userId +
+      (socket?.problem ? "\n" + socket.problem : "") + (socket?.coverage ? "\n" + socket.coverage : "") +
+      "\nOperator: " + config.operatorId + " · Additional senders: " + (config.senderIds.join(", ") || "none") +
+      "\nAuthorized conversations: " + (config.channels.map(({ channelId, mode }) => slackReference({ ...config, channelId }) +
+        (mode === "all" ? " (entire conversation)" : " (addressed only)")).join(", ") || "none") +
+      "\nOutgoing messages & feedback: " + outgoingPermissionLabel(config.writesEnabled) +
+      "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled) +
+      "\nShare session activity: " + outgoingPermissionLabel(config.activityEnabled));
+  }
   if (b.problem) parts.unshift(b.problem);
   else if (!parts.length) parts.push(operational.github.readiness === "connecting…" ?
     "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure.");
@@ -417,7 +457,8 @@ export function statusDetails(b: SessionRuntime): string {
   if (b.holds.size) parts.push([...new Set(b.holds.values())].join("\n"));
   if (!b.blocked) {
     if (operational.tgMoved || operational.telegram.readiness === "finish setup") parts.unshift("Use /bot-config to connect Telegram.");
-    if (operational.github.readiness === "paused" || operational.telegram.readiness === "paused" || operational.discord.readiness === "paused") parts.unshift("Use /bot to resume paused listeners.");
+    if (operational.github.readiness === "paused" || operational.telegram.readiness === "paused" || operational.discord.readiness === "paused" ||
+        operational.slack.readiness === "paused") parts.unshift("Use /bot to resume paused listeners.");
   }
   return [statusSummary(b, operational), ...parts].join("\n");
 }
@@ -440,7 +481,7 @@ export function renderStatus(b: SessionRuntime) {
   const shared = !!operational.sharedBlocked || !!operational.sharedHistory;
   // Pi truncates the entire extension status to a single line. Put conditions first
   // and omit identities when multiple statuses compete for the same space.
-  const compact = Number(github) + Number(telegram) + Number(!!s?.discord) + Number(shared) > 1;
+  const compact = Number(github) + Number(telegram) + Number(!!s?.discord) + Number(!!s?.slack) + Number(shared) > 1;
   if (shared) parts.push(render("Bots", undefined, { readiness: "not verified",
     label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
   if (github) parts.push(render("GH", compact ? undefined : s?.github?.config.handle, operational.github));
@@ -461,11 +502,33 @@ export function renderStatus(b: SessionRuntime) {
     parts.push(render("TG", name, operational.telegram));
   }
   if (s?.discord) parts.push(render("DC", compact ? undefined : discordBotLabel(b, s.discord.config.botId, operational.gateway), operational.discord));
+  if (s?.slack) parts.push(render("Slack", compact ? undefined : slackBotLabel(b, s.slack.config), operational.slack));
   const status = parts.length > 1 ? parts.join(fg("muted", " │ ")) : parts[0];
   if (b.lastStatus === (status ?? null)) return;
   b.ctx.ui.setStatus("bot", status);
   b.lastStatus = status ?? null;
 }
+
+export function slackReplyDestination(reply: SlackReply) {
+  const ref = slackReference(reply.target);
+  if (reply.status === "published") return ref + ("ts" in reply.result ? " · message " + reply.result.ts : " · file " + reply.result.fileId);
+  return ref + (reply.fileId ? " · file " + reply.fileId : "");
+}
+
+export function slackMessageSummary(source: SlackSource) {
+  const event = source.kind === "interaction" ? "button" : source.kind === "reaction" ?
+    "reaction " + source.transition + " " + source.emoji : source.senderBot ? "passive context" : "message";
+  const files = source.kind === "message" && source.attachments;
+  const indicator = files ? " · " + files.length + (files.length === 1 ? " file" : " files") +
+    (files.some(file => file.status === "unavailable") ? " (unavailable files)" : "") : "";
+  return { label: oneLine(event + " by " + source.senderId + indicator + " · " + slackReference(slackReplyTarget(source.target)))
+    .replace(/\p{Bidi_Control}/gu, ""), title: files ? "(no caption)" : source.kind, plainText: true, wrapLabel: true };
+}
+
+export const renderSlackMessage = messageRenderer<{ source: SlackSource; bodyStart: number }>("Slack message", details => {
+  const source = details?.source;
+  if (source && validSlackSource(source, source.id)) return slackMessageSummary(source);
+});
 
 export function discordMessageSummary(source: DiscordRecord["source"]) {
   const event = source.kind === "interaction" ? "button" : source.kind === "reaction" ?
@@ -539,6 +602,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
   const gh = b.state?.github;
   const tg = b.state?.telegram?.config.assignmentId === b.telegram.movedAssignment ? undefined : b.state?.telegram;
   const dc = b.state?.discord;
+  const sl = b.state?.slack;
   const config = [
     ...(gh ? [{
       platform: "GitHub", handle: gh.config.handle, account: gh.account.login,
@@ -566,6 +630,12 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
       platform: "Discord", botId: dc.config.botId, operatorId: dc.config.operatorId, authorizedSenders: dc.config.senderIds,
       destinations: dc.config.channels.map(({ channelId, mode }) => ({ reference: discordReference({ botId: dc.config.botId, channelId }), mode })),
       receptionConfigured: dc.active, publishingConfigured: dc.config.writesEnabled, uploadGrantConfigured: dc.config.uploadsEnabled,
+    }] : []),
+    ...(sl ? [{
+      platform: "Slack", teamId: sl.config.teamId, appId: sl.config.appId, botId: sl.config.botId, userId: sl.config.userId,
+      operatorId: sl.config.operatorId, authorizedSenders: sl.config.senderIds,
+      destinations: sl.config.channels.map(({ channelId, mode }) => ({ reference: slackReference({ ...sl.config, channelId }), mode })),
+      receptionConfigured: sl.active, publishingConfigured: sl.config.writesEnabled, uploadGrantConfigured: sl.config.uploadsEnabled,
     }] : []),
   ];
   // The projected context, not the inbox or raw history, owns announcement deduplication.

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { hasSlack, isSlackRecord, type SlackStage, type SlackState } from "../extensions/core/model.ts";
+import { slackButtonId, slackEventId, type SlackReply, type SlackSource } from "../extensions/slack/model.ts";
 import { isDiscordRecord, hasDiscord, type DiscordState } from "../extensions/core/model.ts";
 import { discordEventId, discordButtonId, discordFiles, resolveDiscordDestination, type DiscordSource, type DiscordReply } from "../extensions/discord/model.ts";
 import { isPassiveDelivery, matchesStartup } from "../extensions/core/delivery.ts";
@@ -1746,6 +1748,120 @@ test("independent provider bindings preserve mixed history and session-global in
   assert.deepEqual(await inbox.loadState(), neutral);
   assert.equal(resolveTelegramDestination(neutral, reference), undefined);
   await assert.rejects(inbox.acceptTelegram(published, telegramMessage, ["review_bot"]), /Reload inbox/);
+});
+
+async function slackFixture(t: TestContext) {
+  const { inbox, state: github } = await fixture(t);
+  await inbox.saveState(github);
+  const teamId = "T1", appId = "A1", channelId = "C1";
+  const generations = { assignmentId: randomUUID(), credentialGeneration: randomUUID(), policyRevision: randomUUID() };
+  const state: SlackState = { ...github, slack: { active: true, config: {
+    teamId, appId, ...generations, botId: "B1", userId: "U1", operatorId: "U2", senderIds: [], channels: [{ channelId, mode: "all" }],
+    writesEnabled: true, uploadsEnabled: true, activityEnabled: false,
+  } } };
+  await inbox.saveState(state);
+  const target = { teamId, appId, channelId };
+  const native = { target: { ...target, ts: "1700000000.000001" }, kind: "message" as const, eventId: "Ev123", addressed: false };
+  const stage: SlackStage = { ...native, ...generations, id: slackEventId(native), actor: { bot_id: "B2" }, body: "note", fileIds: ["F1"] };
+  return { inbox, state, target, stage, native, generations };
+}
+
+test("Slack v6 stages survive acquisition failure, then atomically become verified pending messages", async t => {
+  const { inbox, state, native, stage, generations } = await slackFixture(t);
+  const current = () => true;
+  const stale = structuredClone(state);
+  for (const invalid of [{ credentialGeneration: randomUUID() }, { policyRevision: randomUUID() }, { assignmentId: randomUUID() },
+    { actor: { user: "U2", app_id: "A2" } }, { actor: { user: "U2", extra: "unexpected" } }, { body: "x".repeat(160001) }]) {
+    assert.equal(await inbox.stageSlack(state, { ...stage, ...invalid }, current), "irrelevant");
+  }
+  assert.equal(await inbox.stageSlack(state, stage, current), "staged");
+  await assert.rejects(inbox.saveState(stale), /staged Slack/);
+  const loaded = await inbox.loadState();
+  assert.ok(hasSlack(loaded) && hasGitHub(loaded));
+  assert.deepEqual(loaded.messages, {});
+  assert.deepEqual(loaded.slackStages, { [stage.id]: stage });
+  assert.equal(await inbox.stageSlack(loaded, stage, current), "duplicate");
+  await assert.rejects(inbox.stageSlack(loaded, { ...stage, body: "changed" }, current), /Conflicting/);
+  const { assignmentId, policyRevision } = generations;
+  const bytes = Buffer.from("abc");
+  const source: SlackSource = { ...native, provider: "slack", id: stage.id, assignmentId, policyRevision, senderId: "B2", senderBot: true,
+    attachments: [{ status: "available", id: "F1", name: "file.txt", size: 3, artifact: fileArtifact(bytes, "file.txt") }] };
+  const accept = () => inbox.acceptSlack(loaded, source, stage.body, undefined, current);
+  await assert.rejects(accept());
+  assert.deepEqual(await inbox.loadState(), loaded);
+  await inbox.storeFile(bytes, "file.txt");
+  await assert.rejects(inbox.acceptSlack(loaded, source, "changed", undefined, current), /conflicting/);
+  assert.equal(await accept(), "accepted");
+  assert.equal(await accept(), "duplicate");
+  assert.equal(await inbox.stageSlack(loaded, stage, current), "duplicate");
+  assert.deepEqual(loaded.slackStages, {});
+  assert.deepEqual(await inbox.loadState(), loaded);
+  const record = loaded.messages[stage.id];
+  assert.ok(isSlackRecord(record) && record.status === "pending" && isPassiveDelivery(record));
+  const text = envelope(record, "", await inbox.readArtifact(record));
+  assert.match(text, /passive peer context/);
+  const attempt = { ...record, status: "dispatching" as const, envelopeDigest: digest(text) };
+  assert.ok(matchesStartup(attempt, { text, customType: "pi-bots-slack" }));
+  assert.ok(!matchesStartup(attempt, { text, customType: "pi-bots-discord" }));
+});
+
+test("Slack stages survive pause but cannot cross an operation or binding change", async t => {
+  const { inbox, state, stage } = await slackFixture(t);
+  await assert.rejects(inbox.stageSlack(state, stage, () => false), /operation changed/);
+  assert.deepEqual(await inbox.loadState(), state);
+  await inbox.stageSlack(state, stage, () => true);
+  const paused = { ...state, slack: { ...state.slack, active: false } };
+  await inbox.saveState(paused);
+  await inbox.discardSlack(state, stage.id, () => true);
+  assert.deepEqual(await inbox.loadState(), paused);
+  await inbox.saveState(state);
+  const rotated = { ...state, slack: { active: true, config: { ...state.slack.config, credentialGeneration: randomUUID() } } };
+  await assert.rejects(inbox.saveState(rotated), /Invalid Slack stage/);
+  await inbox.discardSlack(state, stage.id, () => true);
+  assert.deepEqual((await inbox.loadState())?.slackStages, {});
+  await inbox.stageSlack(state, stage, () => true);
+  await inbox.saveState({ ...rotated, slackStages: {} });
+  assert.equal(await inbox.stageSlack(state, stage, () => true), "irrelevant");
+});
+
+test("Slack interaction binds the publication and exact label before admission", async t => {
+  const { inbox, state, target, generations, native } = await slackFixture(t);
+  const { assignmentId, policyRevision } = generations;
+  const intent: SlackReply = { provider: "slack", assignmentId, id: "button", target, status: "publishing", bodyDigest: digest("Pick"),
+    bodyStored: true, startedAt: cutoff, buttons: [["Yes"]] };
+  state.replies.button = intent;
+  await inbox.saveState(state);
+  state.replies.button = { ...intent, status: "published", result: native.target, publishedAt: cutoff };
+  await inbox.saveState(state);
+  const choice = { kind: "interaction" as const, target: native.target, actionId: slackButtonId(intent, 0, 0), actionTs: "1700000001.000001" };
+  const id = slackEventId({ ...choice, senderId: "U2" });
+  const stage: SlackStage = { ...choice, ...generations, actor: { user: "U2" }, id };
+  assert.equal(await inbox.stageSlack(state, stage, () => true), "staged");
+  const source: SlackSource = { ...choice, provider: "slack", id, assignmentId, policyRevision, senderId: "U2", senderBot: false,
+    reference: { digest: intent.bodyDigest } };
+  await assert.rejects(inbox.acceptSlack(state, source, "No", "Pick", () => true), /Invalid Slack choice/);
+  assert.equal(await inbox.acceptSlack(state, source, "Yes", "Pick", () => true), "accepted");
+  assert.equal(await inbox.readReference(state.messages[id]), "Pick");
+});
+
+test("Slack upload allocation is authorized once and cannot be changed or dropped", async t => {
+  const { inbox, state, target, generations } = await slackFixture(t);
+  const intent: SlackReply = { provider: "slack", assignmentId: generations.assignmentId, id: "upload", target, status: "publishing",
+    bodyDigest: digest("caption"), bodyStored: true, startedAt: cutoff, attachment: { artifact: await inbox.storeFile(Buffer.from("abc"), "file.txt") } };
+  const allocated = { ...intent, fileId: "F1" };
+  const save = (upload: SlackReply) => inbox.saveState({ ...state, replies: { upload } });
+  await assert.rejects(save(allocated), /new Slack reply/);
+  await save(intent);
+  await assert.rejects(save({ ...allocated, status: "failed" }), /allocation/);
+  state.slack.config.uploadsEnabled = false;
+  await assert.rejects(save(allocated), /allocation/);
+  state.slack.config.uploadsEnabled = true;
+  await save(allocated);
+  assert.ok(sameReplyRequest(allocated, intent));
+  await assert.rejects(save(intent), /allocation/);
+  await assert.rejects(save({ ...allocated, fileId: "F2" }), /allocation/);
+  await save({ ...allocated, status: "published", result: { ...target, fileId: "F1" }, publishedAt: cutoff });
+  assert.ok((await inbox.loadState())?.replies.upload.status === "published");
 });
 
 test("Discord v6 admission fences old grants, retains snapshots and never routes passive peers through Telegram", async t => {

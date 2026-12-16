@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import {
   type RecordBase, type ProviderRecord, type ProviderReply, type ProviderState, type GitHubState, type TelegramState,
   type FileArtifact, fileArtifact, validFileArtifact, safeFileName,
+  type SlackState, type SlackStage, hasSlack, isSlackRecord,
   type DiscordState, hasDiscord, isDiscordRecord, isTelegramRecord, digest, hash, object, nonempty, timestamp, onlyKeys, sha256, samePersistedValue,
 } from "./model.ts";
 import { validFileName, semanticStem, errorCode, readRegular, sameFile, atomicWrite, directoriesReady, publishImmutable, readVerified, allocateName, readArtifact } from "./artifacts.ts";
@@ -21,6 +22,11 @@ import {
   authorizedDiscordIntent, discordEnvelope, discordFiles, matchesDiscordDelivery, validDiscordReply,
   validateDiscordBinding, validateDiscordRecord, validDiscordSource, type DiscordSource,
 } from "../discord/model.ts";
+import {
+  authorizedSlackIntent, slackEnvelope, slackFiles, matchesSlackDelivery, validSlackReply, slackEventId,
+  validateSlackBinding, validateSlackRecord, validSlackSource, type SlackSource, slackReference, type SlackConfig, classifySlackSender,
+  isSlackFileId, isSlackEventId, isSlackTs, validSlackMessageTarget, isSlackUserId, isSlackBotId, isSlackAppId,
+} from "../slack/model.ts";
 import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.ts";
 import {
   githubEnvelope, type GlobalSettings, type IncomingMessage, type GitHubRecord, type GitHubReply, sameThread, reactionReply,
@@ -37,8 +43,61 @@ export type GitHubAttachmentAcquisitions = ReadonlyMap<string, GitHubAcquisition
 
 type Admission = { source: ProviderRecord["source"]; body: string; stem: string };
 
+function validSlackActor(actor: unknown, config: SlackConfig) {
+  if (!object(actor) || !onlyKeys(actor, "user", "team", "bot_id", "app_id", "subtype", "bot_profile") ||
+    (actor.user !== undefined && !isSlackUserId(actor.user)) || (actor.team !== undefined && actor.team !== config.teamId) ||
+    (actor.bot_id !== undefined && !isSlackBotId(actor.bot_id)) || (actor.app_id !== undefined && !isSlackAppId(actor.app_id)) ||
+    (actor.subtype !== undefined && actor.subtype !== "bot_message" && actor.subtype !== "file_share" && actor.subtype !== "thread_broadcast")) return false;
+  const profile = actor.bot_profile;
+  if (profile !== undefined && (!object(profile) || !onlyKeys(profile, "id", "app_id", "team_id") || !isSlackBotId(profile.id) ||
+    (profile.app_id !== undefined && !isSlackAppId(profile.app_id)) || (profile.team_id !== undefined && profile.team_id !== config.teamId))) return false;
+  return true;
+}
+
+function validSlackStage(v: unknown, id: string, config: SlackConfig): v is SlackStage {
+  if (!object(v) || v.id !== id || v.assignmentId !== config.assignmentId || v.policyRevision !== config.policyRevision ||
+    v.credentialGeneration !== config.credentialGeneration || !validSlackMessageTarget(v.target) || v.target.teamId !== config.teamId ||
+    v.target.appId !== config.appId || !object(v.actor) || !validSlackActor(v.actor, config)) return false;
+  const target = v.target;
+  const grant = config.channels.find(c => c.channelId === target.channelId);
+  if (!grant) return false;
+  const actor = v.actor;
+  if (actor.bot_id || actor.bot_profile) {
+    if (v.kind !== "message" || grant.mode !== "all" || !classifySlackSender(actor, config)?.senderBot) return false;
+  } else if (actor.app_id || actor.subtype === "bot_message" || !isSlackUserId(actor.user) || (actor.user !== config.operatorId &&
+    (grant.channelId.startsWith("D") || !config.senderIds.includes(actor.user)))) return false;
+  const keys = ["id", "assignmentId", "policyRevision", "credentialGeneration", "target", "actor", "kind"];
+  if (v.kind === "message") {
+    if (!onlyKeys(v, ...keys, "eventId", "addressed", "body", "fileIds") ||
+      typeof v.addressed !== "boolean" || (!v.addressed && grant.mode !== "all" && !grant.channelId.startsWith("D")) ||
+      typeof v.body !== "string" || /\p{Cs}/u.test(v.body) || Buffer.byteLength(v.body) > 160_000 || (!v.body && !v.fileIds) ||
+      (v.fileIds !== undefined && (!Array.isArray(v.fileIds) || !v.fileIds.length || v.fileIds.length > 100 ||
+        !v.fileIds.every(isSlackFileId) || new Set(v.fileIds).size !== v.fileIds.length))) return false;
+  } else {
+    if (!onlyKeys(actor, "user") || !isSlackUserId(actor.user)) return false;
+    if (v.kind === "reaction") {
+      if (!onlyKeys(v, ...keys, "eventId", "emoji", "transition") || !nonempty(v.emoji) ||
+        v.emoji.length > 256 || /[\p{Cc}\p{Cs}]/u.test(v.emoji) || (v.transition !== "add" && v.transition !== "remove")) return false;
+    } else return v.kind === "interaction" && onlyKeys(v, ...keys, "actionId", "actionTs") && nonempty(v.actionId) && sha256(v.actionId) && isSlackTs(v.actionTs) &&
+      slackEventId({ target, kind: v.kind, actionId: v.actionId, actionTs: v.actionTs, senderId: actor.user }) === id;
+  }
+  return isSlackEventId(v.eventId) && slackEventId({ target, kind: v.kind, eventId: v.eventId }) === id;
+}
+
+function matchesStage(stage: SlackStage, source: SlackSource, body: string) {
+  const bot = stage.actor.bot_id ?? stage.actor.bot_profile?.id;
+  if (source.senderBot !== !!bot || source.senderId !== (bot ?? stage.actor.user) || !samePersistedValue(stage.target, source.target)) return false;
+  if (source.kind === "message") return stage.kind === "message" && source.addressed === stage.addressed && body === stage.body &&
+    samePersistedValue(stage.fileIds ?? [], source.attachments?.map(a => a.id) ?? []);
+  if (source.kind === "reaction") return stage.kind === "reaction" && stage.emoji === source.emoji && stage.transition === source.transition;
+  return stage.kind === "interaction" && stage.actionId === source.actionId && stage.actionTs === source.actionTs;
+}
+
 export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
   if (a.id !== b.id || a.bodyDigest !== b.bodyDigest) return false;
+  if (a.provider === "slack") return b.provider === "slack" && a.assignmentId === b.assignmentId &&
+    samePersistedValue(a.target, b.target) &&
+    isDeepStrictEqual(a.attachment, b.attachment) && isDeepStrictEqual(a.buttons, b.buttons);
   if (a.provider === "discord") return b.provider === "discord" && a.assignmentId === b.assignmentId &&
     samePersistedValue(a.target, b.target) && isDeepStrictEqual(a.attachment, b.attachment) && isDeepStrictEqual(a.buttons, b.buttons);
   if (a.provider === "telegram") return b.provider === "telegram" && telegramReference(a.target) === telegramReference(b.target) &&
@@ -255,7 +314,7 @@ export class Inbox {
   }
 
   private referenceDigest(record: ProviderRecord) {
-    if (isDiscordRecord(record)) return record.source.reference?.digest;
+    if (isDiscordRecord(record) || isSlackRecord(record)) return record.source.reference?.digest;
     if (isTelegramRecord(record) && record.source.reference?.origin !== "external") return record.source.reference?.content?.digest;
   }
 
@@ -291,12 +350,20 @@ export class Inbox {
     if (!object(state)) throw new Error("Invalid inbox state");
     if (state.version !== 6) throw new UnsupportedInboxVersion();
     if (!object(state.messages)) throw new Error("Invalid inbox state");
-    if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "discord", "messages", "replies", "reactionTargets")) {
+    if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "discord", "slack", "slackStages", "messages", "replies", "reactionTargets")) {
       throw new Error("Invalid inbox state");
     }
     validateGitHubBinding(state.github);
     validateTelegramBinding(state.telegram);
     validateDiscordBinding(state.discord);
+    validateSlackBinding(state.slack);
+    if (state.slackStages !== undefined) {
+      if (!object(state.slackStages) || Object.keys(state.slackStages).length > 128) throw new Error("Invalid Slack stages");
+      for (const [id, stage] of Object.entries(state.slackStages)) {
+        if (!state.slack || !nonempty(state.sessionFile) || Object.hasOwn(state.messages, id) ||
+          !validSlackStage(stage, id, state.slack.config)) throw new Error("Invalid Slack stage");
+      }
+    }
     const replies = new Map<string, GitHubReply>();
     if (!object(state.reactionTargets) || !object(state.replies)) {
       throw new Error("Invalid inbox state");
@@ -308,6 +375,14 @@ export class Inbox {
     const telegram = telegramHistoryValidation(ownedContent);
     for (const [id, reply] of Object.entries(state.replies)) {
       if (!nonempty(state.sessionFile)) throw new Error("Invalid inbox reply");
+      if (validSlackReply(reply, id)) {
+        if (reply.status === "published") {
+          const key = slackReference(reply.result) + ":" + ("ts" in reply.result ? reply.result.ts : reply.result.fileId);
+          if (ownedContent.has(key)) throw new Error("Duplicate Slack publication");
+          ownedContent.add(key);
+        }
+        continue;
+      }
       if (validDiscordReply(reply, id)) {
         if (reply.status === "published") {
           const key = "discord:" + reply.result.botId + ":" + reply.result.messageId;
@@ -342,7 +417,9 @@ export class Inbox {
       }
       deliveryIds.add(record.deliveryId);
       fileNames.add(record.fileName);
-      if (validDiscordSource(record.source, id)) {
+      if (validSlackSource(record.source, id)) {
+        validateSlackRecord(record, record.source, state as ProviderState);
+      } else if (validDiscordSource(record.source, id)) {
         validateDiscordRecord(record, record.source, state as ProviderState);
       } else if (validTelegramSource(record.source, id)) {
         telegram.addRecord(record, record.source, record.contentDigest);
@@ -425,6 +502,10 @@ export class Inbox {
   }
 
   private checkHistory(state: ProviderState, stored: ProviderState | undefined): void {
+    if (!samePersistedValue(state.slackStages ?? {}, stored?.slackStages ?? {}) &&
+      (Object.keys(state.slackStages ?? {}).length || samePersistedValue(state.slack?.config ?? {}, stored?.slack?.config ?? {}))) {
+      throw new Error("Cannot replace staged Slack events");
+    }
     for (const [id, prior] of Object.entries(stored?.messages ?? {})) {
       const next = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
       if (!next || next.artifactPath !== prior.artifactPath ||
@@ -434,6 +515,8 @@ export class Inbox {
     for (const [id, reply] of Object.entries(state.replies)) {
       if (stored && Object.hasOwn(stored.replies, id)) continue;
       if (reply.status === "uncertain" && reply.reviewedAt !== undefined) throw new Error("Cannot insert reviewed reply intent");
+      if (reply.provider === "slack" && (reply.status !== "publishing" || reply.fileId !== undefined || !stored ||
+        !authorizedSlackIntent(stored, reply) || !authorizedSlackIntent(state, reply))) throw new Error("Invalid new Slack reply intent");
       if (reply.provider === "discord" && (reply.status !== "publishing" || !stored ||
         !authorizedDiscordIntent(stored, reply) || !authorizedDiscordIntent(state, reply))) throw new Error("Invalid new Discord reply intent");
       if (reply.provider !== "telegram") continue;
@@ -450,6 +533,10 @@ export class Inbox {
       const next = Object.hasOwn(state.replies, id) ? state.replies[id] : undefined;
       if (prior.status === "uncertain" && next?.status === "uncertain" && prior.reviewedAt === undefined &&
         next.reviewedAt !== undefined && samePersistedValue(prior, { ...next, reviewedAt: undefined })) continue;
+      // Allocation is an outcome of the request, not part of the call-ID fingerprint.
+      if (prior.provider === "slack" && next?.provider === "slack" && prior.fileId !== next.fileId &&
+        !(prior.fileId === undefined && prior.attachment && !prior.buttons && prior.status === "publishing" && next.status === "publishing" &&
+          stored && authorizedSlackIntent(stored, prior) && authorizedSlackIntent(state, next))) throw new Error("Invalid Slack file allocation");
       if (!next || (prior.status === "publishing" && next.status === "uncertain" && next.reviewedAt !== undefined) ||
         !sameReplyRequest(prior, next) || prior.startedAt !== next.startedAt ||
         (prior.provider === "telegram" && next.provider === "telegram" && prior.bodyStored !== next.bodyStored) ||
@@ -525,6 +612,7 @@ export class Inbox {
       if (ids.has(message.id) || !this.canAcceptGitHub(state, message)) return false;
       const { body, ...source } = message;
       if (stored && (!stored.github || stored.github.activatedAt !== github.activatedAt ||
+          !samePersistedValue(stored.slack ?? {}, state.slack ?? {}) ||
           !samePersistedValue(stored.discord ?? {}, state.discord ?? {}) ||
           !samePersistedValue(stored.telegram ?? {}, state.telegram ?? {}))) throw new Error("Reload inbox before writing state");
       if (stored && Object.hasOwn(stored.messages, message.id)) return false;
@@ -621,6 +709,7 @@ export class Inbox {
     const stored = await this.peekState();
     const telegram = state.telegram;
     if (!stored?.telegram || !samePersistedValue(stored.telegram, telegram) || !samePersistedValue(stored.discord ?? {}, state.discord ?? {}) ||
+      !samePersistedValue(stored.slack ?? {}, state.slack ?? {}) ||
       !samePersistedValue(stored.github ?? {}, state.github ?? {}) || !samePersistedValue(stored.messages, state.messages) ||
       !samePersistedValue(stored.replies, state.replies)) {
       throw new Error("Reload inbox before writing state");
@@ -700,6 +789,64 @@ export class Inbox {
     return "accepted";
   }
 
+  private async slackSnapshot(state: SlackState, current: () => boolean) {
+    const fence = () => { if (!current()) throw new Error("Slack operation changed"); };
+    fence();
+    const stored = await this.peekState();
+    fence();
+    if (!hasSlack(stored) || !stored.slack.active || !samePersistedValue(state.slack, stored.slack)) return;
+    if (!samePersistedValue(state, stored)) throw new Error("Reload inbox before writing state");
+    return { stored, fence };
+  }
+
+  // Acknowledge only after this resolves. Candidates never enter messages before acquisition.
+  async stageSlack(state: SlackState, stage: SlackStage, current: () => boolean): Promise<"staged" | "duplicate" | "irrelevant"> {
+    const snapshot = await this.slackSnapshot(state, current);
+    if (!snapshot || !validSlackStage(stage, stage.id, state.slack.config)) return "irrelevant";
+    const { id } = stage;
+    const prior = state.slackStages?.[id];
+    if (prior && !samePersistedValue(stage, prior)) throw new Error("Conflicting Slack stage");
+    if (prior || Object.hasOwn(state.messages, id)) return "duplicate";
+    const next = { ...state, slackStages: { ...state.slackStages, [id]: stage } };
+    this.validate(next);
+    await this.writeState(next, this.sessionFile, snapshot.fence);
+    Object.assign(state, next);
+    return "staged";
+  }
+
+  async discardSlack(state: SlackState, id: string, current: () => boolean): Promise<void> {
+    const snapshot = await this.slackSnapshot(state, current);
+    if (!snapshot || !Object.hasOwn(state.slackStages ?? {}, id)) return;
+    const slackStages = { ...state.slackStages };
+    delete slackStages[id];
+    await this.writeState({ ...state, slackStages }, this.sessionFile, snapshot.fence);
+    state.slackStages = slackStages;
+  }
+
+  async acceptSlack(state: SlackState, source: SlackSource, body: string, referenceBody: string | undefined,
+    current: () => boolean): Promise<"accepted" | "duplicate" | "irrelevant"> {
+    const snapshot = await this.slackSnapshot(state, current);
+    if (!snapshot) return "irrelevant";
+    if (!validSlackSource(source, source.id) || typeof body !== "string" || /\p{Cs}/u.test(body) ||
+      (referenceBody !== undefined && (typeof referenceBody !== "string" || /\p{Cs}/u.test(referenceBody))) ||
+      source.reference?.digest !== (referenceBody === undefined ? undefined : digest(referenceBody))) throw new Error("Invalid Slack input");
+    const config = state.slack.config;
+    if (source.policyRevision !== config.policyRevision || !matchesSlackDelivery(source, config)) return "irrelevant";
+    if (Object.hasOwn(state.messages, source.id)) return "duplicate";
+    const stage = state.slackStages?.[source.id];
+    if (!stage || !matchesStage(stage, source, body)) throw new Error("Missing or conflicting Slack stage");
+    validateSlackRecord({ contentDigest: digest(body) }, source, state);
+    for (const ref of slackFiles(source)) {
+      snapshot.fence();
+      await this.readFileArtifact(ref, ref.size);
+    }
+    if (referenceBody !== undefined) await this.storeContent(referenceBody);
+    snapshot.fence();
+    const stem = semanticStem(body, "slack-" + source.kind + "-" + source.target.ts);
+    await this.admitBatch(state, [{ source, body, stem }], snapshot.stored, snapshot.fence);
+    return "accepted";
+  }
+
   async acceptDiscord(state: DiscordState, source: DiscordSource, body: string, referenceBody: string | undefined,
     current: () => boolean): Promise<"accepted" | "duplicate" | "irrelevant"> {
     const fence = () => { if (!current()) throw new Error("Discord operation changed"); };
@@ -749,6 +896,12 @@ export class Inbox {
     }
     const next = { ...state, messages: { ...state.messages, ...Object.fromEntries(staged) } };
     this.checkHistory(next, stored);
+    for (const { source } of batch) {
+      if (source.provider === "slack") {
+        next.slackStages = { ...next.slackStages };
+        delete next.slackStages[source.id];
+      }
+    }
     this.validate(next);
     await this.writeState(next, this.sessionFile, fence);
     if (this.sessionFile !== undefined) next.sessionFile = this.sessionFile;
@@ -763,6 +916,7 @@ export class Inbox {
 export function envelope(record: ProviderRecord, handle: string, body: string, resolvedPath = record.artifactPath, referenceBody?: string,
   filePath?: (ref: FileArtifact) => string, referencePath?: string): string {
   const metadata = record.source;
+  if (metadata.provider === "slack") return slackEnvelope(metadata, record.deliveryId, body, resolvedPath, referenceBody, filePath, referencePath);
   if (metadata.provider === "discord") return discordEnvelope(metadata, record.deliveryId, body, resolvedPath, referenceBody, filePath, referencePath);
   return metadata.provider === "github"
     ? githubEnvelope(metadata, record.deliveryId, handle, body, resolvedPath, filePath)

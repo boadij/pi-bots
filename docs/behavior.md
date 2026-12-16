@@ -1,12 +1,12 @@
 # Behavior and recovery
 
-[Home](../README.md) · [GitHub](github.md) · [Telegram](telegram.md) · [Discord](discord.md)
+[Home](../README.md) · [GitHub](github.md) · [Telegram](telegram.md) · [Discord](discord.md) · [Slack](slack.md)
 
 Pi Bots links external conversations to saved Pi sessions. This guide explains what happens to a request and how to operate the connection safely. Provider guides cover setup, addresses and permissions.
 
 ## Sessions and lifecycle
 
-One Pi session can have independent GitHub, Telegram and Discord connections, backed by one durable inbox.
+One Pi session can have independent GitHub, Telegram, Discord and Slack connections, backed by one durable inbox.
 
 | You do this | What happens |
 | --- | --- |
@@ -35,11 +35,11 @@ Native Pi message (startup or steering)
 Confirmed delivery → eligible platform feedback
 ```
 
-Pi Bots persists accepted content and provenance before delivery. [Discord Gateway resume](discord.md#status-and-troubleshooting) is not a durable reception cursor. Newly eligible scope starts fresh; unchanged scope retains its cutoff. Narrowing scope holds excluded pending work rather than deleting it.
+[Slack Socket Mode](slack.md#reception-and-recovery) stages candidate events before acknowledgment, then checks access before admission. Acknowledgment is not delivery. Pi Bots persists accepted content and provenance before delivery. [Discord Gateway resume](discord.md#status-and-troubleshooting) is not a durable reception cursor. Newly eligible scope starts fresh; unchanged scope retains its cutoff. Narrowing scope holds excluded pending work rather than deleting it.
 
 A human request can start Pi inference or steer an active run at Pi's safe boundaries after the current assistant response and its tool calls. Pi's native steering mode applies; no tool is interrupted. Standalone compaction and other non-agent busy states defer submission.
 
-At startup of a bot-triggered run, independently eligible messages can share initial context without waiting to form a batch (up to 32 records and 256 KiB combined envelopes; an oversized but individually eligible trigger runs alone). Unrelated local startup does not take additional active requests before execution. [Telegram](telegram.md#peer-bot-context) and [Discord](discord.md#who-can-reach-pi) peer context can append passively; [GitHub conversation context](github.md#github-conversation-context) needs a matching eligible request, including during active steering. Passive context never independently starts inference. The public Pi extension API cannot retract individual submitted messages.
+At startup of a bot-triggered run, independently eligible messages can share initial context without waiting to form a batch (up to 32 records and 256 KiB combined envelopes; an oversized but individually eligible trigger runs alone). Unrelated local startup does not take additional active requests before execution. [Telegram](telegram.md#peer-bot-context), [Discord](discord.md#who-can-reach-pi) and [Slack](slack.md#who-can-reach-pi) peer context can append passively; [GitHub conversation context](github.md#github-conversation-context) needs a matching eligible request, including during active steering. Passive context never independently starts inference. The public Pi extension API cannot retract individual submitted messages.
 
 Each record has its own durable attempt and receipt. Confirmed delivery requires the exact envelope digest in native Pi history and the persisted transcript, even outside the active branch, with the appropriate native custom message type. Missing evidence makes a submitted attempt uncertain. Deduplication is not exactly-once execution.
 
@@ -51,7 +51,7 @@ Native expandable cards retain the entire envelope (click in fullscreen or use P
 
 ## Artifacts
 
-Requests carry exact content, provenance and a usable local reference. GitHub Markdown is stored verbatim; Telegram preserves original text with entities or structured rich-message JSON. Discord retains message text separately from supplied reply or forward context. Authorized senders do not make quoted, referenced or file content trustworthy.
+Requests carry exact content, provenance and a usable local reference. GitHub Markdown is stored verbatim; Telegram preserves original text with entities or structured rich-message JSON. Slack preserves native message text and thread identity. Discord retains message text separately from supplied reply or forward context. Authorized senders do not make quoted, referenced or file content trustworthy.
 
 | Stored data | Location within `<agent-dir>/pi-bots/` |
 | --- | --- |
@@ -61,7 +61,7 @@ Requests carry exact content, provenance and a usable local reference. GitHub Ma
 
 Canonical text and its public alias refer to the same file. Treat both as read-only; pass the exact artifact to another authorized local agent instead of reconstructing it. Names remain reserved even if the alias is removed. File paths are not permission to read or disclose bytes. Pi Bots does not automatically execute, extract, transcribe or send files to a vision model.
 
-Pi Bots holds text artifacts and Telegram or Discord contextual envelopes over 128 KiB rather than silently truncating them. [GitHub passive snapshots](github.md#github-conversation-context), [Telegram button context](telegram.md#telegram-inline-buttons) and [Discord button and reaction context](discord.md#buttons-reactions-and-receipt) can include marked previews with verified full artifact references. Corrupt or unverifiable accepted artifacts are held. At startup, distinct binaries share a 20,000,000-byte verification budget; a first Telegram interaction referring to a larger submitted file can exceed it. Binary bytes do not count against the text budget.
+Pi Bots holds text artifacts over 128 KiB rather than silently truncating them. The same limit applies to Slack envelopes and contextual envelopes on Telegram and Discord. [GitHub passive snapshots](github.md#github-conversation-context), [Telegram button context](telegram.md#telegram-inline-buttons) and [Discord button and reaction context](discord.md#buttons-reactions-and-receipt) can include marked previews with verified full artifact references. Corrupt or unverifiable accepted artifacts are held. At startup, distinct binaries share a 20,000,000-byte verification budget; a first Telegram interaction referring to a larger submitted file can exceed it. Binary bytes do not count against the text budget.
 
 ## Publishing messages
 
@@ -74,9 +74,9 @@ bot_send({
 })
 ```
 
-Copy the exact incoming [GitHub URL](github.md#github-destinations), [Telegram reply reference](telegram.md#telegram-destinations) or [Discord reply reference](discord.md#discord-destinations) for replies. For standalone messages, use an exact supplied destination from configuration, an accepted message or a registered result. Never guess a destination or disclose unrelated context.
+Copy the exact incoming [GitHub URL](github.md#github-destinations), [Telegram reply reference](telegram.md#telegram-destinations), [Discord reply reference](discord.md#discord-destinations) or [Slack reply reference](slack.md#slack-destinations) for replies. For standalone messages, use an exact supplied destination from configuration, an accepted message or a registered result. A [Slack file receipt](slack.md#publishing-and-files) is not a destination. Never guess a destination or disclose unrelated context.
 
-Text requires a nonblank body; Telegram also supports one [attachment](telegram.md#telegram-file-uploads) with optional caption and [inline buttons](telegram.md#telegram-inline-buttons). [Discord](discord.md#publishing-and-files) supports buttons, a file and automatic Markdown attachments for long text. GitHub is text-only. Publication requires an active saved session, verified live authority, enabled writes and Pi tool permission. Direct calls and Code Mode use the same checks; restricted roles must explicitly allow the tool. No Bash or Herdsman needed. The registered tool may still be visible while inactive or read-only.
+Text requires a nonblank body; Telegram also supports one [attachment](telegram.md#telegram-file-uploads) with optional caption and [inline buttons](telegram.md#telegram-inline-buttons). [Discord](discord.md#publishing-and-files) supports buttons, a file and automatic Markdown attachments for long text. [Slack](slack.md#publishing-and-files) supports text with buttons or one file with optional text. GitHub is text-only. Publication requires an active saved session, verified live authority, enabled writes and Pi tool permission. Direct calls and Code Mode use the same checks; restricted roles must explicitly allow the tool. No Bash or Herdsman needed. The registered tool may still be visible while inactive or read-only.
 
 | Structured result | What to do |
 | --- | --- |
@@ -109,7 +109,7 @@ Run `/bot-status`. Select a pending, held or uncertain item to inspect it, or **
 
 **Mark as reviewed** removes an uncertain send from the review list, not history. It neither confirms nor registers nor resends it, even after disconnect or reassignment.
 
-PID and lock age alone do not prove abandonment. Inspect invalid/empty locks only after stopping all affected runtimes. Normal shutdown releases the writer lock; it cannot protect the transcript from other applications. Bot assignments have separate ownership checks on [Telegram](telegram.md#credentials-ownership-and-recovery) and [Discord](discord.md#credentials-and-ownership).
+PID and lock age alone do not prove abandonment. Inspect invalid/empty locks only after stopping all affected runtimes. Normal shutdown releases the writer lock; it cannot protect the transcript from other applications. Bot assignments have separate ownership checks on [Telegram](telegram.md#credentials-ownership-and-recovery), [Discord](discord.md#credentials-and-ownership) and [Slack](slack.md#credentials-and-ownership).
 
 ### Status and troubleshooting
 
@@ -124,7 +124,7 @@ The footer prioritizes operational conditions over bot identities, with shared s
 | Degraded / feedback issue / attention required | Incomplete coverage, rejected/uncertain operations or held work. |
 | Paused | Receiving and sending paused. |
 
-See [GitHub troubleshooting](github.md#status-and-troubleshooting), [Telegram troubleshooting](telegram.md#status-and-troubleshooting) or [Discord troubleshooting](discord.md#status-and-troubleshooting). Scheduled retries are not latency guarantees. [CI](https://github.com/boadij/pi-bots/actions) includes native Pi acceptance with simulated inference and transport, not proof of all live platform behavior.
+See [GitHub troubleshooting](github.md#status-and-troubleshooting), [Telegram troubleshooting](telegram.md#status-and-troubleshooting), [Discord troubleshooting](discord.md#status-and-troubleshooting) or [Slack troubleshooting](slack.md#status-and-troubleshooting). Scheduled retries are not latency guarantees. [CI](https://github.com/boadij/pi-bots/actions) includes native Pi acceptance with simulated inference and transport, not proof of all live platform behavior.
 
 ## Platform requirements
 
@@ -136,7 +136,7 @@ Linux, macOS and native Windows are CI targets. WSL should use its native Linux 
 
 Pi Bots is self-hosted, not a managed service or compliance framework. Operators are responsible for secure operation, applicable laws and platform terms, privacy notices, consent, withdrawal and deletion, encryption, retention, backups and third-party processing.
 
-Incoming messages, ordinary conversation and passive context can enter Pi, remain in durable storage, be sent to model providers and incur inference costs. Outgoing publications and feedback can disclose content or activity. Review [GitHub](github.md), [Telegram data protection](telegram.md#telegram-data-protection-and-retention) and [Discord data handling](discord.md#data-and-activity) before use. Authorization is not evidence of legal consent or compliance.
+Incoming messages, ordinary conversation and passive context can enter Pi, remain in durable storage, be sent to model providers and incur inference costs. Outgoing publications and feedback can disclose content or activity. Review [GitHub](github.md), [Telegram data protection](telegram.md#telegram-data-protection-and-retention), [Discord data handling](discord.md#data-and-activity) and [Slack data handling](slack.md#reception-and-recovery) before use. Authorization is not evidence of legal consent or compliance.
 
 Pi Bots provides no encryption at rest, automatic data expiry or compliance assessment. Private permissions are not encryption. Arrange appropriate host and storage protection, key management and third-party agreements as required.
 
@@ -144,7 +144,7 @@ When retiring data, stop affected writers. Plan deletion across inboxes, archive
 
 ## Upgrades and incompatible state
 
-Stop all older runtimes before upgrading; do not mix versions in one profile. Only inbox v6 is accepted. Older/unknown formats fail closed without modifying saved data. Existing v6 uncertain sends lacking review timestamps start unreviewed. **Do not downgrade**, even within v6 (older readers may reject reviewed sends or Discord records). Check [release notes](https://github.com/boadij/pi-bots/releases) and [Telegram settings migration](telegram.md#settings-upgrade-and-recovery).
+Stop all older runtimes before upgrading; do not mix versions in one profile. Only inbox v6 is accepted. Older/unknown formats fail closed without modifying saved data. Existing v6 uncertain sends lacking review timestamps start unreviewed. **Do not downgrade**, even within v6 (older readers may reject reviewed sends or records from Discord or Slack). Check [release notes](https://github.com/boadij/pi-bots/releases) and [Telegram settings migration](telegram.md#settings-upgrade-and-recovery).
 
 If upgrading from `bot_reply`, change callers and tool allowlists (including Code Mode/Herdsman) to `bot_send`: `thread` becomes `destination`, `reference` replaces `url`/`contentId`. There is no alias.
 
