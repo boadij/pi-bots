@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.15.0](https://github.com/boadij/pi-bots/compare/v0.14.0...v0.15.0) (2026-12-16)
+
+
+### Features
+
+* show session-aware bot availability ([#176](https://github.com/boadij/pi-bots/issues/176)) ([52c3960](https://github.com/boadij/pi-bots/commit/52c3960fc775cd27427153737dd0e92c09d9c2a1))
+
+
+### Fixes
+
+* detect bot availability before transcript creation ([#178](https://github.com/boadij/pi-bots/issues/178)) ([b80661f](https://github.com/boadij/pi-bots/commit/b80661f9900d70da720fb64f4ea5f39ead0c1f58))
+
 ## [0.14.0](https://github.com/boadij/pi-bots/compare/v0.13.0...v0.14.0) (2026-12-16)
 
 
