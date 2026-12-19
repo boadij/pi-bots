@@ -13,6 +13,10 @@ import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { GithubDestinationRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fingerprint } from "../extensions/core/session-switch.ts";
+import { slackEventId } from "../extensions/slack/model.ts";
 import { DiscordClient, DiscordError } from "../extensions/discord/discord.ts";
 import { SlackAccounts, slackConfig } from "../extensions/slack/accounts.ts";
 import { SlackClient } from "../extensions/slack/slack.ts";
@@ -185,12 +189,12 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
         const observed = await observeState();
         return hasGitHub(observed) ? observed as GitHubTestState : undefined;
       },
-      start: async () => { latest = ctx; await handlers.get("session_start")!({}, ctx); },
+      start: async (event: unknown = {}) => { latest = ctx; await handlers.get("session_start")!(event, ctx); },
       bind: () => { sessionFile = file; },
       agentStart: () => handlers.get("agent_start")!({}, ctx),
       agentEnd: () => handlers.get("agent_end")?.({}, ctx),
       messageStarted: (message: unknown) => handlers.get("message_start")!({ message }, ctx),
-      shutdown: () => handlers.get("session_shutdown")!({}, ctx),
+      shutdown: (event: unknown = {}) => handlers.get("session_shutdown")!(event, ctx),
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       messageEnded: async (role: "user" | "custom") => { await handlers.get("message_end")!({ message: { role } }, ctx); },
       reportStatus: () => commandHandlers.get("bot-status")!("", { ...ctx, hasUI: false }),
@@ -6772,4 +6776,1160 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
       assert.deepEqual(typing, [], "an exact historical envelope is not a current attempt");
     }
   } finally { publishing.release(); finish.release(); }
+});
+
+test("session switch moves Telegram once with a fresh assignment and cutoff; genuine A->B->A round trip receives only in A", async t => {
+  let deliverMessage = false;
+  let delivered = false;
+  const fakeFetch = telegramFixture(async (method, _body, signal) => {
+    assert.equal(method, "getUpdates");
+    if (deliverMessage && !delivered) {
+      delivered = true;
+      return telegramOk([{ update_id: 9001, message: { message_id: 77, from: telegramHuman, chat: privateChat,
+        date: Math.ceil(Date.now() / 1000) + 5, text: "round trip hello" } }]);
+    }
+    return untilAborted(signal);
+  });
+  const h = await telegramHarness(t, fakeFetch);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  const at0 = "2026-01-01T00:00:00.000Z";
+  const configPath = join(h.dir, "pi-bots", "telegram", "config-710");
+  const registryConfig = JSON.parse(await readFile(configPath, "utf8"));
+  registryConfig.policy.senders = { "42": at0 };
+  registryConfig.policy.chats = { "42": at0 };
+  await writeFile(configPath, JSON.stringify(registryConfig));
+  const source = h.session("switch-source");
+  const claim = await accounts.claimBinding("710", { sessionId: "switch-source", sessionFile: source.file }, accounts.bindingSnapshot("710"));
+  const sourceAssignment = claim.owner.assignmentId;
+  const revision = claim.configuration.revision;
+  await claim.close();
+  const at = "2026-01-01T00:00:00.000Z";
+  await source.inbox.saveState({ version: 6, sessionId: "switch-source", sessionFile: source.file, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: true, activatedAt: at, policyRevision: revision,
+      config: { botId: "710", assignmentId: sourceAssignment, writesEnabled: true, senders: { "42": at }, chats: { "42": at } } } });
+  await source.start();
+  const dest = h.session("switch-dest");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  const moved = await dest.inbox.peekState();
+  assert.ok(hasTelegram(moved) && moved.telegram.active);
+  assert.notEqual(moved.telegram.config.assignmentId, sourceAssignment);
+  assert.ok(Date.parse(moved.telegram.activatedAt!) > Date.parse(at));
+  assert.deepEqual(accounts.reservation("710"), { sessionId: "switch-dest", sessionFile: dest.file, assignmentId: moved.telegram.config.assignmentId });
+  const sourceAfter = await source.inbox.peekState();
+  assert.equal(sourceAfter?.telegram?.config.assignmentId, sourceAssignment, "source history/projection stays behind");
+  // Genuine round trip back to A: A's stale projection is provably displaced
+  // (registry assigns B), so it is replaced with a fresh assignment.
+  const destAssignment = moved.telegram.config.assignmentId;
+  deliverMessage = true;
+  await dest.shutdown({ reason: "resume", targetSessionFile: source.file });
+  await source.start({ reason: "resume", previousSessionFile: dest.file });
+  const backHome = await source.inbox.peekState();
+  assert.ok(hasTelegram(backHome) && backHome.telegram.active);
+  assert.notEqual(backHome.telegram.config.assignmentId, sourceAssignment);
+  assert.notEqual(backHome.telegram.config.assignmentId, destAssignment);
+  assert.deepEqual(accounts.reservation("710"), { sessionId: "switch-source", sessionFile: source.file, assignmentId: backHome.telegram.config.assignmentId });
+  const received = await waitFor(async () => {
+    const state = await source.inbox.peekState();
+    return Object.values(state?.messages ?? {}).find(record => record.source.provider === "telegram");
+  });
+  assert.ok(received, "post-switch Telegram message received in A");
+  const destMessages = Object.values((await dest.inbox.peekState())?.messages ?? {});
+  assert.ok(!destMessages.some(record => record.messageId === received.messageId), "message did not land in B");
+});
+
+test("session switch: cold start and exit publish no move; GitHub same-directory move detaches source", async t => {
+  const h = await harness(t);
+  const source = h.session("gh-source");
+  const saved = state("gh-source", source.file, true);
+  saved.github.checkpoints = { "repo:issues": "2026-01-02T00:00:00.000Z" };
+  await source.inbox.saveState(saved);
+  await source.start();
+  const dest = h.session("gh-dest");
+  // Exit (no reason) must not publish a ticket.
+  await source.shutdown({ reason: "quit", targetSessionFile: dest.file });
+  await dest.start({ reason: "startup", previousSessionFile: source.file });
+  assert.equal((await dest.inbox.peekState())?.github, undefined);
+  await dest.shutdown();
+  // Deliberate switch from the source: start it again (ticket was consumed by nobody on quit? no ticket existed), then switch.
+  await source.start();
+  const dest2 = h.session("gh-dest2");
+  await source.shutdown({ reason: "new", targetSessionFile: dest2.file });
+  await dest2.start({ reason: "new", previousSessionFile: source.file });
+  const moved = await dest2.inbox.peekState();
+  assert.ok(moved?.github, "GitHub binding followed in the same directory");
+  assert.deepEqual(moved.github.checkpoints, {}, "fresh cutoff: no inherited checkpoints");
+  assert.ok(moved.github.moveId);
+  const sourceAfter = await source.inbox.peekState();
+  assert.equal(sourceAfter?.github, undefined, "source slot detached");
+  assert.equal(sourceAfter?.githubMove, undefined, "outgoing marker cleared");
+});
+
+test("session switch: GitHub stays behind when the destination repository is not configured", async t => {
+  const h = await harness(t);
+  const source = h.session("gh-stay");
+  const saved = state("gh-stay", source.file, true);
+  saved.github.config.repositories = [{ id: "other-repo", nameWithOwner: "owner/other" }];
+  await source.inbox.saveState(saved);
+  await source.start();
+  const dest = h.session("gh-elsewhere");
+  dest.setCwd(join(h.dir, "elsewhere"));
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  assert.equal((await dest.inbox.peekState())?.github, undefined);
+  assert.ok((await source.inbox.peekState())?.github, "source keeps GitHub on discovery mismatch");
+  assert.ok(dest.notifications.some(message => message.includes("not in the configured repositories")), "skip is explained locally: " + dest.notifications.join(" | "));
+});
+
+test("session switch: destination GitHub wins and source is left untouched", async t => {
+  const h = await harness(t);
+  const source = h.session("gh-both-src");
+  await source.inbox.saveState(state("gh-both-src", source.file, false));
+  await source.start();
+  const dest = h.session("gh-both-dst");
+  const destSaved = state("gh-both-dst", dest.file, false);
+  destSaved.github.config.handle = "@dest";
+  await dest.inbox.saveState(destSaved);
+  await source.shutdown({ reason: "resume", targetSessionFile: dest.file });
+  await dest.start({ reason: "resume", previousSessionFile: source.file });
+  assert.equal((await dest.inbox.peekState())?.github?.config.handle, "@dest", "destination wins");
+  assert.ok((await source.inbox.peekState())?.github, "losing source binding stays, not running");
+});
+
+test("session switch moves paused Discord with a fresh assignment; paused state preserved", async t => {
+  const h = await harness(t);
+  const accounts = new DiscordAccounts(h.dir);
+  const user = { id: "101", username: "local", bot: true };
+  const application = { id: "102", bot: user };
+  await accounts.importToken("test-only", async () => ({ user, application }));
+  const source = h.session("dc-source");
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot(user.id), { sessionId: "dc-source", sessionFile: source.file }, {
+    operatorId: "103", senderIds: [], channels: [{ channelId: "201", mode: "all" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false,
+  });
+  await source.inbox.saveState({ version: 6, sessionId: "dc-source", sessionFile: source.file, messages: {}, replies: {}, reactionTargets: {},
+    discord: { active: false, config: discordConfig(claimed) } });
+  await source.start();
+  const dest = h.session("dc-dest");
+  await source.shutdown({ reason: "fork", targetSessionFile: dest.file });
+  await dest.start({ reason: "fork", previousSessionFile: source.file });
+  const moved = await dest.inbox.peekState();
+  assert.ok(moved?.discord && !moved.discord.active, "paused Discord followed paused");
+  assert.notEqual(moved.discord.config.assignmentId, claimed.reservation?.assignmentId);
+  assert.deepEqual(accounts.reservation(user.id), { sessionId: "dc-dest", sessionFile: dest.file, assignmentId: moved.discord.config.assignmentId });
+});
+
+test("session switch moves paused Slack with a fresh assignment unless stages remain", async t => {
+  const h = await harness(t);
+  const accounts = new SlackAccounts(h.dir);
+  t.mock.method(SlackClient.prototype, "request", async (...[method, options]: Parameters<SlackClient["request"]>) => {
+    options.fence();
+    switch (method) {
+      case "auth.test": return { team_id: "T1", bot_id: "B1", user_id: "U1" };
+      case "bots.info": return { bot: { id: "B1", app_id: "A1", user_id: "U1", deleted: false, name: "Orbit" } };
+      case "users.info": return { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false } };
+      case "conversations.info": return { channel: { id: "D1", is_im: true, is_archived: false, user: "U2" } };
+      default: throw new Error(method);
+    }
+  });
+  t.mock.method(SlackClient.prototype, "socket", async () => ({ async stop() {} }));
+  await accounts.importTokens("xoxb-fixture", "xapp-fixture", {});
+  const source = h.session("sl-source");
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot("T1-A1"), { sessionId: "sl-source", sessionFile: source.file }, {
+    operatorId: "U2", senderIds: [], channels: [{ channelId: "D1", mode: "addressed" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: true,
+  });
+  await source.inbox.saveState({ version: 6, sessionId: "sl-source", sessionFile: source.file, messages: {}, replies: {}, reactionTargets: {},
+    slack: { active: false, config: slackConfig(claimed) } });
+  await source.start();
+  const dest = h.session("sl-dest");
+  await source.shutdown({ reason: "resume", targetSessionFile: dest.file });
+  await dest.start({ reason: "resume", previousSessionFile: source.file });
+  const moved = await dest.inbox.peekState();
+  assert.ok(moved?.slack && !moved.slack.active);
+  assert.notEqual(moved.slack.config.assignmentId, claimed.reservation?.assignmentId);
+  assert.deepEqual(accounts.reservation("T1-A1"), { sessionId: "sl-dest", sessionFile: dest.file, assignmentId: moved.slack.config.assignmentId });
+});
+
+// F1: fenced GitHub two-marker repair. Helpers build paired marker states.
+function ghSkeleton(binding: NonNullable<ProviderState["github"]>) {
+  return { account: binding.account, accountLogin: binding.accountLogin, active: binding.active, config: binding.config };
+}
+function ghMarkers(dir: string, source: { id: string; file: string }, dest: { id: string; file: string }, binding: NonNullable<ProviderState["github"]>, moveId = randomUUID()) {
+  const skeleton = ghSkeleton(binding);
+  const common = { moveId, sourceSessionId: source.id, sourceSessionFile: source.file,
+    targetSessionId: dest.id, targetSessionFile: dest.file, sourceCwd: dir,
+    fingerprint: fingerprint({ accountId: skeleton.account.id, handle: skeleton.config.handle, repositories: skeleton.config.repositories.map(r => r.id) }),
+    scopeDigest: fingerprint({ account: skeleton.account, accountLogin: skeleton.accountLogin, config: skeleton.config }) };
+  return { incoming: { ...common, direction: "incoming" as const, binding: skeleton },
+    outgoing: { ...common, direction: "outgoing" as const }, moveId };
+}
+
+test("GitHub repair: paired markers finish under both writers, restart is stable, duplicate handle untouched", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-src");
+  const dst = h.session("f1-dst");
+  const binding = state("f1-src", src.file, false).github;
+  const { incoming, outgoing, moveId } = ghMarkers(h.dir, { id: "f1-src", file: src.file }, { id: "f1-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f1-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f1-dst", dst.file, false), github: undefined, githubMove: incoming });
+  // An unrelated session with the same handle is not part of this move.
+  const dup = h.session("f1-dup");
+  await dup.inbox.saveState(state("f1-dup", dup.file, false));
+  await dst.start();
+  const moved = await dst.inbox.peekState();
+  assert.ok(moved?.github, "paired move finished in destination");
+  assert.equal(moved.github.moveId, moveId);
+  assert.equal(moved.github.moveSourceId, "f1-src");
+  assert.deepEqual(moved.github.checkpoints, {}, "fresh cutoff, no checkpoint transfer");
+  assert.equal(moved.github.account.id, account.id, "stored account preserved");
+  const srcAfter = await src.inbox.peekState();
+  assert.equal(srcAfter?.github, undefined);
+  assert.equal(srcAfter?.githubMove, undefined, "source outgoing cleared under held writer");
+  assert.equal((await dup.inbox.peekState())?.github?.config.handle, "@bot", "duplicate handle session untouched");
+  // Repeated restart: stable, no duplicate move.
+  await dst.shutdown({});
+  await dst.start();
+  assert.equal((await dst.inbox.peekState())?.github?.moveId, undefined, "completion receipt retired after confirmed cleanup");
+  assert.equal((await dst.inbox.peekState())?.github?.moveSourceId, undefined);
+  assert.equal(fsSync.existsSync(dst.file), false, "target transcript never materialized; move still resolved from inbox evidence");
+});
+
+test("GitHub repair: busy source holds GitHub only, then finishes after release", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-busy-src");
+  const dst = h.session("f1-busy-dst");
+  const binding = state("f1-busy-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f1-busy-src", file: src.file }, { id: "f1-busy-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f1-busy-src", src.file, false), github: undefined, githubMove: outgoing });
+  const discordBinding = { active: false, config: { botId: "101", applicationId: "102", assignmentId: randomUUID(),
+    credentialGeneration: randomUUID(), policyRevision: randomUUID(), operatorId: "103", senderIds: [], channels: [],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false } };
+  await dst.inbox.saveState({ ...state("f1-busy-dst", dst.file, false), github: undefined, githubMove: incoming, discord: discordBinding });
+  const held = await src.inbox.claimWriter();
+  try {
+    await dst.start();
+    const heldState = await dst.inbox.peekState();
+    assert.equal(heldState?.github, undefined, "no finish while source writer is busy");
+    assert.equal(heldState?.githubMove?.moveId, incoming.moveId, "evidence preserved");
+    assert.ok(heldState?.discord, "unrelated provider not blocked by GitHub hold");
+  } finally { await held.close(); }
+  await dst.shutdown({});
+  await dst.start();
+  assert.ok((await dst.inbox.peekState())?.github, "finishes once source writer is released");
+  assert.equal((await src.inbox.peekState())?.githubMove, undefined);
+});
+
+test("GitHub repair: incoming-only discards exact preparation; changed source holds", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-prep-src");
+  const dst = h.session("f1-prep-dst");
+  const binding = state("f1-prep-src", src.file, false).github;
+  const { incoming } = ghMarkers(h.dir, { id: "f1-prep-src", file: src.file }, { id: "f1-prep-dst", file: dst.file }, binding);
+  await src.inbox.saveState(state("f1-prep-src", src.file, false));
+  await dst.inbox.saveState({ ...state("f1-prep-dst", dst.file, false), github: undefined, githubMove: incoming });
+  await dst.start();
+  const discarded = await dst.inbox.peekState();
+  assert.equal(discarded?.githubMove, undefined, "uncommitted preparation discarded");
+  assert.equal(discarded?.github, undefined);
+  assert.ok((await src.inbox.peekState())?.github, "source binding unchanged");
+  // Changed source binding: fingerprint mismatch must hold, not discard or finish.
+  const src2 = h.session("f1-changed-src");
+  const dst2 = h.session("f1-changed-dst");
+  const pair = ghMarkers(h.dir, { id: "f1-changed-src", file: src2.file }, { id: "f1-changed-dst", file: dst2.file }, binding);
+  const changed = state("f1-changed-src", src2.file, false);
+  changed.github.config.handle = "@changed";
+  await src2.inbox.saveState(changed);
+  await dst2.inbox.saveState({ ...state("f1-changed-dst", dst2.file, false), github: undefined, githubMove: pair.incoming });
+  await dst2.start();
+  const heldState = await dst2.inbox.peekState();
+  assert.equal(heldState?.github, undefined);
+  assert.equal(heldState?.githubMove?.moveId, pair.moveId, "changed source: evidence preserved, no blind finish");
+});
+
+test("GitHub repair: source changed during awaited discovery holds without finishing", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-disc-src");
+  const dst = h.session("f1-disc-dst");
+  dst.setCwd(join(h.dir, "elsewhere"));
+  const binding = state("f1-disc-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f1-disc-src", file: src.file }, { id: "f1-disc-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f1-disc-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f1-disc-dst", dst.file, false), github: undefined, githubMove: incoming });
+  const discover = t.mock.method(h.github, "discover", async () => {
+    // Concurrent source-side change while discovery is awaited (direct write
+    // simulates a writer that bypassed the fence; re-read must catch it).
+    const current = await src.inbox.peekState();
+    const revived = state("f1-disc-src", src.file, false);
+    revived.github.config.handle = "@revived";
+    await src.inbox.saveState({ ...current!, github: revived.github, githubMove: undefined });
+    return repository;
+  });
+  await dst.start();
+  assert.equal(discover.mock.calls.length, 1);
+  const heldState = await dst.inbox.peekState();
+  assert.equal(heldState?.github, undefined, "changed during discovery: no finish");
+  assert.equal(heldState?.githubMove?.moveId, incoming.moveId, "evidence preserved");
+  assert.equal((await src.inbox.peekState())?.github?.config.handle, "@revived", "source change not overwritten");
+});
+
+test("GitHub repair: unresolved incoming marker is not a vacant slot for another switch", async t => {
+  const h = await harness(t);
+  const dst = h.session("f1-guard-dst");
+  const ghost = { id: "f1-ghost-src", file: join(h.dir, "f1-ghost-src.jsonl") };
+  const binding = state("f1-ghost-src", ghost.file, false).github;
+  const { incoming } = ghMarkers(h.dir, { id: "f1-ghost-src", file: ghost.file }, { id: "f1-guard-dst", file: dst.file }, binding);
+  await dst.inbox.saveState({ ...state("f1-guard-dst", dst.file, false), github: undefined, githubMove: incoming });
+  const src2 = h.session("f1-guard-src2");
+  await src2.inbox.saveState(state("f1-guard-src2", src2.file, false));
+  await src2.start();
+  await src2.shutdown({ reason: "new", targetSessionFile: dst.file });
+  await dst.start({ reason: "new", previousSessionFile: src2.file });
+  const after = await dst.inbox.peekState();
+  assert.equal(after?.github, undefined, "switch did not install over unresolved evidence");
+  assert.equal(after?.githubMove?.moveId, incoming.moveId, "original marker preserved");
+  assert.ok((await src2.inbox.peekState())?.github, "second source keeps its binding");
+});
+
+test("GitHub repair: completed destination cleans matching source, then onward switch is clean", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-done-src");
+  const dst = h.session("f1-done-dst");
+  const binding = state("f1-done-src", src.file, false).github;
+  const { outgoing, moveId } = ghMarkers(h.dir, { id: "f1-done-src", file: src.file }, { id: "f1-done-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f1-done-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f1-done-dst", dst.file, false),
+    github: { ...binding, activatedAt: "2026-01-03T00:00:00.000Z", checkpoints: {}, moveId, moveSourceId: "f1-done-src", moveSourceFile: src.file } });
+  await dst.start();
+  assert.equal((await src.inbox.peekState())?.githubMove, undefined, "completed destination cleaned matching source");
+  assert.equal((await dst.inbox.peekState())?.github?.moveId, undefined, "completion receipt retired once cleanup confirmed");
+  const third = h.session("f1-done-third");
+  await dst.shutdown({ reason: "new", targetSessionFile: third.file });
+  await third.start({ reason: "new", previousSessionFile: dst.file });
+  const onward = await third.inbox.peekState();
+  assert.ok(onward?.github, "onward switch after cleanup installs in third session");
+  assert.notEqual(onward.github.moveId, moveId);
+  assert.equal(onward.github.moveSourceId, "f1-done-dst");
+  assert.equal((await dst.inbox.peekState())?.github, undefined);
+});
+
+test("session switch: Slack with unresolved staged events stays in source", async t => {
+  const h = await harness(t);
+  const accounts = new SlackAccounts(h.dir);
+  t.mock.method(SlackClient.prototype, "request", async (...[method, options]: Parameters<SlackClient["request"]>) => {
+    options.fence();
+    switch (method) {
+      case "auth.test": return { team_id: "T1", bot_id: "B1", user_id: "U1" };
+      case "bots.info": return { bot: { id: "B1", app_id: "A1", user_id: "U1", deleted: false, name: "Orbit" } };
+      case "users.info": return { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false } };
+      case "conversations.info": return { channel: { id: "D1", is_im: true, is_archived: false, user: "U2" } };
+      default: throw new Error(method);
+    }
+  });
+  t.mock.method(SlackClient.prototype, "socket", async () => ({ async stop() {} }));
+  await accounts.importTokens("xoxb-fixture", "xapp-fixture", {});
+  const source = h.session("f1-slack-src");
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot("T1-A1"), { sessionId: "f1-slack-src", sessionFile: source.file }, {
+    operatorId: "U2", senderIds: [], channels: [{ channelId: "D1", mode: "addressed" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: true,
+  });
+  const slackState: ProviderState = { version: 6, sessionId: "f1-slack-src", sessionFile: source.file, messages: {}, replies: {}, reactionTargets: {},
+    slack: { active: true, config: slackConfig(claimed) } };
+  await source.inbox.saveState(slackState);
+  const target = { teamId: "T1", appId: "A1", channelId: "D1", ts: "1700000000.000001" };
+  const native = { target, kind: "message" as const, eventId: "Ev123456", addressed: false };
+  const stage = { ...native, assignmentId: claimed.reservation!.assignmentId, policyRevision: claimed.configuration.revision,
+    credentialGeneration: claimed.generation, id: slackEventId(native), actor: { user: "U2" }, body: "staged note" };
+  assert.equal(await source.inbox.stageSlack(slackState as never, stage, () => true), "staged");
+  await source.start();
+  const dest = h.session("f1-slack-dst");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  assert.equal((await dest.inbox.peekState())?.slack, undefined, "Slack stayed behind");
+  const sourceAfter = await source.inbox.peekState();
+  assert.ok(sourceAfter?.slack && Object.keys(sourceAfter.slackStages ?? {}).length === 1, "staged event preserved in source");
+  assert.ok(dest.notifications.some(message => message.includes("staged")), "skip explained locally: " + dest.notifications.join(" | "));
+});
+
+test("GitHub cleanup: mismatched outgoing marker is preserved, not cleared by moveId alone", async t => {
+  const h = await harness(t);
+  const src = h.session("f2-src");
+  const dst = h.session("f2-dst");
+  const binding = state("f2-src", src.file, false).github;
+  const { outgoing, moveId } = ghMarkers(h.dir, { id: "f2-src", file: src.file }, { id: "f2-dst", file: dst.file }, binding);
+  const mismatched = { ...outgoing, fingerprint: fingerprint("some-other-binding") };
+  await src.inbox.saveState({ ...state("f2-src", src.file, false), github: undefined, githubMove: mismatched });
+  await dst.inbox.saveState({ ...state("f2-dst", dst.file, false),
+    github: { ...binding, activatedAt: "2026-01-03T00:00:00.000Z", checkpoints: {}, moveId, moveSourceId: "f2-src", moveSourceFile: src.file } });
+  await dst.start();
+  assert.equal((await src.inbox.peekState())?.githubMove?.moveId, moveId, "mismatched outgoing marker preserved");
+  assert.equal((await dst.inbox.peekState())?.github?.moveId, moveId, "completed destination binding untouched");
+  await dst.reportStatus();
+  assert.ok([...h.sent.map(message => String(message.text)), ...dst.notifications].some(text => text.includes("did not clear the source marker")),
+    "hold explained in /bot-status: " + [...h.sent.map(message => message.text), ...dst.notifications].join(" | "));
+});
+
+test("GitHub initial switch: source writer fence lost during discovery holds before preparation", async t => {
+  const h = await harness(t);
+  const src = h.session("f2-fence-src");
+  await src.inbox.saveState(state("f2-fence-src", src.file, false));
+  await src.start();
+  const dst = h.session("f2-fence-dst");
+  dst.setCwd(join(h.dir, "elsewhere"));
+  // Honest simulation: removing the held writer-lock directory makes the
+  // production fence() predicate fail, as writer theft/expiry would. The
+  // discovery mock is the seam that runs while the coordinator holds both
+  // writers; no inbox state is rewritten directly.
+  t.mock.method(h.github, "discover", async () => {
+    await rm(join(h.dir, "pi-bots", "sessions", "f2-fence-src", "writer.lock"), { recursive: true, force: true });
+    return repository;
+  });
+  await src.shutdown({ reason: "new", targetSessionFile: dst.file });
+  await dst.start({ reason: "new", previousSessionFile: src.file });
+  const after = await dst.inbox.peekState();
+  assert.equal(after?.github, undefined);
+  assert.equal(after?.githubMove, undefined, "held before any preparation write");
+  assert.ok((await src.inbox.peekState())?.github, "source configuration intact");
+  assert.ok(dst.notifications.some(message => message.includes("writer changed")), "explained locally: " + dst.notifications.join(" | "));
+});
+
+test("GitHub initial switch: busy source writer skips GitHub only", async t => {
+  const h = await harness(t);
+  const src = h.session("f2-busy-src");
+  await src.inbox.saveState(state("f2-busy-src", src.file, false));
+  await src.start();
+  const dst = h.session("f2-busy-dst");
+  const discordBinding = { active: false, config: { botId: "101", applicationId: "102", assignmentId: randomUUID(),
+    credentialGeneration: randomUUID(), policyRevision: randomUUID(), operatorId: "103", senderIds: [], channels: [],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false } };
+  await dst.inbox.saveState({ ...state("f2-busy-dst", dst.file, false), github: undefined, discord: discordBinding });
+  await src.shutdown({ reason: "new", targetSessionFile: dst.file });
+  const held = await src.inbox.claimWriter();
+  try {
+    await dst.start({ reason: "new", previousSessionFile: src.file });
+    const after = await dst.inbox.peekState();
+    assert.equal(after?.github, undefined);
+    assert.equal(after?.githubMove, undefined);
+    assert.ok(after?.discord, "unrelated provider unaffected");
+    assert.ok((await src.inbox.peekState())?.github);
+  } finally { await held.close(); }
+});
+
+test("GitHub switch fault at detach write: source intact, destination preparation removed", async t => {
+  const h = await harness(t);
+  const src = h.session("f2-detach-src");
+  await src.inbox.saveState(state("f2-detach-src", src.file, false));
+  await src.start();
+  const dst = h.session("f2-detach-dst");
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f2-detach-src" && next.githubMove?.direction === "outgoing") {
+      injected = true;
+      throw new Error("injected detach failure");
+    }
+    return saveState.call(this, next, fence);
+  });
+  await src.shutdown({ reason: "new", targetSessionFile: dst.file });
+  await dst.start({ reason: "new", previousSessionFile: src.file });
+  assert.ok(injected);
+  assert.ok((await src.inbox.peekState())?.github, "no configuration lost: source binding intact");
+  const after = await dst.inbox.peekState();
+  assert.equal(after?.github, undefined);
+  assert.equal(after?.githubMove, undefined, "uncommitted preparation removed after detach failure");
+});
+
+test("GitHub switch fault at completion write: markers retained, restart repair finishes", async t => {
+  const h = await harness(t);
+  const src = h.session("f2-complete-src");
+  await src.inbox.saveState(state("f2-complete-src", src.file, false));
+  await src.start();
+  const dst = h.session("f2-complete-dst");
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f2-complete-dst" && next.github?.moveId) {
+      injected = true;
+      throw new Error("injected completion failure");
+    }
+    return saveState.call(this, next, fence);
+  });
+  await src.shutdown({ reason: "new", targetSessionFile: dst.file });
+  await dst.start({ reason: "new", previousSessionFile: src.file });
+  assert.ok(injected);
+  const heldDest = await dst.inbox.peekState();
+  assert.equal(heldDest?.github, undefined, "no blind completion");
+  assert.ok(heldDest?.githubMove?.direction === "incoming", "incoming evidence retained");
+  const heldSrc = await src.inbox.peekState();
+  assert.equal(heldSrc?.github, undefined);
+  assert.equal(heldSrc?.githubMove?.moveId, heldDest?.githubMove?.moveId, "paired markers retained, no duplicate owners");
+  t.mock.restoreAll();
+  await dst.shutdown({});
+  await dst.start();
+  const repaired = await dst.inbox.peekState();
+  assert.ok(repaired?.github?.moveId, "repair finishes after restart");
+  assert.equal((await src.inbox.peekState())?.githubMove, undefined);
+});
+
+test("GitHub switch fault at source cleanup write: source-side repair clears after completion", async t => {
+  const h = await harness(t);
+  const src = h.session("f2-cleanup-src");
+  await src.inbox.saveState(state("f2-cleanup-src", src.file, false));
+  await src.start();
+  const dst = h.session("f2-cleanup-dst");
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f2-cleanup-src" && next.github === undefined && next.githubMove === undefined) {
+      injected = true;
+      throw new Error("injected cleanup failure");
+    }
+    return saveState.call(this, next, fence);
+  });
+  await src.shutdown({ reason: "new", targetSessionFile: dst.file });
+  await dst.start({ reason: "new", previousSessionFile: src.file });
+  assert.ok(injected);
+  const destAfter = await dst.inbox.peekState();
+  assert.ok(destAfter?.github?.moveId, "destination completion stands");
+  assert.ok((await src.inbox.peekState())?.githubMove, "outgoing marker retained after cleanup failure");
+  t.mock.restoreAll();
+  await src.start();
+  assert.equal((await src.inbox.peekState())?.githubMove, undefined, "source-side repair clears matching outgoing");
+  assert.ok((await dst.inbox.peekState())?.github?.moveId, "destination binding unaffected");
+});
+
+test("GitHub cleanup: local writer fence lost during completed-destination cleanup preserves source marker", async t => {
+  const h = await harness(t);
+  const src = h.session("f3-done-src");
+  const dst = h.session("f3-done-dst");
+  const binding = state("f3-done-src", src.file, false).github;
+  const { outgoing, moveId } = ghMarkers(h.dir, { id: "f3-done-src", file: src.file }, { id: "f3-done-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f3-done-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f3-done-dst", dst.file, false),
+    github: { ...binding, activatedAt: "2026-01-03T00:00:00.000Z", checkpoints: {}, moveId, moveSourceId: "f3-done-src", moveSourceFile: src.file } });
+  // Seam: at the cleanup write, remove the destination writer lock so the
+  // production local-fence predicate fails inside the atomic write.
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f3-done-src" && next.githubMove === undefined && next.github === undefined) {
+      injected = true;
+      await rm(join(h.dir, "pi-bots", "sessions", "f3-done-dst", "writer.lock"), { recursive: true, force: true });
+    }
+    return saveState.call(this, next, fence);
+  });
+  await dst.start();
+  assert.ok(injected);
+  assert.equal((await src.inbox.peekState())?.githubMove?.moveId, moveId, "source marker preserved on local fence loss");
+  assert.equal((await dst.inbox.peekState())?.github?.moveId, moveId, "destination binding intact");
+  await dst.reportStatus();
+  assert.ok([...h.sent.map(message => String(message.text)), ...dst.notifications].some(text => text.includes("did not clear the source marker")),
+    "hold explained: " + [...h.sent.map(message => message.text), ...dst.notifications].join(" | "));
+});
+
+test("GitHub cleanup: local writer fence lost during paired repair cleanup preserves source marker", async t => {
+  const h = await harness(t);
+  const src = h.session("f3-pair-src");
+  const dst = h.session("f3-pair-dst");
+  const binding = state("f3-pair-src", src.file, false).github;
+  const { incoming, outgoing, moveId } = ghMarkers(h.dir, { id: "f3-pair-src", file: src.file }, { id: "f3-pair-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f3-pair-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f3-pair-dst", dst.file, false), github: undefined, githubMove: incoming });
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f3-pair-src" && next.githubMove === undefined && next.github === undefined) {
+      injected = true;
+      await rm(join(h.dir, "pi-bots", "sessions", "f3-pair-dst", "writer.lock"), { recursive: true, force: true });
+    }
+    return saveState.call(this, next, fence);
+  });
+  await dst.start();
+  assert.ok(injected);
+  assert.equal((await dst.inbox.peekState())?.github?.moveId, moveId, "completion stands");
+  assert.equal((await src.inbox.peekState())?.githubMove?.moveId, moveId, "source marker preserved on local fence loss during cleanup");
+  await dst.reportStatus();
+  assert.ok([...h.sent.map(message => String(message.text)), ...dst.notifications].some(text => text.includes("cleanup kept its marker")),
+    "hold explained: " + [...h.sent.map(message => message.text), ...dst.notifications].join(" | "));
+});
+
+test("GitHub initial switch: source fence lost after detach holds completion with markers retained", async t => {
+  const h = await harness(t);
+  const src = h.session("f3-detach-src");
+  await src.inbox.saveState(state("f3-detach-src", src.file, false));
+  await src.start();
+  const dst = h.session("f3-detach-dst");
+  // Seam: after the detach write lands, remove the source writer lock so
+  // the production both-writer fence fails before completion.
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    const result = await saveState.call(this, next, fence);
+    if (!injected && next.sessionId === "f3-detach-src" && next.githubMove?.direction === "outgoing") {
+      injected = true;
+      await rm(join(h.dir, "pi-bots", "sessions", "f3-detach-src", "writer.lock"), { recursive: true, force: true });
+    }
+    return result;
+  });
+  await src.shutdown({ reason: "new", targetSessionFile: dst.file });
+  await dst.start({ reason: "new", previousSessionFile: src.file });
+  assert.ok(injected);
+  const destAfter = await dst.inbox.peekState();
+  assert.equal(destAfter?.github, undefined, "no blind completion after source fence loss");
+  assert.ok(destAfter?.githubMove?.direction === "incoming", "incoming marker retained");
+  const srcAfter = await src.inbox.peekState();
+  assert.equal(srcAfter?.github, undefined);
+  assert.equal(srcAfter?.githubMove?.moveId, destAfter?.githubMove?.moveId, "paired markers retained for repair, no duplicate owners");
+  assert.ok(dst.notifications.some(message => message.includes("markers retained")), "explained locally: " + dst.notifications.join(" | "));
+});
+
+test("session switch: missing Discord registration skips only Discord, GitHub still moves", async t => {
+  const h = await harness(t);
+  const accounts = new DiscordAccounts(h.dir);
+  const user = { id: "101", username: "local", bot: true };
+  const application = { id: "102", bot: user };
+  await accounts.importToken("test-only", async () => ({ user, application }));
+  const source = h.session("f5-src");
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot(user.id), { sessionId: "f5-src", sessionFile: source.file }, {
+    operatorId: "103", senderIds: [], channels: [{ channelId: "201", mode: "all" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false,
+  });
+  const srcState = state("f5-src", source.file, false);
+  srcState.discord = { active: false, config: discordConfig(claimed) };
+  await source.inbox.saveState(srcState);
+  await source.start();
+  const dest = h.session("f5-dst");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  // Registration disappears before the destination starts.
+  await rm(join(h.dir, "pi-bots", "discord", "account-101"));
+  await rm(join(h.dir, "pi-bots", "discord", "config-101"));
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  const after = await dest.inbox.peekState();
+  assert.ok(after?.github, "unrelated GitHub provider still moved");
+  assert.equal(after?.discord, undefined);
+  assert.ok(!dest.notifications.some(message => message.includes("Inbox storage failed")), "no shared storage failure");
+  assert.ok(dest.notifications.some(message => message.includes("registration unavailable")), "skip explained: " + dest.notifications.join(" | "));
+});
+
+test("session switch notice: pending work on same-directory move is reported, clean switch stays quiet", async t => {
+  const h = await harness(t);
+  const source = h.session("f3-notice-src");
+  const saved = state("f3-notice-src", source.file, true);
+  await source.inbox.acceptGitHub(saved, original("pending-1"));
+  saved.github.active = false;
+  await source.inbox.saveState(saved);
+  await source.start();
+  const dest = h.session("f3-notice-dst");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  assert.ok((await dest.inbox.peekState())?.github, "binding followed");
+  assert.ok(dest.notifications.some(message => message.includes("1 pending")), "pending work reported despite same-directory success: " + dest.notifications.join(" | "));
+  assert.ok(dest.notifications.some(message => message.includes("no saved transcript")), "no /resume promise for unsaved transcript");
+});
+
+test("session switch notice: reviewed uncertain send does not count as needing review", async t => {
+  const h = await harness(t);
+  const source = h.session("f3-reviewed-src");
+  const saved = state("f3-reviewed-src", source.file, true);
+  await source.inbox.acceptGitHub(saved, original("reviewed-target"));
+  saved.github.active = false;
+  const intent = { provider: "github" as const, id: "intent", accountId: account.id, handle: saved.github.config.handle,
+    repository: { id: repository.id, nameWithOwner: repository.nameWithOwner }, thread: original("reply").thread,
+    destinationId: "issue-1", bodyDigest: digest("reply"), startedAt: saved.github.activatedAt, status: "publishing" as const };
+  saved.replies.intent = intent;
+  await source.inbox.saveState(saved);
+  await source.start(); // loadState downgrades publishing -> uncertain
+  const loaded = await source.inbox.peekState();
+  assert.equal(loaded?.replies.intent?.status, "uncertain");
+  await source.inbox.saveState({ ...loaded!, replies: { intent: { ...loaded!.replies.intent, reviewedAt: saved.github.activatedAt } } });
+  const dest = h.session("f3-reviewed-dst");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  assert.ok((await dest.inbox.peekState())?.github);
+  assert.ok(dest.notifications.some(message => message.includes("0 send/delivery to review")), "reviewed send excluded from review count: " + dest.notifications.join(" | "));
+});
+
+test("GitHub repair: source-side resolution when destination transcript never materialized", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-dead-src");
+  const dst = h.session("f1-dead-dst");
+  const binding = state("f1-dead-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f1-dead-src", file: src.file }, { id: "f1-dead-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f1-dead-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f1-dead-dst", dst.file, false), github: undefined, githubMove: incoming });
+  assert.equal(fsSync.existsSync(dst.file), false);
+  await src.start();
+  const restored = await src.inbox.peekState();
+  assert.ok(restored?.github, "original scope restored in source");
+  assert.deepEqual(restored.github.checkpoints, {}, "fresh cutoff on restore, no replay");
+  assert.equal(restored.githubMove, undefined);
+  assert.equal((await dst.inbox.peekState())?.githubMove, undefined, "preparation invalidated");
+  assert.ok(src.notifications.some(message => message.includes("restored to this session")));
+  // Delayed destination cannot activate the same binding afterward.
+  await dst.start();
+  const delayed = await dst.inbox.peekState();
+  assert.equal(delayed?.github, undefined);
+  assert.equal(delayed?.githubMove, undefined);
+});
+
+test("GitHub repair: saved destination transcript holds instead of source-side restore", async t => {
+  const h = await harness(t);
+  const src = h.session("f1-saved-src");
+  const dst = h.session("f1-saved-dst");
+  const binding = state("f1-saved-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f1-saved-src", file: src.file }, { id: "f1-saved-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f1-saved-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f1-saved-dst", dst.file, false), github: undefined, githubMove: incoming });
+  await writeFile(dst.file, JSON.stringify({ type: "session", id: "f1-saved-dst" }) + "\n");
+  await src.start();
+  assert.equal((await src.inbox.peekState())?.github, undefined, "no restore when destination is resumable");
+  assert.ok((await src.inbox.peekState())?.githubMove, "evidence preserved");
+  await dst.start();
+  assert.ok((await dst.inbox.peekState())?.github, "destination repair finishes normally");
+});
+
+test("GitHub switch fault at cleanup then B->C before reopening A: A ends clean and usable", async t => {
+  const h = await harness(t);
+  const a = h.session("f2-chain-a");
+  await a.inbox.saveState(state("f2-chain-a", a.file, false));
+  await a.start();
+  const b = h.session("f2-chain-b");
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f2-chain-a" && next.github === undefined && next.githubMove === undefined) {
+      injected = true;
+      throw new Error("injected cleanup failure");
+    }
+    return saveState.call(this, next, fence);
+  });
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  assert.ok(injected);
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "A->B completed");
+  assert.ok((await a.inbox.peekState())?.githubMove, "A outgoing retained after cleanup fault");
+  t.mock.restoreAll();
+  // Toggle B's mutable active flag through the coordinator, then switch
+  // B->C before reopening A: pre-cleanup resolves A under writers using
+  // the stable receipt (excludes the active flag).
+  await b.command("bot");
+  assert.equal((await b.inbox.peekState())?.github?.active, true);
+  const c = h.session("f2-chain-c");
+  await b.shutdown({ reason: "new", targetSessionFile: c.file });
+  await c.start({ reason: "new", previousSessionFile: b.file });
+  assert.ok((await c.inbox.peekState())?.github, "B->C completed");
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A cleaned during B->C pre-cleanup; notes=" + c.notifications.join(" | ") + " B=" + JSON.stringify((await b.inbox.peekState())?.github));
+  await a.start();
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined);
+  assert.ok(!a.notifications.some(message => message.includes("cleanup")), "no spurious cleanup warning on reopening A");
+  const usable = state("f2-chain-a", a.file, false);
+  await a.inbox.saveState(usable);
+  assert.ok((await a.inbox.peekState())?.github, "A slot usable for new configuration");
+});
+
+test("GitHub repair: tampered incoming scope is refused by both completion and source-side restore", async t => {
+  const h = await harness(t);
+  // Completion repair: widened sources in incoming.binding, identity unchanged.
+  const src = h.session("f4-tamper-src");
+  const dst = h.session("f4-tamper-dst");
+  const binding = state("f4-tamper-src", src.file, false).github;
+  const pair = ghMarkers(h.dir, { id: "f4-tamper-src", file: src.file }, { id: "f4-tamper-dst", file: dst.file }, binding);
+  const tampered = { ...pair.incoming, binding: { ...pair.incoming.binding!, config: { ...pair.incoming.binding!.config, sources: ["issue_comment" as const, "issue" as const] } } };
+  await src.inbox.saveState({ ...state("f4-tamper-src", src.file, false), github: undefined, githubMove: pair.outgoing });
+  await dst.inbox.saveState({ ...state("f4-tamper-dst", dst.file, false), github: undefined, githubMove: tampered });
+  await dst.start();
+  const heldDest = await dst.inbox.peekState();
+  assert.equal(heldDest?.github, undefined, "completion refused for tampered scope");
+  assert.equal(heldDest?.githubMove?.moveId, pair.moveId, "evidence preserved");
+  // Source-side restore: same tamper, destination transcript absent.
+  const src2 = h.session("f4-tamper-src2");
+  const dst2 = h.session("f4-tamper-dst2");
+  const pair2 = ghMarkers(h.dir, { id: "f4-tamper-src2", file: src2.file }, { id: "f4-tamper-dst2", file: dst2.file }, binding);
+  const tampered2 = { ...pair2.incoming, binding: { ...pair2.incoming.binding!, config: { ...pair2.incoming.binding!.config,
+    authors: [...pair2.incoming.binding!.config.authors, { id: "mallory", login: "mallory" }] } } };
+  await src2.inbox.saveState({ ...state("f4-tamper-src2", src2.file, false), github: undefined, githubMove: pair2.outgoing });
+  await dst2.inbox.saveState({ ...state("f4-tamper-dst2", dst2.file, false), github: undefined, githubMove: tampered2 });
+  await src2.start();
+  const heldSrc = await src2.inbox.peekState();
+  assert.equal(heldSrc?.github, undefined, "restore refused for tampered scope");
+  assert.equal(heldSrc?.githubMove?.moveId, pair2.moveId, "evidence preserved");
+});
+
+test("session switch: Discord secondary registry failure skips only Discord", async t => {
+  const h = await harness(t);
+  const accounts = new DiscordAccounts(h.dir);
+  const user = { id: "101", username: "local", bot: true };
+  const application = { id: "102", bot: user };
+  await accounts.importToken("test-only", async () => ({ user, application }));
+  const source = h.session("f4-disc-src");
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot(user.id), { sessionId: "f4-disc-src", sessionFile: source.file }, {
+    operatorId: "103", senderIds: [], channels: [{ channelId: "201", mode: "all" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false,
+  });
+  const srcState = state("f4-disc-src", source.file, false);
+  srcState.discord = { active: false, config: discordConfig(claimed) };
+  await source.inbox.saveState(srcState);
+  await source.start();
+  const dest = h.session("f4-disc-dst");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  const realReservation = DiscordAccounts.prototype.reservation;
+  let reservationCalls = 0;
+  t.mock.method(DiscordAccounts.prototype, "reservation", function (this: DiscordAccounts, botId: string, options?: { readOnly?: boolean }) {
+    if (++reservationCalls > 1) throw new Error("injected secondary registry failure");
+    return realReservation.call(this, botId, options);
+  });
+  t.mock.method(DiscordAccounts.prototype, "claimBinding", async () => { throw new Error("injected claim failure"); });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  const after = await dest.inbox.peekState();
+  assert.ok(after?.github, "unrelated GitHub provider still moved");
+  assert.equal(after?.discord, undefined, "prepared Discord projection removed, nothing half-moved");
+  assert.ok(!dest.notifications.some(message => message.includes("Inbox storage failed")), "registry error not reported as inbox failure");
+  assert.ok(dest.notifications.some(message => message.includes("registration unavailable")), "explained locally: " + dest.notifications.join(" | "));
+});
+
+test("session switch: Discord username lookup failure after commit does not fail the move", async t => {
+  const h = await harness(t);
+  const accounts = new DiscordAccounts(h.dir);
+  const user = { id: "101", username: "local", bot: true };
+  const application = { id: "102", bot: user };
+  await accounts.importToken("test-only", async () => ({ user, application }));
+  const source = h.session("f4-user-src");
+  const claimed = await accounts.claimBinding(accounts.bindingSnapshot(user.id), { sessionId: "f4-user-src", sessionFile: source.file }, {
+    operatorId: "103", senderIds: [], channels: [{ channelId: "201", mode: "all" }],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false,
+  });
+  const srcState = state("f4-user-src", source.file, false);
+  srcState.discord = { active: false, config: discordConfig(claimed) };
+  await source.inbox.saveState(srcState);
+  await source.start();
+  const dest = h.session("f4-user-dst");
+  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
+  t.mock.method(DiscordAccounts.prototype, "username", () => { throw new Error("injected username failure"); });
+  await dest.start({ reason: "new", previousSessionFile: source.file });
+  const after = await dest.inbox.peekState();
+  assert.ok(after?.discord, "Discord move stands despite label lookup failure");
+  assert.ok(after?.github);
+  assert.equal(accounts.reservation(user.id)?.sessionId, "f4-user-dst");
+  assert.ok(!dest.notifications.some(message => message.includes("Inbox storage failed")));
+});
+
+test("GitHub switch: immediate B->saved A return reuses held destination writer (ordinary)", async t => {
+  const h = await harness(t);
+  const a = h.session("f6-ret-a");
+  await a.inbox.saveState(state("f6-ret-a", a.file, false));
+  await a.start();
+  const b = h.session("f6-ret-b");
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  const inB = await b.inbox.peekState();
+  assert.ok(inB?.github?.moveId && inB.github.moveSourceId === "f6-ret-a", "B carries A's receipt");
+  const beforeReturn = Date.now();
+  await b.shutdown({ reason: "resume", targetSessionFile: a.file });
+  await a.start({ reason: "resume", previousSessionFile: b.file });
+  const backHome = await a.inbox.peekState();
+  assert.ok(backHome?.github, "GitHub returned to A");
+  assert.notEqual(backHome!.github!.moveId, inB!.github!.moveId, "fresh assignment evidence");
+  assert.ok(Date.parse(backHome!.github!.activatedAt) >= beforeReturn, "fresh cutoff at/after return move: " + backHome!.github!.activatedAt);
+  assert.ok(Date.parse(backHome!.github!.activatedAt) >= Date.parse(inB!.github!.activatedAt), "cutoff at/after B's window");
+  assert.equal(Date.parse(backHome!.github!.activatedAt) % 1000, 0, "next-second cutoff boundary");
+  assert.deepEqual(backHome!.github!.checkpoints, {}, "no checkpoint transfer on return");
+  assert.equal(backHome!.github!.priorScopes, undefined, "no inherited prior scopes");
+  assert.deepEqual(backHome!.reactionTargets, {}, "no inherited reaction targets");
+  assert.equal(backHome!.github!.moveSourceId, "f6-ret-b");
+  assert.equal((await b.inbox.peekState())?.github, undefined, "only A holds GitHub");
+  assert.ok(!a.notifications.some(message => message.includes("busy") || message.includes("cleanup is pending")), "no busy warning: " + a.notifications.join(" | "));
+});
+
+test("GitHub switch: B->saved A return after cleanup fault recovers via A restore", async t => {
+  const h = await harness(t);
+  const a = h.session("f6-fault-a");
+  await a.inbox.saveState(state("f6-fault-a", a.file, false));
+  await a.start();
+  const b = h.session("f6-fault-b");
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f6-fault-a" && next.github === undefined && next.githubMove === undefined) {
+      injected = true;
+      throw new Error("injected cleanup failure");
+    }
+    return saveState.call(this, next, fence);
+  });
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  assert.ok(injected);
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "B completed, receipt retained");
+  assert.ok((await a.inbox.peekState())?.githubMove, "A outgoing retained after fault");
+  t.mock.restoreAll();
+  const bActivatedAt = (await b.inbox.peekState())!.github!.activatedAt;
+  const beforeReturn = Date.now();
+  await b.shutdown({ reason: "resume", targetSessionFile: a.file });
+  await a.start({ reason: "resume", previousSessionFile: b.file });
+  const backHome = await a.inbox.peekState();
+  assert.ok(backHome?.github, "GitHub returned to A after fault");
+  assert.ok(Date.parse(backHome!.github!.activatedAt) >= beforeReturn, "fresh cutoff at/after return move: " + backHome!.github!.activatedAt);
+  assert.ok(Date.parse(backHome!.github!.activatedAt) >= Date.parse(bActivatedAt), "cutoff at/after B's window");
+  assert.equal(Date.parse(backHome!.github!.activatedAt) % 1000, 0, "next-second cutoff boundary");
+  assert.deepEqual(backHome!.github!.checkpoints, {}, "no checkpoint transfer on return");
+  assert.equal(backHome!.github!.priorScopes, undefined, "no inherited prior scopes");
+  assert.deepEqual(backHome!.reactionTargets, {}, "no inherited reaction targets");
+  assert.equal((await b.inbox.peekState())?.github, undefined, "only A holds GitHub");
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A outgoing marker resolved");
+  assert.ok(!a.notifications.some(message => message.includes("busy") || message.includes("cleanup is pending")));
+});
+
+async function receiptFixture(t: TestContext, prefix: string) {
+  const h = await harness(t);
+  const a = h.session(prefix + "-a");
+  const b = h.session(prefix + "-b");
+  const binding = state(prefix + "-a", a.file, false).github;
+  const pair = ghMarkers(h.dir, { id: prefix + "-a", file: a.file }, { id: prefix + "-b", file: b.file }, binding);
+  await a.inbox.saveState({ ...state(prefix + "-a", a.file, false), github: undefined, githubMove: pair.outgoing });
+  await b.inbox.saveState({ ...state(prefix + "-b", b.file, false),
+    github: { ...binding, activatedAt: "2026-01-03T00:00:00.000000Z", checkpoints: {}, moveId: pair.moveId, moveSourceId: prefix + "-a", moveSourceFile: a.file } });
+  return { h, a, b, pair };
+}
+
+test("GitHub disconnect after cleanup fault is deferred, then recovers via A", async t => {
+  const { a, b } = await receiptFixture(t, "f6-disc");
+  const held = await a.inbox.claimWriter();
+  await b.start();
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "receipt retained while A busy");
+  let deferred = "";
+  let removed = false;
+  await b.configureScript(async (_draft, _save, remove) => {
+    try { removed = await remove!(); } catch (error) { deferred = String(error); }
+  });
+  assert.match(deferred, /deferred/);
+  assert.equal(removed, false);
+  assert.ok((await b.inbox.peekState())?.github, "binding preserved while deferred");
+  assert.ok((await a.inbox.peekState())?.githubMove, "A marker preserved");
+  await held.close();
+  await a.start();
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A repaired clean");
+  await b.start();
+  let removedAgain = false;
+  await b.configureScript(async (_draft, _save, remove) => { removedAgain = await remove!(); });
+  assert.ok(removedAgain);
+  assert.equal((await b.inbox.peekState())?.github, undefined);
+});
+
+test("GitHub handle change after cleanup fault is deferred, then recovers via A", async t => {
+  const { a, b } = await receiptFixture(t, "f6-handle");
+  const held = await a.inbox.claimWriter();
+  await b.start();
+  await b.configure({ handle: "@new" });
+  assert.equal((await b.inbox.peekState())?.github?.config.handle, "@bot", "handle unchanged while deferred");
+  assert.ok(b.notifications.some(message => message.includes("deferred")), "explained: " + b.notifications.join(" | "));
+  await held.close();
+  await a.start();
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined);
+  await b.start();
+  await b.configure({ handle: "@new" });
+  assert.equal((await b.inbox.peekState())?.github?.config.handle, "@new", "reconfiguration succeeds after recovery");
+});
+
+async function staleWriterLock(dir: string, sessionId: string, pid: number) {
+  const lockDir = join(dir, "pi-bots", "sessions", sessionId, "writer.lock");
+  const nonce = randomUUID();
+  await mkdir(lockDir, { recursive: true });
+  fsSync.chmodSync(lockDir, 0o700);
+  await writeFile(join(lockDir, nonce), JSON.stringify({ nonce, pid }), { mode: 0o600 });
+  return lockDir;
+}
+function deadPid() {
+  const child = spawnSync(process.execPath, ["-e", ""]);
+  assert.ok(child.pid);
+  return child.pid;
+}
+
+test("GitHub repair: stale destination writer lock of exact validated peer is recovered, restore proceeds", async t => {
+  const h = await harness(t);
+  const src = h.session("f6-stale-src");
+  const dst = h.session("f6-stale-dst");
+  const binding = state("f6-stale-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f6-stale-src", file: src.file }, { id: "f6-stale-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f6-stale-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f6-stale-dst", dst.file, false), github: undefined, githubMove: incoming });
+  // Crash simulation: destination process died after detach, leaving its
+  // writer.lock behind (dead pid, exact observed nonce) with no transcript.
+  await staleWriterLock(h.dir, "f6-stale-dst", deadPid());
+  src.confirmations.push(true);
+  await src.start();
+  assert.ok(src.confirmationTitles.some(title => title.includes("Recover stopped peer")));
+  const restored = await src.inbox.peekState();
+  assert.ok(restored?.github, "source-side restore reachable after stale peer recovery");
+  assert.equal(restored.githubMove, undefined);
+  assert.equal((await dst.inbox.peekState())?.githubMove, undefined, "preparation invalidated under recovered writer");
+  assert.equal(fsSync.existsSync(join(h.dir, "pi-bots", "sessions", "f6-stale-dst", "writer.lock")), false, "stale lock released after recovery");
+});
+
+test("GitHub repair: live destination writer is never recovered", async t => {
+  const h = await harness(t);
+  const src = h.session("f6-live-src");
+  const dst = h.session("f6-live-dst");
+  const binding = state("f6-live-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f6-live-src", file: src.file }, { id: "f6-live-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f6-live-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f6-live-dst", dst.file, false), github: undefined, githubMove: incoming });
+  const held = await dst.inbox.claimWriter();
+  try {
+    await src.start();
+    assert.equal((await src.inbox.peekState())?.github, undefined, "no restore while peer writer is live");
+    assert.ok((await src.inbox.peekState())?.githubMove, "evidence preserved");
+    assert.ok(held.fence(), "live peer lock untouched");
+  } finally { await held.close(); }
+});
+
+test("GitHub repair: stale lock with changed peer evidence is not recovered", async t => {
+  const h = await harness(t);
+  const src = h.session("f6-changed-src");
+  const dst = h.session("f6-changed-dst");
+  const binding = state("f6-changed-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f6-changed-src", file: src.file }, { id: "f6-changed-dst", file: dst.file }, binding);
+  const tampered = { ...incoming, binding: { ...incoming.binding!, config: { ...incoming.binding!.config, handle: "@other" } } };
+  await src.inbox.saveState({ ...state("f6-changed-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f6-changed-dst", dst.file, false), github: undefined, githubMove: tampered });
+  const lockDir = await staleWriterLock(h.dir, "f6-changed-dst", deadPid());
+  await src.start();
+  assert.equal((await src.inbox.peekState())?.github, undefined, "changed peer evidence: no restore");
+  assert.ok(fsSync.existsSync(lockDir), "stale lock left untouched on refusal");
+});
+
+test("GitHub settings in B immediately after A->B: direct disconnect and handle change without reopening", async t => {
+  const h = await harness(t);
+  const a = h.session("f7-direct-a");
+  await a.inbox.saveState(state("f7-direct-a", a.file, false));
+  await a.start();
+  const b = h.session("f7-direct-b");
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "receipt present in B, no restart");
+  await b.configure({ handle: "@new" });
+  const afterHandle = await b.inbox.peekState();
+  assert.equal(afterHandle?.github?.config.handle, "@new", "handle change succeeded directly");
+  assert.equal(afterHandle?.github?.moveId, undefined, "receipt retired by settlement");
+  assert.ok(!b.notifications.some(message => message.includes("Inbox storage failed")), "no storage failure: " + b.notifications.join(" | "));
+  let removed = false;
+  await b.configureScript(async (_draft, _save, remove) => { removed = await remove!(); });
+  assert.ok(removed, "direct disconnect succeeded");
+  assert.equal((await b.inbox.peekState())?.github, undefined);
+  assert.ok(!b.notifications.some(message => message.includes("Inbox storage failed")));
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A clean");
+});
+
+test("GitHub receipt: repository reorder after cleanup fault keeps evidence provable", async t => {
+  const h = await harness(t);
+  const a = h.session("f7-reorder-a");
+  const savedA = state("f7-reorder-a", a.file, false);
+  savedA.github.config.repositories = [
+    { id: "repo-x", nameWithOwner: "owner/x" },
+    { id: "repo-y", nameWithOwner: "owner/y" },
+  ];
+  await a.inbox.saveState(savedA);
+  await a.start();
+  const b = h.session("f7-reorder-b");
+  const saveState = Inbox.prototype.saveState;
+  let injected = false;
+  t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+    if (!injected && next.sessionId === "f7-reorder-a" && next.github === undefined && next.githubMove === undefined) {
+      injected = true;
+      throw new Error("injected cleanup failure");
+    }
+    return saveState.call(this, next, fence);
+  });
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  assert.ok(injected);
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "receipt retained after fault");
+  t.mock.restoreAll();
+  t.mock.method(h.github, "repository", async (nameWithOwner: string) => ({
+    id: nameWithOwner === "owner/x" ? "repo-x" : "repo-y", nameWithOwner, discussionsEnabled: false,
+  }));
+  await b.configure({ repositories: [
+    { id: "repo-y", nameWithOwner: "owner/y" },
+    { id: "repo-x", nameWithOwner: "owner/x" },
+  ] });
+  const reordered = await b.inbox.peekState();
+  assert.deepEqual(reordered?.github?.config.repositories.map(r => r.id), ["repo-y", "repo-x"], "distinct-ID reorder applied");
+  assert.ok(reordered?.github?.moveId, "receipt preserved through reorder (canonical identity)");
+  await a.start();
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A cleanup provable after reorder");
+});
+
+test("GitHub repair: declined peer-lock confirmation leaves lock and evidence intact", async t => {
+  const h = await harness(t);
+  const src = h.session("f7-decline-src");
+  const dst = h.session("f7-decline-dst");
+  const binding = state("f7-decline-src", src.file, false).github;
+  const { incoming, outgoing } = ghMarkers(h.dir, { id: "f7-decline-src", file: src.file }, { id: "f7-decline-dst", file: dst.file }, binding);
+  await src.inbox.saveState({ ...state("f7-decline-src", src.file, false), github: undefined, githubMove: outgoing });
+  await dst.inbox.saveState({ ...state("f7-decline-dst", dst.file, false), github: undefined, githubMove: incoming });
+  const lockDir = await staleWriterLock(h.dir, "f7-decline-dst", deadPid());
+  src.confirmations.push(false);
+  await src.start();
+  assert.ok(src.confirmationTitles.some(title => title.includes("Recover stopped peer")));
+  assert.ok(fsSync.existsSync(lockDir), "lock intact after decline");
+  assert.equal((await src.inbox.peekState())?.github, undefined, "no restore without confirmation");
+  assert.ok((await src.inbox.peekState())?.githubMove, "evidence preserved");
+});
+
+test("GitHub direct disconnect in B immediately after A->B settles outstanding receipt and retains unrelated state", async t => {
+  const h = await harness(t);
+  const a = h.session("f7-disc-direct-a");
+  await a.inbox.saveState(state("f7-disc-direct-a", a.file, false));
+  await a.start();
+  const b = h.session("f7-disc-direct-b");
+  const discordBinding = { active: false, config: { botId: "101", applicationId: "102", assignmentId: randomUUID(),
+    credentialGeneration: randomUUID(), policyRevision: randomUUID(), operatorId: "103", senderIds: [], channels: [],
+    writesEnabled: true, uploadsEnabled: false, activityEnabled: false } };
+  await b.inbox.saveState({ ...state("f7-disc-direct-b", b.file, false), github: undefined, discord: discordBinding });
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "receipt still outstanding in B, no restart");
+  let removed = false;
+  await b.configureScript(async (_draft, _save, remove) => { removed = await remove!(); });
+  assert.ok(removed, "direct disconnect succeeded with receipt outstanding");
+  const after = await b.inbox.peekState();
+  assert.equal(after?.github, undefined);
+  assert.deepEqual(after?.discord, discordBinding, "unrelated Discord binding retained untouched");
+  assert.ok(!b.notifications.some(message => message.includes("Inbox storage failed")), "no storage failure: " + b.notifications.join(" | "));
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A clean after settlement");
+});
+
+test("GitHub deferred disconnect keeps active listener polling until settlement succeeds", async t => {
+  let scans = 0;
+  const h = await harness(t, async () => { scans++; return noMessages; });
+  const a = h.session("f8-live-a");
+  const b = h.session("f8-live-b");
+  const binding = state("f8-live-a", a.file, false).github;
+  const pair = ghMarkers(h.dir, { id: "f8-live-a", file: a.file }, { id: "f8-live-b", file: b.file }, binding);
+  await a.inbox.saveState({ ...state("f8-live-a", a.file, false), github: undefined, githubMove: pair.outgoing });
+  const liveBinding = { ...binding, active: true, activatedAt: "2026-01-03T00:00:00.000000Z", checkpoints: {},
+    config: { ...binding.config, pollIntervalSeconds: 1 }, moveId: pair.moveId, moveSourceId: "f8-live-a", moveSourceFile: a.file };
+  await b.inbox.saveState({ ...state("f8-live-b", b.file, false), github: liveBinding });
+  const held = await a.inbox.claimWriter();
+  await b.start();
+  await waitFor(() => scans >= 1 ? true : undefined);
+  assert.ok((await b.inbox.peekState())?.github?.moveId, "receipt retained while A busy");
+  let deferred = "";
+  await b.configureScript(async (_draft, _save, remove) => {
+    try { await remove!(); } catch (error) { deferred = String(error); }
+  });
+  assert.match(deferred, /deferred/);
+  const afterDefer = await b.inbox.peekState();
+  assert.equal(afterDefer?.github?.active, true, "binding still active after deferral");
+  assert.ok(afterDefer?.github?.moveId, "receipt intact after deferral");
+  const scansAtDeferral = scans;
+  // Two further cycles (not one): a single increase could be one in-flight
+  // poll finishing after deferral; a second proves the timer itself lives.
+  await waitFor(() => scans > scansAtDeferral + 1 ? true : undefined);
+  assert.ok(!b.notifications.some(message => message.includes("Inbox storage failed")));
+  await held.close();
+  let removed = false;
+  await b.configureScript(async (_draft, _save, remove) => { removed = await remove!(); });
+  assert.ok(removed, "retry succeeds after A released");
+  assert.equal((await b.inbox.peekState())?.github, undefined, "binding removed on successful retry");
+  assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A clean after settlement");
 });

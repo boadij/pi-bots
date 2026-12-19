@@ -31,7 +31,7 @@ import {
 import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.ts";
 import {
   githubEnvelope, type GlobalSettings, type IncomingMessage, type GitHubRecord, type GitHubReply, sameThread, reactionReply,
-  matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubReply,
+  matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubMoveMarker, validateGitHubReply,
   validateGitHubRecord, githubAttachmentReferences, githubAttachmentBytes, type GitHubAttachment,
 } from "../github/model.ts";
 import { githubContextHistory, GitHubContextIndex, type GitHubContextGroup } from "../github/context.ts";
@@ -394,10 +394,14 @@ export class Inbox {
     if (!object(state)) throw new Error("Invalid inbox state");
     if (state.version !== 6) throw new UnsupportedInboxVersion();
     if (!object(state.messages)) throw new Error("Invalid inbox state");
-    if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "discord", "slack", "slackStages", "messages", "replies", "reactionTargets")) {
+    if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "discord", "slack", "slackStages", "githubMove", "messages", "replies", "reactionTargets")) {
       throw new Error("Invalid inbox state");
     }
     validateGitHubBinding(state.github);
+    validateGitHubMoveMarker(state.githubMove);
+    // A move marker is completion/incoming evidence, never a second runnable
+    // binding: incoming precedes installation and outgoing follows removal.
+    if (state.githubMove !== undefined && state.github !== undefined) throw new Error("Invalid GitHub move state");
     validateTelegramBinding(state.telegram);
     validateDiscordBinding(state.discord);
     validateSlackBinding(state.slack);

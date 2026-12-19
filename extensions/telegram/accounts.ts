@@ -257,9 +257,11 @@ export class TelegramAccounts {
 
   /** New assignment or explicitly confirmed move, including a held operation. */
   async claimBinding(botId: string, destination: Omit<TelegramOwner, 'assignmentId'>, snapshot: ReturnType<TelegramAccounts['bindingSnapshot']>, signal?: AbortSignal, setup?: ManagedTelegramSetup,
-    transition?: { validate(): Promise<void>; replace?: TelegramReplacement }) {
+    transition?: { validate(): Promise<void>; replace?: TelegramReplacement }, assignmentId?: string) {
     const observed = snapshot.reservation;
-    const next = ownerOf({ ...destination, assignmentId: randomUUID() });
+    // Automatic_switch moves supply the UUID prepared in the destination
+    // projection before this commit; interactive claims mint their own.
+    const next = ownerOf({ ...destination, assignmentId: assignmentId ?? randomUUID() });
     return this.#store.mutateRuntime(async () => {
       const account = this.#agent(botId);
       const verifiedSetup = () => {

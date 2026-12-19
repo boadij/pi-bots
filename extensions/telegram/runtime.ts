@@ -1189,7 +1189,7 @@ export async function assignedTelegram(b: SessionRuntime, botId: string, assignm
   return hasTelegram(saved) && saved.telegram.config.botId === botId && saved.telegram.config.assignmentId === assignment.assignmentId ? saved : undefined;
 }
 
-function freshTelegramScope(config: TelegramConfig, at: string): TelegramConfig {
+export function freshTelegramScope(config: TelegramConfig, at: string): TelegramConfig {
   const floor = (value: string) => Date.parse(value) > Date.parse(at) ? value : at;
   const floors = (entries: Record<string, string>) => Object.fromEntries(Object.entries(entries).map(([id, value]) => [id, floor(value)]));
   const { conversationReception, peerReception } = config;

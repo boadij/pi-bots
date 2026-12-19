@@ -8,7 +8,7 @@ import {
 import {
   SOURCE_KINDS, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
   matchesThreadScope, sameThread, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
-  sameContextScope, validAccountLogin, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
+  sameContextScope, validAccountLogin, canonicalRepositoryIds, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
   isGitHubContext, matchesReception, sameConversation, contextId, snapshotMaterial,
   githubAttachmentBytes, githubAttachmentReferences, type GitHubAttachment,
   type ReplyIntent, type SourceKind,
@@ -1001,10 +1001,21 @@ export function startPoll(b: SessionRuntime) {
 
 export async function removeGitHub(b: SessionRuntime, signal: AbortSignal) {
   if (!githubState(b)) return false;
-  stopPoll(b);
-  b.github.authEpoch++;
+  // Receipt-bearing disconnects settle first under serialization; polling
+  // is stopped only once settlement succeeds, so a deferred disconnect
+  // leaves the active listener running. No-receipt path fences promptly.
+  const receipt = !!b.state?.github?.moveId;
+  if (!receipt) { stopPoll(b); b.github.authEpoch++; }
   return b.coordinator.serialized(async () => {
     if (!b.coordinator.bound(b) || b.blocked || signal.aborted || !githubState(b)) return false;
+    if (receipt) {
+      if (!await b.coordinator.settleGitHubReceipt(b)) {
+        throw new ConfigError("GitHub disconnect is deferred until its earlier move cleanup settles; reopen the source session first, then retry.");
+      }
+      if (signal.aborted || !githubState(b)) return false;
+      stopPoll(b);
+      b.github.authEpoch++;
+    }
     await b.coordinator.reconcile(b);
     if (!b.coordinator.bound(b) || b.blocked || signal.aborted) return false;
     const state = githubState(b)!;
@@ -1155,6 +1166,14 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         if (continuity !== "same") return continuity;
         guard();
         const previous = githubState(b);
+        // Never let configuration replace unresolved move evidence.
+        if (b.state?.githubMove) throw new ConfigError("An unfinished GitHub move must be resolved first; inspect /bot-status.");
+        const identityChanged = !!previous?.github.moveId && (previous.github.account.id !== account.id ||
+          config.handle !== previous.github.config.handle ||
+          JSON.stringify(canonicalRepositoryIds(previous.github.config.repositories)) !== JSON.stringify(canonicalRepositoryIds(config.repositories)));
+        if (identityChanged && !await b.coordinator.settleGitHubReceipt(b)) {
+          throw new ConfigError("GitHub settings change is deferred until its earlier move cleanup settles; reopen the source session first, then retry.");
+        }
         if (draft.contextEnabled && !config.contextSince) {
           config.contextSince = newContextGrant(b.state?.messages ?? {}, saved?.config.contextSince);
         }
@@ -1177,7 +1196,9 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         }
         const { reactionTargets, ...reception } = window;
         if (!await b.coordinator.commit(b, {
-          ...b.coordinator.sessionHistory(b), github: { accountLogin, account, active, config, ...reception },
+          ...b.coordinator.sessionHistory(b), github: { accountLogin, account, active, config, ...reception,
+            // Preserve any pending move receipt still present after settlement.
+            ...(b.state?.github?.moveId ? { moveId: b.state.github.moveId, moveSourceId: b.state.github.moveSourceId, moveSourceFile: b.state.github.moveSourceFile } : {}) },
           reactionTargets, messages,
         })) return;
         b.github.feedbackReservations.clear();

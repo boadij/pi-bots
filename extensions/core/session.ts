@@ -1,5 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { BotRegistry, matchesBotOwner, type BotOwner } from "./bot-ownership.ts";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { BotRegistry, matchesBotOwner, sameAssignment, type BotOwner } from "./bot-ownership.ts";
+import { fingerprint, publishSwitchTicket, type SwitchTicket } from "./session-switch.ts";
 import { DiscordAccounts, discordConfig, type DiscordSnapshot } from "../discord/accounts.ts";
 import { DiscordRuntime } from "../discord/runtime.ts";
 import { SlackRuntime } from "../slack/runtime.ts";
@@ -12,8 +16,10 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
-  startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup,
+  startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
+import { projectTelegramConfig } from "../telegram/model.ts";
+import { canonicalRepositoryIds, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
 
@@ -48,6 +54,9 @@ export type SessionRuntime = {
   blocked: boolean;
   problem?: string;
   holds: Map<string, string>;
+  switchNotice?: string;
+  switchHold?: string;
+  stopFailures?: Set<ProviderId>;
 };
 
 export class SessionCoordinator {
@@ -358,10 +367,14 @@ export class SessionCoordinator {
 
   private async stopReceivers(b: SessionRuntime, provider?: ProviderId) {
     await Promise.all([
-      (!provider || provider === "discord") && this.stopDiscord(b).catch(() =>
-        b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error")),
-      (!provider || provider === "slack") && this.stopSlack(b).catch(() =>
-        b.ctx.ui.notify("Slack shutdown failed. Check bot ownership before reconnecting.", "error")),
+      (!provider || provider === "discord") && this.stopDiscord(b).catch(() => {
+        (b.stopFailures ??= new Set()).add("discord");
+        b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error");
+      }),
+      (!provider || provider === "slack") && this.stopSlack(b).catch(() => {
+        (b.stopFailures ??= new Set()).add("slack");
+        b.ctx.ui.notify("Slack shutdown failed. Check bot ownership before reconnecting.", "error");
+      }),
     ]);
   }
 
@@ -458,7 +471,703 @@ export class SessionCoordinator {
     if (!b.state?.github && !b.state?.telegram && !b.state?.discord && !b.state?.slack) b.ctx.ui.notify("No listener configured.", "info");
   }
 
-  async start(ctx: ExtensionContext) {
+
+  private bindingFingerprints(state: ProviderState | undefined): Record<string, string> {
+    const out: Record<string, string> = {};
+    if (!state) return out;
+    if (state.github) out.github = fingerprint(state.github);
+    if (state.telegram) {
+      let reservation: BotOwner | undefined;
+      try { reservation = this.registry().reservation(state.telegram.config.botId); } catch { /* fingerprint records absence */ }
+      out.telegram = fingerprint({ binding: state.telegram, reservation });
+    }
+    if (state.discord) {
+      let reservation: BotOwner | undefined;
+      try { reservation = new DiscordAccounts(this.agentDir()).reservation(state.discord.config.botId); } catch { /* recorded below */ }
+      out.discord = fingerprint({ binding: state.discord, reservation });
+    }
+    if (state.slack) {
+      let reservation: BotOwner | undefined;
+      try { reservation = new SlackAccounts(this.agentDir()).reservation(slackAccountKey(state.slack.config)); } catch { /* recorded below */ }
+      out.slack = fingerprint({ binding: state.slack, reservation });
+    }
+    return out;
+  }
+
+  private githubSkeleton(binding: NonNullable<ProviderState["github"]>) {
+    return { account: binding.account, accountLogin: binding.accountLogin, active: binding.active, config: binding.config };
+  }
+
+  // Move receipt fingerprint covers identity only (account id, handle,
+  // repository ids), so pause/reconfigure touches on the destination cannot
+  // destroy completion proof; exactness comes from moveId + session fields.
+  private githubStableFingerprint(binding: { account: { id: string }; config: { handle: string; repositories: { id: string }[] } }) {
+    return fingerprint({ accountId: binding.account.id, handle: binding.config.handle,
+      repositories: canonicalRepositoryIds(binding.config.repositories) });
+  }
+
+  // Full-scope digest of the intended binding (mutable active excluded),
+  // stored at preparation and verified wherever marker.binding is trusted.
+  private githubScopeDigest(binding: { account: unknown; accountLogin?: string; config: unknown }) {
+    return fingerprint({ account: binding.account, accountLogin: binding.accountLogin, config: binding.config });
+  }
+
+  private async githubSwitchAllowed(b: SessionRuntime, binding: { account: { id: string }; accountLogin?: string; config: { repositories: { id: string; nameWithOwner: string }[] } }, sourceCwd: string) {
+    if (sourceCwd === b.ctx.cwd) return { ok: true as const };
+    const gh = this.createGithub(b.ctx.cwd);
+    let repo: { id: string; nameWithOwner: string };
+    try { repo = await gh.discover(b.life.signal); }
+    catch { return { ok: false as const, reason: "repository discovery failed in this directory" }; }
+    if (!binding.config.repositories.some(candidate => candidate.id === repo.id)) {
+      return { ok: false as const, reason: repo.nameWithOwner + " is not in the configured repositories" };
+    }
+    try {
+      const operation = await gh.pin(b.life.signal, binding.accountLogin);
+      const account = await operation.account(b.life.signal);
+      if (account.id !== binding.account.id) return { ok: false as const, reason: "GitHub account changed" };
+    } catch { return { ok: false as const, reason: "GitHub account could not be verified" }; }
+    return { ok: true as const };
+  }
+
+  // Shared non-waiting writer claim for the other inbox in a two-inbox move.
+  // Callers decide only from state read after this claim, recheck both
+  // fences at each atomic write, and release in finally.
+  private async claimOtherInbox(sessionId: string, sessionFile: string) {
+    const inbox = new Inbox(this.agentDir(), sessionId, sessionFile);
+    const writer = await inbox.claimWriter();
+    return { inbox, writer };
+  }
+
+  // Clear a source outgoing marker only when every recorded field matches
+  // the completed destination's move metadata; otherwise preserve it.
+  private async clearGitHubOutgoingHeld(inbox: Inbox, writer: SessionWriter,
+    expected: { moveId: string; sourceSessionId: string; sourceSessionFile: string; targetSessionId: string; targetSessionFile: string; fingerprint: string; scopeDigest?: string },
+    localFence?: () => void) {
+    try {
+      const state = await inbox.peekState();
+      const marker = state?.githubMove;
+      if (state && !marker) return true; // already clean: idempotent success
+      if (!state || marker?.direction !== "outgoing" || marker.moveId !== expected.moveId ||
+        marker.sourceSessionId !== expected.sourceSessionId || marker.sourceSessionFile !== expected.sourceSessionFile ||
+        marker.targetSessionId !== expected.targetSessionId || marker.targetSessionFile !== expected.targetSessionFile ||
+        marker.fingerprint !== expected.fingerprint ||
+        (expected.scopeDigest !== undefined && marker.scopeDigest !== expected.scopeDigest)) return false;
+      await inbox.saveState({ ...state, githubMove: undefined }, () => {
+        if (!writer.fence()) throw new Error("Session writer changed");
+        localFence?.();
+      });
+      return true;
+    } catch { return false; }
+  }
+
+  private githubMarkerPair(a: GitHubMoveMarker, b: GitHubMoveMarker) {
+    return a.moveId === b.moveId && a.fingerprint === b.fingerprint && a.scopeDigest === b.scopeDigest && a.sourceCwd === b.sourceCwd &&
+      a.sourceSessionId === b.sourceSessionId && a.sourceSessionFile === b.sourceSessionFile &&
+      a.targetSessionId === b.targetSessionId && a.targetSessionFile === b.targetSessionFile &&
+      ((a.direction === "incoming" && b.direction === "outgoing") || (a.direction === "outgoing" && b.direction === "incoming"));
+  }
+
+  // Settle a completed move's source cleanup and retire the local receipt
+  // under both writers. Returns false (evidence preserved) when the earlier
+  // source is busy or its marker does not match. Used before destructive
+  // settings operations that would otherwise destroy the only proof.
+  async settleGitHubReceipt(b: SessionRuntime): Promise<boolean> {
+    const binding = b.state?.github;
+    if (!binding?.moveId || !binding.moveSourceId || !binding.moveSourceFile) return true;
+    if (!b.file || !b.writer?.fence() || !this.bound(b)) return false;
+    const sourceId = binding.moveSourceId;
+    const sourceFile = binding.moveSourceFile;
+    const moveId = binding.moveId;
+    const retire = (writerFence: () => void) => {
+      const current = b.state?.github;
+      if (current?.moveId !== moveId || !b.state) return this.commit(b, b.state!, writerFence).then(() => false);
+      const { moveId: _m, moveSourceId: _sid, moveSourceFile: _sfile, ...rest } = current;
+      return this.commit(b, { ...b.state, github: rest }, writerFence);
+    };
+    if (sourceId === b.id) {
+      if (sourceFile !== b.file) return false;
+      return retire(() => { if (!this.bound(b) || !b.writer?.fence()) throw new Error("Session writer changed"); });
+    }
+    let claimed: Awaited<ReturnType<SessionCoordinator["claimOtherInbox"]>>;
+    try { claimed = await this.claimOtherInbox(sourceId, sourceFile); } catch { return false; }
+    try {
+      const bothFence = () => {
+        if (!this.bound(b) || !b.writer?.fence() || !claimed.writer.fence()) throw new Error("Session writer changed");
+      };
+      const cleared = await this.clearGitHubOutgoingHeld(claimed.inbox, claimed.writer, {
+        moveId, sourceSessionId: sourceId, sourceSessionFile: sourceFile,
+        targetSessionId: b.id, targetSessionFile: b.file!,
+        fingerprint: this.githubStableFingerprint(this.githubSkeleton(binding)),
+      }, bothFence);
+      if (!cleared) return false;
+      return await retire(bothFence);
+    } catch { return false; }
+    finally { await claimed.writer.close(); }
+  }
+
+  private async recoverStaleMovePeer(b: SessionRuntime, marker: GitHubMoveMarker, otherId: string, otherFile: string,
+    observed: { nonce: string; pid: number }): Promise<boolean> {
+    if (observed.pid === process.pid) return false;
+    try { process.kill(observed.pid, 0); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false; }
+    const peer = new Inbox(this.agentDir(), otherId, otherFile);
+    const validatePeer = async () => {
+      const state = await peer.peekState().catch(() => undefined);
+      const incoming = state?.githubMove;
+      return !!state && !state.github && incoming?.direction === "incoming" && !!incoming.binding &&
+        this.githubMarkerPair(marker, incoming) &&
+        this.githubStableFingerprint(incoming.binding) === marker.fingerprint &&
+        incoming.scopeDigest === this.githubScopeDigest(incoming.binding) && !existsSync(otherFile);
+    };
+    if (!await validatePeer()) return false;
+    // Explicit operator confirmation for this specific observed peer, using
+    // the same confirm flow as commands.ts writer recovery. Decline or
+    // unavailable interaction leaves the lock intact.
+    let confirmed = false;
+    try {
+      confirmed = !!b.ctx.hasUI && await b.ctx.ui.confirm("Recover stopped peer session?",
+        "Confirm the owning runtime of the unfinished GitHub move destination (" + otherId + ", PID " + observed.pid +
+        ") has stopped. PID or age alone is not proof.", { signal: b.life.signal });
+    } catch { return false; }
+    if (!confirmed) return false;
+    // Recheck evidence and local ownership after the prompt before release.
+    if (!this.bound(b) || !b.writer?.fence() || !await validatePeer()) return false;
+    await peer.recoverWriter(observed);
+    return true;
+  }
+
+  private async repairGitHubMove(b: SessionRuntime) {
+    const marker = b.state?.githubMove;
+    const completed = b.state?.github;
+    if (!marker && !(completed?.moveId && completed.moveSourceId && completed.moveSourceFile)) return;
+    const hold = (message: string) => { b.switchHold = message; };
+    if (marker) {
+      // Local role must match the marker exactly, with a distinct other end.
+      const localIsSource = marker.direction === "outgoing";
+      const localId = localIsSource ? marker.sourceSessionId : marker.targetSessionId;
+      const localFile = localIsSource ? marker.sourceSessionFile : marker.targetSessionFile;
+      const otherId = localIsSource ? marker.targetSessionId : marker.sourceSessionId;
+      const otherFile = localIsSource ? marker.targetSessionFile : marker.sourceSessionFile;
+      if (!b.file || !b.writer?.fence() || localId !== b.id || localFile !== b.file ||
+        otherId === b.id || otherFile === b.file || marker.sourceSessionId === marker.targetSessionId ||
+        marker.sourceSessionFile === marker.targetSessionFile ||
+        (marker.direction === "incoming" &&
+          (!marker.binding || this.githubStableFingerprint(marker.binding) !== marker.fingerprint ||
+            marker.scopeDigest !== this.githubScopeDigest(marker.binding)))) {
+        hold("An unfinished GitHub move marker does not match this session; inspect /bot-status. Nothing was replayed.");
+        return;
+      }
+      let claimed: Awaited<ReturnType<SessionCoordinator["claimOtherInbox"]>> | undefined;
+      try { claimed = await this.claimOtherInbox(otherId, otherFile); }
+      catch (error) {
+        // Crash recovery, bounded: only the exact peer of this validated
+        // outgoing move, only when its lock owner is verifiably not running,
+        // and only with the exact observed lock (recoverWriter rechecks).
+        // Live or changed peers stay fenced; PID/age/file absence alone
+        // never suffices (validated pair + scope digest are also required).
+        if (localIsSource && error instanceof SessionWriterBusy &&
+          await this.recoverStaleMovePeer(b, marker, otherId, otherFile, error.observed).catch(() => false)) {
+          try { claimed = await this.claimOtherInbox(otherId, otherFile); } catch { claimed = undefined; }
+        }
+        if (!claimed) {
+          hold(error instanceof SessionWriterBusy
+            ? "GitHub move repair is waiting: the other session is busy in another runtime. Inspect /bot-status; GitHub stays on hold, other providers are unaffected."
+            : "GitHub move repair could not claim the other session; inspect /bot-status. Nothing was replayed.");
+          return;
+        }
+      }
+      const { inbox: otherInbox, writer: otherWriter } = claimed;
+      try {
+        const bothFence = () => {
+          if (!this.bound(b) || !b.writer?.fence() || !otherWriter.fence()) throw new Error("Session writer changed");
+        };
+        // Decide only from state read under both writers.
+        let local = await b.inbox.peekState();
+        const other = await otherInbox.peekState();
+        if (!local?.githubMove || !samePersistedValue(local.githubMove, marker)) {
+          hold("GitHub move marker changed during repair; inspect /bot-status. Nothing was replayed.");
+          return;
+        }
+        if (localIsSource) {
+          if (other?.github?.moveId === marker.moveId && other.github.moveSourceId === marker.sourceSessionId &&
+            other.github.moveSourceFile === marker.sourceSessionFile &&
+            this.githubStableFingerprint(this.githubSkeleton(other.github)) === marker.fingerprint) {
+            if (await this.commit(b, { ...local, githubMove: undefined }, bothFence)) return;
+          }
+          // Reachable source-side resolution: the exact paired destination
+          // never materialized its transcript, so that session ID can never
+          // be resumed (Pi assigns a new ID for a missing path). Restore the
+          // original scope here first, then invalidate the preparation;
+          // a delayed destination start then discards instead of activating.
+          const incoming = other?.githubMove;
+          if (other && !other.github && incoming?.direction === "incoming" && incoming.binding &&
+            this.githubMarkerPair(marker, incoming) &&
+            this.githubStableFingerprint(incoming.binding) === marker.fingerprint &&
+            incoming.scopeDigest === this.githubScopeDigest(incoming.binding) &&
+            !existsSync(otherFile)) {
+            const window = receptionWindow(undefined, local.reactionTargets, incoming.binding.config);
+            const restored = { ...incoming.binding, activatedAt: window.activatedAt, checkpoints: window.checkpoints };
+            if (!await this.commit(b, { ...local, github: restored, githubMove: undefined }, bothFence)) {
+              hold("GitHub restoration could not be saved; inspect /bot-status. Nothing was replayed.");
+              return;
+            }
+            const latestOther = await otherInbox.peekState();
+            if (latestOther?.githubMove && samePersistedValue(latestOther.githubMove, incoming)) {
+              await otherInbox.saveState({ ...latestOther, githubMove: undefined }, bothFence).catch(() => undefined);
+            }
+            b.ctx.ui.notify("GitHub was restored to this session: the destination session was never saved, so its move preparation was invalidated.", "info");
+            return;
+          }
+          hold("GitHub was detached from this session for a move that has not completed in the destination; inspect /bot-status there. It is not still running here.");
+          return;
+        }
+        if (!other) { hold("An unfinished GitHub move points to a missing source session; inspect /bot-status."); return; }
+        if (other.github && !other.githubMove && marker.binding &&
+          this.githubStableFingerprint(this.githubSkeleton(other.github)) === marker.fingerprint &&
+          samePersistedValue(this.githubSkeleton(other.github), marker.binding)) {
+          // Source never detached: the preparation was never committed. Discard it exactly.
+          if (!await this.commit(b, { ...local, githubMove: undefined }, bothFence)) {
+            hold("An abandoned GitHub move preparation could not be removed; inspect /bot-status.");
+          }
+          return;
+        }
+        if (!other.github && other.githubMove?.direction === "outgoing" && this.githubMarkerPair(marker, other.githubMove)) {
+          const allowed = await this.githubSwitchAllowed(b, marker.binding!, marker.sourceCwd);
+          if (!allowed.ok) { hold("GitHub move cannot finish: " + allowed.reason + ". Inspect /bot-status; the source slot stays detached."); return; }
+          // Discovery awaited: re-read and revalidate both sides under the held writers.
+          bothFence();
+          local = await b.inbox.peekState();
+          const latestOther = await otherInbox.peekState();
+          if (!local?.githubMove || !samePersistedValue(local.githubMove, marker) || local.github ||
+            latestOther?.github || !latestOther?.githubMove || !samePersistedValue(latestOther.githubMove, other.githubMove)) {
+            hold("GitHub move changed during repair checks; inspect /bot-status. Nothing was replayed.");
+            return;
+          }
+          const window = receptionWindow(undefined, local.reactionTargets, marker.binding!.config);
+          const github = { ...marker.binding!, activatedAt: window.activatedAt, checkpoints: window.checkpoints,
+            moveId: marker.moveId, moveSourceId: marker.sourceSessionId, moveSourceFile: marker.sourceSessionFile };
+          if (!await this.commit(b, { ...local, github, githubMove: undefined }, bothFence)) {
+            hold("GitHub move completion could not be saved; reopen this session to retry repair.");
+            return;
+          }
+          const cleaned = await this.clearGitHubOutgoingHeld(otherInbox, otherWriter, marker, () => {
+            bothFence();
+            if (b.state?.github?.moveId !== marker.moveId) throw new Error("Session writer changed");
+          });
+          if (!cleaned) {
+            const message = "GitHub move completed here but source cleanup kept its marker; inspect /bot-status.";
+            hold(message);
+            b.ctx.ui.notify(message, "warning");
+          }
+          return;
+        }
+        hold("An unfinished GitHub move needs manual inspection in /bot-status; nothing was replayed or restored automatically.");
+        return;
+      } catch {
+        if (!b.switchHold) hold("GitHub move repair was interrupted; inspect /bot-status. Nothing was replayed.");
+        return;
+      } finally {
+        await otherWriter.close();
+      }
+    }
+    // Completed destination: clean up only a matching source outgoing marker.
+    const sourceFile = completed!.moveSourceFile!;
+    if (completed!.moveSourceId === b.id || sourceFile === b.file) return;
+    let claimed: Awaited<ReturnType<SessionCoordinator["claimOtherInbox"]>>;
+    try { claimed = await this.claimOtherInbox(completed!.moveSourceId!, sourceFile); }
+    catch {
+      hold("Completed GitHub move cleanup is waiting: the source session is busy. Inspect /bot-status.");
+      return;
+    }
+    try {
+      const cleared = await this.clearGitHubOutgoingHeld(claimed.inbox, claimed.writer, {
+        moveId: completed!.moveId!, sourceSessionId: completed!.moveSourceId!, sourceSessionFile: completed!.moveSourceFile!,
+        targetSessionId: b.id, targetSessionFile: b.file!,
+        fingerprint: this.githubStableFingerprint(this.githubSkeleton(completed!)),
+      }, () => {
+        if (!this.bound(b) || !b.writer?.fence() || b.state?.github?.moveId !== completed!.moveId) {
+          throw new Error("Session writer changed");
+        }
+      });
+      if (!cleared) {
+        const message = "Completed GitHub move cleanup did not clear the source marker; inspect /bot-status.";
+        hold(message);
+        b.ctx.ui.notify(message, "warning");
+        return;
+      }
+      // Cleanup confirmed (or already clean): retire the completion receipt
+      // so restarts neither warn nor probe the former source again.
+      const current = b.state?.github;
+      if (current?.moveId === completed!.moveId) {
+        const { moveId: _moveId, moveSourceId: _sid, moveSourceFile: _sfile, ...rest } = current!;
+        const fence = () => {
+          if (!this.bound(b) || !b.writer?.fence() || !claimed.writer.fence()) throw new Error("Session writer changed");
+        };
+        if (!await this.commit(b, { ...b.state!, github: rest }, fence)) {
+          hold("Completed GitHub move cleanup succeeded but retiring its receipt failed; inspect /bot-status.");
+        }
+      }
+    } finally { await claimed.writer.close(); }
+  }
+
+  private async switchMove(b: SessionRuntime, ticket: SwitchTicket) {
+    const providers = Object.keys(ticket.fingerprints) as ProviderId[];
+    if (!providers.length || !b.file) return;
+    const moved: string[] = [];
+    const skipped: string[] = [];
+    let sourceState: ProviderState | undefined;
+    let preliminary: ProviderState | undefined;
+    try { preliminary = await new Inbox(this.agentDir(), ticket.sourceId, ticket.sourceFile).peekState(); }
+    catch { preliminary = undefined; }
+    const sourceInbox = new Inbox(this.agentDir(), ticket.sourceId, ticket.sourceFile);
+    let sourceWriter: SessionWriter | undefined;
+    try {
+      try { sourceWriter = (await this.claimOtherInbox(ticket.sourceId, ticket.sourceFile)).writer; }
+      catch (error) {
+        if (error instanceof SessionWriterBusy) {
+          for (const provider of providers) skipped.push(provider + " stayed in the source session: source is busy in another runtime");
+          return this.finishSwitchNotice(b, ticket, moved, skipped, undefined);
+        }
+        throw error;
+      }
+      sourceState = await sourceInbox.peekState();
+      if (!sourceState || sourceState.sessionId !== ticket.sourceId) {
+        for (const provider of providers) skipped.push(provider + " skipped: source state unavailable");
+        return this.finishSwitchNotice(b, ticket, moved, skipped, undefined);
+      }
+      const currentFingerprints = this.bindingFingerprints(sourceState);
+      for (const provider of providers) {
+        if (!this.bound(b) || b.blocked) { skipped.push(provider + " skipped: destination session changed"); break; }
+        // A move marker is unresolved evidence, not a vacant slot: never let
+        // another switch overwrite it. Exception: this destination is the
+        // earlier source of the incoming binding's receipt (return trip),
+        // whose cleanup the pre-cleanup below resolves under the held writer.
+        if (provider === "github" && b.state?.githubMove) {
+          const destMarker = b.state.githubMove;
+          const earlierSourceReturn = destMarker.direction === "outgoing" && destMarker.sourceSessionId === b.id &&
+            destMarker.targetSessionId === ticket.sourceId && sourceState.github?.moveId === destMarker.moveId;
+          if (!earlierSourceReturn) {
+            skipped.push("github stayed in the source session: an unfinished GitHub move in this destination needs repair first"); continue;
+          }
+        }
+        if (b.state?.[provider]) {
+          if (provider === "github") { skipped.push(provider + " stayed in the source session: destination already has one (destination wins)"); continue; }
+          const classification = this.nativeDestinationClass(b, provider);
+          if (classification === "valid") { skipped.push(provider + " stayed in the source session: destination already has one (destination wins)"); continue; }
+          if (classification === "unknown") { skipped.push(provider + " stayed in the source session: destination assignment could not be verified"); continue; }
+          if (provider === "slack" && Object.keys(b.state.slackStages ?? {}).length > 0) {
+            skipped.push("slack stayed in the source session: destination has unresolved staged events"); continue;
+          }
+          // Provably displaced: fall through and replace only this projection.
+        }
+        if (currentFingerprints[provider] !== ticket.fingerprints[provider]) {
+          skipped.push(provider + " stayed in the source session: source binding changed during the switch"); continue;
+        }
+        const result = provider === "github"
+          ? await this.moveGitHubSwitch(b, ticket, sourceState, preliminary?.github, sourceInbox, sourceWriter)
+          : provider === "telegram" ? await this.moveTelegramSwitch(b, ticket, sourceState)
+          : provider === "discord" ? await this.moveDiscordSwitch(b, ticket, sourceState)
+          : await this.moveSlackSwitch(b, ticket, sourceState);
+        if (result.moved) moved.push(result.label);
+        else if ("detached" in result && result.detached) skipped.push(result.label + " was detached from the source and is held for repair: " + result.reason);
+        else skipped.push(result.label + " stayed in the source session: " + result.reason);
+        if (result.stop) break;
+        try { sourceState = await sourceInbox.peekState() ?? sourceState; } catch { /* keep last validated snapshot */ }
+      }
+      return this.finishSwitchNotice(b, ticket, moved, skipped, sourceState);
+    } catch {
+      if (this.bound(b) && !b.blocked) this.failStorage(b);
+      return;
+    } finally {
+      await sourceWriter?.close();
+    }
+  }
+
+  // Classify a populated native destination slot against the registry:
+  // exact current reservation (paused included) is valid; a reservation
+  // held elsewhere proves this projection displaced; anything else is unknown.
+  private nativeDestinationClass(b: SessionRuntime, provider: ProviderId): "valid" | "displaced" | "unknown" {
+    const binding = b.state?.[provider];
+    if (!binding || provider === "github") return "unknown";
+    try {
+      const config = binding.config as { assignmentId: string; botId?: string; teamId?: string; appId?: string };
+      const assignmentId = config.assignmentId;
+      const reservation = provider === "telegram" ? this.registry().reservation(config.botId!)
+        : provider === "discord" ? new DiscordAccounts(this.agentDir()).reservation(config.botId!)
+        : new SlackAccounts(this.agentDir()).reservation(slackAccountKey(config as { teamId: string; appId: string }));
+      if (matchesBotOwner(reservation, { sessionId: b.id, sessionFile: b.file, assignmentId })) return "valid";
+      if (reservation && reservation.sessionId !== b.id) return "displaced";
+      return "unknown";
+    } catch { return "unknown"; }
+  }
+
+  private finishSwitchNotice(b: SessionRuntime, ticket: SwitchTicket, moved: string[], skipped: string[], sourceState: ProviderState | undefined) {
+    if (!moved.length && !skipped.length) return;
+    const pending = Object.values(sourceState?.messages ?? {}).filter(record => record.status === "pending" || record.status === "dispatching").length;
+    // Unreviewed semantics (presentation): reviewed uncertain sends no longer need review.
+    const uncertain = Object.values(sourceState?.messages ?? {}).filter(record => record.status === "uncertain").length +
+      Object.values(sourceState?.replies ?? {}).filter(reply => reply.status === "uncertain" && reply.reviewedAt === undefined).length;
+    if (ticket.sourceCwd === b.ctx.cwd && !skipped.length && pending === 0 && uncertain === 0) return;
+    const lines: string[] = [];
+    if (moved.length) lines.push("Followed to this session: " + moved.join(", ") + ".");
+    if (skipped.length) lines.push(skipped.join(". ") + ".");
+    const saved = !!sourceState?.sessionFile && existsSync(sourceState.sessionFile);
+    lines.push("Source session " + ticket.sourceId + " keeps its history" +
+      (sourceState ? ": " + pending + " pending, " + uncertain + " send/delivery to review." : " (counts unavailable).") +
+      (saved ? " Inspect it with /resume " + ticket.sourceId + " then /bot-status." : " (no saved transcript to resume; inspect its inbox via /bot-status after reopening it saved)."));
+    b.switchNotice = lines.join(" ");
+  }
+
+  private async moveTelegramSwitch(b: SessionRuntime, ticket: SwitchTicket, sourceState: ProviderState) {
+    const source = sourceState.telegram!;
+    const botId = source.config.botId;
+    const label = "Telegram " + botId;
+    const accounts = this.registry();
+    let snapshot: ReturnType<TelegramAccounts["bindingSnapshot"]>;
+    try { snapshot = accounts.bindingSnapshot(botId); }
+    catch { return { moved: false, label, reason: "registration changed" }; }
+    if (!snapshot.reservation || !sameAssignment(snapshot.reservation,
+      { sessionId: ticket.sourceId, sessionFile: ticket.sourceFile, assignmentId: source.config.assignmentId }) ||
+      snapshot.lock || (source.policyRevision && snapshot.configuration.revision !== source.policyRevision)) {
+      return { moved: false, label, reason: "assignment, policy or operation changed" };
+    }
+    const fresh = randomUUID();
+    const prepared = projectTelegramConfig(snapshot.configuration, fresh);
+    const preparedBinding: NonNullable<ProviderState["telegram"]> = {
+      active: false, config: prepared, ...(snapshot.configuration.revision ? { policyRevision: snapshot.configuration.revision } : {}),
+    };
+    if (!await this.commit(b, { ...this.sessionHistory(b), telegram: preparedBinding })) {
+      return { moved: false, label, reason: "destination could not save the prepared binding", stop: true };
+    }
+    let claim: Awaited<ReturnType<TelegramAccounts["claimBinding"]>> | undefined;
+    try {
+      claim = await accounts.claimBinding(botId, { sessionId: b.id, sessionFile: b.file },
+        snapshot, b.life.signal, undefined, { validate: async () => {} }, fresh);
+    } catch {
+      let reservation: ReturnType<TelegramAccounts["reservation"]>;
+      let registryFailed = false;
+      try { reservation = accounts.reservation(botId); } catch { registryFailed = true; reservation = undefined; }
+      if (!reservation || reservation.assignmentId !== fresh || reservation.sessionId !== b.id) {
+        if (hasTelegram(b.state) && samePersistedValue(b.state.telegram, preparedBinding)) {
+          const { telegram: _removed, ...rest } = b.state;
+          await this.commit(b, rest);
+        }
+        return { moved: false, label, reason: registryFailed ? "registration unavailable" : "assignment changed before the move committed" };
+      }
+    }
+    try {
+      const at = new Date().toISOString();
+      const retained = claim ? projectTelegramConfig(claim.configuration, fresh) : prepared;
+      const revision = claim?.configuration.revision ?? snapshot.configuration.revision;
+      const usable = Object.keys(retained.senders).length > 0 && Object.keys(retained.chats).length > 0;
+      const binding: NonNullable<ProviderState["telegram"]> = source.active && usable
+        ? { active: true, activatedAt: at, config: freshTelegramScope(retained, at), policyRevision: revision }
+        : { active: false, config: retained, policyRevision: revision };
+      if (!await this.commit(b, { ...this.sessionHistory(b), telegram: binding })) {
+        return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot-config" };
+      }
+      let name = label;
+      try { name = "Telegram @" + (accounts.list().find(account => account.botId === botId)?.username ?? botId); } catch { /* label already safe */ }
+      return { moved: true, label: name };
+    } finally { await claim?.close().catch(() => {}); }
+  }
+
+  private async moveDiscordSwitch(b: SessionRuntime, ticket: SwitchTicket, sourceState: ProviderState) {
+    const source = sourceState.discord!;
+    const botId = source.config.botId;
+    const label = "Discord " + botId;
+    const accounts = new DiscordAccounts(this.agentDir());
+    let snapshot: DiscordSnapshot;
+    try { snapshot = accounts.bindingSnapshot(botId); }
+    catch { return { moved: false, label, reason: "registration unavailable" }; }
+    if (!snapshot.reservation || !sameAssignment(snapshot.reservation,
+      { sessionId: ticket.sourceId, sessionFile: ticket.sourceFile, assignmentId: source.config.assignmentId }) ||
+      snapshot.lock || snapshot.configuration.revision !== source.config.policyRevision || !snapshot.configuration.policy) {
+      return { moved: false, label, reason: "assignment, policy or operation changed" };
+    }
+    const fresh = randomUUID();
+    const policy = snapshot.configuration.policy;
+    const prepared: NonNullable<ProviderState["discord"]> = {
+      active: false,
+      config: { ...policy, botId, applicationId: snapshot.applicationId, assignmentId: fresh, credentialGeneration: snapshot.generation, policyRevision: snapshot.configuration.revision },
+    };
+    if (!await this.commit(b, { ...this.sessionHistory(b), discord: prepared })) {
+      return { moved: false, label, reason: "destination could not save the prepared binding", stop: true };
+    }
+    let claimed: ReturnType<typeof discordConfig> | undefined;
+    try {
+      claimed = discordConfig(await accounts.claimBinding(snapshot, { sessionId: b.id, sessionFile: b.file }, policy, b.life.signal, undefined, fresh));
+    } catch {
+      let reservation: ReturnType<DiscordAccounts["reservation"]>;
+      let registryFailed = false;
+      try { reservation = accounts.reservation(botId); } catch { registryFailed = true; reservation = undefined; }
+      if (!reservation || reservation.assignmentId !== fresh || reservation.sessionId !== b.id) {
+        if (b.state?.discord && samePersistedValue(b.state.discord, prepared)) {
+          const { discord: _removed, ...rest } = b.state;
+          await this.commit(b, rest);
+        }
+        return { moved: false, label, reason: registryFailed ? "registration unavailable" : "assignment changed before the move committed" };
+      }
+      claimed = prepared.config;
+    }
+    if (!await this.commit(b, { ...this.sessionHistory(b), discord: { active: source.active, config: claimed } })) {
+      return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot-config" };
+    }
+    // Commit already stands; a username lookup failure only defers the label.
+    let discordLabel = label;
+    try { discordLabel = "Discord " + (accounts.username(botId) ?? botId); } catch { /* move stands */ }
+    return { moved: true, label: discordLabel };
+  }
+
+  private async moveSlackSwitch(b: SessionRuntime, ticket: SwitchTicket, sourceState: ProviderState) {
+    const source = sourceState.slack!;
+    const key = slackAccountKey(source.config);
+    const label = "Slack " + key;
+    if (Object.keys(sourceState.slackStages ?? {}).length > 0) {
+      return { moved: false, label, reason: "unresolved staged events remain in the source session" };
+    }
+    const accounts = new SlackAccounts(this.agentDir());
+    let snapshot: ReturnType<SlackAccounts["bindingSnapshot"]>;
+    try { snapshot = accounts.bindingSnapshot(key); }
+    catch { return { moved: false, label, reason: "registration unavailable" }; }
+    if (!snapshot.reservation || !sameAssignment(snapshot.reservation,
+      { sessionId: ticket.sourceId, sessionFile: ticket.sourceFile, assignmentId: source.config.assignmentId }) ||
+      snapshot.lock || snapshot.configuration.revision !== source.config.policyRevision || !snapshot.configuration.policy) {
+      return { moved: false, label, reason: "assignment, policy or operation changed" };
+    }
+    const fresh = randomUUID();
+    const policy = snapshot.configuration.policy;
+    const prepared: NonNullable<ProviderState["slack"]> = {
+      active: false,
+      config: { ...policy, teamId: snapshot.teamId, appId: snapshot.appId, botId: snapshot.botId, userId: snapshot.userId, assignmentId: fresh, credentialGeneration: snapshot.generation, policyRevision: snapshot.configuration.revision },
+    };
+    if (!await this.commit(b, { ...this.sessionHistory(b), slack: prepared })) {
+      return { moved: false, label, reason: "destination could not save the prepared binding", stop: true };
+    }
+    let claimed: ReturnType<typeof slackConfig> | undefined;
+    try {
+      claimed = slackConfig(await accounts.claimBinding(snapshot, { sessionId: b.id, sessionFile: b.file }, policy, b.life.signal, undefined, fresh));
+    } catch {
+      let reservation: ReturnType<SlackAccounts["reservation"]>;
+      let registryFailed = false;
+      try { reservation = accounts.reservation(key); } catch { registryFailed = true; reservation = undefined; }
+      if (!reservation || reservation.assignmentId !== fresh || reservation.sessionId !== b.id) {
+        if (b.state?.slack && samePersistedValue(b.state.slack, prepared)) {
+          const { slack: _removed, ...rest } = b.state;
+          await this.commit(b, rest);
+        }
+        return { moved: false, label, reason: registryFailed ? "registration unavailable" : "assignment changed before the move committed" };
+      }
+      claimed = prepared.config;
+    }
+    if (!await this.commit(b, { ...this.sessionHistory(b), slack: { active: source.active, config: claimed } })) {
+      return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot-config" };
+    }
+    return { moved: true, label: "Slack " + key };
+  }
+
+  private async moveGitHubSwitch(b: SessionRuntime, ticket: SwitchTicket, sourceState: ProviderState,
+    preliminaryBinding: ProviderState["github"], sourceInbox: Inbox, sourceWriter: SessionWriter) {
+    const source = sourceState.github!;
+    const label = "GitHub @" + source.config.handle;
+    if (this.sessionHistory(b).githubMove) {
+      return { moved: false, label, reason: "an unfinished GitHub move in this destination needs repair first" };
+    }
+    const allowed = await this.githubSwitchAllowed(b, preliminaryBinding ?? source, ticket.sourceCwd);
+    if (!allowed.ok) return { moved: false, label, reason: allowed.reason };
+    // Discovery awaited: re-read the source under its held writer and recheck.
+    const afterDiscovery = await sourceInbox.peekState().catch(() => undefined);
+    if (!afterDiscovery?.github || fingerprint(this.githubSkeleton(afterDiscovery.github)) !== fingerprint(this.githubSkeleton(source)) ||
+      (preliminaryBinding && fingerprint(this.githubSkeleton(afterDiscovery.github)) !== fingerprint(this.githubSkeleton(preliminaryBinding)))) {
+      return { moved: false, label, reason: "source binding changed during the switch" };
+    }
+    const moveId = randomUUID();
+    const skeleton = this.githubSkeleton(source);
+    const common = {
+      moveId, sourceSessionId: ticket.sourceId, sourceSessionFile: ticket.sourceFile,
+      targetSessionId: b.id, targetSessionFile: b.file!, sourceCwd: ticket.sourceCwd,
+      fingerprint: this.githubStableFingerprint(skeleton),
+      scopeDigest: this.githubScopeDigest(skeleton),
+    } satisfies Omit<GitHubMoveMarker, "direction" | "binding">;
+    // Every destination commit in this path fences BOTH writers; a lost
+    // source fence holds the move with markers retained, never blind-completes.
+    const fence = () => {
+      if (!sourceWriter.fence() || !b.writer?.fence() || !this.bound(b)) throw new Error("Session writer changed");
+    };
+    // Resolve any earlier completed move into this source first: once this
+    // binding detaches, its completion receipt for that source is gone, so
+    // cleanup must happen now or the move holds here (binding intact).
+    if (source.moveId && source.moveSourceId && source.moveSourceFile && source.moveSourceId === b.id && source.moveSourceFile === b.file) {
+      // Receipt source IS this destination: reuse its held writer instead of
+      // reacquiring it (claimWriter is non-reentrant).
+      const destMarker = b.state?.githubMove;
+      if (destMarker && (destMarker.direction !== "outgoing" || destMarker.moveId !== source.moveId ||
+        destMarker.sourceSessionId !== b.id || destMarker.sourceSessionFile !== b.file ||
+        destMarker.targetSessionId !== ticket.sourceId || destMarker.targetSessionFile !== ticket.sourceFile ||
+        destMarker.fingerprint !== common.fingerprint)) {
+        return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in this destination; inspect /bot-status first" };
+      }
+      if (destMarker && b.state && !await this.commit(b, { ...b.state, githubMove: undefined }, fence)) {
+        return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in this destination; inspect /bot-status first" };
+      }
+      // Absent marker: already clean. Either way the receipt is settled.
+    } else if (source.moveId && source.moveSourceId && source.moveSourceFile && source.moveSourceId !== ticket.sourceId) {
+      let earlier: Awaited<ReturnType<SessionCoordinator["claimOtherInbox"]>> | undefined;
+      try { earlier = await this.claimOtherInbox(source.moveSourceId, source.moveSourceFile); }
+      catch { return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in its source session; reopen that session first" }; }
+      try {
+        const earlierState = await earlier.inbox.peekState();
+        const earlierMarker = earlierState?.githubMove;
+        if (earlierMarker && (earlierMarker.direction !== "outgoing" || earlierMarker.moveId !== source.moveId ||
+          earlierMarker.sourceSessionId !== source.moveSourceId || earlierMarker.sourceSessionFile !== source.moveSourceFile ||
+          earlierMarker.targetSessionId !== ticket.sourceId || earlierMarker.targetSessionFile !== ticket.sourceFile ||
+          earlierMarker.fingerprint !== common.fingerprint)) {
+          return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in its source session; inspect /bot-status there first" };
+        }
+        if (earlierMarker && !await this.clearGitHubOutgoingHeld(earlier.inbox, earlier.writer, {
+          moveId: source.moveId, sourceSessionId: source.moveSourceId, sourceSessionFile: source.moveSourceFile!,
+          targetSessionId: ticket.sourceId, targetSessionFile: ticket.sourceFile, fingerprint: common.fingerprint,
+        }, () => { if (!sourceWriter.fence() || !b.writer?.fence()) throw new Error("Session writer changed"); })) {
+          return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in its source session; inspect /bot-status there first" };
+        }
+      } finally { await earlier.writer.close(); }
+    }
+    const incoming: GitHubMoveMarker = { ...common, direction: "incoming", binding: skeleton };
+    try { fence(); } catch { return { moved: false, label, reason: "source writer changed during the switch; move held" }; }
+    if (!await this.commit(b, { ...this.sessionHistory(b), githubMove: incoming }, fence)) {
+      return { moved: false, label, reason: "destination could not save the move preparation", stop: true };
+    }
+    try {
+      const latest = await sourceInbox.peekState();
+      if (!latest?.github || this.githubStableFingerprint(this.githubSkeleton(latest.github)) !== common.fingerprint) throw new Error("changed");
+      await sourceInbox.saveState({ ...latest, github: undefined, githubMove: { ...common, direction: "outgoing" } }, fence);
+    } catch {
+      const current = b.state;
+      if (current?.githubMove?.direction === "incoming" && current.githubMove.moveId === moveId) {
+        const { githubMove: _removed, ...rest } = current;
+        await this.commit(b, rest, fence);
+      }
+      return { moved: false, label, reason: "source binding changed before detach" };
+    }
+    const window = receptionWindow(undefined, this.sessionHistory(b).reactionTargets, skeleton.config);
+    const github = { ...skeleton, activatedAt: window.activatedAt, checkpoints: window.checkpoints, moveId,
+      moveSourceId: ticket.sourceId, moveSourceFile: ticket.sourceFile };
+    try { fence(); } catch {
+      return { moved: false, label, reason: "source writer changed before destination completion; markers retained for repair (no replay)", detached: true };
+    }
+    if (!await this.commit(b, { ...this.sessionHistory(b), github, githubMove: undefined }, fence)) {
+      return { moved: false, label, reason: "move detached but destination completion could not be saved; markers retained, reopen this session to repair (no replay)", detached: true, stop: true };
+    }
+    try {
+      const latest = await sourceInbox.peekState();
+      if (latest?.githubMove?.direction === "outgoing" && latest.githubMove.moveId === moveId) {
+        await sourceInbox.saveState({ ...latest, githubMove: undefined }, fence);
+      }
+    } catch { /* Source-side repair clears a matching outgoing marker on its next open. */ }
+    return { moved: true, label };
+  }
+
+  async start(ctx: ExtensionContext, switchTicket?: SwitchTicket) {
     if (this.current) {
       const old = this.current;
       const stopped = this.stopAll(old);
@@ -483,10 +1192,10 @@ export class SessionCoordinator {
       github: githubRuntime(this.createGithub(ctx.cwd)), telegram: {},
     };
     this.current = b;
-    await this.serialized(() => this.restore(b));
+    await this.serialized(() => this.restore(b, switchTicket));
   }
 
-  async restore(b: SessionRuntime) {
+  async restore(b: SessionRuntime, switchTicket?: SwitchTicket) {
     if (!this.bound(b)) return;
     b.writerBusy = undefined;
     b.unsupportedInbox = false;
@@ -496,12 +1205,18 @@ export class SessionCoordinator {
       if (snapshot) {
         b.state = snapshot; // read-only until session ownership is established
         if (!await this.claimWriter(b)) return;
+      } else if (switchTicket) {
+        // A switch target may have no saved state yet; claiming the writer
+        // now lets moved bindings commit before any receiver starts.
+        if (!await this.claimWriter(b)) return;
       }
       b.blocked = false;
       b.problem = undefined;
       const restored = snapshot ? await b.inbox.loadState() : undefined;
       if (!this.bound(b)) return;
       b.state = restored;
+      if (b.state) await this.repairGitHubMove(b);
+      if (switchTicket && this.bound(b) && !b.blocked) await this.switchMove(b, switchTicket);
       if (hasTelegram(b.state)) {
         try {
           const accounts = this.registry();
@@ -540,10 +1255,11 @@ export class SessionCoordinator {
     }
     await this.reconcile(b, true);
     this.status(b);
+    if (b.switchNotice && this.bound(b)) b.ctx.ui.notify(b.switchNotice, "info");
     if (this.bound(b) && !b.blocked) this.startReceiver(b);
   }
 
-  async shutdown(ctx: ExtensionContext) {
+  async shutdown(ctx: ExtensionContext, event?: { reason?: string; targetSessionFile?: string }) {
     const b = this.current;
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
     const stopped = this.stopAll(b);
@@ -556,9 +1272,26 @@ export class SessionCoordinator {
     if (this.current === b) this.current = undefined;
     ctx.ui.setStatus("bot", undefined);
     await b.command?.settled;
-    await settleTelegram(b);
+    let telegramSettled = true;
+    try { await settleTelegram(b); } catch { telegramSettled = false; }
     await stopped;
     await this.tail;
+    // Publish correlation only after retirement settled, while the source
+    // writer is still ours, and never for a provider whose stop failed.
+    const reason = event?.reason;
+    const targetFile = event?.targetSessionFile;
+    if ((reason === "new" || reason === "resume" || reason === "fork") && b.file && targetFile && targetFile !== b.file) {
+      const fingerprints = this.bindingFingerprints(b.state);
+      for (const provider of b.stopFailures ?? []) delete fingerprints[provider];
+      if (!telegramSettled) delete fingerprints.telegram;
+      if (Object.keys(fingerprints).length) {
+        publishSwitchTicket({
+          profile: resolve(this.agentDir()), reason,
+          sourceId: b.id, sourceFile: b.file, sourceCwd: b.ctx.cwd,
+          targetFile, fingerprints,
+        });
+      }
+    }
     await b.writer?.close();
   }
 

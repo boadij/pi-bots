@@ -368,12 +368,12 @@ export class SlackAccounts {
   }
 
   async claimBinding(snapshot: SlackSnapshot, destination: Omit<SlackOwner, 'assignmentId'>, policy: SlackPolicy,
-    signal?: AbortSignal, replace?: SlackSnapshot) {
+    signal?: AbortSignal, replace?: SlackSnapshot, assignmentId?: string) {
     snapshot = structuredClone(snapshot);
     replace = structuredClone(replace);
     policy = structuredClone(policy);
     await this.#validate(snapshot, policy, signal);
-    const next = ownerOf({ ...destination, assignmentId: randomUUID() });
+    const next = ownerOf({ ...destination, assignmentId: assignmentId ?? randomUUID() });
     return this.#store.mutateRuntime(() => {
       const current = this.#current(snapshot);
       const key = slackAccountKey(current);

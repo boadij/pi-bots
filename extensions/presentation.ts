@@ -451,6 +451,8 @@ export function statusDetails(b: SessionRuntime): string {
       "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled) +
       "\nShare session activity: " + outgoingPermissionLabel(config.activityEnabled));
   }
+  if (b.switchNotice) parts.unshift(b.switchNotice);
+  if (b.switchHold) parts.unshift(b.switchHold);
   if (b.problem) parts.unshift(b.problem);
   else if (!parts.length) parts.push(operational.github.readiness === "connecting…" ?
     "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure.");

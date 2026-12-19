@@ -13,6 +13,7 @@ import { destinationProvider, sendParameters, sendOutput, replyTransaction } fro
 import { githubMessageType, telegramMessageType, discordMessageType, slackMessageType, userEnvelopeText, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderDiscordMessage, renderSlackMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
 import { registerCommands } from "./commands.ts";
+import { consumeSwitchTicket } from "./core/session-switch.ts";
 
 export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGithub = (cwd: string) => new Github(cwd), openSettings = editSettings, telegramFetch?: typeof fetch, selectAction = selectSettingsAction) {
   const coordinator = new SessionCoordinator(pi, agentDir, createGithub, telegramFetch);
@@ -106,7 +107,12 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     return configurationNotice(b, ctx, startup && (r => matchesStartup(r, startup)));
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
+    // Consume the switch ticket synchronously, before any provider starts.
+    const switchTicket = consumeSwitchTicket(agentDir(), {
+      reason: event.reason, previousSessionFile: event.previousSessionFile,
+      id: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile(),
+    });
     if (ctx.mode === "tui") {
       const wrapAutocomplete: AutocompleteProviderFactory = current => ({
         triggerCharacters: current.triggerCharacters,
@@ -119,9 +125,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       });
       ctx.ui.addAutocompleteProvider(wrapAutocomplete);
     }
-    await coordinator.start(ctx);
+    await coordinator.start(ctx, switchTicket);
   });
-  pi.on("session_shutdown", (_event, ctx) => coordinator.shutdown(ctx));
+  pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));
   pi.on("agent_start", (_event, ctx) => {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;

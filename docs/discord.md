@@ -115,4 +115,6 @@ Check `/bot-status` for identity, readiness, restricted content and possible gap
 | Buttons do not reach Pi | Clear the application's Interactions Endpoint URL and use a message from the current assignment. |
 | No reply or feedback | Check outgoing permissions, native access and [inbox and publication status](behavior.md#inbox-and-recovery) before retrying. |
 
+A deliberate in-process session switch ([rules](behavior.md#session-switches)) moves the Discord connection with a fresh assignment and a new Gateway connection; pause state and verified identity are preserved and events missed during the gap are not replayed.
+
 Gateway resume is **local to the running connection**. Discord may replay events after a temporary interruption. A restart, pause, failed resume or overloaded receiver can leave a gap. There is no persistent Gateway checkpoint or automatic history backfill. Accepted records survive restart, not necessarily every event sent while offline. Check Pi history before resending a missed request; a new message can cause duplicate work.

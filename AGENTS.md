@@ -28,7 +28,7 @@ Before changing behavior, read the [principles](docs/principles.md), relevant [a
 | --- | --- |
 | Pi entry | `extensions/index.ts` registration, composition, lifecycle and model guidance |
 | UI | `extensions/commands.ts` dispatch/configuration/recovery; `extensions/settings.ts` native settings and GitHub drafts; `extensions/presentation.ts` cards, notices, labels, status; `extensions/version.ts` loaded package identity |
-| Session | `extensions/core/session.ts` lifecycle/writer/serialized mutations; `model.ts` records, validation and digests; `inbox.ts` state, admission, persistence, recovery, preferences |
+| Session | `extensions/core/session.ts` lifecycle/writer/serialized mutations and switch moves; `session-switch.ts` process-local switch ticket bridge; `model.ts` records, validation and digests; `inbox.ts` state, admission, persistence, recovery, preferences |
 | Content | `extensions/core/artifacts.ts` atomic and verified artifacts; `delivery.ts` native submission, fan-in, receipts; `publication.ts` schemas, intents, outcomes |
 | Bot infrastructure | `extensions/core/bot-ownership.ts` protected registration, assignment and operation locks; `bot-name.ts` shared creation suggestions; `avatar.ts` shared avatar generation |
 | Provider policy | `extensions/{github,telegram,discord,slack}/model.ts` native types, addressing, reception, envelopes; `runtime.ts` binding, authority, reception, writes/feedback |
