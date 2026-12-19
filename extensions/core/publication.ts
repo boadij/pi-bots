@@ -12,8 +12,8 @@ import { telegramReference } from "../telegram/model.ts";
 import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
 const attachment = Type.Object({
-  path: Type.String({ minLength: 1, description: "Authorized readable local file outside Pi profile/session storage, or exact verified received attachment path." }),
-  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")], { description: "Document by default (Telegram up to 50 MB). Only Telegram supports photos (JPEG/PNG up to 10 MB, may be transformed)." })),
+  path: Type.String({ minLength: 1, description: "Readable local file outside Pi profile/session storage, or exact path of a verified attachment received in this session." }),
+  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")], { description: "Document by default. Telegram and Slack up to 50 MB. Discord up to 20 MiB per file and 25 MiB per encoded request, subject to lower server limits. Only Telegram supports photos (JPEG/PNG up to 10 MB, may be transformed)." })),
 }, { additionalProperties: false });
 export type AttachmentInput = Static<typeof attachment>;
 const buttons = Type.Array(
@@ -21,8 +21,8 @@ const buttons = Type.Array(
   { minItems: 1, maxItems: 8, description: "Distinct plain-text choices. Telegram: up to 16 labels, each 1–64 Unicode code points. Discord: up to 5 rows of 5, each label up to 80 characters. Slack: up to 5 rows, 16 labels per row and 25 total, each 1–75 Unicode code points. Slack buttons cannot accompany a file." },
 );
 export const sendParameters = Type.Object({
-  destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or bot-bound reply or conversation reference." }),
-  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless attaching a file. Telegram captions are plain text up to 1024 UTF-16 units. Slack allows 3,000 characters after escaping." })),
+  destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or bot-bound reply or conversation reference. GitHub issue and PR links (even review permalinks) post ordinary thread comments. Discussion URLs post top-level comments. Discussion comment links reply under the top-level comment." }),
+  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless attaching a file. GitHub and Telegram text up to 256 KiB UTF-8. Automatic Markdown file above 32,768 code points on Telegram or 2,000 UTF-16 units on Discord (requires attachment permission). Telegram upload captions are plain text up to 1024 UTF-16 units. Slack allows 3,000 characters after escaping. For longer Slack text use an authorized document." })),
   attachment: Type.Optional(attachment),
   buttons: Type.Optional(buttons),
 }, { additionalProperties: false });
