@@ -96,7 +96,7 @@ async function setup(t: TestContext, prefix: string) {
 test("production bridge: single match consumed once, replay and mismatches miss, ambiguous matches all discarded", t => {
   clearSwitchTickets();
   t.after(() => clearSwitchTickets());
-  const profile = "/tmp/pi-bots-bridge-profile";
+  const profile = join(tmpdir(), "pi-bots-bridge-profile");
   const dest = { reason: "new", previousSessionFile: "/src.jsonl", id: "dest-1", file: "/dst.jsonl" };
   const ticket = (sourceId: string): SwitchTicket => ({
     profile, reason: "new", sourceId, sourceFile: "/src.jsonl", sourceCwd: "/work",
