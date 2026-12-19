@@ -67,7 +67,9 @@ Pi Bots holds text artifacts over 128 KiB rather than silently truncating them. 
 
 ## Publishing messages
 
-The agent sends an external answer, question, update or result with `bot_send`. Local assistant text is not forwarded. Private human messages and explicitly addressed requests are conversational input; unaddressed group participation is discretionary and passive context is not a request.
+The agent sends an external answer, question, update or result with `bot_send`. Local assistant text is not forwarded. After an update or handoff, the agent should still send the outcome to the original conversation. Private human messages and explicitly addressed requests are conversational input; unaddressed group participation is discretionary and passive context is not a request.
+
+When a few options make a decision easier, the agent should offer buttons on Telegram, Discord or Slack. For example, “Which approach should I take?” could include `buttons: [["Minimal fix", "Refactor"], ["Explain alternatives"]]`. Open-ended questions can stay open. A selection is human input, never tool approval.
 
 ```js
 bot_send({
@@ -85,6 +87,8 @@ Text requires a nonblank body; Telegram also supports one [attachment](telegram.
 | `published` | `reference` identifies the verified publication. Even with `registered: false`, it was sent. **Do not repost.** |
 | `failed` | Known not to have published; inspect `reason`. |
 | `uncertain` | Possibly already published. Check the original conversation before deliberately issuing another call. |
+
+In Code Mode, use `text(await tools.bot_send(args))` to see the publication outcome. A script can complete even when publication fails.
 
 Pi's `isError` also covers published results with failed local registration. Use structured outcomes, not human-readable text or automatic retry based on a failure reason. Report unconfirmed outcomes locally.
 

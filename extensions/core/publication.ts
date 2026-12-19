@@ -13,7 +13,7 @@ import type { SessionRuntime, SessionCoordinator } from "./session.ts";
 
 const attachment = Type.Object({
   path: Type.String({ minLength: 1, description: "Authorized readable local file outside Pi profile/session storage, or exact verified received attachment path." }),
-  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")], { description: "Document by default; photo only for JPEG/PNG." })),
+  presentation: Type.Optional(Type.Union([Type.Literal("document"), Type.Literal("photo")], { description: "Document by default (Telegram up to 50 MB). Only Telegram supports photos (JPEG/PNG up to 10 MB, may be transformed)." })),
 }, { additionalProperties: false });
 export type AttachmentInput = Static<typeof attachment>;
 const buttons = Type.Array(
@@ -22,7 +22,7 @@ const buttons = Type.Array(
 );
 export const sendParameters = Type.Object({
   destination: Type.String({ minLength: 1, description: "Exact supplied GitHub URL or bot-bound reply or conversation reference." }),
-  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless sending an attachment; Telegram attachment captions are plain text (up to 1024 UTF-16 units)." })),
+  body: Type.Optional(Type.String({ description: "Nonblank Markdown unless attaching a file. Telegram captions are plain text up to 1024 UTF-16 units. Slack allows 3,000 characters after escaping." })),
   attachment: Type.Optional(attachment),
   buttons: Type.Optional(buttons),
 }, { additionalProperties: false });

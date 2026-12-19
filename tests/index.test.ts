@@ -400,13 +400,14 @@ test("model guidance stays static and appends only meaningful configuration to p
   const h = await harness(t, async () => noMessages, async login => login === named.login ? named : account);
   const s = h.session("model-guidance");
   await s.start();
-  assert.ok(h.reply.promptSnippet);
+  assert.match(h.reply.promptSnippet ?? "", /buttons/);
   assert.ok(h.reply.promptGuidelines?.some(rule => rule.includes("uncertain")));
   assert.ok(h.reply.promptGuidelines?.every(rule => rule.includes("bot_send")), "Pi flattens tool guidelines without a tool name prefix");
   const initial = await s.promptContext();
   assert.equal(initial.message, undefined);
   assert.equal(initial.sections.other, "preserved");
   assert.match(initial.sections.pi_bots, /Local assistant responses are not published externally/);
+  assert.match(initial.sections.pi_bots, /bot_send buttons/);
   const notice = async (messageType: "user" | "custom" = "user") => {
     const { sections, message } = await s.promptContext(messageType);
     assert.deepEqual(sections, initial.sections);
