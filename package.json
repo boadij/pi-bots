@@ -1,6 +1,6 @@
 {
   "name": "pi-bots",
-  "version": "0.15.0",
+  "version": "0.15.1",
   "description": "Connect your Pi coding agents to GitHub, Telegram, Discord and Slack. Send requests, receive replies, exchange files and interact remotely without additional infrastructure. 🤖 Beep Boop!",
   "type": "module",
   "license": "Apache-2.0",
