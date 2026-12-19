@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.15.1](https://github.com/boadij/pi-bots/compare/v0.15.0...v0.15.1) (2026-12-19)
+
+
+### Fixes
+
+* **deps:** update npm non-major updates ([#181](https://github.com/boadij/pi-bots/issues/181)) ([9c3dfc6](https://github.com/boadij/pi-bots/commit/9c3dfc6feec1e5e201b1d6da285c81784b91c073))
+* guide agents to offer buttons and deliver outcomes to requesters ([#184](https://github.com/boadij/pi-bots/issues/184)) ([370f5af](https://github.com/boadij/pi-bots/commit/370f5af1bc8ffd43ad866cbb2c43d46e8264951f))
+
 ## [0.15.0](https://github.com/boadij/pi-bots/compare/v0.14.0...v0.15.0) (2026-12-16)
 
 
