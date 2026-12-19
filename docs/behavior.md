@@ -67,7 +67,9 @@ Pi Bots holds text artifacts over 128 KiB rather than silently truncating them. 
 
 ## Publishing messages
 
-The agent sends an external answer, question, update or result with `bot_send`. Local assistant text is not forwarded. Private human messages and explicitly addressed requests are conversational input; unaddressed group participation is discretionary and passive context is not a request.
+The agent sends an external answer, question, update or result with `bot_send`. Local assistant text is not forwarded. After an update or handoff, the agent should still send the outcome to the original conversation. Private human messages and explicitly addressed requests are conversational input; unaddressed group participation is discretionary and passive context is not a request.
+
+When a few options make a decision easier, the agent should offer buttons on Telegram, Discord or Slack. For example, “Which approach should I take?” could include `buttons: [["Minimal fix", "Refactor"], ["Explain alternatives"]]`. Open-ended questions can stay open. A selection is human input, never tool approval.
 
 ```js
 bot_send({
@@ -78,7 +80,9 @@ bot_send({
 
 Copy the exact incoming [GitHub URL](github.md#github-destinations), [Telegram reply reference](telegram.md#telegram-destinations), [Discord reply reference](discord.md#discord-destinations) or [Slack reply reference](slack.md#slack-destinations) for replies. For standalone messages, use an exact supplied destination from configuration, an accepted message or a registered result. A [Slack file receipt](slack.md#publishing-and-files) is not a destination. Never guess a destination or disclose unrelated context.
 
-Text requires a nonblank body; Telegram also supports one [attachment](telegram.md#telegram-file-uploads) with optional caption and [inline buttons](telegram.md#telegram-inline-buttons). [Discord](discord.md#publishing-and-files) supports buttons, a file and automatic Markdown attachments for long text. [Slack](slack.md#publishing-and-files) supports text with buttons or one file with optional text. GitHub is text-only. Publication requires an active saved session, verified live authority, enabled writes and Pi tool permission. Direct calls and Code Mode use the same checks; restricted roles must explicitly allow the tool. No Bash or Herdsman needed. The registered tool may still be visible while inactive or read-only.
+Send complete answers when possible. Pi Bots automatically attaches long text as Markdown on [Telegram](telegram.md#telegram-publication-and-feedback) and [Discord](discord.md#native-limits). For longer Slack answers, use an authorized document.
+
+Text requires a nonblank body. Telegram also supports one [attachment](telegram.md#telegram-file-uploads) with optional caption and [inline buttons](telegram.md#telegram-inline-buttons). [Discord](discord.md#publishing-and-files) supports buttons and a file. [Slack](slack.md#publishing-and-files) supports text with buttons or one file with optional text. GitHub is text-only. Publication requires an active saved session, verified live authority, enabled writes and Pi tool permission. Direct calls and Code Mode use the same checks; restricted roles must explicitly allow the tool. No Bash or Herdsman needed. The registered tool may still be visible while inactive or read-only.
 
 | Structured result | What to do |
 | --- | --- |
@@ -86,11 +90,15 @@ Text requires a nonblank body; Telegram also supports one [attachment](telegram.
 | `failed` | Known not to have published; inspect `reason`. |
 | `uncertain` | Possibly already published. Check the original conversation before deliberately issuing another call. |
 
+In Code Mode, use `text(await tools.bot_send(args))` to see the publication outcome. A script can complete even when publication fails.
+
 Pi's `isError` also covers published results with failed local registration. Use structured outcomes, not human-readable text or automatic retry based on a failure reason. Report unconfirmed outcomes locally.
 
 A durable intent binds the exact native tool-call ID, original authority and request fingerprint before submission. Repeated IDs cannot automatically repost; conflicting reuse is rejected. An interrupted submission becomes uncertain on reload. A submitted mutation cannot be recalled by changing credentials or permissions; its outcome belongs to the original intent. Only registered publications establish ownership. These safeguards cannot provide remote idempotency.
 
 ### Model guidance
+
+The agent should use supplied context before asking someone to repeat a request or find a conversation ID. If the destination is ambiguous, ask before sending. When a preview is incomplete, inspect the full artifact if available. For a requested file, send the file where supported and explicitly authorized for the recipient. A local path alone may be inaccessible to them.
 
 Native tool declarations and a stable system-prompt section explain these mechanics. A persistent native configuration notice is appended only when applied settings change or need restoring in active, compaction-aware history. It contains identities, scope and supplied destinations, not credentials, live readiness or pending counts. Configuration does not start inference. Historical notices never grant authority.
 
