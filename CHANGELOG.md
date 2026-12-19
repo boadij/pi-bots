@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.1](https://github.com/boadij/pi-bots/compare/v0.15.0...v0.15.1) (2026-12-19)
+
+
+### Fixes
+
+* **deps:** update npm non-major updates ([#181](https://github.com/boadij/pi-bots/issues/181)) ([9c3dfc6](https://github.com/boadij/pi-bots/commit/9c3dfc6feec1e5e201b1d6da285c81784b91c073))
+
 ## [0.15.0](https://github.com/boadij/pi-bots/compare/v0.14.0...v0.15.0) (2026-12-16)
 
 
