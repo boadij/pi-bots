@@ -142,7 +142,7 @@ PID and lock age alone do not prove abandonment. Inspect invalid/empty locks onl
 
 ### Status and troubleshooting
 
-The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for full identity, scope, coverage, feedback and publication diagnostics (including detached history).
+The provider list in `/bot-config` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for live readiness, full identity, scope, coverage, feedback and publication diagnostics (including detached history).
 
 | Status | Meaning |
 | --- | --- |

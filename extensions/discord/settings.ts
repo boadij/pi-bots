@@ -34,6 +34,7 @@ const listLabel = (bot: DiscordAccount, peers: readonly DiscordAccount[]) => {
   return peers.some(peer => peer.botId !== bot.botId && clean(peer.username) === name) ? label(bot) : name;
 };
 const modeLabel = (mode: DiscordGrant["mode"]) => mode === "all" ? "Entire conversation" : "Addressed only";
+const contentWarning = "Message Content unavailable. Expect DMs and explicit mentions, not full conversations.";
 const installPermissions = [6n, 10n, 11n, 15n, 16n, 38n].reduce((bits, bit) => bits | (1n << bit), 0n);
 
 export async function discordSettings(select: typeof selectSettingsAction, b: SessionRuntime, signal: AbortSignal, controls: DiscordControls) {
@@ -195,7 +196,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
   async function inspect(s: DiscordSnapshot) {
     const identity = await accounts.inspect(s, controls.verify(s.botId), signal);
     guard();
-    if (!identity.messageContent) ctx.ui.notify("Message Content unavailable. Expect DMs and explicit mentions, not full conversations.", "warning");
+    if (!identity.messageContent) ctx.ui.notify(contentWarning, "warning");
     if (identity.externalInteractions) ctx.ui.notify("Clear the Interactions Endpoint URL in Discord Developer Portal for Gateway buttons.", "warning");
     return identity;
   }
@@ -255,14 +256,16 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
       activityEnabled: ["Share session activity", "Show Working in Pi during any session activity, including unrelated local and other provider work."],
     } as const;
     const keys = Object.keys(switches) as (keyof typeof switches)[];
+    const status = b.discord?.status();
     const action = await choose(label(s), [
-      { id: "scope", label: "Conversations", value: String(p.channels.length) + " ›" },
+      { id: "scope", label: "Conversations", value: String(p.channels.length) + " ›",
+        description: status?.restricted && status.identity?.botId === s.botId ? contentWarning : undefined },
       { id: "senders", label: "Additional senders", value: String(p.senderIds.length) + " ›", description: "Operator #" + p.operatorId },
       ...keys.map(id => ({ id, label: switches[id][0], description: switches[id][1], value: p[id] ? "Allowed" : "Blocked" })),
       { id: "avatar", label: "Generate π avatar" },
-      { id: "toggle", label: active ? "Pause communication" : "Resume communication" },
+      { id: "toggle", label: active ? "Pause bot" : "Resume bot" },
       ...(!active ? [{ id: "token", label: "Replace token" }] : []),
-      { id: "disconnect", label: "Disconnect from session" },
+      { id: "disconnect", label: "Disconnect bot" },
     ]);
     if (!action) return false;
     let next: DiscordPolicy | undefined;

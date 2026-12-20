@@ -19,7 +19,7 @@ import {
 } from "./runtime.ts";
 import {
   oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
-  telegramSenderLabel, settingsStatus, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel, telegramBotLabel,
+  telegramSenderLabel, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel, telegramBotLabel,
 } from "../presentation.ts";
 
 export async function telegramSettings(selectAction: typeof selectSettingsAction, b: SessionRuntime, signal: AbortSignal): Promise<void> {
@@ -202,7 +202,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const managers = accounts.list().filter(account => account.role === "manager");
       const verified = managers.filter(account => account.managerCreatorId && !account.needsAttention);
       if (retry || !verified.length) {
-        const method = await choose(retry ? "Telegram › Bot creation failed" : "Telegram › Create new bot", [
+        const method = await choose(retry ? "Telegram › Bot creation failed" : "Telegram › Create bot", [
           { id: "managed", label: retry ? "Retry in Telegram" : "Create directly in Telegram",
             description: managers.length ? "Verify or repair a bot creation account." : "Set up a reusable bot creation account." },
           manual,
@@ -516,14 +516,14 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         if (!state.telegram.activatedAt) rows.push({ id: "finish", label: "Finish setup", description: telegramReady(state) ? "Start listening with saved access." : "Connect a private chat and start listening." });
         else {
           if (state.telegram.active && !b.telegram.run && telegramReady(state)) rows.push({ id: "retry", label: "Retry connection" });
-          if (state.telegram.active || telegramReady(state)) rows.push({ id: "lifecycle", label: state.telegram.active ? "Pause communication" : "Resume communication", description: "Control receiving and sending through this bot; keep configuration and history." });
+          if (state.telegram.active || telegramReady(state)) rows.push({ id: "lifecycle", label: state.telegram.active ? "Pause bot" : "Resume bot", description: "Control receiving and sending through this bot; keep configuration and history." });
         }
         if (snapshot && state.telegram.activatedAt) rows.push({ id: "avatar", label: "Set Pi Bots avatar", description: "Generate a profile picture from this bot’s handle and this device’s coarse environment." });
         if (!lock) rows.push({ id: "replace", label: "Replace bot token", description: "Verify a new token for this same Telegram bot." });
-        if (snapshot) rows.push({ id: "disconnect", label: "Disconnect from session", description: "Stop listening; keep the registered bot and history." });
+        if (snapshot) rows.push({ id: "disconnect", label: "Disconnect bot", description: "Stop listening; keep the registered bot and history." });
         rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Disconnect and remove the local token and settings, not the Telegram bot or history." });
       } else if (snapshot && account && !account.needsAttention) {
-        rows.push({ id: "use", label: sameSession(reservation) ? "Finish setup" : reservation ? "Move to this session" : "Connect to this session",
+        rows.push({ id: "use", label: sameSession(reservation) ? "Finish setup" : reservation ? "Move to this session" : "Connect bot",
           description: reservation ? "The previous session keeps its history." : undefined });
       }
       if (!outgoing && view) {
@@ -653,12 +653,13 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         const condition = await accountCondition(botId, account, reservation, state, held);
         return { id: botId, label: account ? listLabel(account, registered) : "Bot " + botId,
           rank: state ? 0 : condition === "Available" ? 1 : 2,
-          value: (condition ?? settingsStatus(b, "telegram")) + " ›", description: account && "@" + account.username };
+          value: (condition ?? (!state ? "Unknown" : !state.telegram.activatedAt ? "Finish setup" : state.telegram.active ? "Assigned here" : "Paused")) + " ›",
+          description: account && "@" + account.username };
       }));
       rows.sort((a, b) => a.rank - b.rank);
       const action = await choose("Pi Bots settings › Telegram · Changes apply immediately", [
-        ...rows, { id: "create", label: "Create new bot" },
-        { id: "import", label: "Import existing bot", description: "Register a bot using its token, then connect it to this session." },
+        ...rows, { id: "create", label: "Create bot" },
+        { id: "import", label: "Import bot", description: "Register a bot using its token, then connect it to this session." },
         { id: "creation-accounts", label: "Bot creation accounts", value: "›", description: "Manage accounts used to create bots, not to send agent messages." },
         ...locks.filter(l => l.name === "registry.lock" || l.name === "management.lock").map(l => ({
           id: l.name, label: l.name === "registry.lock" ? "Release registry lock" : "Release bot creation lock",

@@ -17,7 +17,7 @@ import { githubState, removeGitHub, githubConfiguration } from "./github/runtime
 import { telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
 import { botVersion } from "./version.ts";
-import { slackBotLabel, slackMessageSummary, slackReplyDestination, discordBotLabel, discordMessageSummary, oneLine, operationalStatus, settingsStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
+import { slackBotLabel, slackMessageSummary, slackReplyDestination, discordBotLabel, discordMessageSummary, oneLine, operationalStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
 import { telegramSettings } from "./telegram/settings.ts";
 
 function settingsDraft(state?: GitHubState, defaults: GlobalSettings = {}): SettingsDraft & { defaultSenderPending: boolean } {
@@ -318,23 +318,24 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         guard();
         const github = githubState(b);
         const telegram = b.state?.telegram;
-        let telegramLabel = "Not configured";
+        const dc = b.state?.discord;
+        const slack = b.state?.slack;
+        const bindingLabel = (name: string, active: boolean) => active ? name : name + " · Paused";
+        let telegramLabel = "Not connected";
         if (telegram) {
           try {
             const accounts = coordinator.registry();
             const account = accounts.list().find(a => a.botId === telegram.config.botId);
             const name = telegramBotLabel(account ?? { botId: telegram.config.botId });
-            telegramLabel = name + " · " + (coordinator.ownsTelegram(b, accounts, telegram.config.botId) ?
-              settingsStatus(b, "telegram") : "Moved");
+            telegramLabel = !coordinator.ownsTelegram(b, accounts, telegram.config.botId) ? name + " · Moved" :
+              !telegram.activatedAt ? name + " · Finish setup" : bindingLabel(name, telegram.active);
           } catch { telegramLabel = "Attention required"; }
         }
         const provider = await selectAction(ctx, signal, "Pi Bots settings · " + botVersion, [
-          { id: "github", label: "GitHub", value: (github ? github.github.config.handle + " · " + settingsStatus(b, "github") : "Not configured") + " ›" },
+          { id: "github", label: "GitHub", value: (github ? bindingLabel(github.github.config.handle, github.github.active) : "Not connected") + " ›" },
           { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
-          ...(discord ? [{ id: "discord", label: "Discord", value: (b.state?.discord ? discordBotLabel(b, b.state.discord.config.botId) + " · " +
-            settingsStatus(b, "discord") : "Not configured") + " ›" }] : []),
-          { id: "slack", label: "Slack", value: (b.state?.slack ? slackBotLabel(b, b.state.slack.config) + " · " +
-            settingsStatus(b, "slack") : "Not configured") + " ›" },
+          ...(discord ? [{ id: "discord", label: "Discord", value: (dc ? bindingLabel(discordBotLabel(b, dc.config.botId), dc.active) : "Not connected") + " ›" }] : []),
+          { id: "slack", label: "Slack", value: (slack ? bindingLabel(slackBotLabel(b, slack.config), slack.active) : "Not connected") + " ›" },
         ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : b.state?.discord ? "discord" : b.state?.slack ? "slack" : undefined));
         guard();
         selectedProvider = provider;
@@ -372,7 +373,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
             return true;
           } : undefined,
           lifecycle: {
-            label: () => githubState(b)?.github.active ? "Pause communication" : githubState(b) ? "Resume communication" : "Start communication",
+            label: () => githubState(b)?.github.active ? "Pause bot" : githubState(b) ? "Resume bot" : "Connect bot",
             saveStarts: () => !githubState(b),
             run: async candidate => {
               guard();

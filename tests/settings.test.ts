@@ -229,11 +229,12 @@ test("Discord status uses the matching live name, registered name, then ID", asy
 test("Discord selection shows the name and bot settings retain the ID across resize", async t => {
   const { b, accounts, controls, allow, run } = discordSetup(t);
   await accounts.importToken("fixture-token", controls.verify());
-  const view = (detail: boolean) => (component: Component) => {
-    for (const width of [90, 40, 60]) {
+  const view = (detail: boolean, restricted = false) => (component: Component) => {
+    for (const width of [90, 32, 60]) {
       const lines = component.render(width);
       assert.ok(lines.length <= 15);
       const screen = stripVTControlCharacters(lines.join("\n"));
+      assert.equal(screen.includes("Message Content unavailable"), restricted);
       if (detail) assert.match(screen, /Bot · #101/);
       else {
         assert.match(screen, /Bot · Available/);
@@ -242,11 +243,15 @@ test("Discord selection shows the name and bot settings retain the ID across res
     }
     keys(esc)(component);
   };
-  const { ctx, controller } = fixture([view(false), view(true)], [], 15);
+  const { ctx, controller } = fixture([view(false), view(true, true), view(true)], [], 15);
   Object.assign(b.ctx.ui, { custom: ctx.ui.custom });
   await discordSettings(selectSettingsAction, b, controller.signal, controls);
   allow();
   await run("101", "200", "201", "all");
+  const identity = { botId: "101", username: "Bot" };
+  Object.assign(b, { discord: { status: () => ({ identity, ready: false, restricted: true }) } });
+  await discordSettings(selectSettingsAction, b, controller.signal, controls);
+  identity.botId = "999";
   await discordSettings(selectSettingsAction, b, controller.signal, controls);
 });
 
@@ -436,7 +441,7 @@ test("account Esc cancels only the field; same selector reselection is explicit;
     (component: Component) => {
       const screen = component.render(90).join(" ");
       assert.match(screen, /Credentials unavailable/);
-      keys(up, up, enter)(component);
+      keys(up, up, up, enter)(component);
     }];
   const answers = [true];
   const { ctx, draft, controller } = fixture(views, answers);
@@ -645,6 +650,62 @@ test("Chat and sender removal remain separate, explicitly confirmed actions", as
   }
 });
 
+test("GitHub starts on Connect bot and rebuilds the primary action after Enter", async () => {
+  let runs = 0;
+  const { ctx, draft, controller } = fixture([
+    component => {
+      for (const width of [80, 32, 60]) {
+        const screen = stripVTControlCharacters(component.render(width).join(" "));
+        assert.match(screen, /Esc Back/);
+        assert.match(screen, /Connect bot/);
+      }
+      keys(enter)(component);
+    },
+    component => {
+      assert.match(component.render(80).join(" "), /Pause bot/);
+      keys(esc)(component);
+    },
+  ], [], 15);
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => [],
+    lifecycle: { label: () => runs ? "Pause bot" : "Connect bot", saveStarts: () => !runs,
+      run: async () => { runs++; return undefined; } },
+    save: async () => assert.fail("clean lifecycle action must not save"),
+  });
+  assert.equal(runs, 1);
+});
+
+test("GitHub defaults alone and edits to active or paused bots save without connecting", async () => {
+  for (const label of ["Connect bot", "Pause bot", "Resume bot"]) {
+    const defaults = label === "Connect bot";
+    const { ctx, draft, controller } = fixture([
+      ...(defaults ? [keys(up, enter), keys(enter), keys(..."@default", enter), keys(esc)]
+        : [keys(down, enter), keys("2", enter)]),
+      component => {
+        const screen = stripVTControlCharacters(component.render(80).join(" "));
+        assert.match(screen, /Esc Save & back/);
+        assert.match(screen, /Save changes/);
+        assert.ok(!screen.includes(label));
+        keys(...(defaults ? [down, down] : [up]), enter)(component);
+      },
+    ]);
+    let saves = 0;
+    await editSettings(ctx, draft, {
+      signal: controller.signal, listAccounts: async () => [],
+      lifecycle: { label: () => label, saveStarts: () => defaults,
+        run: async () => assert.fail("save must not change lifecycle") },
+      save: async candidate => {
+        assert.equal(candidate.botDirty, !defaults);
+        assert.equal(candidate.globalDirty, defaults);
+        candidate.botDirty = candidate.globalDirty = false;
+        saves++;
+        return undefined;
+      },
+    });
+    assert.equal(saves, 1);
+  }
+});
+
 test("GitHub clean exit does not save; explicit discard abandons a dirty draft", async () => {
   for (const dirty of [false, true]) {
     const { ctx, draft, controller } = fixture(dirty ? [
@@ -653,6 +714,8 @@ test("GitHub clean exit does not save; explicit discard abandons a dirty draft",
     ] : [keys(esc)], dirty ? [true] : []);
     await editSettings(ctx, draft, {
       signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
+      lifecycle: { label: () => "Connect bot", saveStarts: () => true,
+        run: async () => assert.fail("clean exit or explicit discard must not connect") },
       save: async () => assert.fail("clean exit or explicit discard must not save"),
     });
   }
@@ -665,18 +728,27 @@ test("GitHub save applies writes without starting the lifecycle; only pending pr
         const screen = stripVTControlCharacters(component.render(width).join(" ")).replace(/\s+/g, " ");
         assert.ok(screen.includes("Pi Bots settings › GitHub · No unsaved changes"));
       }
-      keys(up, up, up, enter)(component);
+      keys(up, up, enter)(component);
     }, keys(enter), keys(esc), // Change bot writes
     keys(down, enter), // Defaults for new bots
     keys(enter), // Default handle
     keys(..."@default", enter),
     keys(esc), // Back to GitHub
-    keys(esc), // Partial save
     component => {
-      assert.match(component.render(90).join(" "), /Profile save failed/);
+      keys(down, down)(component); // Defaults → Discard → primary save
+      const screen = stripVTControlCharacters(component.render(90).join(" "));
+      assert.match(screen, /Esc Save & connect/);
+      assert.equal(screen.match(/Save & connect/g)?.length, 2);
+      keys(enter)(component);
+    },
+    component => {
+      const screen = stripVTControlCharacters(component.render(90).join(" "));
+      assert.match(screen, /Profile save failed/);
+      assert.match(screen, /Save changes/);
+      assert.match(screen, /Esc Save & back/);
       assert.equal(draft.botDirty, false);
       assert.equal(draft.globalDirty, true);
-      keys(enter)(component); // Defaults again
+      keys(up, up, enter)(component); // Defaults again
     },
     keys(up, enter), // Default account
     keys(down, enter), // Named account
@@ -686,7 +758,7 @@ test("GitHub save applies writes without starting the lifecycle; only pending pr
   let saves = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => ["named"],
-    lifecycle: { label: () => "Start communication", saveStarts: () => true,
+    lifecycle: { label: () => "Connect bot", saveStarts: () => true,
       run: async () => assert.fail("save must use the save callback") },
     save: async candidate => {
       assert.equal(candidate.writesEnabled, false);
@@ -707,7 +779,15 @@ test("GitHub save applies writes without starting the lifecycle; only pending pr
 });
 
 test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
-  const { ctx, draft, controller } = fixture([keys(up, enter), keys(enter)]);
+  const { ctx, draft, controller } = fixture([component => {
+    keys(up)(component);
+    for (const width of [80, 32, 60]) {
+      const screen = stripVTControlCharacters(component.render(width).join(" ")).replace(/\s+/g, " ");
+      assert.match(screen, /Disconnect bot/);
+      assert.match(screen, /Discard unapplied changes and remove GitHub session settings/);
+    }
+    keys(enter)(component);
+  }, keys(enter)], [], 15);
   let removes = 0;
   await editSettings(ctx, draft, {
     signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"),
