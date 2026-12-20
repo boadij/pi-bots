@@ -96,7 +96,7 @@ The private Pi profile stores the token separately from bot policy. Do not run a
 - **Pause communication** keeps the assignment. **Disconnect from session** keeps the registration and permissions available for reuse.
 - Confirming a move replaces the assignment. The bot keeps its operator, senders, conversations and outgoing permissions; each Pi session keeps its history. Old buttons do not authorize a new assignment.
 - **Manage disconnected bots** → **Remove registration** deletes local credentials and policy, not Discord's bot, token validity or accepted history.
-- **Generate π avatar** replaces the native profile picture only after confirmation. The design depends on the bot ID, not its name.
+- **Generate π avatar** replaces the native profile picture only after confirmation. The design depends on the bot ID, not its name, and on the coarse generation-time environment of this device (see [shared avatar behavior](behavior.md#bot-profile-pictures)).
 
 ## Data and activity
 

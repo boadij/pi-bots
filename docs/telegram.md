@@ -27,7 +27,7 @@ Cancel/Escape ends waiting without deleting registration or completed assignment
 
 ### Bot profile picture
 
-A newly registered bot gets one best-effort attempt to set a generated π-shaped avatar when Telegram confirms no existing photo. Existing pictures, older registrations and creation accounts are untouched. Moves, restarts or renames do not regenerate it. Choose **Set Pi Bots avatar** in the bot's details to apply or restore its handle-derived design after confirming replacement. For offline generation from the package directory: `node extensions/telegram/avatar.ts @example_bot avatar.jpg` (Node.js 24, no credentials; source checkouts need `npm ci` for generation). Communication does not require the JPEG encoder.
+A newly registered bot gets one best-effort attempt to set a generated π-shaped avatar when Telegram confirms no existing photo. The design derives from its handle and the coarse generation-time environment of this device (see [shared avatar behavior](behavior.md#bot-profile-pictures)), so that automatic first picture may publicly expose that characteristic. Existing pictures, older registrations and creation accounts are untouched. Moves, restarts or renames do not regenerate it. Choose **Set Pi Bots avatar** in the bot's details to apply or restore its handle-derived design after confirming replacement. For offline generation from the package directory: `node extensions/telegram/avatar.ts @example_bot avatar.jpg` (Node.js 24, no credentials; source checkouts need `npm ci` for generation). Communication does not require the JPEG encoder.
 
 ### Optional automatic bot creation
 
