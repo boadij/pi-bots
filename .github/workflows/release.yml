@@ -42,5 +42,6 @@ jobs:
 
       - run: npm ci
       - run: npm run check
+      - run: npm run check:install
       - run: npm pack --dry-run
       - run: npm publish --access public

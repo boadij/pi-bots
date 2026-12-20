@@ -45,6 +45,7 @@
   "scripts": {
     "test": "node --experimental-strip-types --test",
     "lint": "oxlint",
+    "check:install": "node scripts/check-install.mjs",
     "check": "tsc --noEmit && npm run lint -- --deny-warnings && npm test"
   },
   "pi": {
@@ -55,7 +56,8 @@
   "dependencies": {
     "@discordjs/ws": "2.0.4",
     "@slack/socket-mode": "3.2.1",
-    "jpeg-js": "0.4.4"
+    "jpeg-js": "0.4.4",
+    "undici": "8.12.4"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
