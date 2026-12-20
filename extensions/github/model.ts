@@ -12,6 +12,12 @@ export type ThreadFilter = {
   kind: "issue" | "pull_request" | "discussion";
   number: number;
 };
+// Canonical repository identity: sorted, deduplicated IDs. Used by every
+// receipt/identity comparison so ordering alone never looks like a change.
+export function canonicalRepositoryIds(repositories: { id: string }[]): string[] {
+  return [...new Set(repositories.map(repository => repository.id))].sort();
+}
+
 export type BotConfig = {
   handle: string;
   repositories: Repository[];
@@ -142,6 +148,45 @@ export type GitHubBinding = {
   activatedAt: string;
   priorScopes?: ScopeSnapshot[];
   checkpoints: Record<string, string>;
+  // Completion evidence for a session-switch move: present only on a
+  // destination binding installed by that protocol. Never authority on
+  // its own; startup repair also requires the matching source marker.
+  moveId?: string;
+  // Source session that produced moveId, so a completed destination can
+  // clean up a matching source outgoing marker under its writer.
+  moveSourceId?: string;
+  moveSourceFile?: string;
+};
+
+// Non-runnable move evidence kept out of the github slot. Issue #147
+// (session-independent GitHub logical-bot configuration) preserves
+// duplicate accounts/handles/scopes and prescribes no ownership registry,
+// so it does not by itself prove a crash-safe detach from the source
+// inbox; this narrow marker protocol is that proof for one deliberate
+// switch. #147 itself (reusable configured bots after disconnect,
+// management parity) remains future work. Incoming lives
+// on the destination before the source detach; outgoing lives on the
+// source after its github slot is atomically removed. Paths are derived
+// from the validated session IDs, never from ticket paths.
+export type GitHubMoveMarker = {
+  moveId: string;
+  direction: "incoming" | "outgoing";
+  sourceSessionId: string;
+  sourceSessionFile: string;
+  targetSessionId: string;
+  targetSessionFile: string;
+  sourceCwd: string;
+  fingerprint: string;
+  // Digest of the full intended binding scope (account, accountLogin,
+  // config) computed at preparation; verified wherever marker.binding is
+  // trusted. Separate from the identity-only receipt fingerprint.
+  scopeDigest?: string;
+  binding?: {
+    account: GitHubIdentity;
+    accountLogin?: string;
+    active: boolean;
+    config: BotConfig;
+  };
 };
 
 export type GitHubReply = ReplyIntent & { provider: "github" };
@@ -607,9 +652,37 @@ export function validSource(v: unknown, id: string, persisted = false): v is Omi
   }
 }
 
+export function validateGitHubMoveMarker(marker: unknown): asserts marker is GitHubMoveMarker | undefined {
+  if (marker === undefined) return;
+  const moveId = object(marker) ? marker.moveId : undefined;
+  const validMoveId = typeof moveId === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(moveId);
+  const sessionId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9_-]+$/.test(value);
+  const absolute = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !value.includes("\0") &&
+    (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value));
+  if (!object(marker) || !validMoveId || !onlyKeys(marker, "moveId", "direction", "sourceSessionId", "sourceSessionFile",
+      "targetSessionId", "targetSessionFile", "sourceCwd", "fingerprint", "scopeDigest", "binding") ||
+    (marker.scopeDigest !== undefined && !sha256(marker.scopeDigest)) ||
+    (marker.direction !== "incoming" && marker.direction !== "outgoing") ||
+    !sessionId(marker.sourceSessionId) || !sessionId(marker.targetSessionId) ||
+    !absolute(marker.sourceSessionFile) || !absolute(marker.targetSessionFile) || !absolute(marker.sourceCwd) ||
+    !sha256(marker.fingerprint)) throw new Error("Invalid GitHub move marker");
+  if (marker.binding !== undefined) {
+    const binding = marker.binding;
+    if (!object(binding) || !onlyKeys(binding, "account", "accountLogin", "active", "config") ||
+      typeof binding.active !== "boolean" || !identity(binding.account) ||
+      (binding.accountLogin !== undefined && !validAccountLogin(binding.accountLogin)) ||
+      !validConfig(binding.config)) throw new Error("Invalid GitHub move marker binding");
+  }
+}
+
 export function validateGitHubBinding(gh: unknown): void {
   if (gh !== undefined && (!object(gh) || !onlyKeys(gh, "account", "accountLogin", "active", "config", "activatedAt",
-      "priorScopes", "checkpoints") || typeof gh.active !== "boolean" ||
+      "priorScopes", "checkpoints", "moveId", "moveSourceId", "moveSourceFile") || typeof gh.active !== "boolean" ||
+      (gh.moveId !== undefined && (typeof gh.moveId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(gh.moveId))) ||
+      (gh.moveSourceId !== undefined && (typeof gh.moveSourceId !== "string" || !/^[A-Za-z0-9_-]+$/.test(gh.moveSourceId))) ||
+      (gh.moveSourceFile !== undefined && (typeof gh.moveSourceFile !== "string" || !gh.moveSourceFile ||
+        !(gh.moveSourceFile.startsWith("/") || /^[A-Za-z]:[\\/]/.test(gh.moveSourceFile)) || gh.moveSourceFile.includes("\0"))) ||
+      ((gh.moveId === undefined) !== (gh.moveSourceId === undefined)) ||
       !identity(gh.account) || (gh.accountLogin !== undefined && !validAccountLogin(gh.accountLogin)) ||
       !timestamp(gh.activatedAt) ||
       !validConfig(gh.config) || !validScopeHistory(gh.priorScopes, gh.config, gh.activatedAt) ||

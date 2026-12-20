@@ -1,0 +1,285 @@
+// Native-runtime session-switch coverage against the PRODUCTION extension
+// (registerBot from extensions/index.ts) loaded through the stock Pi
+// resource loader: every AgentSessionRuntime replacement re-runs the
+// factory with fresh instances/closures and a fresh event bus, while the
+// process-local ticket bridge (extensions/core/session-switch.ts) carries
+// correlation across the switch. An earlier exploratory proof of the
+// loader/realm premise with a parallel proof bridge was deleted once the
+// production bridge and handlers were covered here directly; the
+// loader/realm facts it established (same realm, fresh bus, fresh
+// instances, file-based correlation only) are exercised behaviorally by
+// the cases below rather than by duplicate instrumentation.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { registerBot } from "../extensions/index.ts";
+import { clearSwitchTickets, consumeSwitchTicket, publishSwitchTicket, type SwitchTicket } from "../extensions/core/session-switch.ts";
+import { Inbox } from "../extensions/core/inbox.ts";
+import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
+
+function makeFaux() {
+  const faux = fauxProvider();
+  faux.setResponses(Array.from({ length: 40 }, () => async () => fauxAssistantMessage("ok")));
+  return faux;
+}
+
+async function productionRuntime(dir: string, agentDir: string, sessionManager: SessionManager,
+  factory: (pi: ExtensionAPI) => void) {
+  const faux = makeFaux();
+  const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
+  modelRuntime.registerNativeProvider(faux.provider);
+  const runtime: AgentSessionRuntime = await createAgentSessionRuntime(async options => {
+    const services = await createAgentSessionServices({
+      cwd: options.cwd, agentDir: options.agentDir, modelRuntime,
+      settingsManager: SettingsManager.inMemory({ cacheWarming: "off" }),
+      resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+        disabledBuiltinExtensions: ["mcp", "codemode", "tool-search"], extensionFactories: [factory] },
+    });
+    assert.deepEqual(services.diagnostics, []);
+    return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager, sessionStartEvent: options.sessionStartEvent, model: faux.getModel() })), services, diagnostics: services.diagnostics };
+  }, { cwd: dir, agentDir, sessionManager });
+  const errors: string[] = [];
+  const bind = async (session: AgentSessionRuntime["session"]) => { await session.bindExtensions({ mode: "rpc", onError: (e: { error?: unknown }) => errors.push(String(e?.error ?? e)) }); };
+  runtime.setRebindSession(bind);
+  await bind(runtime.session);
+  assert.deepEqual(errors, []);
+  return runtime;
+}
+
+async function prompt(runtime: AgentSessionRuntime, text = "hi") {
+  await runtime.session.prompt(text);
+  await runtime.session.waitForIdle();
+}
+
+async function waitFor<T>(check: () => Promise<T | undefined>): Promise<T> {
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const result = await check().catch(() => undefined);
+    if (result) return result;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  throw new Error("Timed out waiting for condition");
+}
+
+const fakeGithub = {
+  pin: async () => fakeGithub,
+  account: async () => ({ id: "account", login: "sender" }),
+  recheck: async () => "same" as const,
+  discover: async () => ({ id: "repo", nameWithOwner: "owner/repo" }),
+  scan: async () => ({ messages: [], rejectedEdits: 0 }),
+};
+const productionFactory = (agentDir: string, telegramFetch?: typeof fetch) =>
+  (pi: ExtensionAPI) => registerBot(pi, () => agentDir, () => fakeGithub as never, undefined, telegramFetch);
+
+async function seedGitHub(agentDir: string, id: string, file: string) {
+  await new Inbox(agentDir, id, file).saveState({ version: 6, sessionId: id, sessionFile: file,
+    messages: {}, replies: {}, reactionTargets: {},
+    github: { account: { id: "account", login: "sender" }, active: false,
+      config: { handle: "@bot", sources: ["issue_comment"], repositories: [{ id: "repo", nameWithOwner: "owner/repo" }],
+        authors: [{ id: "account", login: "sender" }], pollIntervalSeconds: 30, writesEnabled: true },
+      activatedAt: "2026-01-01T00:00:00.000Z", checkpoints: { "repo:issues": "2026-01-02T00:00:00.000Z" } } });
+}
+
+async function setup(t: TestContext, prefix: string) {
+  clearSwitchTickets();
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  const agentDir = join(dir, "agent");
+  await mkdir(agentDir);
+  return { dir, agentDir, cleanup: async () => { clearSwitchTickets(); await rm(dir, { recursive: true, force: true }); } };
+}
+
+test("production bridge: single match consumed once, replay and mismatches miss, ambiguous matches all discarded", t => {
+  clearSwitchTickets();
+  t.after(() => clearSwitchTickets());
+  const profile = join(tmpdir(), "pi-bots-bridge-profile");
+  const dest = { reason: "new", previousSessionFile: "/src.jsonl", id: "dest-1", file: "/dst.jsonl" };
+  const ticket = (sourceId: string): SwitchTicket => ({
+    profile, reason: "new", sourceId, sourceFile: "/src.jsonl", sourceCwd: "/work",
+    targetFile: "/dst.jsonl", fingerprints: { github: "fp-" + sourceId },
+  });
+  assert.equal(consumeSwitchTicket(profile, dest), undefined);
+  publishSwitchTicket(ticket("src-1"));
+  assert.equal(consumeSwitchTicket("/tmp/other-profile", dest), undefined);
+  assert.equal(consumeSwitchTicket(profile, { ...dest, reason: "fork" }), undefined);
+  assert.equal(consumeSwitchTicket(profile, { ...dest, file: "/elsewhere.jsonl" }), undefined);
+  assert.equal(consumeSwitchTicket(profile, { ...dest, reason: "startup" }), undefined);
+  assert.equal(consumeSwitchTicket(profile, dest)?.sourceId, "src-1");
+  assert.equal(consumeSwitchTicket(profile, dest), undefined);
+  publishSwitchTicket(ticket("dest-1"));
+  assert.equal(consumeSwitchTicket(profile, dest), undefined);
+  publishSwitchTicket(ticket("src-a"));
+  publishSwitchTicket(ticket("src-b"));
+  assert.equal(consumeSwitchTicket(profile, dest), undefined);
+  assert.equal(consumeSwitchTicket(profile, dest), undefined);
+  publishSwitchTicket(ticket("src-c"));
+  assert.equal(consumeSwitchTicket(profile, dest)?.sourceId, "src-c");
+});
+
+test("production handlers: cold start, /new twice before first message, chained moves across fresh instances", { timeout: 60_000 }, async t => {
+  const { dir, agentDir, cleanup } = await setup(t, "pi-switch-prod-new2-");
+  const manager = SessionManager.create(dir, join(dir, "sessions"));
+  const sourceId = manager.getSessionId();
+  const sourceFile = manager.getSessionFile()!;
+  await seedGitHub(agentDir, sourceId, sourceFile);
+  const runtime = await productionRuntime(dir, agentDir, manager, productionFactory(agentDir));
+  t.after(async () => { await runtime.dispose().catch(() => {}); await cleanup(); });
+  assert.equal(runtime.session.sessionManager.getSessionId(), sourceId);
+  assert.equal(existsSync(sourceFile), false, "no transcript before first message");
+  const first = await runtime.newSession();
+  assert.equal(first.cancelled, false);
+  const midId = runtime.session.sessionManager.getSessionId();
+  const midFile = runtime.session.sessionManager.getSessionFile()!;
+  const mid = await waitFor(async () => {
+    const state = await new Inbox(agentDir, midId, midFile).peekState();
+    return state?.github ? state : undefined;
+  });
+  assert.deepEqual(mid.github!.checkpoints, {}, "fresh cutoff on first move");
+  assert.equal(existsSync(midFile), false);
+  const second = await runtime.newSession();
+  assert.equal(second.cancelled, false);
+  const finalId = runtime.session.sessionManager.getSessionId();
+  const finalFile = runtime.session.sessionManager.getSessionFile()!;
+  const final = await waitFor(async () => {
+    const state = await new Inbox(agentDir, finalId, finalFile).peekState();
+    return state?.github ? state : undefined;
+  });
+  assert.ok(final.github!.moveId && final.github!.moveId !== mid.github!.moveId, "fresh assignment evidence per move");
+  assert.equal((await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github, undefined);
+  assert.equal((await new Inbox(agentDir, midId, midFile).peekState())?.github, undefined, "intermediate session detached");
+});
+
+test("production handlers: cancelled switch publishes and moves nothing; later switch works once", { timeout: 60_000 }, async t => {
+  const { dir, agentDir, cleanup } = await setup(t, "pi-switch-prod-cancel-");
+  const manager = SessionManager.create(dir, join(dir, "sessions"));
+  const sourceId = manager.getSessionId();
+  const sourceFile = manager.getSessionFile()!;
+  await seedGitHub(agentDir, sourceId, sourceFile);
+  let cancelNext = true;
+  const factory = (pi: ExtensionAPI) => {
+    pi.on("session_before_switch", () => {
+      if (cancelNext) { cancelNext = false; return { cancel: true }; }
+      return undefined;
+    });
+    productionFactory(agentDir)(pi);
+  };
+  const runtime = await productionRuntime(dir, agentDir, manager, factory);
+  t.after(async () => { await runtime.dispose().catch(() => {}); await cleanup(); });
+  await prompt(runtime);
+  const cancelled = await runtime.newSession();
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(runtime.session.sessionManager.getSessionId(), sourceId);
+  assert.ok((await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github, "binding stayed after cancellation");
+  const switched = await runtime.newSession();
+  assert.equal(switched.cancelled, false);
+  const destId = runtime.session.sessionManager.getSessionId();
+  const destFile = runtime.session.sessionManager.getSessionFile()!;
+  await waitFor(async () => (await new Inbox(agentDir, destId, destFile).peekState())?.github ? true : undefined);
+  assert.equal((await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github, undefined);
+});
+
+test("production handlers: persisted fork moves the binding to the forked session", { timeout: 60_000 }, async t => {
+  const { dir, agentDir, cleanup } = await setup(t, "pi-switch-prod-fork-");
+  const manager = SessionManager.create(dir, join(dir, "sessions"));
+  const sourceId = manager.getSessionId();
+  const sourceFile = manager.getSessionFile()!;
+  await seedGitHub(agentDir, sourceId, sourceFile);
+  const runtime = await productionRuntime(dir, agentDir, manager, productionFactory(agentDir));
+  t.after(async () => { await runtime.dispose().catch(() => {}); await cleanup(); });
+  await prompt(runtime, "fork me");
+  const entry = runtime.session.sessionManager.getEntries().find(e => e.type === "message" && (e as { message?: { role?: string } }).message?.role === "user");
+  assert.ok(entry);
+  const forked = await runtime.fork(entry!.id, { position: "at" });
+  assert.equal(forked.cancelled, false);
+  const destId = runtime.session.sessionManager.getSessionId();
+  const destFile = runtime.session.sessionManager.getSessionFile()!;
+  assert.notEqual(destId, sourceId);
+  await waitFor(async () => (await new Inbox(agentDir, destId, destFile).peekState())?.github ? true : undefined);
+  assert.equal((await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github, undefined);
+});
+
+const telegramToken = "710:synthetic_telegram_token";
+const telegramBot = { id: 710, is_bot: true, first_name: "Fixture", username: "Review_bot", can_join_groups: true, can_read_all_group_messages: true };
+const telegramHuman = { id: 42, is_bot: false, first_name: "Human" };
+const telegramOk = (result: unknown) => Response.json({ ok: true, result });
+
+test("production handlers: genuine Telegram A->B->A, post-switch message lands only in A", { timeout: 60_000 }, async t => {
+  const { dir, agentDir, cleanup } = await setup(t, "pi-switch-prod-tg-");
+  let deliver = false;
+  let delivered = false;
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.pathname.split("/")[1], "bot" + telegramToken);
+    const method = url.pathname.split("/")[2];
+    if (method === "getMe") return telegramOk(telegramBot);
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    if (method === "getMyDescription" || method === "getMyShortDescription") return telegramOk(method === "getMyDescription" ? { description: "" } : { short_description: "" });
+    if (method === "getUserProfilePhotos") return telegramOk({ total_count: 0, photos: [] });
+    assert.equal(method, "getUpdates");
+    if (deliver && !delivered) {
+      delivered = true;
+      return telegramOk([{ update_id: 9101, message: { message_id: 88, from: telegramHuman, chat: { id: 42, type: "private" },
+        date: Math.ceil(Date.now() / 1000) + 5, text: "native round trip" } }]);
+    }
+    const signal = init?.signal;
+    assert.ok(signal);
+    return new Promise<Response>((_resolve, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+  const manager = SessionManager.create(dir, join(dir, "sessions"));
+  const aId = manager.getSessionId();
+  const aFile = manager.getSessionFile()!;
+  const accounts = new TelegramAccounts(agentDir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  const at = "2026-01-01T00:00:00.000Z";
+  const configPath = join(agentDir, "pi-bots", "telegram", "config-710");
+  const registryConfig = JSON.parse(await readFile(configPath, "utf8"));
+  registryConfig.policy.senders = { "42": at };
+  registryConfig.policy.chats = { "42": at };
+  await writeFile(configPath, JSON.stringify(registryConfig));
+  const claim = await accounts.claimBinding("710", { sessionId: aId, sessionFile: aFile }, accounts.bindingSnapshot("710"));
+  const aAssignment = claim.owner.assignmentId;
+  const revision = claim.configuration.revision;
+  await claim.close();
+  await new Inbox(agentDir, aId, aFile).saveState({ version: 6, sessionId: aId, sessionFile: aFile, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: true, activatedAt: at, policyRevision: revision,
+      config: { botId: "710", assignmentId: aAssignment, writesEnabled: true, senders: { "42": at }, chats: { "42": at } } } });
+  const runtime = await productionRuntime(dir, agentDir, manager, productionFactory(agentDir, fakeFetch));
+  t.after(async () => { await runtime.dispose().catch(() => {}); await cleanup(); });
+  await waitFor(async () => accounts.reservation("710")?.sessionId === aId ? true : undefined);
+  await prompt(runtime, "hello A"); // materialize A's transcript so resume keeps its ID
+  const toB = await runtime.newSession();
+  assert.equal(toB.cancelled, false);
+  const bId = runtime.session.sessionManager.getSessionId();
+  const bFile = runtime.session.sessionManager.getSessionFile()!;
+  const bAssignment = (await waitFor(async () => {
+    const state = await new Inbox(agentDir, bId, bFile).peekState();
+    return state?.telegram?.active ? state.telegram.config.assignmentId : undefined;
+  }));
+  assert.notEqual(bAssignment, aAssignment);
+  assert.equal(accounts.reservation("710")?.sessionId, bId);
+  deliver = true;
+  const toA = await runtime.switchSession(aFile);
+  assert.equal(toA.cancelled, false);
+  assert.equal(runtime.session.sessionManager.getSessionId(), aId);
+  const aAssignment2 = await waitFor(async () => {
+    const state = await new Inbox(agentDir, aId, aFile).peekState();
+    const current = state?.telegram?.config.assignmentId;
+    return current && current !== aAssignment && current !== bAssignment ? current : undefined;
+  });
+  assert.deepEqual(accounts.reservation("710"), { sessionId: aId, sessionFile: aFile, assignmentId: aAssignment2 });
+  const received = await waitFor(async () => {
+    const state = await new Inbox(agentDir, aId, aFile).peekState();
+    return Object.values(state?.messages ?? {}).find(record => record.source.provider === "telegram");
+  });
+  assert.ok(received, "post-switch Telegram message received in A through production handlers");
+  const bMessages = Object.values((await new Inbox(agentDir, bId, bFile).peekState())?.messages ?? {});
+  assert.ok(!bMessages.some(record => record.messageId === received.messageId), "message did not land in B");
+  assert.equal(randomUUID().length > 0, true);
+});

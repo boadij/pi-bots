@@ -172,8 +172,8 @@ export class DiscordAccounts {
   }
 
   claimBinding(snapshot: DiscordSnapshot, destination: Omit<DiscordOwner, 'assignmentId'>, policy: DiscordPolicy,
-    signal?: AbortSignal, replace?: DiscordSnapshot) {
-    const next = ownerOf({ ...destination, assignmentId: randomUUID() });
+    signal?: AbortSignal, replace?: DiscordSnapshot, assignmentId?: string) {
+    const next = ownerOf({ ...destination, assignmentId: assignmentId ?? randomUUID() });
     return this.#store.mutateRuntime(() => {
       const current = this.#current(snapshot);
       const { botId } = current;
