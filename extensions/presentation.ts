@@ -332,10 +332,6 @@ function readinessLabel({ readiness, condition, history }: ReturnType<typeof ope
   return text[0].toUpperCase() + text.slice(1);
 }
 
-export function settingsStatus(b: SessionRuntime, provider: ProviderId) {
-  return readinessLabel(operationalStatus(b)[provider]);
-}
-
 export function statusSummary(b: SessionRuntime, { github, telegram, discord, slack, inbox } = operationalStatus(b)) {
   return "GitHub: " + readinessLabel(github) + " · Telegram: " + readinessLabel(telegram) + " · Discord: " + readinessLabel(discord) +
     (b.state?.slack || slack.history ? " · Slack: " + readinessLabel(slack) : "") +

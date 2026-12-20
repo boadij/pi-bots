@@ -38,7 +38,8 @@ type Options = {
 };
 type Field = "writes" | "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "context" | "interval" | "label" | "defaultAccount" | "defaultHandle";
 type Category = "incoming" | "outgoing" | "defaults";
-type Action = { kind: "close" | "discard" | Category | "lifecycle" | "remove" } | { kind: "edit"; field: Field };
+type ActionKind = "close" | "discard" | Category | "lifecycle" | "remove";
+type Action = { kind: ActionKind } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
 const summary = (items: readonly string[], fallback: string) => items.length ? items[0] + (items.length > 1 ? " +" + (items.length - 1) : "") : fallback;
@@ -233,7 +234,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
   let baseline = botValues(draft);
   let defaultBaseline = { ...draft.defaults };
   let diagnostic: string | undefined;
-  let selected: Field | Category | "lifecycle" | "discard" | "remove" | undefined;
+  let selected: Field | ActionKind | undefined;
   const updateDirty = () => {
     draft.botDirty = !isDeepStrictEqual(baseline, botValues(draft));
     draft.globalDirty = !isDeepStrictEqual(defaultBaseline, draft.defaults);
@@ -386,11 +387,15 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           return new Container();
         },
       });
-      const actionRow = (id: Category | "lifecycle" | "discard" | "remove", label: string, currentValue = "", description?: string): SettingItem => ({
+      const actionRow = (id: ActionKind, label: string, currentValue = "", description?: string): SettingItem => ({
         id, label, currentValue, description, submenu: () => { selected = id; finish({ kind: id }); return new Container(); },
       });
       const senderPending = draft.defaultSenderPending && draft.authorLogins === undefined;
+      const dirty = draft.botDirty || draft.globalDirty;
+      const starts = draft.botDirty && lifecycle?.saveStarts();
       const items: SettingItem[] = [
+        ...(dirty ? [actionRow("close", starts ? "Save & connect" : "Save changes")]
+          : lifecycle ? [actionRow("lifecycle", lifecycle.label(), "", "Control receiving and sending through this bot; keep configuration and history.")] : []),
         field("handle", "Bot handle", draft.handle ?? (draft.defaults.defaultHandle === undefined ? "Automatic (GitHub login)" : "Default: " + draft.defaults.defaultHandle), "Address the bot in GitHub content or with its matching label, e.g. @reviewer."),
         field("account", "GitHub account", accountLabel(draft.account, draft.defaults.defaultAccount), "Account used to read GitHub and publish comments and feedback."),
         field("repositories", "Allowed repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories where this bot can receive requests and send messages."),
@@ -402,20 +407,16 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         actionRow("incoming", "Incoming requests", "›", "Choose request sources, conversation context and check interval."),
         actionRow("outgoing", "Outgoing messages & feedback", "›", "Control GitHub comments and 👀 delivery feedback."),
         actionRow("defaults", "Defaults for new bots", "›", "Used for new GitHub bots; existing bots are unchanged."),
-        ...(!draft.botDirty && !draft.globalDirty && lifecycle ? [actionRow("lifecycle", lifecycle.label(), "", "Control receiving and sending through this bot; keep configuration and history.")] : []),
-        ...(draft.botDirty || draft.globalDirty ? [
-          actionRow("discard", "Discard changes"),
-        ] : []),
-        ...(remove ? [actionRow("remove", "Disconnect from session", "", "Remove session settings; keep history and CLI credentials.")] : []),
+        ...(dirty ? [actionRow("discard", "Discard changes")] : []),
+        ...(remove ? [actionRow("remove", "Disconnect bot", "", "Discard unapplied changes and remove GitHub session settings; keep history and CLI credentials.")] : []),
       ];
       const header = new Text(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
-        " · " + (draft.botDirty || draft.globalDirty ? "Unsaved changes" : "No unsaved changes"), 0, 0);
+        " · " + (dirty ? "Unsaved changes" : "No unsaved changes"), 0, 0);
       const list = actionList(items, rows, () => finish({ kind: "close" }));
       if (selected) list.selectItem(selected);
       const container = new Container();
       container.addChild(header);
-      const hint = draft.botDirty && lifecycle?.saveStarts() ? "Esc Save & start communication"
-        : draft.botDirty || draft.globalDirty ? "Esc Save & back" : "Esc Back";
+      const hint = starts ? "Esc Save & connect" : dirty ? "Esc Save & back" : "Esc Back";
       container.addChild(new Text(theme.fg("dim", hint), 0, 0));
       if (diagnostic) container.addChild(new Text(theme.fg("warning", display(diagnostic)), 0, 0));
       container.addChild(list);

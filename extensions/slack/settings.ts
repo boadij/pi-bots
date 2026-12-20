@@ -264,9 +264,9 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
       { id: "scope", label: "Conversations", value: p.channels.length + " ›" },
       { id: "senders", label: "Additional senders", value: p.senderIds.length + " ›", description: "Operator " + p.operatorId },
       ...keys.map(id => ({ id, label: switches[id][0], description: switches[id][1], value: p[id] ? "Allowed" : "Blocked" })),
-      { id: "toggle", label: active ? "Pause communication" : "Resume communication" },
+      { id: "toggle", label: active ? "Pause bot" : "Resume bot" },
       ...(!active ? [{ id: "tokens", label: "Replace tokens" }] : []),
-      { id: "disconnect", label: "Disconnect from session" },
+      { id: "disconnect", label: "Disconnect bot" },
       { id: "manager", label: "Workspace manager" },
     ]);
     if (!action) return false;
@@ -346,7 +346,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
       const id = await choose("Bots", [
         ...rows,
         ...(pending ? [{ id: "recover", label: pending.phase === "approval" ? "Review approval" : "Resolve pending operation", value: clean(pending.name) }] :
-          manager ? [{ id: "create", label: "Create new bot", value: manager.teamId }] : []),
+          manager ? [{ id: "create", label: "Create bot", value: manager.teamId }] : []),
         { id: "manager", label: manager ? "Workspace manager" : "Configure workspace manager", value: manager?.teamId },
         { id: "import", label: "Import bot", description: "Use bot and app-level tokens for a Socket Mode app." },
         ...(!pending && managed.length ? [{ id: "delete", label: "Delete managed Slack app" }] : []),
@@ -368,7 +368,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
       } else {
         snapshot = accounts.bindingSnapshot(id);
         if (!snapshot.reservation) {
-          const action = await choose(label(snapshot), [{ id: "connect", label: "Connect here" }, { id: "tokens", label: "Replace tokens" },
+          const action = await choose(label(snapshot), [{ id: "connect", label: "Connect bot" }, { id: "tokens", label: "Replace tokens" },
             { id: "remove", label: "Remove local registration" }]);
           if (action === "tokens") await credentials(snapshot);
           if (action === "remove" && await confirm("Remove " + label(snapshot) + "?", "Delete local tokens and permissions. Keep the Slack app and session history.")) {
