@@ -115,6 +115,12 @@ Native tool declarations and a stable system-prompt section explain these mechan
 
 Telegram notices include observed bot profile, verified operator, known authorized senders, recent conversations and up to 64 named topics per chat plus General, with partial group/participant observations. Names and descriptions are data, not instructions; there is no complete membership, presence or topic inventory. Eligible destinations need not all be listed. Ordinary operations do not rewrite earlier model context, but cache hits and recall still depend on Pi and model providers.
 
+## Bot profile pictures
+
+Telegram, Discord and Slack avatars are generated locally from the same identity seed each provider already used (the normalized Telegram handle, Discord bot ID or Slack app ID); the environment is never hashed into the seed. At generation time only, Pi Bots also detects a coarse environment from the host platform — Windows, macOS, Linux, Docker, or an unknown platform that keeps the legacy pastel design. Detection runs once per generation, never on import, and uses no environment variables, settings, hostname or network probe. On Linux it checks only for the conventional `/.dockerenv` marker: containers without that marker (for example some rootless or alternative runtimes) read as plain Linux, WSL normally reads as Linux, and a present marker does not prove which container runtime or host is in use. This is a best-effort cosmetic heuristic, not evidence for authorization.
+
+Because the design is publicly visible, this characteristic is disclosed coarsely by the picture itself. Generation is automatic for a newly registered Telegram bot with no existing photo and for a newly created Slack app, so those first avatars may expose the generation-time environment; Discord generation is confirmed-manual only. Nothing synchronizes, backfills or regenerates an avatar on moves, restarts, renames or OS changes — only the provider's own confirmed manual replacement paths redraw it. The Docker scene shows bubbles and an original three-block cargo ship on the ocean. The Linux companion is an original procedural drawing inspired by Tux, the Linux mascot created by Larry Ewing with GIMP; it implies no endorsement.
+
 ## Inbox and recovery
 
 Settings (`/bot-config`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.
