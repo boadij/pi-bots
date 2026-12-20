@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.16.0](https://github.com/boadij/pi-bots/compare/v0.15.1...v0.16.0) (2026-12-20)
+
+
+### Features
+
+* generate environment-aware bot avatars ([#187](https://github.com/boadij/pi-bots/issues/187)) ([e65f219](https://github.com/boadij/pi-bots/commit/e65f219893ebb4ba01d79420509e1cc4b6799134))
+* keep bots connected across Pi session switches ([#185](https://github.com/boadij/pi-bots/issues/185)) ([3d73b27](https://github.com/boadij/pi-bots/commit/3d73b27e7d2374bc8daf7816b81e80a5c225399c))
+
+
+### Fixes
+
+* **deps:** update dependency undici to v8.14.1 ([#189](https://github.com/boadij/pi-bots/issues/189)) ([e1acba3](https://github.com/boadij/pi-bots/commit/e1acba382a17550e5a724a9caba6f7f5736492b1))
+* provide Undici for Pi-managed Slack installations ([#188](https://github.com/boadij/pi-bots/issues/188)) ([d7c8d63](https://github.com/boadij/pi-bots/commit/d7c8d63b7b327eac98dcb9ffc8e2c8fbd8190dec))
+* **settings:** prioritize bot connection and eliminate stale readiness labels ([#190](https://github.com/boadij/pi-bots/issues/190)) ([f07da84](https://github.com/boadij/pi-bots/commit/f07da847649bdb4f6a19f3e934cd0e63064dc8a7)), refs [#180](https://github.com/boadij/pi-bots/issues/180)
+
 ## [0.15.1](https://github.com/boadij/pi-bots/compare/v0.15.0...v0.15.1) (2026-12-19)
 
 
