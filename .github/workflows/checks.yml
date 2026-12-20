@@ -26,6 +26,8 @@ jobs:
 
       - run: npm ci
       - run: npm run check
+      - if: runner.os == 'Linux'
+        run: npm run check:install
       - run: npm pack --dry-run
 
       - name: Native GitHub CLI smoke
