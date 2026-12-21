@@ -5,7 +5,11 @@ import { prepareLocalFile, published, type ReplyTransaction, type AttachmentInpu
 import { discordAccess } from "./access.ts";
 import { discordConfig, type DiscordAccounts, type DiscordOperation, type DiscordSnapshot } from "./accounts.ts";
 import { normalizeDiscordMessage, prepareDiscordMessage, type DiscordIncomingFile } from "./content.ts";
-import { DiscordError, DiscordClient, type DiscordDispatch, type DiscordGateway } from "./discord.ts";
+import { DiscordError, DiscordClient, discordMemberNick, type DiscordDispatch, type DiscordGateway } from "./discord.ts";
+import { DisplayNameCoalescer, fitDisplayName, parseDisplayName,referencedDisplayNameVariables, renderDisplayName, resolveDisplayNameValues, displayNameLimits } from "../core/display-name.ts";
+import { commitDiscordDisplayName, discordNameSnapshot, discordNameTargets, discordNameWriteOutcome, reconcileDiscordDisplayNames, type DiscordNickTransport } from "./display-name.ts";
+import type { DisplayNameCommit, EditorSnapshot, TargetOutcome } from "../settings.ts";
+import type { NamingRecord } from "../core/display-name.ts";
 import {
   authorizedDiscordIntent, discordReference, resolveDiscordDestination, discordButtonId, discordEventId, discordPublication,
   isDiscordSnowflake, matchesDiscordDelivery, type DiscordReply, type DiscordAttachment, type DiscordConfig, type DiscordRecord, type DiscordSource,
@@ -106,6 +110,10 @@ export class DiscordRuntime {
   #coverage = "Offline Discord coverage unknown. Resend missed requests.";
   #problem?: string;
   #feedback = false;
+  readonly #names = new DisplayNameCoalescer(() => this.#reconcileNames(), () => this.#ready && this.live());
+  readonly #nameWarnings = new Set<string>();
+  readonly #jobs: Array<{ edit: DisplayNameCommit; snapshot: EditorSnapshot; resolve: (outcomes: readonly TargetOutcome[]) => void }> = [];
+  #nameSessionDependent = false;
 
   private readonly b: SessionRuntime;
   private readonly options: Options;
@@ -121,6 +129,157 @@ export class DiscordRuntime {
     return { ready: this.#ready && live, identity: identity && { botId: identity.botId, username: identity.username },
       restricted: this.#operation?.identity.messageContent === false,
       coverage: this.#coverage, problem: this.#problem };
+  }
+
+  displayNameTitleChanged(): void {
+    if (this.#nameSessionDependent) void this.requestDisplayName();
+  }
+
+  requestDisplayName(): Promise<void> {
+    if (!this.#ready) { this.#drainJobs(); return Promise.resolve(); }
+    this.#refreshConfig();
+    if (!this.live()) { this.#drainJobs(); return Promise.resolve(); }
+    return this.#track(this.#names.request());
+  }
+
+  async displayNameSnapshot(): Promise<EditorSnapshot> {
+    if (!this.#ready || !this.live() || !this.#refreshConfig()) throw new DiscordError();
+    return discordNameSnapshot(this.options.accounts, this.#snapshot, this.#nickTransport(),
+      this.#operation?.identity.username ?? '');
+  }
+
+  commitDisplayName(edit: DisplayNameCommit, snapshot: EditorSnapshot): Promise<readonly TargetOutcome[]> {
+    if (!this.#ready || !this.live()) {
+      return Promise.resolve(snapshot.targetIds.map(targetId => ({ targetId, kind: 'failed' as const })));
+    }
+    return new Promise(resolve => {
+      this.#jobs.push({ edit, snapshot, resolve });
+      void this.requestDisplayName();
+    });
+  }
+
+  #nickTransport(): DiscordNickTransport {
+    const botId = this.#config.botId;
+    return {
+      read: async guildId => {
+        try { return discordMemberNick(await this.#request('GET', '/guilds/' + guildId + '/members/' + botId, this.#authority()), botId); }
+        catch { return undefined; }
+      },
+      write: async (guildId, nick) => {
+        try {
+          const actual = discordMemberNick(await this.#request('PATCH', '/guilds/' + guildId + '/members/@me',
+            { ...this.#authority(), throwRateLimited: true, body: { nick } }), botId);
+          return actual === undefined ? { kind: 'uncertain' as const } : { kind: 'confirmed' as const, actual };
+        } catch (error) { return discordNameWriteOutcome(error); }
+      },
+    };
+  }
+
+  #refreshConfig(): boolean {
+    try {
+      const fresh = this.options.accounts.bindingSnapshot(this.#config.botId);
+      const config = discordConfig(fresh);
+      if (config.botId !== this.#config.botId || config.assignmentId !== this.#config.assignmentId ||
+        config.credentialGeneration !== this.#config.credentialGeneration) return false;
+      this.#snapshot = fresh;
+      this.#config = config;
+      return true;
+    } catch { return false; }
+  }
+
+  #drainJobs() {
+    for (const job of this.#jobs.splice(0)) {
+      job.resolve(job.snapshot.targetIds.map(targetId => ({ targetId, kind: 'failed' as const })));
+    }
+  }
+
+  #nameWarn(key: string, problem: string) {
+    if (this.#nameWarnings.has(key)) return;
+    this.#nameWarnings.add(key);
+    this.#warn(problem);
+  }
+
+  async #renderDesired(record: NamingRecord): Promise<string | undefined> {
+    this.#nameSessionDependent = false;
+    if (!record.source) return undefined;
+    const parsed = parseDisplayName(record.source);
+    if (!parsed.ok) return undefined;
+    const needed = referencedDisplayNameVariables(parsed.parts);
+    this.#nameSessionDependent = needed.includes('session_name');
+    const values = await resolveDisplayNameValues(new Set(needed), {
+      provider: 'discord', botId: this.#config.botId, cwd: this.b.ctx.cwd,
+      sessionName: this.b.ctx.sessionManager.getSessionName(), generatedName: record.generatedName,
+      signal: this.#controller.signal,
+    });
+    if (!this.live()) return undefined;
+    const rendered = renderDisplayName(parsed.parts, values);
+    if (!rendered.ok) {
+      this.#nameWarn('unresolved:' + record.revision + ':' + rendered.missing.join(','),
+        'Discord display name is waiting for ' + rendered.missing.map(name => '{' + name + '}').join(', ') + '.');
+      return undefined;
+    }
+    if (rendered.value.length > displayNameLimits.discord) {
+      const fitted = fitDisplayName(rendered.value, displayNameLimits.discord);
+      if (!fitted) {
+        this.#nameWarn('fit:' + record.revision, 'Discord display name cannot fit the 32-unit limit and was not sent.');
+        return undefined;
+      }
+      this.#nameWarn('shortened:' + record.revision + ':' + fitted, 'Discord display name was shortened to fit the 32-unit limit.');
+      return fitted;
+    }
+    return rendered.value;
+  }
+
+  async #reconcileNames(): Promise<number | undefined> {
+    try {
+      if (!this.#ready || !this.live()) { this.#drainJobs(); return undefined; }
+      if (!this.#refreshConfig()) { this.#drainJobs(); return undefined; }
+      const { options } = this;
+      const transport = this.#nickTransport();
+      const revisionOf = () => {
+        const status = options.accounts.nameRecordStatus(this.#config.botId);
+        return status.kind === 'ok' ? status.record.revision : '';
+      };
+      const warn = (message: string, guildId?: string) =>
+        this.#nameWarn('reconcile:' + (guildId ?? '') + ':' + message + ':' + revisionOf(), message);
+      const currentTargets = () => discordNameTargets(this.#config.channels);
+      await reconcileDiscordDisplayNames({
+        accounts: options.accounts, snapshot: this.#snapshot, transport,
+        assignmentId: this.#config.assignmentId, desired: undefined, recoverOnly: true,
+        isLive: () => this.live(), warn, currentTargets,
+      });
+      while (this.#jobs.length && this.live()) {
+        if (!this.#refreshConfig()) break;
+        const job = this.#jobs.shift()!;
+        const outcomes = await commitDiscordDisplayName({
+          accounts: options.accounts, snapshot: this.#snapshot, transport,
+          edit: job.edit, editorSnapshot: job.snapshot, assignmentId: this.#config.assignmentId,
+          isLive: () => this.live(), warn, currentTargets, isStale: () => this.#names.dirty,
+        });
+        job.resolve(outcomes);
+      }
+      if (!this.live()) { this.#drainJobs(); return undefined; }
+      if (!this.#refreshConfig()) { this.#drainJobs(); return undefined; }
+      const status = options.accounts.nameRecordStatus(this.#config.botId);
+      if (status.kind === 'malformed') {
+        this.#nameWarn('malformed', 'Invalid Discord display name settings. Messaging is unaffected.');
+        return undefined;
+      }
+      if (status.kind === 'absent' || !status.record.source) { this.#nameSessionDependent = false; return undefined; }
+      const desired = await this.#renderDesired(status.record);
+      if (desired === undefined) return undefined;
+      if (!this.live()) { this.#drainJobs(); return undefined; }
+      const result = await reconcileDiscordDisplayNames({
+        accounts: options.accounts, snapshot: this.#snapshot, transport,
+        assignmentId: this.#config.assignmentId, desired, isLive: () => this.live(), warn, currentTargets,
+        isStale: () => this.#names.dirty,
+      });
+      return result.wakeDelayMs;
+    } catch {
+      this.#drainJobs();
+      if (!this.#controller.signal.aborted) this.#nameWarn('error', 'Discord display name update unavailable.');
+      return undefined;
+    }
   }
 
   #warn(problem: string) {
@@ -188,7 +347,9 @@ export class DiscordRuntime {
   }
 
   stop() {
+    this.#names.stop();
     this.#controller.abort();
+    this.#drainJobs();
     this.#ready = false;
     this.#cancelTyping();
     return this.#stopped ??= this.#settle();
@@ -216,6 +377,7 @@ export class DiscordRuntime {
       } else if (sessionId !== this.#session) return this.#fail("Discord resumed a different Gateway session.");
       this.#ready = true;
       this.executing(this.#working);
+      void this.requestDisplayName();
       this.wakeFeedback();
       this.options.changed();
       return;

@@ -294,7 +294,10 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   const configuration = f.accounts.bindingSnapshot('100').configuration;
   assert.equal(configuration.policy.writesEnabled, true);
   assert.throws(() => statSync(join(f.root, 'config-200')), { code: 'ENOENT' });
-  assert.deepEqual(await f.accounts.registerManaged(manager, update), first);
+  const replay = await f.accounts.registerManaged(manager, update);
+  assert.equal(first?.fresh, true);
+  assert.equal(replay?.fresh, undefined);
+  assert.deepEqual(replay?.managedSetup, first?.managedSetup);
   await assert.rejects(f.accounts.claimBinding('100', owner, f.accounts.bindingSnapshot('100'), undefined, { ...first.managedSetup, creatorId: '22' }), /registration changed/);
   const claim = await f.accounts.claimBinding('100', owner, f.accounts.bindingSnapshot('100'), undefined, first.managedSetup);
   assert.equal(claim.fence(), true);

@@ -18,6 +18,10 @@ First setup verifies the selected account, resolves the handle (explicit value, 
 
 Bare `/bot` resumes configured eligible listeners independently; with neither configured it initializes GitHub. `/bot <handle>` affects only GitHub; repeating the unchanged active handle is a no-op. Discovery continues after activation, starting at the next whole second rather than reading historical messages. Polling defaults to 30 seconds; nested reviews and Discussions target five-minute scans. Neither is a delivery deadline.
 
+## Bot display names
+
+Pi Bots does not change your GitHub identity. There is no display-name field or automation for GitHub; the operator's gh account is used as-is. [Shared display-name behavior](behavior.md#bot-display-names) applies to Telegram and Discord only.
+
 ## Addressing rules
 
 | GitHub action | Example or effect |

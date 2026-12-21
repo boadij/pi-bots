@@ -5,6 +5,7 @@ import {
   type BotOwner, type BotLockInfo,
 } from '../core/bot-ownership.ts';
 import { object, onlyKeys, samePersistedValue } from '../core/model.ts';
+import { isValidNamingRecord, type NamingRecord } from '../core/display-name.ts';
 import { isDiscordConfig, isDiscordPolicy, isDiscordSnowflake, type DiscordConfig, type DiscordPolicy } from './model.ts';
 
 export type DiscordOwner = BotOwner;
@@ -19,6 +20,10 @@ export type DiscordOperation = {
   connect<T>(factory: Factory<T>): T;
 };
 type Credential = DiscordAccount & { generation: string; token: string };
+export type DiscordNameRecordStatus =
+  | { kind: 'absent' }
+  | { kind: 'ok'; record: NamingRecord }
+  | { kind: 'malformed' };
 export type DiscordSnapshot = DiscordAccount & {
   generation: string;
   reservation?: DiscordOwner;
@@ -244,10 +249,41 @@ export class DiscordAccounts {
     }, signal);
   }
 
+  nameRecordStatus(botId: string): DiscordNameRecordStatus {
+    if (!isDiscordSnowflake(botId)) throw storageError();
+    this.#store.ensure(true);
+    let value;
+    try { value = this.#store.read('name-' + botId); }
+    catch { return { kind: 'malformed' }; }
+    if (!value) return { kind: 'absent' };
+    return isValidNamingRecord(value, isDiscordSnowflake) ? { kind: 'ok', record: value } : { kind: 'malformed' };
+  }
+
+  nameRecord(botId: string): NamingRecord | undefined {
+    const status = this.nameRecordStatus(botId);
+    if (status.kind === 'malformed') throw storageError();
+    return status.kind === 'ok' ? status.record : undefined;
+  }
+
+  saveNameRecord(snapshot: DiscordSnapshot, expectedRevision: string | undefined, record: NamingRecord, signal?: AbortSignal) {
+    return this.#store.mutateRuntime(() => {
+      this.#current(snapshot);
+      const status = this.nameRecordStatus(snapshot.botId);
+      if (status.kind === 'malformed') throw storageError();
+      const currentRevision = status.kind === 'ok' ? status.record.revision : undefined;
+      if (currentRevision !== expectedRevision) throw changed();
+      if (!isValidNamingRecord(record, isDiscordSnowflake)) throw storageError();
+      if (status.kind === 'absent' && record.generation !== snapshot.generation) throw changed();
+      this.#store.write('name-' + snapshot.botId, record, status.kind === 'ok');
+      return structuredClone(record);
+    }, signal);
+  }
+
   remove(snapshot: DiscordSnapshot, signal?: AbortSignal) {
     return this.#store.mutateRuntime(() => {
       const current = this.#current(snapshot);
       if (current.reservation || current.lock) throw changed();
+      if (this.nameRecordStatus(current.botId).kind !== 'absent') this.#store.delete('name-' + current.botId);
       this.#store.delete('account-' + current.botId);
       this.#store.removeConfiguration(current.botId);
     }, signal);

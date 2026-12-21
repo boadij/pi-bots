@@ -5,6 +5,10 @@ import { parseConversationRoot } from "./github/github.ts";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type GlobalSettings } from "./github/model.ts";
 
 import { sourceLabels, outgoingPermissionLabel, deliveryLabel } from "./presentation.ts";
+import { displayNameHelpLines, displayNameVariables, invalidateDisplayNameContext, isDynamicDisplayName,
+  parseDisplayName, referencedDisplayNameVariables, renderDisplayName,
+  type DisplayNamePart, type DisplayNamePrefill, type DisplayNameProvider, type DisplayNameValues,
+  type DisplayNameVariable, type ObservedNameTarget } from "./core/display-name.ts";
 
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
 
@@ -53,7 +57,7 @@ function botValues({ botDirty: _bot, globalDirty: _global, defaults: _defaults, 
 
 // Close the current component before starting async work or opening another view.
 async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string,
-  build: (theme: Theme, finish: (value?: T) => void, rows: number, keys: KeybindingsManager) => Component,
+  build: (theme: Theme, finish: (value?: T) => void, rows: number, keys: KeybindingsManager, terminalRows: () => number) => Component,
 ): Promise<T | undefined> {
   signal.throwIfAborted();
   let detach: (() => void) | undefined;
@@ -70,7 +74,7 @@ async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string
       detach = () => signal.removeEventListener("abort", abort);
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
-      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 14)), keys);
+      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 14)), keys, () => tui.terminal.rows);
       const frame = new Container();
       frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
       frame.addChild(component);
@@ -134,50 +138,268 @@ export async function waitForPairing(ctx: ExtensionContext, parent: AbortSignal,
   }
 }
 
-export type SettingsRow = { id: string; label: string; value?: string; description?: string };
+const dialogBudget = (terminalRows: number) => Math.max(8, Math.min(terminalRows - 2, 16));
+const pageKey = (keys: KeybindingsManager | undefined, data: string, up: boolean) =>
+  keys?.matches(data, up ? "tui.select.pageUp" : "tui.select.pageDown") ?? (up ? data === "\x1b[5~" : data === "\x1b[6~");
+const turnPage = (keys: KeybindingsManager | undefined, data: string, page: number, pages: number) =>
+  pageKey(keys, data, true) ? Math.max(0, page - 1) : pageKey(keys, data, false) ? Math.min(pages - 1, page + 1) : undefined;
+function pagedLines(theme: Theme, lines: readonly string[], columns: number, pageSize: number, page: number, label: string) {
+  const wrapped = lines.flatMap(line => new Text(theme.fg("dim", display(line)), 0, 0).render(columns));
+  const pages = Math.max(1, Math.ceil(wrapped.length / pageSize));
+  const current = Math.min(page, pages - 1);
+  return { lines: [...wrapped.slice(current * pageSize, (current + 1) * pageSize),
+    ...(pages > 1 ? [label + " " + (current + 1) + "/" + pages + " · PgUp/PgDn"] : [])], pages, page: current };
+}
+
+export type SettingsRow = { id: string; label: string; value?: string; description?: string | readonly string[] };
 // Native SettingsList reserves a fixed label column. Keep values inline and
 // expose the complete selected row if it does not fit the current width.
-function actionList(items: SettingItem[], height: number, close: () => void) {
+function actionList(items: SettingItem[], height: number, close: () => void, terminalRows: number | (() => number) = 24, keys?: KeybindingsManager) {
   let width = Infinity;
+  let descPage = 0;
+  let descPages = 1;
+  let descSelectedId = "";
+  let pagedSelectedId = "";
   const list = new SettingsList(items.map(item => {
     const label = display(item.label + (item.currentValue ? " · " + item.currentValue : ""));
     return {
       ...item, label, currentValue: "",
       get description() {
-        return [visibleWidth(label) > width - 2 ? label : undefined, item.description && display(item.description)]
+        const text = [visibleWidth(label) > width - 2 ? label : undefined,
+          item.description && item.description.split("\n").map(line => display(line)).filter(line => line.trim()).join("\n")]
           .filter(Boolean).join("\n") || undefined;
+        if (text) descSelectedId = item.id;
+        return text;
       },
     };
   }), height, getSettingsListTheme(), () => {}, close, { enableSearch: true });
-  const render = list.render.bind(list);
-  return Object.assign(list, { render(columns: number) { width = columns; return render(columns); } });
+  const renderLines = list.render.bind(list);
+  const handle = list.handleInput.bind(list);
+  const applyHeight = () => {
+    const budget = Math.max(6, Math.min((typeof terminalRows === "function" ? terminalRows() : terminalRows) - 4, 18));
+    // SettingsList exposes no maxVisible setter; resize must re-window natively.
+    (list as unknown as { maxVisible: number }).maxVisible = Math.max(1, Math.min(10, budget - 7));
+    return budget;
+  };
+  return Object.assign(list, {
+    render(columns: number) {
+      width = columns;
+      const budget = applyHeight();
+      const lines = renderLines(columns);
+      if (lines.length <= budget) { descPage = 0; descPages = 1; pagedSelectedId = descSelectedId; return lines; }
+      if (lines[lines.length - 2] !== "") return lines;
+      const sep = lines.indexOf("", 2);
+      if (sep < 2) return lines;
+      const desc = lines.slice(sep + 1, -2);
+      if (!desc.length) return lines;
+      if (descSelectedId !== pagedSelectedId) { descPage = 0; pagedSelectedId = descSelectedId; }
+      const head = lines.slice(0, sep + 1);
+      const avail = budget - head.length - 3;
+      if (avail >= 1) {
+        descPages = Math.max(1, Math.ceil(desc.length / avail));
+        if (descPage > descPages - 1) descPage = descPages - 1;
+        return [...head, ...desc.slice(descPage * avail, (descPage + 1) * avail),
+          "  Help " + (descPage + 1) + "/" + descPages + " · PgUp/PgDn", "", lines[lines.length - 1]];
+      }
+      const compactHead = [lines[0], ...lines.slice(2, sep)];
+      const compactAvail = Math.max(1, budget - compactHead.length - 2);
+      descPages = Math.max(1, Math.ceil(desc.length / compactAvail));
+      if (descPage > descPages - 1) descPage = descPages - 1;
+      return [...compactHead, ...desc.slice(descPage * compactAvail, (descPage + 1) * compactAvail),
+        "  Help " + (descPage + 1) + "/" + descPages + " · PgUp/PgDn", lines[lines.length - 1]];
+    },
+    handleInput(data: string) {
+      applyHeight();
+      const turned = descPages > 1 ? turnPage(keys, data, descPage, descPages) : undefined;
+      if (turned !== undefined) { descPage = turned; return; }
+      handle(data);
+    },
+  });
 }
 
 // Use the same native list for immediate operations and draft submenus.
 export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortSignal, title: string, rows: readonly SettingsRow[], selected?: string): Promise<string | undefined> {
   if (!rows.length) return undefined;
-  return view<string>(ctx, signal, title, (theme, finish, height) => {
+  return view<string>(ctx, signal, title, (theme, finish, height, keys, terminalRows) => {
     const list = actionList(rows.map(row => ({
-      id: row.id, label: display(row.label), currentValue: display(row.value ?? ""), description: row.description,
+      id: row.id, label: display(row.label), currentValue: display(row.value ?? ""),
+      description: typeof row.description === "string" ? row.description : row.description?.map(line => display(line)).join("\n"),
       submenu: () => { finish(row.id); return new Container(); },
-    })), height, () => finish());
+    })), height, () => finish(), terminalRows, keys);
     if (selected) list.selectItem(selected);
     return panel(theme, display(title), list, "");
   });
 }
 
-export function promptText(ctx: ExtensionContext, signal: AbortSignal, title: string, value: string, submit = "Accept") {
-  return view<string>(ctx, signal, title, (theme, finish) => {
+function promptTextView(ctx: ExtensionContext, signal: AbortSignal, title: string, value: string, submit: string,
+  helpLines: readonly string[] | undefined, raw: boolean) {
+  return view<string>(ctx, signal, title, (theme, finish, _rows, keys, terminalRows) => {
     const field = new Input();
     field.setValue(display(value));
-    field.onSubmit = text => finish(text.trim());
+    field.onSubmit = text => finish(raw ? text : text.trim());
     field.onEscape = () => finish();
-    const container = panel(theme, title, field, "Enter " + submit + " · Esc Cancel");
-    return Object.defineProperty(container, "focused", {
+    let page = 0;
+    let pages = 1;
+    const child = helpLines?.length ? Object.assign(new Container(), {
+      capturesViewportInput: true,
+      render: (columns: number) => {
+        const paged = pagedLines(theme, helpLines, columns, Math.max(1, dialogBudget(terminalRows()) - 6), page, "Help");
+        page = paged.page; pages = paged.pages;
+        return [...field.render(columns), ...paged.lines];
+      },
+      invalidate: () => field.invalidate(),
+      handleInput: (data: string) => {
+        const turned = turnPage(keys, data, page, pages);
+        if (turned !== undefined) { page = turned; return; }
+        field.handleInput?.(data);
+      },
+    }) : field;
+    const container = panel(theme, title, child,
+      "Enter " + submit + " · Esc Cancel" + (helpLines?.length ? " · PgUp/PgDn Help" : ""));
+    Object.defineProperty(container, "focused", {
       get: () => field.focused,
       set: (focused: boolean) => { field.focused = focused; },
     });
+    return container;
   });
+}
+
+export function promptText(ctx: ExtensionContext, signal: AbortSignal, title: string, value: string, submit = "Accept",
+  helpLines?: readonly string[]) {
+  return promptTextView(ctx, signal, title, value, submit, helpLines, false);
+}
+
+async function confirmPaged(ctx: ExtensionContext, signal: AbortSignal, title: string, bodyLines: readonly string[]): Promise<boolean> {
+  const accepted = await view<boolean>(ctx, signal, title, (theme, finish, _rows, keys, terminalRows) => {
+    let page = 0;
+    let pages = 1;
+    const list = new SelectList([{ value: "yes", label: "Yes" }, { value: "no", label: "No" }], 2, getSelectListTheme());
+    list.onSelect = item => {
+      if (item.value === "yes" && page < pages - 1) { page++; return; }
+      finish(item.value === "yes");
+    };
+    list.onCancel = () => finish(false);
+    const body = Object.assign(new Container(), {
+      capturesViewportInput: true,
+      render: (columns: number) => {
+        const paged = pagedLines(theme, bodyLines, columns, Math.max(1, dialogBudget(terminalRows()) - 7), page, "Disclosure");
+        page = paged.page; pages = paged.pages;
+        return [...paged.lines, ...list.render(columns)];
+      },
+      invalidate: () => list.invalidate?.(),
+      handleInput: (data: string) => {
+        const turned = turnPage(keys, data, page, pages);
+        if (turned !== undefined) { page = turned; return; }
+        list.handleInput?.(data);
+      },
+    });
+    const container = panel(theme, title, body, "Enter Select · PgUp/PgDn Disclosure · Esc Cancel");
+    Object.defineProperty(container, "focused", {
+      get: () => "focused" in list && list.focused === true,
+      set: (focused: boolean) => { if ("focused" in list) list.focused = focused; },
+    });
+    return container;
+  });
+  return accepted === true;
+}
+
+export type EditorSnapshot = { generation: string; revision: string; targetIds: readonly string[];
+  observed: readonly ObservedNameTarget[]; ambiguousOperationIds: readonly string[] };
+export type DisplayNameCommit = { kind: "dynamic"; source: string; parts: readonly DisplayNamePart[]; previewedValue: string }
+  | { kind: "literal"; value: string; replaceAmbiguous: boolean };
+export type TargetOutcome = { targetId: string; kind: "saved" | "failed" | "uncertain" };
+export type DisplayNameEditorDeps = { provider: DisplayNameProvider; limit: number; scopeLine: string; audienceLine: string;
+  prefill: DisplayNamePrefill;
+  initial: EditorSnapshot;
+  resolve: (needed: ReadonlySet<DisplayNameVariable>) => Promise<DisplayNameValues>;
+  disclosures: readonly string[]; snapshot: () => Promise<EditorSnapshot>;
+  commit: (edit: DisplayNameCommit, snapshot: EditorSnapshot) => Promise<readonly TargetOutcome[]>; creation?: boolean };
+
+export async function editDisplayName(ctx: ExtensionContext, signal: AbortSignal,
+  deps: DisplayNameEditorDeps): Promise<readonly TargetOutcome[] | "unchanged" | "cancelled" | "stale"> {
+  signal.throwIfAborted();
+  if (deps.prefill.kind === "unavailable") {
+    ctx.ui.notify?.(display(deps.prefill.hint), "warning");
+    return "cancelled";
+  }
+  const prefill = deps.prefill;
+  const initialText = "value" in prefill ? prefill.value : "";
+  const unsafeText = (text: string) => /\p{Cc}|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text);
+  if (unsafeText(initialText)) {
+    ctx.ui.notify?.("Display name · The current name contains characters that cannot be edited safely.", "warning");
+    return "cancelled";
+  }
+  const helpLines = prefill.kind === "empty"
+    ? [prefill.hint, ...displayNameHelpLines(deps.scopeLine)] : displayNameHelpLines(deps.scopeLine);
+  let draft = initialText;
+  for (;;) {
+    const raw = await promptTextView(ctx, signal, "Display name", draft, "Save", helpLines, true);
+    signal.throwIfAborted();
+    if (raw === undefined) return "cancelled";
+    if (unsafeText(raw)) {
+      ctx.ui.notify?.("Display name · The entered text contains unsafe control characters. Replace the marked characters and save again.", "error");
+      draft = raw.replace(/\p{Cc}|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/gu, "?");
+      continue;
+    }
+    const submitted = raw.trim();
+    if (submitted === initialText && !deps.creation) return "unchanged";
+    const parsed = parseDisplayName(submitted);
+    if (!parsed.ok) {
+      ctx.ui.notify?.("Display name · " + parsed.message, "error");
+      draft = submitted;
+      continue;
+    }
+    invalidateDisplayNameContext();
+    const needed = referencedDisplayNameVariables(parsed.parts);
+    const rendered = renderDisplayName(parsed.parts, await deps.resolve(new Set(needed)));
+    signal.throwIfAborted();
+    if (!rendered.ok) {
+      ctx.ui.notify?.("Display name · Still needed: " + rendered.missing.map(variable => "{" + variable + "}").join(", "), "error");
+      draft = submitted;
+      continue;
+    }
+    const candidate = rendered.value;
+    if (/\p{Cc}|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(candidate)) {
+      ctx.ui.notify?.("Display name · The resolved value contains characters that cannot be used.", "error");
+      draft = submitted;
+      continue;
+    }
+    if (candidate.length > deps.limit) {
+      ctx.ui.notify?.("Display name · " + candidate.length + " UTF-16 units; the limit is " + deps.limit + ". Shorten it and save again.", "error");
+      draft = submitted;
+      continue;
+    }
+    const dynamic = isDynamicDisplayName(parsed.parts);
+    const ambiguous = deps.initial.ambiguousOperationIds.length > 0;
+    if (dynamic || deps.creation || ambiguous || deps.disclosures.length) {
+      const lines = [
+        "Public name: " + display(candidate),
+        "Limit: " + deps.limit + " UTF-16 units (this name uses " + candidate.length + ")",
+        display(deps.scopeLine), display(deps.audienceLine),
+        ...needed.map(variable => "{" + variable + "} — " + displayNameVariables[variable]),
+        ...(dynamic ? ["Updates automatically when this bot moves to another session in this profile."] : []),
+        ...(deps.creation && dynamic ? ["Automation is attached only after a confirmation tied to the verified bot."] : []),
+        ...deps.disclosures.map(line => display(line)),
+        ...(ambiguous ? ["An earlier name change was never confirmed; saving replaces it for the affected targets."] : []),
+      ];
+      if (!await confirmPaged(ctx, signal, "Save display name?", lines)) return "cancelled";
+      signal.throwIfAborted();
+    }
+    invalidateDisplayNameContext();
+    const snapshot = await deps.snapshot();
+    signal.throwIfAborted();
+    if (!isDeepStrictEqual(snapshot, deps.initial)) return "stale";
+    if (dynamic) {
+      const current = renderDisplayName(parsed.parts, await deps.resolve(new Set(needed)));
+      signal.throwIfAborted();
+      if (!current.ok || current.value !== candidate) return "stale";
+    }
+    const outcomes = await deps.commit(dynamic
+      ? { kind: "dynamic", source: submitted, parts: parsed.parts, previewedValue: candidate }
+      : { kind: "literal", value: candidate, replaceAmbiguous: ambiguous }, snapshot);
+    signal.throwIfAborted();
+    return outcomes;
+  }
 }
 
 // Pass a non-secret title. Use the accepted value directly, not as part of a settings draft.

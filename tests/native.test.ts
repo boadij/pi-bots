@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseFactory } from "@earendil-works/pi-ai";
@@ -688,4 +688,144 @@ test("native session-file path precedes the transcript in reservation and persis
   try { assert.equal(await availability(), "In use"); }
   finally { await writer.close(); }
   assert.equal(await availability(), "Available");
+});
+
+test("native Pi Telegram display name follows session titles across startup, reload and pause without irrelevant work", { timeout: 60_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-bots-native-title-"));
+  const agentDir = join(dir, "agent");
+  const sessions = join(dir, "sessions");
+  await mkdir(agentDir);
+  const manager = SessionManager.create(dir, sessions);
+  const sessionId = manager.getSessionId();
+  const sessionFile = manager.getSessionFile()!;
+  const botId = "710";
+  const token = botId + ":synthetic_native_title";
+  const cutoff = new Date(Date.now() - 60_000).toISOString();
+  const sets: Record<string, unknown>[] = [];
+  let currentName = "Old Name";
+  let reads = 0;
+  let gets = 0;
+  const notices: string[] = [];
+  const ok = (result: unknown) => Response.json({ ok: true, result });
+  const telegramFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    assert.equal(url.origin, "https://api.telegram.org");
+    const method = url.pathname.split("/")[2];
+    if (method === "getMe") { gets++; return ok({ id: 710, is_bot: true, first_name: "Fixture", username: "Native_bot",
+      can_join_groups: true, can_read_all_group_messages: true }); }
+    if (method === "getWebhookInfo") return ok({ url: "" });
+    if (method === "getMyDescription") return ok({ description: "" });
+    if (method === "getMyShortDescription") return ok({ short_description: "" });
+    if (method === "getUserProfilePhotos") return ok({ total_count: 1, photos: [[{}]] });
+    if (method === "getMyName") { reads++; assert.deepEqual(JSON.parse(String(init?.body)), {}); return ok({ name: currentName }); }
+    if (method === "setMyName") { const body = JSON.parse(String(init?.body)); sets.push(body); currentName = body.name; return ok(true); }
+    if (method === "getUpdates") {
+      if (init?.body && JSON.parse(String(init.body)).offset !== undefined) return ok([]);
+      await once(new EventEmitter(), "never", { signal: init?.signal ?? undefined }).catch(() => undefined);
+      return ok([]);
+    }
+    return assert.fail("Unexpected Telegram method: " + method);
+  };
+  t.mock.method(globalThis, "fetch", async () => assert.fail("Unexpected network request"));
+  const seed = async (profileDir: string, sessionManager: SessionManager, active: boolean, revision: string) => {
+    const owner = { sessionId: sessionManager.getSessionId(), sessionFile: sessionManager.getSessionFile()!,
+      assignmentId: randomUUID() };
+    const seededAccounts = new TelegramAccounts(profileDir, telegramFetch);
+    await seededAccounts.importToken(token);
+    seededAccounts.reserve(botId, owner);
+    const seeded: TelegramState = { version: 6, sessionId: owner.sessionId, sessionFile: owner.sessionFile,
+      messages: {}, replies: {}, reactionTargets: {},
+      telegram: { active, activatedAt: cutoff, config: { botId, assignmentId: owner.assignmentId, writesEnabled: true,
+        senders: { "42": cutoff }, chats: { "42": cutoff } } } };
+    const lock = await seededAccounts.lockBinding(botId, owner);
+    try {
+      await seededAccounts.withAuthority(lock, policy => {
+        const { assignmentId: _, ...fields } = seeded.telegram!.config;
+        seeded.telegram!.policyRevision = policy.save(policy.read().revision, fields).revision;
+      });
+    } finally { await lock.close(); }
+    const seededGeneration = seededAccounts.nameGeneration(botId);
+    await seededAccounts.saveNameRecord(botId, seededGeneration, "", { v: 1, generation: seededGeneration,
+      revision, source: "{session_name}", targets: { default: { expected: "Old Name" } } });
+    await new Inbox(profileDir, owner.sessionId, owner.sessionFile).saveState(seeded);
+    return { seededAccounts, seededGeneration };
+  };
+  const { seededAccounts: accounts, seededGeneration: generation } =
+    await seed(agentDir, manager, true, "rev-title");
+  const faux = fauxProvider();
+  faux.setResponses([fauxAssistantMessage("unused")]);
+  let runtime: AgentSessionRuntime | undefined;
+  t.after(async () => {
+    try { await runtime?.dispose(); }
+    finally { await rm(dir, { recursive: true, force: true }); }
+  });
+  const open = async (sessionManager: SessionManager, cwd = dir, profileDir = agentDir) => {
+    runtime = await nativeRuntime(cwd, profileDir, sessionManager, faux, pi => {
+      pi.on("session_start", (_event, ctx) => {
+        const notify = ctx.ui.notify.bind(ctx.ui);
+        ctx.ui.notify = (message, level) => { notices.push(message); notify(message, level); };
+      });
+      registerBot(pi, () => profileDir, undefined, undefined, telegramFetch);
+    });
+    await runtime.session.bindExtensions({ mode: "rpc", onError: error => assert.fail(error.error) });
+    return runtime.session;
+  };
+  const committed = (name: string) => until(() => {
+    try {
+      const target = accounts.nameRecord(botId)?.targets.default;
+      return target?.expected === name && !target.pending ? target : undefined;
+    } catch { return undefined; }
+  }, "committed display name " + name);
+  const session = await open(manager);
+  await until(() => notices.some(message => message.includes("{session_name} is unavailable")) ? notices : undefined,
+    "startup unresolved-title drain");
+  assert.deepEqual(sets, []);
+  assert.equal(reads, 0);
+  session.setSessionName("Alpha");
+  await committed("Alpha");
+  assert.deepEqual(sets, [{ name: "Alpha" }]);
+  assert.equal(reads, 1);
+  assert.equal(faux.state.callCount, 0);
+  const record = accounts.nameRecord(botId)!;
+  await accounts.saveNameRecord(botId, generation, record.revision,
+    { ...record, revision: "rev-cwd", source: "{cwd_basename}" });
+  const readsBefore = reads;
+  session.setSessionName("Beta");
+  await runtime!.dispose();
+  assert.equal(reads, readsBefore);
+  assert.equal(sets.length, 1);
+  assert.equal(accounts.nameRecord(botId)?.targets.default?.expected, "Alpha");
+  runtime = undefined;
+  await until(async () => {
+    try { const writer = await new Inbox(agentDir, sessionId, sessionFile).claimWriter(); await writer.close(); return true; }
+    catch { return undefined; }
+  }, "writer release");
+  const resumed = await open(manager);
+  await committed(basename(dir));
+  assert.deepEqual(sets, [{ name: "Alpha" }, { name: basename(dir) }]);
+  const readsAtReload = reads;
+  resumed.setSessionName("Gamma");
+  await runtime!.dispose();
+  assert.equal(reads, readsAtReload);
+  assert.equal(sets.length, 2);
+  runtime = undefined;
+  const pausedDir = await mkdtemp(join(tmpdir(), "pi-bots-native-paused-"));
+  t.after(() => rm(pausedDir, { recursive: true, force: true }));
+  const pausedAgentDir = join(pausedDir, "agent");
+  await mkdir(pausedAgentDir);
+  const pausedManager = SessionManager.create(pausedDir, join(pausedDir, "sessions"));
+  await seed(pausedAgentDir, pausedManager, false, "rev-paused");
+  sets.length = 0;
+  reads = 0;
+  gets = 0;
+  const pausedSession = await open(pausedManager, pausedDir, pausedAgentDir);
+  pausedSession.setSessionName("Paused Title");
+  faux.setResponses([fauxAssistantMessage("ok")]);
+  await pausedSession.prompt("check");
+  await pausedSession.waitForIdle();
+  await runtime!.dispose();
+  runtime = undefined;
+  assert.equal(gets, 0);
+  assert.equal(reads, 0);
+  assert.deepEqual(sets, []);
 });

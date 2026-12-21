@@ -20,6 +20,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
 | [0042: Slack manager profile storage](0042-slack-manager-profile-storage.md) | How is manager authority reused separately from bot credentials, and who protects it at rest? |
 | [0043: Session-switch continuity](0043-session-switch-continuity.md) | How do bots follow deliberate in-process /new, /resume and /fork without moving history? |
+| [0044: Context-aware display names](0044-context-aware-display-names.md) | Why is one editable field the automation, how are lost writes held without guessing, and why does Telegram creation need explicit confirmation? |
 
 <a name="superseded"></a>
 
@@ -71,4 +72,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0043), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0045), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

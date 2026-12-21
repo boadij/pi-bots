@@ -10,12 +10,16 @@ import {
   type TelegramAccount, type RegisteredTelegramAccount, type TelegramOwner,
 } from "./accounts.ts";
 import { TelegramError } from "./telegram.ts";
-import { promptSecret, selectSettingsAction, type SettingsRow } from "../settings.ts";
+import { editDisplayName, promptSecret, selectSettingsAction, type SettingsRow } from "../settings.ts";
+import {
+  displayNameHelpLines, displayNameLimits, escapeDisplayNameLiteral, invalidateDisplayNameContext, resolveDisplayNameValues,
+  type DisplayNamePrefill,
+} from "../core/display-name.ts";
 import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramPolicy, telegramReady, assignedTelegram,
   linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
-  activateTelegram, setTelegramAvatar,
+  activateTelegram, setTelegramAvatar, commitTelegramDisplayName, telegramDisplayNameSnapshot,
 } from "./runtime.ts";
 import {
   oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
@@ -464,6 +468,53 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       }
     }
   };
+  const editDisplayNameFor = async (botId: string) => {
+    const state = currentBinding(botId);
+    if (!state?.telegram.active || !telegramLive(b, b.telegram.run) || !b.telegram.run?.operation) {
+      ctx.ui.notify("Telegram display name can be edited only while this bot is active in this session.", "warning");
+      return;
+    }
+    guard();
+    const bound = { run: b.telegram.run!, assignmentId: state.telegram.config.assignmentId, policyRevision: state.telegram.policyRevision! };
+    const initial = await telegramDisplayNameSnapshot(b, bound);
+    guard();
+    const status = accounts.nameRecordStatus(botId);
+    if (status === "malformed") {
+      ctx.ui.notify("Telegram display name settings are unreadable. Messaging is unaffected.", "warning");
+      return;
+    }
+    const record = status === "valid" ? accounts.nameRecord(botId) : undefined;
+    const observed = initial.observed[0];
+    const prefill: DisplayNamePrefill = !observed?.readable ? { kind: "unavailable", hint: "The current Telegram display name could not be read." }
+      : record?.source ? { kind: "source", value: record.source }
+      : { kind: "literal", value: escapeDisplayNameLiteral(observed.name ?? "") };
+    const result = await editDisplayName(ctx, signal, {
+      provider: "telegram", limit: displayNameLimits.telegram,
+      scopeLine: "Telegram default display name — shown in every chat except dedicated language names.",
+      audienceLine: "Visible to everyone who can see this bot in Telegram.",
+      prefill, initial,
+      resolve: needed => {
+        invalidateDisplayNameContext();
+        return resolveDisplayNameValues(needed, {
+          provider: "telegram", botId, cwd: ctx.cwd,
+          sessionName: (() => { try { return ctx.sessionManager.getSessionName(); } catch { return undefined; } })(),
+          generatedName: record?.generatedName,
+        });
+      },
+      disclosures: ["This replaces the bot's current public Telegram default name."],
+      snapshot: () => telegramDisplayNameSnapshot(b, bound),
+      commit: (edit, snapshot) => commitTelegramDisplayName(b, edit, snapshot, bound),
+    });
+    guard();
+    if (result === "stale") ctx.ui.notify("Telegram display name changed while editing. No changes were applied; reopen the editor.", "warning");
+    else if (Array.isArray(result)) {
+      for (const outcome of result) {
+        if (outcome.kind === "saved") ctx.ui.notify("Telegram display name updated.", "info");
+        else if (outcome.kind === "uncertain") ctx.ui.notify("Telegram display name update is uncertain. Check the current name in Telegram before editing again.", "warning");
+        else ctx.ui.notify("Telegram display name could not be updated.", "warning");
+      }
+    }
+  };
   const botMenu = async (botId: string) => {
     let outgoing = false;
     let initialized = false;
@@ -519,6 +570,14 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (state.telegram.active || telegramReady(state)) rows.push({ id: "lifecycle", label: state.telegram.active ? "Pause bot" : "Resume bot", description: "Control receiving and sending through this bot; keep configuration and history." });
         }
         if (snapshot && state.telegram.activatedAt) rows.push({ id: "avatar", label: "Set Pi Bots avatar", description: "Generate a profile picture from this bot’s handle and this device’s coarse environment." });
+        if (state.telegram.activatedAt) {
+          const nameStatus = accounts.nameRecordStatus(botId);
+          const nameRecord = nameStatus === "valid" ? accounts.nameRecord(botId) : undefined;
+          rows.push({ id: "display-name", label: "Display name",
+            value: nameStatus === "malformed" ? "Unreadable" : typeof nameRecord?.targets.default?.expected === "string" && nameRecord.targets.default.expected.trim()
+              ? nameRecord.targets.default.expected : nameRecord?.source ? "Automatic" : "Manual",
+            description: displayNameHelpLines("Telegram default display name — shown in every chat except dedicated language names.") });
+        }
         if (!lock) rows.push({ id: "replace", label: "Replace bot token", description: "Verify a new token for this same Telegram bot." });
         if (snapshot) rows.push({ id: "disconnect", label: "Disconnect bot", description: "Stop listening; keep the registered bot and history." });
         rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Disconnect and remove the local token and settings, not the Telegram bot or history." });
@@ -598,6 +657,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             await saveAccess(latest => ({ ...latest, writesEnabled: enable }));
           }
         }
+        if (action === "display-name") await editDisplayNameFor(botId);
         if (action === "avatar" && snapshot && await confirm("Set avatar for " + name + "?", "Replaces the current Telegram profile picture, if any.")) {
           await setTelegramAvatar(b, snapshot, signal);
           guard();

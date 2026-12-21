@@ -4,6 +4,10 @@
 
 Give each saved Pi session its own Slack app, bot identity and DM history. Use a private, single-workspace installation. Pi connects outbound over [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/); no public endpoint or separate receiver is needed. A channel or thread addresses the existing session, not a new agent.
 
+## Bot display names
+
+Pi Bots does not rename Slack apps or bots. There is no display-name field or automation for Slack; the names chosen or suggested during app creation are unchanged afterwards. [Shared display-name behavior](behavior.md#bot-display-names) applies to Telegram and Discord only.
+
 ## Workspace manager
 
 Use this path to create bots from Pi. If you already have a dedicated app, [import it](#import-an-existing-app) without a manager.
