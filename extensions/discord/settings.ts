@@ -259,7 +259,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
     const result = await editDisplayName(ctx, signal, {
       provider: 'discord',
       limit: displayNameLimits.discord,
-      scopeLine: 'Applies to nicknames on every configured Discord server for this bot, including servers configured later.',
+      scopeLine: 'Applies to nicknames on every configured Discord server for this bot; only automatic names include servers configured later.',
       audienceLine: 'Visible to members of those servers. Direct messages are unchanged.',
       prefill: discordNamePrefill(status.kind === 'ok' ? status.record : undefined, initial, s.username),
       initial,
@@ -347,7 +347,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
       { id: "senders", label: "Additional senders", value: String(p.senderIds.length) + " ›", description: "Operator #" + p.operatorId },
       ...keys.map(id => ({ id, label: switches[id][0], description: switches[id][1], value: p[id] ? "Allowed" : "Blocked" })),
       { id: "name", label: "Display name", value: nameValue,
-        description: displayNameHelpLines('Applies to nicknames on every configured Discord server for this bot, including servers configured later.') },
+        description: displayNameHelpLines('Applies to nicknames on every configured Discord server for this bot; only automatic names include servers configured later.') },
       { id: "avatar", label: "Generate π avatar" },
       { id: "toggle", label: active ? "Pause bot" : "Resume bot" },
       ...(!active ? [{ id: "token", label: "Replace token" }] : []),

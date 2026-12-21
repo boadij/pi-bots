@@ -568,7 +568,7 @@ test('Discord settings Display name row edits through the shared editor and paus
   assert.ok(notices.some(m => m.includes('Display name saved on 2 servers')));
   const nameRow = seenRows.flat().find(row => row.id === 'name')!;
   assert.match(JSON.stringify(nameRow.description ?? ''), /session_name/);
-  assert.match(JSON.stringify(nameRow.description ?? ''), /including servers configured later/);
+  assert.match(JSON.stringify(nameRow.description ?? ''), /only automatic names include servers configured later/);
   assert.ok(seenRows.flat().some(row => row.id === 'name' && row.value === 'OrbitFreshName'));
 
   nameSelections = 0;

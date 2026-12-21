@@ -100,7 +100,7 @@ test("naming record persists beside credentials, migrates only on matching rotat
 type FakeNameClient = {
   name: string; sets: string[]; fail?: Error; reads?: number;
   gate?: Promise<void>; release?: () => void; failRead?: Error;
-  failPendingSave?: boolean; failCommitSave?: boolean;
+  failPendingSave?: boolean; failCommitSave?: boolean; abortAtSaveEntry?: boolean;
 };
 
 function nameHarness(record: NamingRecord | undefined, client: FakeNameClient) {
@@ -129,7 +129,9 @@ function nameHarness(record: NamingRecord | undefined, client: FakeNameClient) {
   const accounts = {
     nameRecordStatus: () => current === undefined ? "absent" as const : "valid" as const,
     nameRecord: () => current ? structuredClone(current) : undefined,
-    saveNameRecord: async (_botId: string, generation: string, revision: string, next: NamingRecord) => {
+    saveNameRecord: async (_botId: string, generation: string, revision: string, next: NamingRecord, signal?: AbortSignal) => {
+      if (client.abortAtSaveEntry) { client.abortAtSaveEntry = false; run.controller.abort(); }
+      if (signal?.aborted) throw signal.reason ?? new Error("cancelled");
       assert.equal(generation, "gen-1");
       assert.equal((current?.revision ?? "") === revision, true);
       if (client.failPendingSave && next.targets.default?.pending) throw new Error("storage unavailable");
@@ -737,4 +739,25 @@ test('intent superseded at persistence is cleaned up unsent and only the latest 
   assert.deepEqual(supersededClient.sets, ['Echo \u00b7 Pi Bots']);
   assert.equal(superseded.current()?.targets.default?.pending, undefined);
   assert.equal(superseded.current()?.source, '{bot_name} \u00b7 Pi Bots');
+});
+
+test('cancellation at the registry mutation or after acceptance never reports saved', async () => {
+  const dynamic = { kind: 'dynamic', source: '{bot_name} \u00b7 Pi Bots', parts: ['{bot_name} \u00b7 Pi Bots'], previewedValue: 'Nova \u00b7 Pi Bots' } as const;
+
+  const entryClient: FakeNameClient = { name: 'Old Name', sets: [], abortAtSaveEntry: true };
+  const entry = nameHarness(dynamicRecord(), entryClient);
+  const entryBefore = structuredClone(entry.current());
+  assert.deepEqual(await commitTelegramDisplayName(entry.b, dynamic, await telegramDisplayNameSnapshot(entry.b)), [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.deepEqual(entry.current(), entryBefore);
+  assert.deepEqual(entryClient.sets, []);
+
+  const afterClient: FakeNameClient = { name: 'Old Name', sets: [] };
+  const after = nameHarness(dynamicRecord(), afterClient);
+  let aborted = false;
+  after.hooks.save = next => {
+    if (next.source && !next.targets.default?.pending && !aborted) { aborted = true; after.run.controller.abort(); }
+  };
+  assert.deepEqual(await commitTelegramDisplayName(after.b, dynamic, await telegramDisplayNameSnapshot(after.b)), [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.equal(after.current()?.source, '{bot_name} \u00b7 Pi Bots');
+  assert.deepEqual(afterClient.sets, []);
 });

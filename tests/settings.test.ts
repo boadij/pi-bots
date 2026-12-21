@@ -18,6 +18,7 @@ import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, isFocusable, type Component } from "@earendil-works/pi-tui";
 import { editDisplayName, editSettings, promptSecret, selectSettingsAction, waitForTelegram, type DisplayNameEditorDeps, type EditorSnapshot, type SettingsDraft } from "../extensions/settings.ts";
+import { displayNameHelpLines } from "../extensions/core/display-name.ts";
 
 initTheme("dark");
 
@@ -81,12 +82,13 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
   const controller = new AbortController();
   const completions: unknown[] = [];
   const keybindings = new KeybindingsManager(TUI_KEYBINDINGS);
+  const terminal = { rows: terminalRows };
   const ui = {
     custom<T>(factory: (tui: unknown, theme: Theme, keys: KeybindingsManager, done: (value: T) => void) => Component) {
       const interact = views.shift();
       assert.ok(interact, "unexpected custom view");
       const results: T[] = [];
-      const component = factory({ terminal: { rows: terminalRows }, requestRender() {} }, theme, keybindings, result => {
+      const component = factory({ terminal, requestRender() {} }, theme, keybindings, result => {
         results.push(result);
         completions.push(result);
       });
@@ -99,7 +101,7 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
       return Promise.resolve(answers.shift());
     },
   };
-  return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
+  return { draft, controller, completions, terminal, ctx: { ui } as unknown as ExtensionContext };
 }
 
 function discordSetup(t: TestContext, owner = true) {
@@ -1151,4 +1153,45 @@ test("display name menu search filter stays visible while paging help", async ()
     { id: "name", label: "Display name", value: "Current · Old",
       description: ["Scope line", ...Array.from({ length: 12 }, (_, i) => "help line " + i)] },
   ], "name");
+});
+
+test("display name menu with 12 rows keeps selection, filter and all help shrinking and growing in place", async () => {
+  const rows = [
+    { id: "name", label: "Display name", value: "Title (1/2)", description: displayNameHelpLines("All configured servers") },
+    ...Array.from({ length: 11 }, (_, i) => ({ id: "other-" + i, label: "Other setting " + i, value: "On" })),
+  ];
+  const { ctx, controller, terminal } = fixture([component => {
+    const full = screenOf(component, 90);
+    assert.match(full, /Display name · Title \(1\/2\)/);
+    assert.match(full, /Other setting 8/, "populated native window at 90x24");
+    terminal.rows = 10;
+    const lines = component.render(40);
+    assert.ok(lines.length <= 10, "shrunk frame fits 40x10: " + lines.length);
+    const shrunk = stripVTControlCharacters(lines.join("\n")).replace(/\s+/g, " ");
+    assert.match(shrunk, /Display name · Title \(1\/2\)/);
+    assert.match(shrunk, /Help 1\//);
+    const seen = new Set<string>();
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const screen = screenOf(component, 40);
+      assert.match(screen, /Display name · Title \(1\/2\)/, "selection pinned on page " + attempt);
+      for (const variable of ["{bot_name}", "{git_repo}", "{cwd_basename}", "{cwd_parent}", "{session_name}", "{hostname_short}", "{os}", "{stable_cwd}"])
+        if (screen.includes(variable)) seen.add(variable);
+      if (screen.includes("Double braces for literal braces.")) break;
+      keys("\x1b[6~")(component);
+    }
+    assert.deepEqual([...seen].sort(), ["{bot_name}", "{cwd_basename}", "{cwd_parent}", "{git_repo}", "{hostname_short}", "{os}", "{session_name}", "{stable_cwd}"]);
+    keys(..."disp")(component);
+    const filtered = screenOf(component, 40);
+    assert.match(filtered, /disp/);
+    assert.match(filtered, /Display name · Title \(1\/2\)/);
+    assert.match(filtered, /Help \d+\//);
+    terminal.rows = 24;
+    const grownLines = component.render(90);
+    assert.ok(grownLines.length <= 24, "grown frame fits 90x24: " + grownLines.length);
+    const grown = screenOf(component, 90);
+    assert.match(grown, /disp/);
+    assert.match(grown, /Display name · Title \(1\/2\)/);
+    keys("\x7f", "\x7f", "\x7f", "\x7f", esc)(component);
+  }], [], 24);
+  await selectSettingsAction(ctx, controller.signal, "Bot settings", rows, "name");
 });

@@ -1103,19 +1103,18 @@ export async function commitTelegramDisplayName(b: SessionRuntime, edit: Display
       ...(edit.kind === "dynamic" ? { source: edit.source } : {}),
       targets: { default: target },
     };
-    const saved = await saveTelegramNameRecord(b, accounts, botId, current, next, undefined, assignmentId);
+    let saved: NamingRecord;
+    try { saved = await saveTelegramNameRecord(b, accounts, botId, current, next, run.controller.signal, assignmentId); }
+    catch { return [{ targetId: "default", kind: "uncertain" }]; }
     if (edit.kind === "dynamic") return saved;
     if (!run?.operation || !telegramLive(b, run)) return [{ targetId: "default", kind: "failed" }];
-    let observed: string;
-    try { observed = await run.operation.client.getMyName(run.controller.signal); }
-    catch { return [{ targetId: "default", kind: "uncertain" }]; }
+    const observed = verified;
     if (!telegramNameBound(b, run, assignmentId, policyRevision!)) {
       return [{ targetId: "default", kind: "uncertain" }];
     }
-    if (!observedTarget?.readable || observed !== observedTarget.name) return [{ targetId: "default", kind: "uncertain" }];
     if (observed === edit.value) {
       await saveTelegramNameRecord(b, accounts, botId, saved, { ...saved, revision: randomUUID(),
-        targets: { default: { ...target, expected: observed } } }, undefined, assignmentId).catch(() => saved);
+        targets: { default: { ...target, expected: observed } } }, run.controller.signal, assignmentId).catch(() => saved);
       return [{ targetId: "default", kind: "saved" }];
     }
     const basis: NameBasis = { revision: saved.revision, policyRevision: policyRevision!, assignmentId };
@@ -1124,12 +1123,10 @@ export async function commitTelegramDisplayName(b: SessionRuntime, edit: Display
   };
   const locked = run?.operation ? await withTelegramNameLock(run, work) : await work();
   if (!Array.isArray(locked)) {
-    const saved = locked;
-    if (!run?.operation || !telegramLive(b, run)) return [{ targetId: "default", kind: "saved" }];
+    if (!run?.operation || !telegramLive(b, run)) return [{ targetId: "default", kind: "uncertain" }];
     await requestTelegramDisplayName(b);
     const after = accounts.nameRecord(botId);
     if (!after) return [{ targetId: "default", kind: "failed" }];
-    void saved;
     const previewedValue = edit.kind === "dynamic" ? edit.previewedValue : undefined;
     if (edit.kind === "dynamic" && after.source !== edit.source) return [{ targetId: "default", kind: "failed" }];
     const target = after.targets.default ?? {};

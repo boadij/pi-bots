@@ -175,11 +175,17 @@ function actionList(items: SettingItem[], height: number, close: () => void, ter
   }), height, getSettingsListTheme(), () => {}, close, { enableSearch: true });
   const renderLines = list.render.bind(list);
   const handle = list.handleInput.bind(list);
+  const applyHeight = () => {
+    const budget = Math.max(6, Math.min((typeof terminalRows === "function" ? terminalRows() : terminalRows) - 4, 18));
+    // SettingsList exposes no maxVisible setter; resize must re-window natively.
+    (list as unknown as { maxVisible: number }).maxVisible = Math.max(1, Math.min(10, budget - 7));
+    return budget;
+  };
   return Object.assign(list, {
     render(columns: number) {
       width = columns;
+      const budget = applyHeight();
       const lines = renderLines(columns);
-      const budget = Math.max(6, Math.min((typeof terminalRows === "function" ? terminalRows() : terminalRows) - 4, 18));
       if (lines.length <= budget) { descPage = 0; descPages = 1; pagedSelectedId = descSelectedId; return lines; }
       if (lines[lines.length - 2] !== "") return lines;
       const sep = lines.indexOf("", 2);
@@ -203,6 +209,7 @@ function actionList(items: SettingItem[], height: number, close: () => void, ter
         "  Help " + (descPage + 1) + "/" + descPages + " · PgUp/PgDn", lines[lines.length - 1]];
     },
     handleInput(data: string) {
+      applyHeight();
       const turned = descPages > 1 ? turnPage(keys, data, descPage, descPages) : undefined;
       if (turned !== undefined) { descPage = turned; return; }
       handle(data);
