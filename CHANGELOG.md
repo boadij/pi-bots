@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.0](https://github.com/boadij/pi-bots/compare/v0.16.0...v0.17.0) (2026-12-21)
+
+
+### Features
+
+* support context-aware Telegram and Discord display names ([#192](https://github.com/boadij/pi-bots/issues/192)) ([f8a9e74](https://github.com/boadij/pi-bots/commit/f8a9e745606dade931f66acfc744656c53804c78))
+
+
+### Reverts
+
+* remove context-aware bot display names ([#195](https://github.com/boadij/pi-bots/issues/195)) ([4398e5f](https://github.com/boadij/pi-bots/commit/4398e5fb51c6b460e3614de20e93284c7ca10090))
+
 ## [0.16.0](https://github.com/boadij/pi-bots/compare/v0.15.1...v0.16.0) (2026-12-20)
 
 
