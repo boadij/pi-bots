@@ -1,6 +1,6 @@
 # 0044: Context-aware Telegram and Discord display names
 
-**Status:** Accepted. Amends [0038](0038-telegram-identity-policy-and-ownership.md) and [0039](0039-discord-authority-and-transport.md) only by adding optional bot display-name behaviour; their identity, ownership, authorization and reception decisions are unchanged.
+**Status:** Reverted. The implementation from #192 was reverted because Telegram can defer a rename long enough that a public name misidentifies the active session. Originally Accepted: Amends [0038](0038-telegram-identity-policy-and-ownership.md) and [0039](0039-discord-authority-and-transport.md) only by adding optional bot display-name behaviour; their identity, ownership, authorization and reception decisions are unchanged.
 
 ## Context
 

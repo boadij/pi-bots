@@ -163,7 +163,7 @@ async function download(response: Response, expected: number | undefined, signal
 
 export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
 type Method = "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
-  "sendRichMessage" | "sendDocument" | "editMessageReplyMarkup" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto" | "getMyName" | "setMyName";
+  "sendRichMessage" | "sendDocument" | "editMessageReplyMarkup" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
   if (body.length > 1024 || unpairedSurrogate.test(body) || !bytes.length || safeFileName(fileName) !== fileName) {
@@ -383,21 +383,6 @@ export class TelegramClient {
       return user(v.user).id;
     }))];
     return { chat, details, retryAfter };
-  }
-
-  async getMyName(signal?: AbortSignal): Promise<string> {
-    const value = object(await this.#call("getMyName", {}, signal));
-    if (Object.keys(value).some(key => key !== "name")) invalid();
-    const name = string(value.name);
-    if (/\p{Cc}/u.test(name)) invalid();
-    return name;
-  }
-
-  async setMyName(name: string, signal?: AbortSignal): Promise<void> {
-    if (!name.trim() || name.length > 64 || unpairedSurrogate.test(name) || /\p{Cc}/u.test(name)) {
-      throw new TelegramError("invalid_request", true);
-    }
-    if (await this.#call("setMyName", { name }, signal) !== true) invalid();
   }
 
   async getWebhookInfo(signal?: AbortSignal): Promise<{ active: boolean }> {

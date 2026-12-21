@@ -127,7 +127,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     }
     await coordinator.start(ctx, switchTicket);
   });
-  pi.on("session_info_changed", (_event, ctx) => coordinator.displayNameTitleChanged(ctx));
   pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));
   pi.on("agent_start", (_event, ctx) => {
     const b = coordinator.current;

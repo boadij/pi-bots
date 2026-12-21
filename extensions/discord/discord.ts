@@ -4,33 +4,22 @@ import https from "node:https";
 import type { IncomingHttpHeaders } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { Worker } from "node:worker_threads";
-import { isValidObservedName } from "../core/display-name.ts";
-import { object } from "../core/model.ts";
 
 export class DiscordError extends Error {
   readonly uncertain: boolean;
   readonly status?: number;
-  readonly retryAfterMs?: number;
-  constructor(uncertain = false, status?: number, retryAfterMs?: number) {
+  constructor(uncertain = false, status?: number) {
     super(uncertain ? "Discord request outcome unknown." : status ?
       `Discord rejected the request (HTTP ${status}).` : "Discord request not submitted.");
     this.uncertain = uncertain;
     this.status = status;
-    this.retryAfterMs = retryAfterMs;
   }
 }
 
 type Authority = { signal: AbortSignal; fence(): void };
-type RequestOptions = Authority & { body?: unknown; prepared?: { bytes: Buffer; contentType: string }; throwRateLimited?: boolean };
+type RequestOptions = Authority & { body?: unknown; prepared?: { bytes: Buffer; contentType: string } };
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 type Reply = { status: number; headers: IncomingHttpHeaders; data: unknown };
-
-function retryAfterMs(reply: Reply) {
-  if (reply.status !== 429) return undefined;
-  const data = object(reply.data) ? reply.data : {};
-  const seconds = Math.max(Number(reply.headers["retry-after"]) || 0, Number(data.retry_after) || 0);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds * 1000) : undefined;
-}
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest("hex");
@@ -145,12 +134,6 @@ function submit(token: string | undefined, method: Method, path: string, options
   });
 }
 
-export function discordMemberNick(member: unknown, botId: string | undefined): string | null | undefined {
-  if (!object(member) || !Object.prototype.hasOwnProperty.call(member, "nick") || !isValidObservedName(member.nick)) return undefined;
-  if (botId !== undefined && (!object(member.user) || member.user.id !== botId)) return undefined;
-  return member.nick;
-}
-
 export class DiscordClient {
   readonly #token: string;
   readonly #account: { limits: Limits; id?: string };
@@ -202,7 +185,6 @@ export class DiscordClient {
           if (!reply) continue;
           const limited = this.#account.limits.observe(r, reply);
           const { status } = reply;
-          if (status === 429 && options.throwRateLimited) throw new DiscordError(false, 429, retryAfterMs(reply));
           if (status === 429 && limited) continue;
           if (status >= 200 && status < 300) return reply.data;
           throw new DiscordError(status < 400 || status === 408 || status >= 500, status);
