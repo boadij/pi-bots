@@ -121,51 +121,6 @@ Telegram, Discord and Slack avatars are generated locally from the same identity
 
 Because the design is publicly visible, this characteristic is disclosed coarsely by the picture itself. Generation is automatic for a newly registered Telegram bot with no existing photo and for a newly created Slack app, so those first avatars may expose the generation-time environment; Discord generation is confirmed-manual only. Nothing synchronizes, backfills or regenerates an avatar on moves, restarts, renames or OS changes — only the provider's own confirmed manual replacement paths redraw it. The Docker scene shows bubbles and an original three-block cargo ship on the ocean. The Linux companion is an original procedural drawing inspired by Tux, the Linux mascot created by Larry Ewing with GIMP; it implies no endorsement.
 
-## Bot display names
-
-Telegram and Discord bots have an optional **Display name** field in their account details. It is a best-effort public label only: never proof of assignment, identity or provenance, and never an addressing or authorization input. [Slack and GitHub](slack.md#bot-display-names) have no such field. Existing and imported bots are unmanaged until you deliberately edit the field; there is no migration, no startup naming write for untouched bots, and no separate apply, restore or automation switch.
-
-The field itself is the configuration:
-
-- A **literal** (no variables) is a one-time replacement for the targets eligible at that save. It is not stored as recurring automation and never applies to future targets. A literal that a provider rate-limits or rejects is not retried automatically later — reopen the field and save again; automatic cooldown retry applies only to dynamic templates.
-- Unescaped **variables** opt the bot into automatic updates. Removing them ends automation.
-- Cancel, or submitting the unchanged text, writes nothing. A managed bot reopens with its saved source; an unmanaged bot reopens with its latest verified literal, with braces escaped so a provider name that merely looks like variables is not adopted as a template.
-
-Highlighting the field shows every variable directly in the menu:
-
-| Variable | Value |
-| --- | --- |
-| {bot_name} | Generated name for this bot |
-| {git_repo} | Git working-tree folder |
-| {cwd_basename} | Current folder |
-| {cwd_parent} | Parent folder |
-| {session_name} | Pi session title |
-| {hostname_short} | Short machine hostname |
-| {os} | windows, macos, linux or docker |
-| {stable_cwd} | Friendly word for this folder |
-
-Double braces escape literal braces. {a|b} uses the first available value; substituted values are never re-parsed. Unknown variables (anywhere, even in an unused fallback), empty expressions or alternatives, nesting, unmatched braces, empty or whitespace-only output, invalid Unicode and unsafe controls are rejected. Context comes from the active session: the working directory and its parent (unavailable at a filesystem root), the Pi session title, the hostname's first label, the detected environment, and — only when referenced — the folder name of the Git working tree containing the current directory, found with a bounded git rev-parse --show-toplevel run in that directory without a shell and without inherited Git overrides. Unavailable, refused or non-repository Git simply makes {git_repo} unavailable, so a fallback can be used. {bot_name} is the bot's generated name where one was recorded, otherwise a stable word derived from the provider and immutable bot ID; {stable_cwd} is a stable word for the folder. Neither is ever rerolled, and raw paths are not persisted as naming state.
-
-Before a dynamic value is saved, Pi Bots resolves it with current context and previews the exact public name, its length, its scope and audience, the context categories it uses, and automatic future moves. Review that preview: a dynamic name can disclose the project or folder, session title, machine or environment to the provider's audience. Saving rechecks authority, the naming revision, the target set and the observations; if anything changed while you were composing, the save is refused as stale rather than applied silently. A paused or disconnected bot starts no naming work; editing asks for an active assignment.
-
-### Length
-
-Telegram allows 64 and Discord 32. Neither provider defines what a character counts as, so Pi Bots applies its own conservative local policy: JavaScript UTF-16 code units (string length, Telegram 64, Discord 32), labelled as UTF-16 units wherever a count is shown. This is Pi Bots policy, not a claim about provider internals, and it can reject or shorten emoji-rich names a provider might accept. The same rule applies at preview, save and runtime, and it is the rendered candidate — not the template source — that is validated. An over-budget edit is blocked with no silent shortening. If a later context makes a saved dynamic name overflow, Pi Bots instead uses the longest nonempty prefix that fits, ending at a grapheme-cluster boundary; if no such prefix fits it sends nothing. For Telegram, a shortened prefix that would end in whitespace is shortened further to a nonblank prefix without that trailing whitespace (or skipped if none fits), avoiding a predictable mismatch with a later read; internal punctuation and spacing are never rewritten. It never splits a cluster and never sends an empty name. Untouched provider names are left alone whatever their length.
-
-### When names change, and recovery
-
-There is no polling, filesystem watcher or per-event log. Reconciliation is coalesced to the latest intended value — one drain per bot — and runs on verified activation (startup, reload, resume, session move or fork, connect, unpause), on a session-title change when {session_name} is referenced, on a committed edit or eligible target-set change, and when a provider cooldown expires. Each target is handled independently, so one target's failure never blocks the others or ordinary messaging. An unresolvable expression leaves the provider name unchanged and warns once per revision and missing variable. A definitive rejection (including a provider length rejection) clears that target's pending write, is reported once per revision and target, and is isolated from the other targets. That exact desired value is then remembered as rejected: Telegram keeps the template but does not resend the same desired value until the desired value changes or you deliberately save again, while on Discord the guild is suppressed until a deliberate save reclaims it. If the outcome cannot be saved locally afterwards, the affected target is reported uncertain rather than saved or failed, with a notice to reopen the Display name field to review it; a rate limit defers that target until its cooldown expires and then retries unaided, or waits for the next trigger when the provider gives no guidance.
-
-Writes are uncertain whenever a response is lost, and Pi Bots never guesses its way out:
-
-- The intended write is persisted before dispatch, with the value observed before it. On recovery the provider is read again: observing **exactly** the desired value converges, without claiming certain authorship.
-- Still observing the **before** value is an ambiguous hold at any age. Elapsed time does not prove failure, so nothing is replayed; only a new, informed edit supersedes the hold.
-- Any other unexpected value is treated as an external change, even if it happens to equal the desired value. Pi Bots does not guess that a lost response was normalized by the provider (for example whitespace collapsed differently): a merely similar observed value does not converge a lost write.
-- When a response *is* received, the expectation is recorded from that evidence — but the providers differ. Discord's PATCH returns the actual nickname, which is stored as the expectation, kept distinct from the desired input (with the value it was normalized from, when they differ), so a confirmed write is neither resent nor misclassified as an external edit. Telegram's setMyName returns only `True`, not a canonical name: the exact submitted value is recorded as the expected name (not as an independently observed one), with no extra read-back to infer normalization, because a later read cannot distinguish provider normalization from a concurrent edit. If a later read lags back to the pre-write value, that too is held as ambiguous rather than overwritten, and an unavailable read is not proof of divergence either.
-- On Telegram, a verified third-value divergence therefore preserves the provider's current name, ends automatic naming, and notifies locally without claiming who changed it. Provider normalization can cause the same stop: re-enter the template in the Display name field to resume automation. There is no corrective overwrite and no retry loop.
-
-A fresh observation that differs from the known expectation, with no pending write, is a human change outside Pi Bots. It is respected, not adopted as our own and not overwritten on the next start: on [Telegram](telegram.md#bot-display-name) the dynamic template is cleared, and on [Discord](discord.md#bot-display-name) that guild alone is marked overridden until a deliberate dynamic save reclaims it. There is no compare-and-set at either provider, so an external change between observing and writing can be overwritten, and opt-out is only detected on a fresh observation — neither is guaranteed instantly. Removing a bot cleans up its naming state so re-importing it cannot resurrect old automation. A malformed naming record refuses naming work with a local warning while messaging stays usable. Naming failures never affect reception, delivery or publication.
-
 ## Inbox and recovery
 
 Settings (`/bot-config`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.

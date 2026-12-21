@@ -8,7 +8,6 @@ import {
 import { suggestBotName } from '../core/bot-name.ts';
 import { samePersistedValue } from '../core/model.ts';
 import { Inbox } from '../core/inbox.ts';
-import { isValidNamingRecord, type NamingRecord } from '../core/display-name.ts';
 import { validTelegramBotConfiguration, type TelegramBotConfiguration, type TelegramBotPolicy } from './model.ts';
 import { TelegramClient, authoredTelegramControl, type TelegramIdentity, type TelegramUpdate } from './telegram.ts';
 
@@ -19,8 +18,7 @@ export type TelegramAccount = {
   botId: string; username: string; name?: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
 };
 export type ManagedTelegramSetup = { managerId: string; creatorId: string; managerGeneration: string; generation: string; botId: string };
-export type RegisteredTelegramAccount = TelegramAccount & { managedSetup?: ManagedTelegramSetup; fresh?: boolean };
-export type TelegramNameRecordStatus = 'absent' | 'valid' | 'malformed';
+export type RegisteredTelegramAccount = TelegramAccount & { managedSetup?: ManagedTelegramSetup };
 export type TelegramPolicyAuthority = {
   read(): TelegramBotConfiguration;
   save(expectedRevision: string, next: TelegramBotPolicy): TelegramBotConfiguration;
@@ -88,7 +86,6 @@ export class TelegramAccounts {
 
   #register(account: Credential, current?: Credential) {
     const { botId } = account;
-    if (!current && this.#store.read('name-' + botId)) this.#store.delete('name-' + botId);
     if (!current) {
       this.#idle(botId, account.role);
       if (this.reservation(botId)) throw new TelegramOwnershipError('Repair the existing Telegram reservation before registering this bot.');
@@ -100,16 +97,6 @@ export class TelegramAccounts {
       }
     } else if (current.role === 'agent' && !account.needsAttention && this.#configuration(current)) account.policyInitialized = true;
     this.#store.write('account-' + botId, account, !!current);
-    if (current && account.role === 'agent' && current.generation !== account.generation) {
-      this.#migrateNameRecord(botId, current.generation, account.generation);
-    }
-  }
-
-  #migrateNameRecord(botId: string, previousGeneration: string, generation: string) {
-    const raw = this.#store.read('name-' + botId);
-    if (raw && raw.generation === previousGeneration && isValidNamingRecord(raw, id => id === 'default', { allowOverride: false })) {
-      this.#store.write('name-' + botId, { ...raw, generation }, true);
-    }
   }
 
   #idle(botId: string, role: TelegramAccount['role']) {
@@ -124,83 +111,6 @@ export class TelegramAccounts {
       const credential = this.#credential(name.slice(8));
       return credential ? [publicAccount(credential)] : [];
     });
-  }
-
-  #rawNameRecord(botId: string): unknown {
-    if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
-    return this.#store.read('name-' + botId);
-  }
-
-  nameGeneration(botId: string): string {
-    const credential = this.#credential(botId);
-    if (!credential || credential.role !== 'agent') throw new Error('Telegram agent account is not registered.');
-    return credential.generation;
-  }
-
-  nameRecordStatus(botId: string): TelegramNameRecordStatus {
-    try {
-      const raw = this.#rawNameRecord(botId);
-      if (!raw) return 'absent';
-      if (!isValidNamingRecord(raw, id => id === 'default', { allowOverride: false })) return 'malformed';
-      return raw.generation === this.#credential(botId)?.generation ? 'valid' : 'malformed';
-    } catch { return 'malformed'; }
-  }
-
-  nameRecord(botId: string): NamingRecord | undefined {
-    const raw = this.#rawNameRecord(botId);
-    if (!raw) return undefined;
-    if (!isValidNamingRecord(raw, id => id === 'default', { allowOverride: false }) ||
-      raw.generation !== this.#credential(botId)?.generation) throw storageError();
-    return raw;
-  }
-
-  saveNameRecord(botId: string, generation: string, revision: string, next: NamingRecord, signal?: AbortSignal, assignmentId?: string): Promise<NamingRecord> {
-    return this.#store.mutateRuntime(() => {
-      const credential = this.#credential(botId);
-      if (!credential || credential.role !== 'agent' || credential.generation !== generation || credential.needsAttention) {
-        throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
-      }
-      if (assignmentId !== undefined && this.reservation(botId)?.assignmentId !== assignmentId) {
-        throw new TelegramOwnershipError('Telegram assignment changed. Select the bot again.');
-      }
-      const current = this.nameRecord(botId);
-      if ((current?.revision ?? '') !== revision || next.generation !== generation ||
-        !isValidNamingRecord(next, id => id === 'default', { allowOverride: false })) throw storageError();
-      this.#store.write('name-' + botId, next, true);
-      return next;
-    }, signal);
-  }
-
-  async observedDisplayName(botId: string, generation: string, signal?: AbortSignal): Promise<string> {
-    const credential = this.#credential(botId);
-    if (!credential || credential.role !== 'agent' || credential.generation !== generation || credential.needsAttention) {
-      throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
-    }
-    const name = await new TelegramClient(credential.token, this.#fetcher).getMyName(signal);
-    if (this.#credential(botId)?.generation !== generation) throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
-    return name;
-  }
-
-  attachCreatedDisplayName(setup: ManagedTelegramSetup, generatedName: string, source: string | undefined, observed: string, signal?: AbortSignal): Promise<NamingRecord> {
-    return this.#store.mutateRuntime(() => {
-      const manager = this.#credential(setup.managerId);
-      const current = this.#credential(setup.botId);
-      if (!current || current.generation !== setup.generation || current.needsAttention || current.managedBy !== setup.managerId ||
-        !manager || manager.role !== 'manager' || manager.needsAttention || manager.generation !== setup.managerGeneration ||
-        manager.managerCreatorId !== setup.creatorId) {
-        throw new TelegramOwnershipError('Managed registration changed. Select the bot again.');
-      }
-      const existing = this.nameRecord(setup.botId);
-      const target = existing?.targets.default ?? {};
-      const next: NamingRecord = {
-        v: 1, generation: current.generation, revision: randomUUID(), generatedName,
-        ...(source ? { source } : {}),
-        targets: { default: { ...target, ...(Object.hasOwn(target, 'expected') ? {} : { expected: observed }) } },
-      };
-      if (!isValidNamingRecord(next, id => id === 'default', { allowOverride: false })) throw storageError();
-      this.#store.write('name-' + setup.botId, next, true);
-      return next;
-    }, signal);
   }
 
   reservation(botId: string, options?: { readOnly?: boolean }) { return this.#store.reservation(botId, options); }
@@ -434,7 +344,6 @@ export class TelegramAccounts {
       this.#idle(botId, 'agent');
       if (!await detach()) return false;
       // Do not yield or honor cancellation between the committed detachment and registry cleanup.
-      if (this.#store.read('name-' + botId)) this.#store.delete('name-' + botId);
       if (actual.reservation) this.#store.delete('owner-' + botId);
       if (actual.generation) this.#store.delete('account-' + botId);
       this.#store.removeConfiguration(botId);
@@ -448,7 +357,6 @@ export class TelegramAccounts {
       if (!credential) return;
       this.#idle(botId, credential.role);
       if (this.reservation(botId)) throw new Error('Unbind this Telegram account before removing it.');
-      if (credential.role === 'agent' && this.#store.read('name-' + botId)) this.#store.delete('name-' + botId);
       this.#store.delete('account-' + botId);
       if (credential.role === 'agent') this.#store.removeConfiguration(botId);
     });
@@ -601,11 +509,10 @@ export class TelegramAccounts {
     return manager;
   }
 
-  managedBotLink(operation: TelegramOperation, suggestedUsername?: string, name?: string, nickname?: string): string {
+  managedBotLink(operation: TelegramOperation, suggestedUsername?: string, name?: string): string {
     this.#manager(operation);
-    const suggested = nickname ? { nickname, displayName: name ?? nickname + ' · Pi Bots' } : suggestBotName();
-    const { nickname: word, displayName } = suggested;
-    suggestedUsername ??= 'pi_bots_' + word.toLowerCase() + '_' + randomInt(36 ** 5).toString(36).padStart(5, '0') + '_bot';
+    const { nickname, displayName } = suggestBotName();
+    suggestedUsername ??= 'pi_bots_' + nickname.toLowerCase() + '_' + randomInt(36 ** 5).toString(36).padStart(5, '0') + '_bot';
     if (!username(suggestedUsername)) throw new Error('Invalid suggested Telegram bot username.');
     // Telegram's web redirect can fail without prefilled registration details.
     const url = new URL('https://t.me/newbot/' + operation.identity.username + '/' + suggestedUsername);
@@ -628,7 +535,6 @@ export class TelegramAccounts {
         if (current.needsAttention && current.managedUpdateId === update.updateId) return publicAccount(current);
         const next = { ...current, generation: randomUUID(), needsAttention: true, managedUpdateId: update.updateId };
         this.#store.write('account-' + update.botId, next, true);
-        this.#migrateNameRecord(update.botId, current.generation, next.generation);
         return publicAccount(next);
       });
     }
@@ -645,9 +551,8 @@ export class TelegramAccounts {
       if (current && (current.role !== 'agent' || (current.managedBy && current.managedBy !== manager.botId))) {
         throw new Error('Managed Telegram account conflicts with an existing registry owner.');
       }
-      const registered = (credential: Credential, fresh = false): RegisteredTelegramAccount => ({
+      const registered = (credential: Credential): RegisteredTelegramAccount => ({
         ...publicAccount(credential),
-        ...(fresh ? { fresh: true } : {}),
         managedSetup: credential.needsAttention ? undefined : {
           managerId: manager.botId, creatorId: update.creatorId, managerGeneration: manager.generation,
           generation: credential.generation, botId: credential.botId,
@@ -661,7 +566,7 @@ export class TelegramAccounts {
         needsAttention: !!current,
       };
       this.#register(credential, current);
-      return registered(credential, !current);
+      return registered(credential);
     });
   }
 }

@@ -20,13 +20,14 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
 | [0042: Slack manager profile storage](0042-slack-manager-profile-storage.md) | How is manager authority reused separately from bot credentials, and who protects it at rest? |
 | [0043: Session-switch continuity](0043-session-switch-continuity.md) | How do bots follow deliberate in-process /new, /resume and /fork without moving history? |
-| [0044: Context-aware display names](0044-context-aware-display-names.md) | Why is one editable field the automation, how are lost writes held without guessing, and why does Telegram creation need explicit confirmation? |
 
 <a name="superseded"></a>
 
 ## Historical decisions
 
 [0041: Slack manager credential storage](0041-slack-manager-credential-storage.md) was superseded by [0042](0042-slack-manager-profile-storage.md).
+
+The implementation of [0044: Context-aware display names](0044-context-aware-display-names.md) from #192 was reverted because Telegram can defer a rename long enough that a public name misidentifies the active session.
 
 Original ADRs retain their original status, rationale, amendments, links and provenance. Their current-decision pointers identify the corresponding consolidation, not a retroactive change to history. Initial records were reconstructed from implementation, tests and merged history at [v0.6.1 / da95770](https://github.com/boadij/pi-bots/tree/da957709025e32dd5969784dc06e3f38c09a97d7).
 

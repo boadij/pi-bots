@@ -41,14 +41,6 @@ Grant **View Channel** where needed. For replies and feedback check **Send Messa
 - Accessible public threads inherit their parent's mode. An explicit thread setting overrides it. Removing that setting restores inheritance, **not necessarily silence**.
 - Private threads require explicit selection and verified bot membership. The picker lists active threads; archived or locked threads can restrict operations.
 
-### Bot display name
-
-Agent bots have a **Display name** row. The shared rules are in [bot display names](behavior.md#bot-display-names), with Discord-specific scope:
-
-- Targets are the distinct guilds of the bot's verified channel grants. Direct messages are never targets, and there is no global rename: the bot's account username and global name are untouched.
-- A guild with no nickname is a real null state, distinct from the readable fallback name shown for it. If guilds currently show different names, the field says so and starts empty with a hint — that sentinel is never submitted; a new value applies to every currently eligible guild, and the preview discloses that scope (including guilds added later under a dynamic name) before you save.
-- A manual nickname change in one guild marks only that guild overridden; other guilds keep updating, and a later deliberate dynamic save can reclaim it. A guild that loses its last grant gets no further naming work and no cleanup rename. A CHANGE_NICKNAME denial (or other definitive rejection) fails that guild, suppresses automatic retries there until a deliberate save, and lets the others proceed. If a provider outcome cannot be saved locally afterwards, that server is reported uncertain rather than saved or failed, with a notice to reopen Display name to review it. A dynamic save that finds any server drifted or unreadable since the preview fails as a whole without changing the saved naming settings. Discord may normalize whitespace in the returned nickname; the PATCH-returned actual value is direct evidence and is stored (distinct from the desired input), so it is not rewritten or mistaken for an external edit. A rate-limited one-time literal is not retried automatically — reopen Display name to retry it; only dynamic templates retry automatically after a cooldown.
-
 ## Who can reach Pi
 
 Only the operator and allowed humans can make requests. The operator's authorized DM is direct input. Server reception depends on the conversation:

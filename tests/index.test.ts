@@ -5,11 +5,11 @@ import fs, { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from
 import fsSync from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import timers, { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { KeybindingsManager, TUI_KEYBINDINGS, type AutocompleteProvider, type Component } from "@earendil-works/pi-tui";
+import type { AutocompleteProvider } from "@earendil-works/pi-tui";
 import { GithubDestinationRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
@@ -143,13 +143,11 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
     const notifications: string[] = [];
     const statuses: (string | undefined)[] = [];
     const autocompleteProviders: AutocompleteProviderFactory[] = [];
-    const customViews: string[][] = [];
-    let sessionTitle: string | undefined;
     let idle = true;
     const ctx = {
       cwd: dir, mode, hasUI: true, isIdle: () => idle, hasPendingMessages: () => false,
       tools: [], executeTool: async () => assert.fail("bot_send must not invoke another tool"),
-      sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getSessionName: () => sessionTitle, getEntries: () => entries, getBranch: () => [],
+      sessionManager: { getSessionId: () => id, getSessionFile: () => sessionFile, getEntries: () => entries, getBranch: () => [],
         buildSessionProjection: () => ({ messages: projectedMessages.map(message => ({ ...message, role: "custom" })) }) },
       ui: {
         addAutocompleteProvider: (factory: AutocompleteProviderFactory) => { autocompleteProviders.push(factory); },
@@ -175,18 +173,6 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
           return confirmations.shift() ?? true;
         },
         editor: async (title: string, body: string) => { edited.push({ title, body }); },
-        custom: (factory: (tui: never, theme: never, keys: never, done: (value: never) => void) => Component) => {
-          let result: unknown;
-          let settled = false;
-          const component = factory({ terminal: { rows: 24 }, requestRender() {} } as never,
-            { fg: (_token: string, value: string) => value, bold: (value: string) => value } as never,
-            new KeybindingsManager(TUI_KEYBINDINGS) as never, value => { settled = true; result = value; });
-          for (const key of customViews.shift() ?? ["\x1b"]) {
-            if (settled) break;
-            component.handleInput?.(key);
-          }
-          return Promise.resolve(result);
-        },
       },
     } as unknown as ExtensionToolContext;
     const values = new Map<string, string | undefined>();
@@ -201,9 +187,6 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
       }
     };
     return {
-      customViews,
-      setSessionTitle: (name: string) => { sessionTitle = name; },
-      titleChanged: () => handlers.get("session_info_changed")?.({}, ctx),
       file, inbox, entries, projectedMessages, selections, selectionTitles, values, confirmations, confirmationTitles, confirmationMessages, telegramWaits, cancelTelegramWaits, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
         const observed = await observeState();
         return hasGitHub(observed) ? observed as GitHubTestState : undefined;
@@ -3721,14 +3704,7 @@ for (const accepted of [false, true]) test("managed Telegram creation: " + (acce
   let registered = false;
   let membership = false;
   let avatarLookups = 0;
-  let currentName = "Fixture";
-  let waits: (() => string[]) | undefined;
   const agentFetch = telegramFixture(async (method, body, signal) => {
-    if (method === "getMyName") {
-      const offered = waits?.()[0]?.match(/Suggested public display name: ([^\n]+)/)?.[1];
-      return telegramOk({ name: offered ?? currentName });
-    }
-    if (method === "setMyName") { currentName = body.name as string; return telegramOk(true); }
     assert.equal(method, "getUpdates");
     assert.ok(accepted, "cancelled creation must not start a listener");
     if (body.offset !== undefined) return telegramOk([]);
@@ -3761,22 +3737,15 @@ for (const accepted of [false, true]) test("managed Telegram creation: " + (acce
   accounts.setManagerCreator(manager, "42");
   await manager.close();
   const s = h.session("managed-onboarding");
-  waits = () => s.telegramWaits;
   await s.start();
   s.selections.push("Telegram", "Create bot");
-  s.customViews.push(["\r"], ["\r"]);
-  s.confirmations.push(accepted, accepted);
+  s.confirmations.push(accepted);
   await s.command("bot-config");
   assert.ok(s.telegramWaits[0].includes("https://t.me/newbot/Manager_bot/"));
-  assert.match(s.confirmationTitles[0], /Automatically update this bot's display name/);
-  assert.match(s.confirmationMessages[0], /@Review_bot \(710\)/);
-  assert.match(s.confirmationMessages[0], /\{bot_name\}/);
-  assert.match(s.confirmationTitles[1], /Connect Fixture \(@Review_bot\) to this session/);
-  assert.match(s.confirmationMessages[1], /42[\s\S]*follow your ordinary messages/);
-  assert.match(s.confirmationMessages[1], /consent.*withdrawals/);
-  assert.match(s.confirmationMessages[1], /typing.*work started elsewhere/);
-  assert.equal(accounts.nameRecord("710")?.source, accepted ? "{bot_name} · Pi Bots" : undefined);
-  assert.ok(accounts.nameRecord("710")?.generatedName);
+  assert.match(s.confirmationTitles[0], /@Review_bot/);
+  assert.match(s.confirmationMessages[0], /42[\s\S]*follow your ordinary messages/);
+  assert.match(s.confirmationMessages[0], /consent.*withdrawals/);
+  assert.match(s.confirmationMessages[0], /typing.*work started elsewhere/);
   assert.ok(accounts.list().some(account => account.botId === "710"));
   if (!accepted) {
     assert.equal(accounts.reservation("710"), undefined);
@@ -7986,50 +7955,4 @@ test("GitHub deferred disconnect keeps active listener polling until settlement 
   assert.ok(removed, "retry succeeds after A released");
   assert.equal((await b.inbox.peekState())?.github, undefined, "binding removed on successful retry");
   assert.equal((await a.inbox.peekState())?.githubMove, undefined, "A clean after settlement");
-});
-
-test("Telegram display name follows the session title through startup, irrelevant titles and a session move", async t => {
-  let currentName = "Old Name";
-  const sets: Record<string, unknown>[] = [];
-  let reads = 0;
-  const fakeFetch = telegramFixture(async (method, body, signal) => {
-    if (method === "getMyName") { reads++; assert.deepEqual(body, {}); return telegramOk({ name: currentName }); }
-    if (method === "setMyName") { sets.push(body); currentName = body.name as string; return telegramOk(true); }
-    assert.equal(method, "getUpdates");
-    return await untilAborted(signal);
-  });
-  const h = await telegramHarness(t, fakeFetch);
-  const accounts = new TelegramAccounts(h.dir, fakeFetch);
-  const source = h.session("title-source");
-  await seedTelegram(source.inbox, "title-source", source.file, accounts);
-  const generation = accounts.nameGeneration("710");
-  await accounts.saveNameRecord("710", generation, "", { v: 1, generation, revision: "rev-1",
-    source: "{session_name}", targets: { default: { expected: "Old Name" } } });
-  source.setSessionTitle("Alpha");
-  await source.start();
-  await waitFor(() => sets.length === 1 ? sets : undefined);
-  assert.deepEqual(sets, [{ name: "Alpha" }]);
-  source.setSessionTitle("Beta");
-  source.titleChanged();
-  await waitFor(() => sets.length === 2 ? sets : undefined);
-  assert.deepEqual(sets[1], { name: "Beta" });
-  const record = accounts.nameRecord("710")!;
-  await accounts.saveNameRecord("710", generation, record.revision,
-    { ...record, revision: "rev-2", source: "{cwd_basename}" });
-  const readsAfterBeta = reads;
-  source.setSessionTitle("Gamma");
-  source.titleChanged();
-  await nextTurn();
-  await nextTurn();
-  assert.equal(sets.length, 2);
-  assert.equal(reads, readsAfterBeta);
-  const dest = h.session("title-dest");
-  dest.setSessionTitle("Delta");
-  await source.shutdown({ reason: "new", targetSessionFile: dest.file });
-  await dest.start({ reason: "new", previousSessionFile: source.file });
-  await waitFor(() => sets.length === 3 ? sets : undefined);
-  assert.deepEqual(sets[2], { name: basename(h.dir) });
-  dest.titleChanged();
-  await nextTurn();
-  assert.equal(sets.length, 3);
 });

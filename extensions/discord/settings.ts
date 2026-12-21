@@ -4,9 +4,7 @@ import { Inbox } from "../core/inbox.ts";
 import { ConfigError, object } from "../core/model.ts";
 import type { SessionRuntime } from "../core/session.ts";
 import { discordName as clean } from "../presentation.ts";
-import { editDisplayName, promptSecret, waitForPairing, type selectSettingsAction, type SettingsRow } from "../settings.ts";
-import { displayNameHelpLines, displayNameLimits, resolveDisplayNameValues } from "../core/display-name.ts";
-import { discordNameDisclosures, discordNamePrefill, discordNameTargets } from "./display-name.ts";
+import { promptSecret, waitForPairing, type selectSettingsAction, type SettingsRow } from "../settings.ts";
 import { DiscordAccounts, type DiscordAccount, type DiscordSnapshot, type DiscordVerify, type DiscordIdentity } from "./accounts.ts";
 import { discordAccess, discordConversation, type DiscordConversation } from "./access.ts";
 import { generateDiscordAvatar } from "./avatar.ts";
@@ -232,77 +230,6 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
     }
   }
 
-
-  async function displayName(s: DiscordSnapshot, active: boolean) {
-    if (!active) {
-      ctx.ui.notify("Resume this Discord bot before editing its display name.", "warning");
-      return;
-    }
-    guard();
-    const runtime = b.discord;
-    if (!runtime || !runtime.live() || !runtime.status().ready) {
-      ctx.ui.notify("Connect this Discord bot before editing its display name.", "warning");
-      return;
-    }
-    const status = accounts.nameRecordStatus(s.botId);
-    if (status.kind === 'malformed') {
-      ctx.ui.notify("Discord display name settings are invalid. Messaging is unaffected; remove and re-add the bot to reset them.", "warning");
-      return;
-    }
-    const snapshotNow = async () => {
-      guard();
-      const snap = await runtime.displayNameSnapshot();
-      guard();
-      return snap;
-    };
-    const initial = await snapshotNow();
-    const result = await editDisplayName(ctx, signal, {
-      provider: 'discord',
-      limit: displayNameLimits.discord,
-      scopeLine: 'Applies to nicknames on every configured Discord server for this bot; only automatic names include servers configured later.',
-      audienceLine: 'Visible to members of those servers. Direct messages are unchanged.',
-      prefill: discordNamePrefill(status.kind === 'ok' ? status.record : undefined, initial, s.username),
-      initial,
-      resolve: needed => resolveDisplayNameValues(needed, {
-        provider: 'discord', botId: s.botId, cwd: ctx.cwd,
-        sessionName: ctx.sessionManager.getSessionName(),
-        generatedName: status.kind === 'ok' ? status.record.generatedName : undefined,
-        signal,
-      }),
-      disclosures: discordNameDisclosures(status.kind === 'ok' ? status.record : undefined, initial),
-      snapshot: snapshotNow,
-      commit: async (edit, snap) => {
-        guard();
-        return runtime.commitDisplayName(edit, snap);
-      },
-    });
-    guard();
-    signal.throwIfAborted();
-    if (result === 'stale') {
-      ctx.ui.notify('Display name changed while editing; nothing was applied. Reopen to retry.', 'warning');
-      return;
-    }
-    if (!Array.isArray(result)) return;
-    const after = accounts.nameRecordStatus(s.botId);
-    const record = after.kind === 'ok' ? after.record : undefined;
-    const saved = result.filter(outcome => outcome.kind === 'saved').length;
-    const failedIds = result.filter(outcome => outcome.kind === 'failed').map(outcome => outcome.targetId);
-    const deferredIds = failedIds.filter(id => (record?.targets[id]?.cooldownUntil ?? 0) > Date.now());
-    const rejectedIds = failedIds.filter(id => !deferredIds.includes(id));
-    const uncertainIds = result.filter(outcome => outcome.kind === 'uncertain').map(outcome => outcome.targetId);
-    if (!failedIds.length && !uncertainIds.length) {
-      ctx.ui.notify('Display name saved on ' + saved + (saved === 1 ? ' server.' : ' servers.'), 'info');
-    } else {
-      const parts = ['saved on ' + saved + (saved === 1 ? ' server' : ' servers')];
-      if (rejectedIds.length) parts.push('failed on ' + rejectedIds.join(', '));
-      if (deferredIds.length) parts.push(record?.source
-        ? 'deferred by Discord rate limiting on ' + deferredIds.join(', ') + '; it will retry automatically'
-        : 'rate limited on ' + deferredIds.join(', ') + '; reopen Display name to retry');
-      if (uncertainIds.length) parts.push('unconfirmed on ' + uncertainIds.join(', '));
-      ctx.ui.notify('Display name ' + parts.join('; ') + '.', 'warning');
-    }
-  }
-
   async function senders(s: DiscordSnapshot, p: DiscordPolicy) {
     const choice = await choose("Additional senders", [
       ...p.senderIds.map(id => ({ id, label: "Remove #" + id })), { id: "add", label: "Add a person", value: "Discord user mention or ID" },
@@ -330,24 +257,11 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
     } as const;
     const keys = Object.keys(switches) as (keyof typeof switches)[];
     const status = b.discord?.status();
-    const nameStatus = (() => { try { return accounts.nameRecordStatus(s.botId); } catch { return undefined; } })();
-    const nameValue = (() => {
-      if (nameStatus?.kind === 'malformed') return 'Invalid';
-      if (nameStatus?.kind !== 'ok') return 'Not set';
-      const ids = discordNameTargets(p.channels);
-      const verified = ids.filter(id => Object.prototype.hasOwnProperty.call(nameStatus.record.targets[id] ?? {}, 'expected'));
-      if (!verified.length) return 'Not set';
-      if (verified.length < ids.length) return 'Partly verified';
-      const shown = verified.map(id => nameStatus.record.targets[id].expected ?? s.username);
-      return shown.every(value => value === shown[0]) ? shown[0] : 'Varies across ' + ids.length + ' servers';
-    })();
     const action = await choose(label(s), [
       { id: "scope", label: "Conversations", value: String(p.channels.length) + " ›",
         description: status?.restricted && status.identity?.botId === s.botId ? contentWarning : undefined },
       { id: "senders", label: "Additional senders", value: String(p.senderIds.length) + " ›", description: "Operator #" + p.operatorId },
       ...keys.map(id => ({ id, label: switches[id][0], description: switches[id][1], value: p[id] ? "Allowed" : "Blocked" })),
-      { id: "name", label: "Display name", value: nameValue,
-        description: displayNameHelpLines('Applies to nicknames on every configured Discord server for this bot; only automatic names include servers configured later.') },
       { id: "avatar", label: "Generate π avatar" },
       { id: "toggle", label: active ? "Pause bot" : "Resume bot" },
       ...(!active ? [{ id: "token", label: "Replace token" }] : []),
@@ -365,7 +279,6 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
         next = { ...p, channels: p.channels.filter(c => c.channelId !== id) };
       }
     } else if (action === "senders") next = await senders(s, p);
-    else if (action === "name") await displayName(s, active);
     else if (action === "avatar") {
       if (await confirm("Replace avatar for " + label(s) + "?", "Overwrite the current Discord profile picture with a generated π avatar.")) {
         await controls.avatar(s, "data:image/jpeg;base64," + generateDiscordAvatar(s.botId).toString("base64"));
@@ -390,7 +303,6 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
       const saved = await accounts.savePolicy(s, next, signal);
       guard();
       await controls.apply(saved, active);
-      void b.discord?.requestDisplayName();
     }
     return true;
   }

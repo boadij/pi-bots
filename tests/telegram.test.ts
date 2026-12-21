@@ -7,7 +7,6 @@ import { registerManaged, startTelegram, telegramWrite } from "../extensions/tel
 import type { TelegramState } from "../extensions/core/model.ts";
 import { telegramKeyboardMarkup, validTelegramButtons, telegramEventId, telegramTypingRoute, type TelegramSource, type TelegramMetadata } from "../extensions/telegram/model.ts";
 import type { TelegramIdentity, TelegramUpdate } from "../extensions/telegram/telegram.ts";
-import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 
 const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };
@@ -214,7 +213,6 @@ void test("receiver retries opening but reports terminal failure and warns once 
   const notices: string[] = [];
   const accounts = {
     reservation: () => ({ sessionId: "session", assignmentId: config.assignmentId }),
-    nameRecordStatus: () => "absent", nameRecord: () => undefined, nameGeneration: () => "gen", saveNameRecord: async () => { throw new Error("unused"); },
     withAuthority: (_operation: unknown, work: (authority: unknown) => Promise<void>) => work({ read: () => ({ policy, revision: "current" }) }),
     async open() {
       if (opening) { opening = false; throw new TelegramError("unavailable"); }
@@ -263,7 +261,6 @@ void test("cancelled creation account retries never degrade the listening agent"
   } };
   const accounts = {
     reservation: () => ({ sessionId: "session", assignmentId: "first" }),
-    nameRecordStatus: () => "absent", nameRecord: () => undefined, nameGeneration: () => "gen", saveNameRecord: async () => { throw new Error("unused"); },
     managedBotLink: () => "https://t.me/newbot/CreatorBot",
     withAuthority: (_operation: unknown, work: (authority: unknown) => Promise<void>) => work({ read: () => ({ policy: { botId: identity.botId }, revision: "current" }) }),
     open(botId: string) {
@@ -274,15 +271,7 @@ void test("cancelled creation account retries never degrade the listening agent"
   let cancel!: () => void;
   const dialog = new Promise<string>(resolve => { cancel = () => resolve("Cancel"); });
   const b = {
-    id: "session", telegram: {}, state, inbox: { peekState: () => state }, cwd: "/tmp/project",
-    ctx: { cwd: "/tmp/project", sessionManager: { getSessionName: () => undefined }, ui: { select: () => dialog,
-      custom(factory: (tui: unknown, theme: never, keys: KeybindingsManager, done: (value: unknown) => void) => { handleInput?: (data: string) => void }) {
-        const results: unknown[] = [];
-        const component = factory({ terminal: { rows: 24 }, requestRender() {} },
-          { fg: (_c: string, v: string) => v, bold: (v: string) => v } as never, new KeybindingsManager(TUI_KEYBINDINGS), result => results.push(result));
-        component.handleInput?.("\r"); component.handleInput?.("\r"); component.handleInput?.("\r");
-        return Promise.resolve(results[0]);
-      } } },
+    id: "session", telegram: {}, state, inbox: { peekState: () => state }, ctx: { ui: { select: () => dialog } },
     coordinator: { bound: () => true, status() {}, registry: () => accounts, commit: () => true,
       serialized: (work: () => Promise<void>) => work(), reconcile() {}, schedulePump() {} },
   } as unknown as SessionRuntime;
