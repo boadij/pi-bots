@@ -475,7 +475,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       return;
     }
     guard();
-    const initial = await telegramDisplayNameSnapshot(b);
+    const bound = { run: b.telegram.run!, assignmentId: state.telegram.config.assignmentId, policyRevision: state.telegram.policyRevision! };
+    const initial = await telegramDisplayNameSnapshot(b, bound);
     guard();
     const status = accounts.nameRecordStatus(botId);
     if (status === "malformed") {
@@ -484,9 +485,9 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     }
     const record = status === "valid" ? accounts.nameRecord(botId) : undefined;
     const observed = initial.observed[0];
-    const prefill: DisplayNamePrefill = record?.source ? { kind: "source", value: record.source }
-      : observed?.readable ? { kind: "literal", value: escapeDisplayNameLiteral(observed.name ?? "") }
-      : { kind: "unavailable", hint: "The current Telegram display name could not be read." };
+    const prefill: DisplayNamePrefill = !observed?.readable ? { kind: "unavailable", hint: "The current Telegram display name could not be read." }
+      : record?.source ? { kind: "source", value: record.source }
+      : { kind: "literal", value: escapeDisplayNameLiteral(observed.name ?? "") };
     const result = await editDisplayName(ctx, signal, {
       provider: "telegram", limit: displayNameLimits.telegram,
       scopeLine: "Telegram default display name — shown in every chat except dedicated language names.",
@@ -501,8 +502,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         });
       },
       disclosures: ["This replaces the bot's current public Telegram default name."],
-      snapshot: () => telegramDisplayNameSnapshot(b),
-      commit: (edit, snapshot) => commitTelegramDisplayName(b, edit, snapshot),
+      snapshot: () => telegramDisplayNameSnapshot(b, bound),
+      commit: (edit, snapshot) => commitTelegramDisplayName(b, edit, snapshot, bound),
     });
     guard();
     if (result === "stale") ctx.ui.notify("Telegram display name changed while editing. No changes were applied; reopen the editor.", "warning");

@@ -1104,3 +1104,51 @@ test("display name editor refuses a prefill containing raw controls", async () =
   assert.equal(result, "cancelled");
   assert.match(notes.join("\n"), /cannot be edited safely/);
 });
+
+test("display name menu keeps fraction and arrow labels while paging help at 40x10", async () => {
+  const help = ["Scope line", ...Array.from({ length: 12 }, (_, i) => "help line " + i)];
+  const { ctx, controller } = fixture([component => {
+    for (const width of [90, 40, 90]) {
+      const screen = screenOf(component, width);
+      assert.match(screen, /Title \(1\/2\) · Current · Old/, "selected row at width " + width);
+    }
+    keys("\x1b[6~")(component);
+    const paged = screenOf(component, 40);
+    assert.match(paged, /Title \(1\/2\) · Current · Old/);
+    assert.match(paged, /Help 2\//);
+    keys(down)(component);
+    const arrow = screenOf(component, 40);
+    assert.match(arrow, /Go → there \(2\/3\) · Off/);
+    assert.match(arrow, /Help 1\//);
+    keys(up)(component);
+    const back = screenOf(component, 40);
+    assert.match(back, /Title \(1\/2\) · Current · Old/);
+    assert.match(back, /Help 1\//);
+    keys(esc)(component);
+  }], [], 10);
+  await selectSettingsAction(ctx, controller.signal, "Bot settings", [
+    { id: "fraction", label: "Title (1/2)", value: "Current · Old", description: help },
+    { id: "arrow", label: "Go → there (2/3)", value: "Off", description: help },
+  ], "fraction");
+});
+
+test("display name menu search filter stays visible while paging help", async () => {
+  const { ctx, controller } = fixture([component => {
+    keys(..."disp")(component);
+    const filtered = screenOf(component, 40);
+    assert.match(filtered, /disp/);
+    assert.match(filtered, /Display name · Current · Old/);
+    assert.match(filtered, /Help 1\//);
+    keys("\x1b[6~")(component);
+    const paged = screenOf(component, 40);
+    assert.match(paged, /disp/);
+    assert.match(paged, /Display name · Current · Old/);
+    assert.match(paged, /Help 2\//);
+    keys("\x7f", "\x7f", "\x7f", "\x7f", esc)(component);
+  }], [], 10);
+  await selectSettingsAction(ctx, controller.signal, "Bot settings", [
+    { id: "other", label: "Other setting", value: "On" },
+    { id: "name", label: "Display name", value: "Current · Old",
+      description: ["Scope line", ...Array.from({ length: 12 }, (_, i) => "help line " + i)] },
+  ], "name");
+});

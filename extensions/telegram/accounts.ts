@@ -154,11 +154,14 @@ export class TelegramAccounts {
     return raw;
   }
 
-  saveNameRecord(botId: string, generation: string, revision: string, next: NamingRecord, signal?: AbortSignal): Promise<NamingRecord> {
+  saveNameRecord(botId: string, generation: string, revision: string, next: NamingRecord, signal?: AbortSignal, assignmentId?: string): Promise<NamingRecord> {
     return this.#store.mutateRuntime(() => {
       const credential = this.#credential(botId);
       if (!credential || credential.role !== 'agent' || credential.generation !== generation || credential.needsAttention) {
         throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
+      }
+      if (assignmentId !== undefined && this.reservation(botId)?.assignmentId !== assignmentId) {
+        throw new TelegramOwnershipError('Telegram assignment changed. Select the bot again.');
       }
       const current = this.nameRecord(botId);
       if ((current?.revision ?? '') !== revision || next.generation !== generation ||

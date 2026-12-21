@@ -265,8 +265,9 @@ export class DiscordRuntime {
         this.#nameWarn('malformed', 'Invalid Discord display name settings. Messaging is unaffected.');
         return undefined;
       }
-      if (status.kind === 'absent') { this.#nameSessionDependent = false; return undefined; }
+      if (status.kind === 'absent' || !status.record.source) { this.#nameSessionDependent = false; return undefined; }
       const desired = await this.#renderDesired(status.record);
+      if (desired === undefined) return undefined;
       if (!this.live()) { this.#drainJobs(); return undefined; }
       const result = await reconcileDiscordDisplayNames({
         accounts: options.accounts, snapshot: this.#snapshot, transport,

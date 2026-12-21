@@ -102,7 +102,7 @@ export function discordNamePrefill(
     return { kind: 'unavailable', hint: 'No Discord servers are configured for this bot, so there is nowhere to set a display name.' };
   }
   if (snapshot.observed.some(target => !target.readable)) {
-    return { kind: 'empty', hint: 'The current name could not be read on every server. A new name applies to all configured servers.' };
+    return { kind: 'empty', hint: 'The current name could not be read on every server. A name can only be saved once every server name can be read; servers whose names cannot be read will not be changed.' };
   }
   const first = snapshot.observed[0].name;
   if (snapshot.observed.every(target => target.name === first)) {
@@ -124,7 +124,7 @@ export function discordNameDisclosures(record: NamingRecord | undefined, snapsho
     disclosures.push('This bot currently uses different nicknames across servers; saving replaces them all.');
   }
   const unreadable = snapshot.observed.filter(target => !target.readable).length;
-  if (unreadable) disclosures.push(unreadable + (unreadable === 1 ? ' server name' : ' server names') + ' could not be read; saving applies to all configured servers.');
+  if (unreadable) disclosures.push(unreadable + (unreadable === 1 ? ' server name' : ' server names') + ' could not be read and will not be changed.');
   return disclosures;
 }
 
@@ -253,13 +253,19 @@ export async function reconcileDiscordDisplayNames(args: ReconcileArgs): Promise
     dirty = true;
     try { await persistWithRetry(mutable); dirty = false; }
     catch {
+      delete state.pending;
       warn('Discord display name intent could not be saved; no nickname was changed.', guildId);
       outcomes.set(guildId, 'failed');
       continue;
     }
     if (!isLive() || args.isStale?.() || (args.currentTargets && !args.currentTargets().includes(guildId)) ||
       !storedPendingMatches(guildId, state.pending.operationId)) {
-      outcomes.set(guildId, 'uncertain');
+      if (isLive() && (!args.currentTargets || args.currentTargets().includes(guildId)) && storedPendingMatches(guildId, state.pending.operationId)) {
+        delete mutable.record.targets[guildId].pending;
+        dirty = true;
+        try { await persist(); outcomes.set(guildId, 'skipped'); }
+        catch { warn('Discord display name settings could not be saved; reopen Display name to review.', guildId); outcomes.set(guildId, 'uncertain'); }
+      } else outcomes.set(guildId, 'uncertain');
       continue;
     }
     const current = mutable.record.targets[guildId];
@@ -339,7 +345,7 @@ export async function commitDiscordDisplayName(args: CommitArgs): Promise<readon
   if (edit.kind === 'dynamic') {
     for (const guildId of targetIds) {
       const editorObserved = observedById.get(guildId);
-      if (!editorObserved?.readable) continue;
+      if (!editorObserved?.readable) return failed(targetIds);
       let fresh: string | null | undefined;
       try { fresh = await transport.read(guildId); } catch { fresh = undefined; }
       if (!isLive() || fresh !== editorObserved.name) return failed(targetIds);
@@ -351,7 +357,10 @@ export async function commitDiscordDisplayName(args: CommitArgs): Promise<readon
       const state = record.targets[guildId] ?? {};
       record.targets[guildId] = state;
       delete state.override;
-      if (state.pending && observedById.get(guildId)?.readable) delete state.pending;
+      delete state.previous;
+      delete state.normalizedFrom;
+      delete state.pending;
+      state.expected = observedById.get(guildId)!.name;
     }
     record.revision = randomUUID();
     try { await accounts.saveNameRecord(snapshot, status.kind === 'ok' ? stored.revision : undefined, record); }

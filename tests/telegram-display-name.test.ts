@@ -99,7 +99,7 @@ test("naming record persists beside credentials, migrates only on matching rotat
 
 type FakeNameClient = {
   name: string; sets: string[]; fail?: Error; reads?: number;
-  gate?: Promise<void>; release?: () => void;
+  gate?: Promise<void>; release?: () => void; failRead?: Error;
   failPendingSave?: boolean; failCommitSave?: boolean;
 };
 
@@ -112,6 +112,7 @@ function nameHarness(record: NamingRecord | undefined, client: FakeNameClient) {
       async getMyName() {
         client.reads = (client.reads ?? 0) + 1;
         if (client.gate) await client.gate;
+        if (client.failRead) throw client.failRead;
         return client.name;
       },
       async setMyName(name: string) {
@@ -131,10 +132,10 @@ function nameHarness(record: NamingRecord | undefined, client: FakeNameClient) {
     saveNameRecord: async (_botId: string, generation: string, revision: string, next: NamingRecord) => {
       assert.equal(generation, "gen-1");
       assert.equal((current?.revision ?? "") === revision, true);
-      hooks.save?.(next);
       if (client.failPendingSave && next.targets.default?.pending) throw new Error("storage unavailable");
       if (client.failCommitSave && !next.targets.default?.pending && next.targets.default?.previous !== undefined) throw new Error("storage unavailable after write");
       current = structuredClone(next);
+      hooks.save?.(next);
       return next;
     },
     nameGeneration: () => "gen-1",
@@ -149,7 +150,7 @@ function nameHarness(record: NamingRecord | undefined, client: FakeNameClient) {
     },
     coordinator: { bound: () => true, registry: () => accounts },
   } as unknown as SessionRuntime;
-  return { b, run, operation, notices,
+  return { b, run, operation, notices, hooks,
     setRecord: (next: NamingRecord | undefined) => { current = next ? structuredClone(next) : undefined; },
     current: () => current };
 }
@@ -549,8 +550,9 @@ test('dynamic commits never falsely report saved on rejection, cooldown, pending
   const external = nameHarness(dynamicRecord(), externalClient);
   const externalSnapshot = await telegramDisplayNameSnapshot(external.b);
   externalClient.name = 'Human Rename';
-  assert.deepEqual(await commitTelegramDisplayName(external.b, dynamic, externalSnapshot), [{ targetId: 'default', kind: 'failed' }]);
-  assert.equal(external.current()?.source, undefined);
+  const beforeExternal = structuredClone(external.current());
+  assert.deepEqual(await commitTelegramDisplayName(external.b, dynamic, externalSnapshot), [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.deepEqual(external.current(), beforeExternal);
   assert.deepEqual(externalClient.sets, []);
 });
 
@@ -643,4 +645,96 @@ test('runtime shortening drops a trailing-whitespace grapheme instead of submitt
   await requestTelegramDisplayName(h.b);
   assert.deepEqual(client.sets, ['Nova' + 'a'.repeat(59)]);
   assert.equal(client.sets[0].length, 63);
+});
+
+test('edits are rejected unchanged when the provider is unreadable or drifts from the snapshot', async () => {
+  const pendingRecord: NamingRecord = { ...dynamicRecord(), targets: { default: { expected: 'A', pending: { operationId: 'op-1', revision: 'rev-1', before: 'A', desired: 'X Name', assignmentId } } } };
+  const offlineClient: FakeNameClient = { name: 'A', sets: [], failRead: new TelegramError('unavailable') };
+  const offline = nameHarness(pendingRecord, offlineClient);
+  const offlineSnapshot = await telegramDisplayNameSnapshot(offline.b);
+  assert.equal(offlineSnapshot.observed[0].readable, false);
+  const beforeOffline = structuredClone(offline.current());
+  assert.deepEqual(await commitTelegramDisplayName(offline.b, { kind: 'dynamic', source: '{bot_name} \u00b7 Pi Bots', parts: ['{bot_name} \u00b7 Pi Bots'], previewedValue: 'Nova \u00b7 Pi Bots' }, offlineSnapshot), [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.deepEqual(offline.current(), beforeOffline);
+  assert.deepEqual(offlineClient.sets, []);
+
+  const driftClient: FakeNameClient = { name: 'Old Name', sets: [] };
+  const drift = nameHarness(dynamicRecord(), driftClient);
+  const driftSnapshot = await telegramDisplayNameSnapshot(drift.b);
+  const beforeDrift = structuredClone(drift.current());
+  driftClient.name = 'Changed Elsewhere';
+  assert.deepEqual(await commitTelegramDisplayName(drift.b, { kind: 'dynamic', source: '{bot_name} \u00b7 Pi Bots', parts: ['{bot_name} \u00b7 Pi Bots'], previewedValue: 'Nova \u00b7 Pi Bots' }, driftSnapshot), [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.deepEqual(drift.current(), beforeDrift);
+  assert.deepEqual(driftClient.sets, []);
+});
+
+test('pause while waiting for the name lock rejects the edit unchanged', async () => {
+  const client: FakeNameClient = { name: 'Old Name', sets: [] };
+  const h = nameHarness(dynamicRecord(), client);
+  const snapshot = await telegramDisplayNameSnapshot(h.b);
+  const before = structuredClone(h.current());
+  let release!: () => void;
+  client.gate = new Promise<void>(resolve => { release = resolve; });
+  const running = requestTelegramDisplayName(h.b);
+  await until(() => (client.reads ?? 0) > 1);
+  const committing = commitTelegramDisplayName(h.b, { kind: 'dynamic', source: '{bot_name} \u00b7 Pi Bots', parts: ['{bot_name} \u00b7 Pi Bots'], previewedValue: 'Nova \u00b7 Pi Bots' }, snapshot);
+  h.run.ready = false;
+  release();
+  client.gate = undefined;
+  await running;
+  assert.deepEqual(await committing, [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.deepEqual(h.current(), before);
+  assert.deepEqual(client.sets, []);
+});
+
+test('verified intentional edit uses the snapshot observation as baseline and clears superseded metadata', async () => {
+  const client: FakeNameClient = { name: 'B Name', sets: [] };
+  const record: NamingRecord = { v: 1, generation: 'gen-1', revision: 'rev-1', generatedName: 'Nova', targets: { default: { expected: 'A Name', previous: 'Z Name', normalizedFrom: 'A2 Name' } } };
+  const h = nameHarness(record, client);
+  const snapshot = await telegramDisplayNameSnapshot(h.b);
+  const outcomes = await commitTelegramDisplayName(h.b, { kind: 'dynamic', source: '{bot_name} \u00b7 Pi Bots', parts: ['{bot_name} \u00b7 Pi Bots'], previewedValue: 'Nova \u00b7 Pi Bots' }, snapshot);
+  assert.deepEqual(outcomes, [{ targetId: 'default', kind: 'saved' }]);
+  assert.deepEqual(client.sets, ['Nova \u00b7 Pi Bots']);
+  assert.equal(h.current()?.source, '{bot_name} \u00b7 Pi Bots');
+  assert.equal(h.current()?.targets.default?.expected, 'Nova \u00b7 Pi Bots');
+  assert.equal(h.current()?.targets.default?.previous, 'B Name');
+  assert.equal(h.current()?.targets.default?.normalizedFrom, undefined);
+
+  const driftClient: FakeNameClient = { name: 'B Name', sets: [] };
+  const drift = nameHarness(structuredClone(record), driftClient);
+  const driftSnapshot = await telegramDisplayNameSnapshot(drift.b);
+  const beforeDrift = structuredClone(drift.current());
+  driftClient.name = 'D Name';
+  assert.deepEqual(await commitTelegramDisplayName(drift.b, { kind: 'dynamic', source: '{bot_name} \u00b7 Pi Bots', parts: ['{bot_name} \u00b7 Pi Bots'], previewedValue: 'Nova \u00b7 Pi Bots' }, driftSnapshot), [{ targetId: 'default', kind: 'uncertain' }]);
+  assert.deepEqual(drift.current(), beforeDrift);
+  assert.deepEqual(driftClient.sets, []);
+});
+
+test('intent superseded at persistence is cleaned up unsent and only the latest context is dispatched', async () => {
+  const dirtyClient: FakeNameClient = { name: 'Old Name', sets: [] };
+  const dirty = nameHarness(dynamicRecord(), dirtyClient);
+  let dirtied = false;
+  dirty.hooks.save = next => {
+    if (next.targets.default?.pending && !dirtied) { dirtied = true; void requestTelegramDisplayName(dirty.b); }
+  };
+  await requestTelegramDisplayName(dirty.b);
+  await until(() => dirtyClient.sets.length === 1);
+  assert.deepEqual(dirtyClient.sets, ['Nova \u00b7 Pi Bots']);
+  assert.equal(dirty.current()?.targets.default?.pending, undefined);
+
+  const supersededClient: FakeNameClient = { name: 'Old Name', sets: [] };
+  const superseded = nameHarness(dynamicRecord(), supersededClient);
+  let replaced = false;
+  superseded.hooks.save = next => {
+    if (next.targets.default?.pending && !replaced) {
+      replaced = true;
+      superseded.setRecord(dynamicRecord({ revision: 'rev-2', generatedName: 'Echo' }));
+      void requestTelegramDisplayName(superseded.b);
+    }
+  };
+  await requestTelegramDisplayName(superseded.b);
+  await until(() => supersededClient.sets.length === 1);
+  assert.deepEqual(supersededClient.sets, ['Echo \u00b7 Pi Bots']);
+  assert.equal(superseded.current()?.targets.default?.pending, undefined);
+  assert.equal(superseded.current()?.source, '{bot_name} \u00b7 Pi Bots');
 });

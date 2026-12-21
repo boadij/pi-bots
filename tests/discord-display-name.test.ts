@@ -335,7 +335,7 @@ test('Discord member nick validation checks identity and accepts text over the l
   assert.equal(discordMemberNick(null, botId), undefined);
 });
 
-async function runtimeFixture(t: TestContext, hooks: { patchGate?: Promise<void>; rateLimitOnceMs?: number; patchUserId?: string } = {}) {
+async function runtimeFixture(t: TestContext, hooks: { patchGate?: Promise<void>; rateLimitOnceMs?: number; patchUserId?: string; source?: string | false } = {}) {
   const { dir, accounts } = await fixture(t);
   const file = join(dir, 'session.jsonl');
   const snapshot = await accounts.claimBinding(accounts.bindingSnapshot(botId),
@@ -346,7 +346,9 @@ async function runtimeFixture(t: TestContext, hooks: { patchGate?: Promise<void>
       { channelId: '22', guildId: '501', mode: 'all' },
       { channelId: '30', mode: 'all' },
     ], writesEnabled: true, uploadsEnabled: false, activityEnabled: true });
-  await seed(accounts, snapshot, { source: '{session_name}', targets: {} });
+  await seed(accounts, snapshot, hooks.source === false
+    ? { targets: { '500': { expected: 'Alpha', cooldownUntil: Date.now() + 60000 }, '501': { expected: 'Alpha' } } }
+    : { source: hooks.source ?? '{session_name}', targets: {} });
   const config = discordConfig(snapshot);
   const inbox = new Inbox(dir, 'a', file);
   let title: string | undefined = 'Alpha';
@@ -566,6 +568,7 @@ test('Discord settings Display name row edits through the shared editor and paus
   assert.ok(notices.some(m => m.includes('Display name saved on 2 servers')));
   const nameRow = seenRows.flat().find(row => row.id === 'name')!;
   assert.match(JSON.stringify(nameRow.description ?? ''), /session_name/);
+  assert.match(JSON.stringify(nameRow.description ?? ''), /including servers configured later/);
   assert.ok(seenRows.flat().some(row => row.id === 'name' && row.value === 'OrbitFreshName'));
 
   nameSelections = 0;
@@ -736,4 +739,121 @@ test('Discord runtime settles a queued commit when authority flips before its ki
     new Promise((_, reject) => setTimeout(() => reject(new Error('queued commit stranded')), 3000))]) as Array<{ kind: string }>;
   assert.ok(outcomes.every(outcome => outcome.kind === 'failed'));
   releaseGate();
+});
+
+test('Discord dynamic commit rejects an initially unreadable target before any state change', async t => {
+  const { accounts, snapshot, assignmentId } = await fixture(t);
+  const original = await seed(accounts, snapshot, { source: '{cwd_basename}', targets: {
+    [guildA]: { expected: 'Old', override: true }, [guildB]: { expected: 'Old' },
+  } });
+  const unreadable = transport(new Map([[guildB, 'Old']]), { unreadable: new Set([guildA]) });
+  const snap = await discordNameSnapshot(accounts, snapshot, unreadable.value, 'Orbit');
+  assert.equal(snap.observed[0].readable, false);
+  const readable = transport(new Map([[guildA, 'Old'], [guildB, 'Old']]));
+  const outcomes = await commitDiscordDisplayName({ accounts, snapshot, transport: readable.value, assignmentId,
+    edit: { kind: 'dynamic', source: '{bot_name}', parts: [['bot_name']], previewedValue: 'Auto' },
+    editorSnapshot: snap, isLive: () => true, warn: () => {} });
+  assert.ok(outcomes.every(outcome => outcome.kind === 'failed'));
+  assert.deepEqual(readable.writes, []);
+  assert.deepEqual(accounts.nameRecord(botId), original);
+});
+
+test('Discord intentional dynamic edit adopts the verified observation as its baseline', async t => {
+  const { accounts, snapshot, assignmentId } = await fixture(t);
+  await seed(accounts, snapshot, { targets: {
+    [guildA]: { expected: 'AlphaLit' }, [guildB]: { expected: 'AlphaLit' },
+  } });
+  const fake = transport(new Map([[guildA, 'BetaExt'], [guildB, 'BetaExt']]));
+  const snap = await discordNameSnapshot(accounts, snapshot, fake.value, 'Orbit');
+  const outcomes = await commitDiscordDisplayName({ accounts, snapshot, transport: fake.value, assignmentId,
+    edit: { kind: 'dynamic', source: '{bot_name}', parts: [['bot_name']], previewedValue: 'GammaDyn' },
+    editorSnapshot: snap, isLive: () => true, warn: () => {} });
+  assert.ok(outcomes.every(outcome => outcome.kind === 'saved'));
+  assert.deepEqual(fake.writes.map(w => w.nick), ['GammaDyn', 'GammaDyn']);
+  const record = accounts.nameRecord(botId)!;
+  assert.equal(record.targets[guildA].expected, 'GammaDyn');
+  assert.equal(record.targets[guildA].previous, 'BetaExt');
+  assert.equal(record.targets[guildA].override, undefined);
+});
+
+test('Discord intentional dynamic edit rejects a post-preview external change unchanged', async t => {
+  const { accounts, snapshot, assignmentId } = await fixture(t);
+  const original = await seed(accounts, snapshot, { targets: {
+    [guildA]: { expected: 'AlphaLit' }, [guildB]: { expected: 'AlphaLit' },
+  } });
+  const fake = transport(new Map([[guildA, 'BetaExt'], [guildB, 'BetaExt']]));
+  const snap = await discordNameSnapshot(accounts, snapshot, fake.value, 'Orbit');
+  fake.value.read = async guildId => guildId === guildA ? 'DeltaExt' : 'BetaExt';
+  const outcomes = await commitDiscordDisplayName({ accounts, snapshot, transport: fake.value, assignmentId,
+    edit: { kind: 'dynamic', source: '{bot_name}', parts: [['bot_name']], previewedValue: 'GammaDyn' },
+    editorSnapshot: snap, isLive: () => true, warn: () => {} });
+  assert.ok(outcomes.every(outcome => outcome.kind === 'failed'));
+  assert.deepEqual(fake.writes, []);
+  assert.deepEqual(accounts.nameRecord(botId), original);
+});
+
+test('Discord superseded unsent intent is withdrawn at dispatch recheck and the latest value wins on redrain', async t => {
+  const { accounts, snapshot, assignmentId } = await fixture(t);
+  await seed(accounts, snapshot, { source: '{bot_name}', targets: {
+    [guildA]: { expected: 'Old' }, [guildB]: { expected: 'Old' },
+  } });
+  const original = accounts.saveNameRecord.bind(accounts);
+  let stale = false;
+  let armed = true;
+  t.mock.method(accounts, 'saveNameRecord', async (...args: Parameters<typeof original>) => {
+    const saved = await original(...args);
+    if (armed) { armed = false; stale = true; }
+    return saved;
+  });
+  const nicks = new Map<string, string | null>([[guildA, 'Old'], [guildB, 'Old']]);
+  const fake = transport(nicks);
+  const first = await reconcileDiscordDisplayNames({ accounts, snapshot, transport: fake.value, assignmentId,
+    desired: 'AlphaName', isLive: () => true, warn: () => {}, isStale: () => stale });
+  assert.equal(fake.writes.length, 0);
+  assert.equal(first.outcomes.get(guildA), 'skipped');
+  assert.equal(accounts.nameRecord(botId)!.targets[guildA].pending, undefined);
+  stale = false;
+  const second = await reconcileDiscordDisplayNames({ accounts, snapshot, transport: fake.value, assignmentId,
+    desired: 'BetaName', isLive: () => true, warn: () => {}, isStale: () => stale });
+  assert.deepEqual(fake.writes.map(w => w.nick), ['BetaName', 'BetaName']);
+  assert.equal(second.outcomes.get(guildA), 'saved');
+});
+
+test('Discord failed intent persistence leaves no phantom pending for later guilds', async t => {
+  const { accounts, snapshot, assignmentId } = await fixture(t);
+  await seed(accounts, snapshot, { source: '{bot_name}', targets: {
+    [guildA]: { expected: 'Old' }, [guildB]: { expected: 'Old' },
+  } });
+  const original = accounts.saveNameRecord.bind(accounts);
+  let failures = 2;
+  t.mock.method(accounts, 'saveNameRecord', async (...args: Parameters<typeof original>) => {
+    if (failures > 0) { failures--; throw new Error('storage unavailable'); }
+    return original(...args);
+  });
+  const fake = transport(new Map([[guildA, 'Old'], [guildB, 'Old']]));
+  const result = await reconcile(accounts, snapshot, fake.value, assignmentId, 'Auto');
+  assert.equal(result.outcomes.get(guildA), 'failed');
+  assert.equal(result.outcomes.get(guildB), 'saved');
+  assert.deepEqual(fake.writes, [{ guildId: guildB, nick: 'Auto' }]);
+  const record = accounts.nameRecord(botId)!;
+  assert.equal(record.targets[guildA].pending, undefined);
+  assert.equal(record.targets[guildB].expected, 'Auto');
+});
+
+test('Discord literal-only runtime performs no background naming reads after restart or grant addition', async t => {
+  const f = await runtimeFixture(t, { source: false });
+  const runtime = await f.startRuntime();
+  await runtime.requestDisplayName();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.nicks.get('500'), null);
+  await runtime.stop();
+  const current = f.accounts.bindingSnapshot(botId);
+  const saved = await f.accounts.savePolicy(current, { ...current.configuration.policy!,
+    channels: [...current.configuration.policy!.channels, { channelId: '23', guildId: '502', mode: 'all' }] });
+  f.b.state!.discord = { active: true, config: discordConfig(saved) };
+  f.calls.length = 0;
+  const restarted = await f.startRuntime();
+  await restarted.requestDisplayName();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.nicks.get('502'), null);
 });

@@ -141,6 +141,15 @@ export async function waitForPairing(ctx: ExtensionContext, parent: AbortSignal,
 const dialogBudget = (terminalRows: number) => Math.max(8, Math.min(terminalRows - 2, 16));
 const pageKey = (keys: KeybindingsManager | undefined, data: string, up: boolean) =>
   keys?.matches(data, up ? "tui.select.pageUp" : "tui.select.pageDown") ?? (up ? data === "\x1b[5~" : data === "\x1b[6~");
+const turnPage = (keys: KeybindingsManager | undefined, data: string, page: number, pages: number) =>
+  pageKey(keys, data, true) ? Math.max(0, page - 1) : pageKey(keys, data, false) ? Math.min(pages - 1, page + 1) : undefined;
+function pagedLines(theme: Theme, lines: readonly string[], columns: number, pageSize: number, page: number, label: string) {
+  const wrapped = lines.flatMap(line => new Text(theme.fg("dim", display(line)), 0, 0).render(columns));
+  const pages = Math.max(1, Math.ceil(wrapped.length / pageSize));
+  const current = Math.min(page, pages - 1);
+  return { lines: [...wrapped.slice(current * pageSize, (current + 1) * pageSize),
+    ...(pages > 1 ? [label + " " + (current + 1) + "/" + pages + " · PgUp/PgDn"] : [])], pages, page: current };
+}
 
 export type SettingsRow = { id: string; label: string; value?: string; description?: string | readonly string[] };
 // Native SettingsList reserves a fixed label column. Keep values inline and
@@ -149,15 +158,18 @@ function actionList(items: SettingItem[], height: number, close: () => void, ter
   let width = Infinity;
   let descPage = 0;
   let descPages = 1;
-  let lastSelected = "";
+  let descSelectedId = "";
+  let pagedSelectedId = "";
   const list = new SettingsList(items.map(item => {
     const label = display(item.label + (item.currentValue ? " · " + item.currentValue : ""));
     return {
       ...item, label, currentValue: "",
       get description() {
-        return [visibleWidth(label) > width - 2 ? label : undefined,
-          item.description && item.description.split("\n").map(line => display(line)).join("\n")]
+        const text = [visibleWidth(label) > width - 2 ? label : undefined,
+          item.description && item.description.split("\n").map(line => display(line)).filter(line => line.trim()).join("\n")]
           .filter(Boolean).join("\n") || undefined;
+        if (text) descSelectedId = item.id;
+        return text;
       },
     };
   }), height, getSettingsListTheme(), () => {}, close, { enableSearch: true });
@@ -168,31 +180,31 @@ function actionList(items: SettingItem[], height: number, close: () => void, ter
       width = columns;
       const lines = renderLines(columns);
       const budget = Math.max(6, Math.min((typeof terminalRows === "function" ? terminalRows() : terminalRows) - 4, 18));
-      if (lines.length <= budget) { descPage = 0; descPages = 1; lastSelected = ""; return lines; }
-      const tail = lines.slice(-2);
-      if (tail[0] !== "") return lines;
-      const rest = lines.slice(0, -2);
-      const sep = rest.lastIndexOf("");
+      if (lines.length <= budget) { descPage = 0; descPages = 1; pagedSelectedId = descSelectedId; return lines; }
+      if (lines[lines.length - 2] !== "") return lines;
+      const sep = lines.indexOf("", 2);
       if (sep < 2) return lines;
-      let itemLines = rest.slice(2, sep);
-      if (itemLines.length && /\(\d+\/\d+\)/.test(stripVTControlCharacters(itemLines[itemLines.length - 1])))
-        itemLines = itemLines.slice(0, -1);
-      const selected = stripVTControlCharacters(itemLines.find(line => stripVTControlCharacters(line).includes("→")) ?? "");
-      if (selected !== lastSelected) { descPage = 0; lastSelected = selected; }
-      const desc = rest.slice(sep + 1);
-      if (budget - itemLines.length - 3 < 2) {
-        const selectedLine = itemLines.find(line => stripVTControlCharacters(line).includes("→"));
-        if (selectedLine) itemLines = [selectedLine];
+      const desc = lines.slice(sep + 1, -2);
+      if (!desc.length) return lines;
+      if (descSelectedId !== pagedSelectedId) { descPage = 0; pagedSelectedId = descSelectedId; }
+      const head = lines.slice(0, sep + 1);
+      const avail = budget - head.length - 3;
+      if (avail >= 1) {
+        descPages = Math.max(1, Math.ceil(desc.length / avail));
+        if (descPage > descPages - 1) descPage = descPages - 1;
+        return [...head, ...desc.slice(descPage * avail, (descPage + 1) * avail),
+          "  Help " + (descPage + 1) + "/" + descPages + " · PgUp/PgDn", "", lines[lines.length - 1]];
       }
-      const avail = Math.max(1, budget - itemLines.length - 3);
-      descPages = Math.max(1, Math.ceil(desc.length / avail));
+      const compactHead = [lines[0], ...lines.slice(2, sep)];
+      const compactAvail = Math.max(1, budget - compactHead.length - 2);
+      descPages = Math.max(1, Math.ceil(desc.length / compactAvail));
       if (descPage > descPages - 1) descPage = descPages - 1;
-      return [...itemLines, ...desc.slice(descPage * avail, (descPage + 1) * avail),
-        "  Help " + (descPage + 1) + "/" + descPages + " · PgUp/PgDn", "", tail[1]];
+      return [...compactHead, ...desc.slice(descPage * compactAvail, (descPage + 1) * compactAvail),
+        "  Help " + (descPage + 1) + "/" + descPages + " · PgUp/PgDn", lines[lines.length - 1]];
     },
     handleInput(data: string) {
-      if (descPages > 1 && pageKey(keys, data, true)) { descPage = Math.max(0, descPage - 1); return; }
-      if (descPages > 1 && pageKey(keys, data, false)) { descPage = Math.min(descPages - 1, descPage + 1); return; }
+      const turned = descPages > 1 ? turnPage(keys, data, descPage, descPages) : undefined;
+      if (turned !== undefined) { descPage = turned; return; }
       handle(data);
     },
   });
@@ -224,17 +236,14 @@ function promptTextView(ctx: ExtensionContext, signal: AbortSignal, title: strin
     const child = helpLines?.length ? Object.assign(new Container(), {
       capturesViewportInput: true,
       render: (columns: number) => {
-        const wrapped = helpLines.flatMap(line => new Text(theme.fg("dim", display(line)), 0, 0).render(columns));
-        const pageSize = Math.max(1, dialogBudget(terminalRows()) - 6);
-        pages = Math.max(1, Math.ceil(wrapped.length / pageSize));
-        if (page > pages - 1) page = pages - 1;
-        return [...field.render(columns), ...wrapped.slice(page * pageSize, (page + 1) * pageSize),
-          ...(pages > 1 ? ["Help " + (page + 1) + "/" + pages + " · PgUp/PgDn"] : [])];
+        const paged = pagedLines(theme, helpLines, columns, Math.max(1, dialogBudget(terminalRows()) - 6), page, "Help");
+        page = paged.page; pages = paged.pages;
+        return [...field.render(columns), ...paged.lines];
       },
       invalidate: () => field.invalidate(),
       handleInput: (data: string) => {
-        if (pageKey(keys, data, true)) { page = Math.max(0, page - 1); return; }
-        if (pageKey(keys, data, false)) { page = Math.min(pages - 1, page + 1); return; }
+        const turned = turnPage(keys, data, page, pages);
+        if (turned !== undefined) { page = turned; return; }
         field.handleInput?.(data);
       },
     }) : field;
@@ -266,17 +275,14 @@ async function confirmPaged(ctx: ExtensionContext, signal: AbortSignal, title: s
     const body = Object.assign(new Container(), {
       capturesViewportInput: true,
       render: (columns: number) => {
-        const wrapped = bodyLines.flatMap(line => new Text(theme.fg("dim", display(line)), 0, 0).render(columns));
-        const pageSize = Math.max(1, dialogBudget(terminalRows()) - 7);
-        pages = Math.max(1, Math.ceil(wrapped.length / pageSize));
-        if (page > pages - 1) page = pages - 1;
-        return [...wrapped.slice(page * pageSize, (page + 1) * pageSize),
-          ...(pages > 1 ? ["Disclosure " + (page + 1) + "/" + pages + " · PgUp/PgDn"] : []), ...list.render(columns)];
+        const paged = pagedLines(theme, bodyLines, columns, Math.max(1, dialogBudget(terminalRows()) - 7), page, "Disclosure");
+        page = paged.page; pages = paged.pages;
+        return [...paged.lines, ...list.render(columns)];
       },
       invalidate: () => list.invalidate?.(),
       handleInput: (data: string) => {
-        if (pageKey(keys, data, true)) { page = Math.max(0, page - 1); return; }
-        if (pageKey(keys, data, false)) { page = Math.min(pages - 1, page + 1); return; }
+        const turned = turnPage(keys, data, page, pages);
+        if (turned !== undefined) { page = turned; return; }
         list.handleInput?.(data);
       },
     });
