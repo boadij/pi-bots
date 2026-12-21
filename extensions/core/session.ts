@@ -16,12 +16,14 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
+  displayNameTitleChanged as telegramDisplayNameTitleChanged,
   startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { projectTelegramConfig } from "../telegram/model.ts";
 import { canonicalRepositoryIds, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
+import { invalidateDisplayNameContext } from "./display-name.ts";
 
 type SlackReceiver = Pick<SlackRuntime, "deliveryAccess" | "status" | "live" | "start" | "stop" | "executing" | "activity" | "wakeFeedback" | "publish">;
 type SlackConstructor = new (b: SessionRuntime, options: { accounts: SlackAccounts; wakeDelivery(): void; changed(): void }) => SlackReceiver;
@@ -93,6 +95,15 @@ export class SessionCoordinator {
 
   telegramLive(b: SessionRuntime) {
     return telegramLive(b, b.telegram.run);
+  }
+
+  displayNameTitleChanged(ctx?: ExtensionContext) {
+    const b = this.current;
+    if (!b || !this.bound(b)) return;
+    if (ctx && (b.id !== ctx.sessionManager.getSessionId() ||
+      (b.file && b.file !== ctx.sessionManager.getSessionFile()))) return;
+    telegramDisplayNameTitleChanged(b);
+    b.discord?.displayNameTitleChanged();
   }
 
   refreshTelegramGroup(b: SessionRuntime, chatId: string) {
@@ -1168,6 +1179,7 @@ export class SessionCoordinator {
   }
 
   async start(ctx: ExtensionContext, switchTicket?: SwitchTicket) {
+    invalidateDisplayNameContext();
     if (this.current) {
       const old = this.current;
       const stopped = this.stopAll(old);

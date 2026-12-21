@@ -17,7 +17,7 @@ import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, isFocusable, type Component } from "@earendil-works/pi-tui";
-import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
+import { editDisplayName, editSettings, promptSecret, selectSettingsAction, waitForTelegram, type DisplayNameEditorDeps, type EditorSnapshot, type SettingsDraft } from "../extensions/settings.ts";
 
 initTheme("dark");
 
@@ -279,6 +279,7 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
   const registry = {
     list: () => [{ botId: config.botId, username: "Review_bot", role: "agent" }],
     reservations: () => [{ botId: config.botId, reservation: owner }], reservation: () => owner, staleLocks: () => [],
+    nameRecordStatus: (_botId: string) => "absent" as const, nameRecord: (_botId: string) => undefined,
     lockBinding: () => ({ fence: () => true, close() {} }),
     previewBinding: snapshot, bindingSnapshot: snapshot, removalSnapshot: snapshot,
     withAuthority: (_authority: unknown, work: (authority: object) => unknown) => work({ read,
@@ -796,4 +797,310 @@ test("GitHub removal is a direct settings action and cancellation leaves the edi
   });
   assert.equal(removes, 2);
   assert.equal(draft.botDirty, false);
+});
+
+const editorSnapshot = (revision = "r1", ambiguousOperationIds: string[] = []): EditorSnapshot => ({
+  generation: "g1", revision, targetIds: ["t1"],
+  observed: [{ id: "t1", name: "Old", shown: "Old", readable: true }], ambiguousOperationIds,
+});
+function editorFixture(views: ((component: Component) => void)[], terminalRows = 24) {
+  const made = fixture(views, [], terminalRows);
+  const notes: string[] = [];
+  made.ctx.ui.notify = (message: string) => { notes.push(message); };
+  return { ...made, notes };
+}
+const screenOf = (component: Component, width: number) =>
+  stripVTControlCharacters(component.render(width).join("\n")).replace(/\s+/g, " ");
+function editorDeps(overrides: Partial<DisplayNameEditorDeps> = {}): DisplayNameEditorDeps {
+  const initial = editorSnapshot();
+  return {
+    provider: "discord", limit: 32, scopeLine: "All configured servers", audienceLine: "Visible to server members",
+    prefill: { kind: "literal", value: "Old" }, initial,
+    resolve: async () => ({ bot_name: "Atlas", cwd_basename: "proj" }),
+    disclosures: [], snapshot: async () => initial,
+    commit: async () => [{ targetId: "t1", kind: "saved" }], ...overrides,
+  };
+}
+
+test("display name help shows every variable on highlight at normal and constrained widths", async () => {
+  const { ctx, controller } = fixture([component => {
+    for (const width of [90, 60, 40, 90]) {
+      const screen = screenOf(component, width);
+      assert.match(screen, /Display name/);
+      assert.match(screen, /Current · Old/);
+      if (width >= 60) {
+        assert.ok(screen.includes("{bot_name}"), "first help page at width " + width);
+        assert.match(screen, /bad line/);
+        assert.ok(!screen.includes("bad\u0007line"));
+      }
+    }
+    keys("\x1b[6~", "\x1b[6~", "\x1b[6~")(component);
+    const paged = screenOf(component, 90);
+    assert.match(paged, /Current · Old/);
+    assert.ok(paged.includes("{stable_cwd}"), "later help page shows every variable");
+    assert.match(paged, /Double braces for literal braces/);
+    keys(esc)(component);
+  }], [], 16);
+  await selectSettingsAction(ctx, controller.signal, "Bot settings", [
+    { id: "other", label: "Other setting", value: "On" },
+    { id: "name", label: "Display name", value: "Current · Old",
+      description: ["All configured servers", "bad\x07line", "{bot_name} Generated name for this bot", "{git_repo} Git working-tree folder",
+        "{cwd_basename} Current folder", "{cwd_parent} Parent folder", "{session_name} Pi session title",
+        "{hostname_short} Short machine hostname", "{os} windows, macos, linux or docker", "{stable_cwd} Friendly word for this folder",
+        "Example: {bot_name} · {git_repo|cwd_basename} · {hostname_short}", "Use | for the first available value. Double braces for literal braces."] },
+  ], "name");
+});
+
+test("display name editor previews a dynamic value with scope and disclosures before committing", async () => {
+  const commits: unknown[] = [];
+  const initial = editorSnapshot();
+  const { ctx, controller, notes } = editorFixture([component => {
+    assert.equal((component as { capturesViewportInput?: boolean }).capturesViewportInput, true);
+    for (const width of [90, 60, 40, 90]) {
+      const screen = screenOf(component, width);
+      assert.match(screen, /Display name/);
+      assert.match(screen, /All configured servers/);
+      assert.ok(screen.includes("> Old") || screen.includes("Old"), "current value at width " + width);
+    }
+    keys("\x15", ..."{bot_name} · {cwd_basename}", enter)(component);
+  }, component => {
+    const screen = screenOf(component, 90);
+    assert.match(screen, /Atlas · proj/);
+    assert.match(screen, /32 UTF-16 units \(this name uses 12\)/);
+    assert.match(screen, /All configured servers/);
+    assert.match(screen, /Visible to server members/);
+    assert.match(screen, /Applies to servers configured later/);
+    assert.match(screen, /Updates automatically/);
+    assert.match(screen, /Yes/);
+    keys(enter)(component);
+  }]);
+  const outcomes = await editDisplayName(ctx, controller.signal, editorDeps({
+    initial, snapshot: async () => initial,
+    disclosures: ["Applies to servers configured later."],
+    commit: async (edit, snapshot) => { commits.push([edit, snapshot]); return [{ targetId: "t1", kind: "saved" }]; },
+  }));
+  assert.deepEqual(outcomes, [{ targetId: "t1", kind: "saved" }]);
+  assert.deepEqual(notes, []);
+  const edit = (commits[0] as [{ kind: string; source: string; previewedValue: string }])[0];
+  assert.equal(edit.kind, "dynamic");
+  assert.equal(edit.source, "{bot_name} · {cwd_basename}");
+  assert.equal(edit.previewedValue, "Atlas · proj");
+  assert.deepEqual((commits[0] as [{ kind: string; parts: readonly unknown[] }])[0].parts, [["bot_name"], " · ", ["cwd_basename"]]);
+  assert.equal((commits[0] as [unknown, EditorSnapshot])[1], initial);
+});
+
+test("display name editor cancel and unchanged submission write nothing", async () => {
+  for (const [view, expected] of [[keys(esc), "cancelled"], [keys(enter), "unchanged"]] as const) {
+    const calls: string[] = [];
+    const { ctx, controller } = editorFixture([view]);
+    const result = await editDisplayName(ctx, controller.signal, editorDeps({
+      resolve: async () => { calls.push("resolve"); return {}; },
+      commit: async () => { calls.push("commit"); return []; },
+    }));
+    assert.equal(result, expected);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("display name editor keeps an untouched over-budget provider name without validating it", async () => {
+  const { ctx, controller } = editorFixture([keys(enter)]);
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    prefill: { kind: "literal", value: "x".repeat(40) },
+    commit: async () => assert.fail("unchanged submission must not commit"),
+  }));
+  assert.equal(result, "unchanged");
+});
+
+test("display name editor keeps the draft after parse, missing and over-budget errors", async () => {
+  const { ctx, controller, notes } = editorFixture([
+    keys("\x15", ..."{unknown_var}", enter),
+    component => {
+      assert.match(stripVTControlCharacters(component.render(80).join("\n")), /unknown_var/);
+      keys("\x15", ..."{session_name}", enter)(component);
+    },
+    component => {
+      keys("\x15", ..."{bot_name}", enter)(component);
+    },
+    keys(esc),
+  ]);
+  let resolves = 0;
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    resolve: async () => ++resolves === 1 ? {} : { bot_name: "y".repeat(40) },
+    commit: async () => assert.fail("invalid drafts must not commit"),
+  }));
+  assert.equal(result, "cancelled");
+  assert.match(notes.join("\n"), /Unknown display name variable/);
+  assert.match(notes.join("\n"), /Still needed: \{session_name\}/);
+  assert.match(notes.join("\n"), /40 UTF-16 units; the limit is 32/);
+});
+
+test("display name editor aborts as stale when the snapshot drifts after preview", async () => {
+  const { ctx, controller } = editorFixture([keys("\x15", ..."{bot_name}", enter), component => {
+    assert.match(screenOf(component, 80), /Atlas/);
+    keys(enter)(component);
+  }]);
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    snapshot: async () => editorSnapshot("r2"),
+    commit: async () => assert.fail("stale preview must not commit"),
+  }));
+  assert.equal(result, "stale");
+});
+
+test("display name editor aborts as stale when the rendered value drifts after preview", async () => {
+  const { ctx, controller } = editorFixture([keys("\x15", ..."{bot_name}", enter), keys(enter)]);
+  let resolves = 0;
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    resolve: async () => ({ bot_name: ++resolves === 1 ? "Atlas" : "Nova" }),
+    commit: async () => assert.fail("drifted preview must not commit"),
+  }));
+  assert.equal(result, "stale");
+  assert.equal(resolves, 2);
+});
+
+test("display name editor flags replacement of an unconfirmed earlier change", async () => {
+  const commits: unknown[] = [];
+  const { ctx, controller } = editorFixture([keys("\x15", ..."New Name", enter), component => {
+    assert.match(screenOf(component, 80), /never confirmed/);
+    keys(enter)(component);
+  }]);
+  const outcomes = await editDisplayName(ctx, controller.signal, editorDeps({
+    initial: editorSnapshot("r1", ["op-1"]), snapshot: async () => editorSnapshot("r1", ["op-1"]),
+    commit: async edit => { commits.push(edit); return [{ targetId: "t1", kind: "uncertain" }]; },
+  }));
+  assert.deepEqual(outcomes, [{ targetId: "t1", kind: "uncertain" }]);
+  assert.deepEqual(commits, [{ kind: "literal", value: "New Name", replaceAmbiguous: true }]);
+});
+
+test("display name editor in creation allows an unchanged submission through confirmation", async () => {
+  const commits: unknown[] = [];
+  const { ctx, controller } = editorFixture([keys(enter), component => {
+    const screen = screenOf(component, 80);
+    assert.match(screen, /Atlas · Pi Bots/);
+    assert.match(screen, /confirmation tied to the verified bot/);
+    keys(enter)(component);
+  }]);
+  const outcomes = await editDisplayName(ctx, controller.signal, editorDeps({
+    creation: true, prefill: { kind: "source", value: "{bot_name} · Pi Bots" },
+    commit: async edit => { commits.push(edit); return [{ targetId: "default", kind: "saved" }]; },
+  }));
+  assert.deepEqual(outcomes, [{ targetId: "default", kind: "saved" }]);
+  assert.equal((commits[0] as { kind: string }).kind, "dynamic");
+});
+
+test("display name editor with no available targets only notifies", async () => {
+  const { ctx, controller, notes } = editorFixture([]);
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    prefill: { kind: "unavailable", hint: "No servers are configured." },
+    commit: async () => assert.fail("unavailable editor must not commit"),
+  }));
+  assert.equal(result, "cancelled");
+  assert.deepEqual(notes, ["No servers are configured."]);
+});
+
+test("display name editor at 40x10 pins the field and hint while paging help", async () => {
+  const { ctx, controller } = editorFixture([component => {
+    const lines = component.render(40);
+    assert.ok(lines.length <= 10, "frame fits 40x10: " + lines.length);
+    const screen = stripVTControlCharacters(lines.join("\n")).replace(/\s+/g, " ");
+    assert.match(screen, /> Old/);
+    assert.match(screen, /Enter Save · Esc Cancel · PgUp\/PgDn Help/);
+    assert.match(screen, /Help 1\//);
+    keys("\x1b[6~")(component);
+    const paged = screenOf(component, 40);
+    assert.match(paged, /> Old/);
+    assert.match(paged, /\{bot_name\}/);
+    keys("\x1b[6~")(component);
+    assert.match(screenOf(component, 40), /Help 3\//);
+    keys("\x1b[5~")(component);
+    assert.match(screenOf(component, 40), /Help 2\//);
+    keys(esc)(component);
+  }], 10);
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    commit: async () => assert.fail("cancelled editor must not commit"),
+  }));
+  assert.equal(result, "cancelled");
+});
+
+test("display name menu at 40x10 pins the selected value and hint while paging help", async () => {
+  const { ctx, controller } = fixture([component => {
+    const lines = component.render(40);
+    assert.ok(lines.length <= 10, "frame fits 40x10: " + lines.length);
+    const screen = stripVTControlCharacters(lines.join("\n")).replace(/\s+/g, " ");
+    assert.match(screen, /Display name · Current · Old/);
+    assert.match(screen, /Type to search/);
+    assert.match(screen, /Help 1\//);
+    keys("\x1b[6~")(component);
+    const paged = screenOf(component, 40);
+    assert.match(paged, /Display name · Current · Old/);
+    assert.match(paged, /Help 2\//);
+    keys(esc)(component);
+  }], [], 10);
+  await selectSettingsAction(ctx, controller.signal, "Bot settings", [
+    { id: "name", label: "Display name", value: "Current · Old", description: ["Scope line", ...Array.from({ length: 12 }, (_, i) => "help line " + i)] },
+  ], "name");
+});
+
+test("display name preview at 40x10 pages the full disclosure and cannot be accepted blind", async () => {
+  const commits: unknown[] = [];
+  const { ctx, controller, completions } = editorFixture([
+    keys("\x15", ..."{bot_name} · {cwd_basename}", enter),
+    component => {
+      const lines = component.render(40);
+      assert.ok(lines.length <= 11, "preview fits 40x10: " + lines.length);
+      const screen = stripVTControlCharacters(lines.join("\n")).replace(/\s+/g, " ");
+      assert.match(screen, /Public name: Atlas · proj/);
+      assert.match(screen, /Disclosure 1\//);
+      assert.match(screen, /Yes/);
+      const before = completions.length;
+      keys(enter)(component);
+      assert.equal(completions.length, before, "Enter on Yes before the last page only advances");
+      assert.match(screenOf(component, 40), /Limit: 32 UTF-16 units/);
+      keys(...Array(24).fill("\x1b[6~"), enter)(component);
+    },
+  ], 10);
+  const outcomes = await editDisplayName(ctx, controller.signal, editorDeps({
+    disclosures: ["Applies to servers configured later."],
+    commit: async edit => { commits.push(edit); return [{ targetId: "t1", kind: "saved" }]; },
+  }));
+  assert.deepEqual(outcomes, [{ targetId: "t1", kind: "saved" }]);
+  assert.equal((commits[0] as { previewedValue?: string }).previewedValue, "Atlas · proj");
+});
+
+test("display name preview decline writes nothing", async () => {
+  const { ctx, controller } = editorFixture([
+    keys("\x15", ..."{bot_name}", enter),
+    keys(down, enter),
+  ]);
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    commit: async () => assert.fail("declined preview must not commit"),
+  }));
+  assert.equal(result, "cancelled");
+});
+
+test("display name editor rejects raw controls from paste before trimming and marks the draft", async () => {
+  const commits: unknown[] = [];
+  const paste = esc + "[200~Bad\x07Name" + esc + "[201~";
+  const { ctx, controller, notes } = editorFixture([
+    keys("\x15", paste, enter),
+    component => {
+      assert.match(screenOf(component, 80), /Bad\?Name/);
+      keys("\x15", ..."Good", enter)(component);
+    },
+  ]);
+  const outcomes = await editDisplayName(ctx, controller.signal, editorDeps({
+    commit: async edit => { commits.push(edit); return [{ targetId: "t1", kind: "saved" }]; },
+  }));
+  assert.deepEqual(outcomes, [{ targetId: "t1", kind: "saved" }]);
+  assert.match(notes.join("\n"), /unsafe control characters/);
+  assert.deepEqual(commits, [{ kind: "literal", value: "Good", replaceAmbiguous: false }]);
+});
+
+test("display name editor refuses a prefill containing raw controls", async () => {
+  const { ctx, controller, notes } = editorFixture([]);
+  const result = await editDisplayName(ctx, controller.signal, editorDeps({
+    prefill: { kind: "literal", value: "Bad\x07Name" },
+    commit: async () => assert.fail("unsafe prefill must not commit"),
+  }));
+  assert.equal(result, "cancelled");
+  assert.match(notes.join("\n"), /cannot be edited safely/);
 });

@@ -1,3 +1,11 @@
+import { randomUUID } from "node:crypto";
+import { suggestBotName } from "../core/bot-name.ts";
+import {
+  DisplayNameCoalescer, classifyObservedName, classifyPendingName, displayNameLimits, fitDisplayName,
+  invalidateDisplayNameContext, parseDisplayName, referencedDisplayNameVariables, renderDisplayName,
+  resolveDisplayNameValues, type NameTargetState, type NamingRecord,
+} from "../core/display-name.ts";
+import type { DisplayNameCommit, EditorSnapshot, TargetOutcome } from "../settings.ts";
 import timers from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../core/inbox.ts";
@@ -25,7 +33,7 @@ import {
   documentLimit, photoLimit, validateTelegramUpload, type TelegramUpload, type TelegramAcquisition,
   type TelegramTypingRoute, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
 } from "./telegram.ts";
-import { waitForTelegram } from "../settings.ts";
+import { editDisplayName, waitForTelegram } from "../settings.ts";
 import { generateAvatar } from "./avatar.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
 import { prepareLocalFile, published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
@@ -62,6 +70,9 @@ type TelegramRun = {
   groupVisibility?: string;
   peerVisibility?: string;
   peerObservation?: Map<string, string>;
+  nameSync?: DisplayNameCoalescer;
+  nameWarned?: Set<string>;
+  nameLock?: Promise<void>;
   uploading?: { id: string; reserved: Promise<void> };
   writes: Map<Promise<unknown>, string | undefined>;
 };
@@ -682,6 +693,419 @@ async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => 
   return state;
 }
 
+
+function telegramNameNotify(b: SessionRuntime, run: TelegramRun, key: string, message: string) {
+  if (!telegramLive(b, run)) return;
+  run.nameWarned ??= new Set();
+  if (run.nameWarned.has(key)) return;
+  run.nameWarned.add(key);
+  b.ctx.ui.notify(message, "warning");
+}
+
+function telegramNameRecord(b: SessionRuntime, run: TelegramRun, botId: string): NamingRecord | undefined {
+  const accounts = b.coordinator.registry();
+  const status = accounts.nameRecordStatus(botId);
+  if (status === "malformed") {
+    telegramNameNotify(b, run, "malformed", "Telegram display name settings are unreadable and naming is paused. Messaging is unaffected.");
+    return undefined;
+  }
+  if (status === "absent") return undefined;
+  try { return accounts.nameRecord(botId); }
+  catch {
+    telegramNameNotify(b, run, "malformed", "Telegram display name settings are unreadable and naming is paused. Messaging is unaffected.");
+    return undefined;
+  }
+}
+
+function telegramSessionName(b: SessionRuntime): string | undefined {
+  try { return b.ctx.sessionManager.getSessionName(); } catch { return undefined; }
+}
+
+async function saveTelegramNameRecord(b: SessionRuntime, accounts: TelegramAccounts, botId: string, current: NamingRecord | undefined, next: NamingRecord, signal?: AbortSignal): Promise<NamingRecord> {
+  return accounts.saveNameRecord(botId, next.generation, current?.revision ?? "", next, signal);
+}
+
+type NameWriteResult = { kind: "confirmed" | "rejected" | "rate_limited" | "uncertain" | "stale"; retryAfterMs?: number };
+
+async function withTelegramNameLock<T>(run: TelegramRun, work: () => Promise<T>): Promise<T> {
+  const previous = run.nameLock ?? Promise.resolve();
+  let release!: () => void;
+  run.nameLock = previous.then(() => new Promise<void>(resolve => { release = resolve; }));
+  await previous;
+  try { return await work(); }
+  finally { release(); }
+}
+
+type NameBasis = { revision: string; policyRevision: string; assignmentId: string };
+
+function telegramNameStale(b: SessionRuntime, run: TelegramRun, accounts: TelegramAccounts, botId: string, basis: NameBasis): boolean {
+  if (!telegramLive(b, run) || b.state?.telegram?.policyRevision !== basis.policyRevision ||
+    b.state.telegram.config.assignmentId !== basis.assignmentId || run.nameSync?.dirty) return true;
+  try { return accounts.nameRecord(botId)?.revision !== basis.revision; }
+  catch { return true; }
+}
+
+async function attemptTelegramNameWrite(b: SessionRuntime, run: TelegramRun, operation: TelegramOperation, botId: string, desired: string, before: string, basis: NameBasis): Promise<NameWriteResult> {
+  const accounts = b.coordinator.registry();
+  const signal = run.controller.signal;
+  const persist = async (transform: (record: NamingRecord, target: NameTargetState) => boolean): Promise<NamingRecord> => {
+    const current = accounts.nameRecord(botId);
+    if (!current) throw new TelegramError("conflict", true);
+    const target: NameTargetState = { ...current.targets.default };
+    transform(current, target);
+    const next: NamingRecord = { ...current, revision: randomUUID(), targets: { default: target } };
+    return saveTelegramNameRecord(b, accounts, botId, current, next, signal);
+  };
+  if (telegramNameStale(b, run, accounts, botId, basis)) return { kind: "stale" };
+  const operationId = randomUUID();
+  let pendingRecord: NamingRecord;
+  try {
+    pendingRecord = await persist((_record, target) => {
+      target.pending = { operationId, revision: basis.revision, before, desired, assignmentId: basis.assignmentId };
+      if (target.rejected !== desired) delete target.rejected;
+      delete target.cooldownUntil;
+      return true;
+    });
+  } catch { return { kind: "uncertain" }; }
+  if (telegramNameStale(b, run, accounts, botId, { ...basis, revision: pendingRecord.revision })) return { kind: "uncertain" };
+  try {
+    await operation.client.setMyName(desired, signal);
+  } catch (error) {
+    if (error instanceof TelegramError && error.kind === "rate_limited") {
+      const retryAfterMs = error.retryAfter !== undefined ? Math.max(1, Math.ceil(error.retryAfter * 1000)) : undefined;
+      await persist((_record, target) => {
+        if (target.pending?.operationId !== operationId) return false;
+        delete target.pending;
+        if (retryAfterMs !== undefined) target.cooldownUntil = Date.now() + retryAfterMs;
+        return true;
+      }).catch(() => undefined);
+      return { kind: "rate_limited", retryAfterMs };
+    }
+    const definitive = error instanceof TelegramError && error.definitive;
+    if (definitive) {
+      await persist((_record, target) => { if (target.pending?.operationId === operationId) { delete target.pending; target.rejected = desired; return true; } return false; }).catch(() => undefined);
+      return { kind: "rejected" };
+    }
+    return { kind: "uncertain" };
+  }
+  let applied = false;
+  try {
+    await persist((_record, target) => {
+      if (target.pending?.operationId !== operationId) return false;
+      applied = true;
+      delete target.pending;
+      delete target.rejected;
+      if (before.trim()) target.previous = before;
+      else delete target.previous;
+      target.expected = desired;
+      delete target.normalizedFrom;
+      delete target.cooldownUntil;
+      return true;
+    });
+  } catch { return { kind: "uncertain" }; }
+  return applied ? { kind: "confirmed" } : { kind: "uncertain" };
+}
+
+async function reconcileTelegramDisplayName(b: SessionRuntime, run: TelegramRun, operation: TelegramOperation): Promise<number | undefined> {
+  return withTelegramNameLock(run, () => reconcileTelegramDisplayNameLocked(b, run, operation));
+}
+
+async function reconcileTelegramDisplayNameLocked(b: SessionRuntime, run: TelegramRun, operation: TelegramOperation): Promise<number | undefined> {
+  try {
+    if (!telegramLive(b, run)) return undefined;
+    const botId = operation.identity.botId;
+    const assignmentId = telegramOwner(b).assignmentId;
+    const accounts = b.coordinator.registry();
+    let record = telegramNameRecord(b, run, botId);
+    if (!record) return undefined;
+    let basis: NameBasis = { revision: record.revision, policyRevision: b.state!.telegram!.policyRevision!, assignmentId };
+    const saveTarget = async (expectedRevision: string, transform: (record: NamingRecord, target: NameTargetState) => void): Promise<NamingRecord | undefined> => {
+      try {
+        const current = accounts.nameRecord(botId);
+        if (!current || current.revision !== expectedRevision) return undefined;
+        if (b.state?.telegram?.policyRevision !== basis.policyRevision || b.state.telegram.config.assignmentId !== assignmentId) return undefined;
+        const nextTarget: NameTargetState = { ...current.targets.default };
+        transform(current, nextTarget);
+        const next: NamingRecord = { ...current, revision: randomUUID(), targets: { default: nextTarget } };
+        return await saveTelegramNameRecord(b, accounts, botId, current, next, run.controller.signal);
+      } catch { return undefined; }
+    };
+    const readObserved = async (): Promise<string | undefined> => {
+      try { return await operation.client.getMyName(run.controller.signal); }
+      catch (error) {
+        if (error instanceof TelegramError && error.kind === "rate_limited" && error.retryAfter !== undefined) throw error;
+        if (error instanceof TelegramError && error.definitive) telegramNameNotify(b, run, "read:" + basis.revision, "Telegram display name could not be read; it was left unchanged.");
+        return undefined;
+      }
+    };
+    let target = record.targets.default ?? {};
+    if (!record.source && !target.pending) return undefined;
+    let observed: string | undefined;
+    if (target.pending) {
+      if (target.pending.assignmentId !== assignmentId) {
+        telegramNameNotify(b, run, "assignment:" + target.pending.operationId, "Telegram display name update from a previous session assignment is being reconciled in this session.");
+      }
+      try { observed = await readObserved(); }
+      catch (error) { return (error as TelegramError).retryAfter! * 1000; }
+      if (observed === undefined || !telegramLive(b, run)) return undefined;
+      const decision = classifyPendingName(target.pending, observed);
+      if (decision.kind === "unreadable") return undefined;
+      if (decision.kind === "ambiguous_hold") {
+        telegramNameNotify(b, run, "lag:" + basis.revision + ":" + target.pending.operationId, "Telegram display name update has not been confirmed yet. The name was left unchanged; edit the display name if it stays unchanged.");
+        return undefined;
+      }
+      if (decision.kind === "external") {
+        await saveTarget(basis.revision, (current, nextTarget) => {
+          delete nextTarget.pending;
+          delete nextTarget.pending;
+          delete nextTarget.rejected;
+          delete nextTarget.previous;
+          delete nextTarget.normalizedFrom;
+          delete nextTarget.cooldownUntil;
+          nextTarget.expected = decision.observed;
+          delete (current as { source?: string }).source;
+        });
+        telegramNameNotify(b, run, "external:" + basis.revision + ":" + String(decision.observed), "Telegram display name was changed outside Pi Bots. Automatic naming for this bot stopped; edit the display name to resume.");
+        return undefined;
+      }
+      const before = target.pending.before;
+      const saved = await saveTarget(basis.revision, (_record, nextTarget) => {
+        delete nextTarget.pending;
+        delete nextTarget.rejected;
+        delete nextTarget.normalizedFrom;
+        if (before !== null && before.trim() && before !== observed) nextTarget.previous = before;
+        else delete nextTarget.previous;
+        nextTarget.expected = observed;
+        delete nextTarget.cooldownUntil;
+      });
+      if (!saved) return undefined;
+      record = saved;
+      basis = { ...basis, revision: saved.revision };
+      target = record.targets.default ?? {};
+      if (!record.source) return undefined;
+    }
+    let desired: string | undefined;
+    if (record.source) {
+      const parsed = parseDisplayName(record.source);
+      if (!parsed.ok) {
+        telegramNameNotify(b, run, "invalid:" + basis.revision, "Telegram display name template is invalid and was not applied.");
+        return undefined;
+      }
+      const values = await resolveDisplayNameValues(new Set(referencedDisplayNameVariables(parsed.parts)), {
+        provider: "telegram", botId, cwd: b.ctx.cwd, sessionName: telegramSessionName(b),
+        generatedName: record.generatedName, signal: run.controller.signal,
+      });
+      if (telegramNameStale(b, run, accounts, botId, basis)) return undefined;
+      const rendered = renderDisplayName(parsed.parts, values);
+      if (!rendered.ok) {
+        telegramNameNotify(b, run, "unresolved:" + basis.revision + ":" + rendered.missing.join(","), "Telegram display name could not be updated because " + rendered.missing.map(name => "{" + name + "}").join(", ") + " is unavailable.");
+        return undefined;
+      }
+      if (rendered.value.length > displayNameLimits.telegram) {
+        const fitted = fitDisplayName(rendered.value, displayNameLimits.telegram);
+        if (fitted === undefined) {
+          desired = undefined;
+        } else {
+          const segments = [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(fitted)].map(part => part.segment);
+          while (segments.length && !segments[segments.length - 1].trim()) segments.pop();
+          desired = segments.join("").trim() ? segments.join("") : undefined;
+        }
+      } else desired = rendered.value;
+      if (desired === undefined) {
+        telegramNameNotify(b, run, "unfittable:" + basis.revision, "Telegram display name could not be shortened to a valid name and was not changed.");
+        return undefined;
+      }
+      if (desired !== rendered.value) telegramNameNotify(b, run, "shortened:" + basis.revision, "Telegram display name was shortened to fit the 64-character limit.");
+    }
+    if (target.cooldownUntil !== undefined && !target.pending) {
+      const wait = target.cooldownUntil - Date.now();
+      if (wait > 0) return wait;
+    }
+    if (observed === undefined) {
+      try { observed = await readObserved(); }
+      catch (error) { return (error as TelegramError).retryAfter! * 1000; }
+      if (observed === undefined || !telegramLive(b, run)) return undefined;
+    }
+    if (telegramNameStale(b, run, accounts, botId, basis)) return undefined;
+    if (!target.pending) {
+      const decision = classifyObservedName(target, observed, desired);
+      if (decision.kind === "unreadable") return undefined;
+      if (decision.kind === "ambiguous_hold") {
+        telegramNameNotify(b, run, "lag:" + basis.revision + ":previous", "Telegram display name update has not been confirmed yet. The name was left unchanged; edit the display name if it stays unchanged.");
+        return undefined;
+      }
+      if (decision.kind === "external") {
+        await saveTarget(basis.revision, (current, nextTarget) => {
+          delete nextTarget.pending;
+          delete nextTarget.rejected;
+          delete nextTarget.previous;
+          delete nextTarget.normalizedFrom;
+          delete nextTarget.cooldownUntil;
+          nextTarget.expected = decision.observed;
+          delete (current as { source?: string }).source;
+        });
+        telegramNameNotify(b, run, "external:" + basis.revision + ":" + String(decision.observed), "Telegram display name was changed outside Pi Bots. Automatic naming for this bot stopped; edit the display name to resume.");
+        return undefined;
+      }
+      if (decision.kind === "baseline") {
+        const saved = await saveTarget(basis.revision, (_record, nextTarget) => { nextTarget.expected = decision.observed; });
+        if (!saved || desired === undefined || desired === observed) return undefined;
+        basis = { ...basis, revision: saved.revision };
+        target = saved.targets.default ?? {};
+      } else if (decision.kind === "already_desired") return undefined;
+    }
+    if (desired === undefined || desired === observed) return undefined;
+    if (target.rejected === desired) {
+      telegramNameNotify(b, run, "rejected:" + basis.revision, "Telegram rejected the display name update; it was left unchanged.");
+      return undefined;
+    }
+    const result = await attemptTelegramNameWrite(b, run, operation, botId, desired, observed, basis);
+    if (result.kind === "confirmed" || result.kind === "stale") return undefined;
+    if (result.kind === "rate_limited") {
+      if (result.retryAfterMs !== undefined) return result.retryAfterMs;
+      telegramNameNotify(b, run, "rate:" + basis.revision, "Telegram display name update was rate limited and will retry on the next relevant change.");
+      return undefined;
+    }
+    if (result.kind === "rejected") telegramNameNotify(b, run, "rejected:" + basis.revision, "Telegram rejected the display name update; it was left unchanged.");
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function ensureTelegramNameSync(b: SessionRuntime, run: TelegramRun, operation: TelegramOperation): DisplayNameCoalescer {
+  run.nameSync ??= new DisplayNameCoalescer(
+    () => reconcileTelegramDisplayName(b, run, operation),
+    () => telegramLive(b, run) && run.operation === operation,
+  );
+  return run.nameSync;
+}
+
+export function requestTelegramDisplayName(b: SessionRuntime): Promise<void> {
+  const run = b.telegram.run;
+  if (!run?.operation || !telegramLive(b, run)) return Promise.resolve();
+  const sync = ensureTelegramNameSync(b, run, run.operation);
+  return trackTelegram(run, sync.request()).then(() => undefined, () => undefined);
+}
+
+export function displayNameTitleChanged(b: SessionRuntime): void {
+  const run = b.telegram.run;
+  if (!run?.operation || !telegramLive(b, run)) return;
+  try {
+    const accounts = b.coordinator.registry();
+    const record = accounts.nameRecord(run.operation.identity.botId);
+    if (!record?.source) return;
+    const parsed = parseDisplayName(record.source);
+    if (!parsed.ok || !referencedDisplayNameVariables(parsed.parts).includes("session_name")) return;
+  } catch { return; }
+  invalidateDisplayNameContext();
+  void requestTelegramDisplayName(b);
+}
+
+export async function telegramDisplayNameSnapshot(b: SessionRuntime): Promise<EditorSnapshot> {
+  const run = b.telegram.run;
+  const state = b.state?.telegram;
+  if (!run?.operation || !state?.active || !telegramLive(b, run)) {
+    throw new ConfigError("Connect this bot in this session before editing its display name.");
+  }
+  const botId = run.operation.identity.botId;
+  const accounts = b.coordinator.registry();
+  const generation = accounts.nameGeneration(botId);
+  if (accounts.nameRecordStatus(botId) === "malformed") throw new ConfigError("Telegram display name settings are unreadable. Repair the local registry before editing the name.");
+  const record = accounts.nameRecord(botId);
+  let name: string | null = null;
+  let readable = false;
+  try {
+    name = await run.operation.client.getMyName(run.controller.signal);
+    readable = true;
+  } catch { /* unreadable targets stay unknown */ }
+  const pending = record?.targets.default?.pending;
+  const ambiguous = pending && readable && name === pending.before ? [pending.operationId] : [];
+  return {
+    generation, revision: record?.revision ?? "", targetIds: ["default"],
+    observed: [{ id: "default", name: readable ? name : null, shown: name ?? "", readable }],
+    ambiguousOperationIds: ambiguous,
+  };
+}
+
+export async function commitTelegramDisplayName(b: SessionRuntime, edit: DisplayNameCommit, snapshot: EditorSnapshot): Promise<readonly TargetOutcome[]> {
+  const run = b.telegram.run;
+  const state = b.state?.telegram;
+  if (!state) throw new ConfigError("Telegram bot is not connected in this session.");
+  const botId = state.config.botId;
+  const assignmentId = state.config.assignmentId;
+  const accounts = b.coordinator.registry();
+  const work = async (): Promise<readonly TargetOutcome[] | NamingRecord> => {
+    const generation = accounts.nameGeneration(botId);
+    const current = accounts.nameRecord(botId);
+    if (generation !== snapshot.generation || (current?.revision ?? "") !== snapshot.revision) {
+      throw new ConfigError("Telegram bot or display name changed. Reopen the display name editor.");
+    }
+    if (b.state?.telegram?.config.assignmentId !== assignmentId || b.state.telegram.policyRevision !== state.policyRevision) {
+      throw new ConfigError("Telegram bot or display name changed. Reopen the display name editor.");
+    }
+    const observedTarget = snapshot.observed.find(target => target.id === "default");
+    const target: NameTargetState = { ...current?.targets.default };
+    if (!Object.hasOwn(target, "expected") && observedTarget?.readable) target.expected = observedTarget.name;
+    if (edit.kind === "literal" && target.pending && observedTarget?.readable && observedTarget.name === target.pending.before && !edit.replaceAmbiguous) {
+      return [{ targetId: "default", kind: "uncertain" }];
+    }
+    if (edit.kind === "dynamic" && target.pending && observedTarget?.readable && observedTarget.name === target.pending.before &&
+      !snapshot.ambiguousOperationIds.includes(target.pending.operationId)) {
+      return [{ targetId: "default", kind: "uncertain" }];
+    }
+    delete target.pending;
+    delete target.rejected;
+    const next: NamingRecord = {
+      v: 1, generation, revision: randomUUID(),
+      ...(current?.generatedName ? { generatedName: current.generatedName } : {}),
+      ...(edit.kind === "dynamic" ? { source: edit.source } : {}),
+      targets: { default: target },
+    };
+    const saved = await saveTelegramNameRecord(b, accounts, botId, current, next);
+    if (edit.kind === "dynamic") return saved;
+    if (!run?.operation || !telegramLive(b, run)) return [{ targetId: "default", kind: "failed" }];
+    let observed: string;
+    try { observed = await run.operation.client.getMyName(run.controller.signal); }
+    catch { return [{ targetId: "default", kind: "uncertain" }]; }
+    if (!telegramLive(b, run) || run.operation.fence() === false || b.state?.telegram?.config.assignmentId !== assignmentId) {
+      return [{ targetId: "default", kind: "uncertain" }];
+    }
+    if (!observedTarget?.readable || observed !== observedTarget.name) return [{ targetId: "default", kind: "uncertain" }];
+    if (observed === edit.value) {
+      await saveTelegramNameRecord(b, accounts, botId, saved, { ...saved, revision: randomUUID(),
+        targets: { default: { ...target, expected: observed } } }).catch(() => saved);
+      return [{ targetId: "default", kind: "saved" }];
+    }
+    const basis: NameBasis = { revision: saved.revision, policyRevision: state.policyRevision!, assignmentId };
+    const result = await attemptTelegramNameWrite(b, run, run.operation, botId, edit.value, observed, basis);
+    return [{ targetId: "default", kind: result.kind === "confirmed" ? "saved" : result.kind === "uncertain" || result.kind === "stale" ? "uncertain" : "failed" }];
+  };
+  const locked = run?.operation ? await withTelegramNameLock(run, work) : await work();
+  if (!Array.isArray(locked)) {
+    const saved = locked;
+    if (!run?.operation || !telegramLive(b, run)) return [{ targetId: "default", kind: "saved" }];
+    await requestTelegramDisplayName(b);
+    const after = accounts.nameRecord(botId);
+    if (!after) return [{ targetId: "default", kind: "failed" }];
+    void saved;
+    const previewedValue = edit.kind === "dynamic" ? edit.previewedValue : undefined;
+    if (edit.kind === "dynamic" && after.source !== edit.source) return [{ targetId: "default", kind: "failed" }];
+    const target = after.targets.default ?? {};
+    if (target.pending) return [{ targetId: "default", kind: "uncertain" }];
+    if (target.rejected) return [{ targetId: "default", kind: "failed" }];
+    if (target.cooldownUntil !== undefined && target.cooldownUntil > Date.now()) return [{ targetId: "default", kind: "failed" }];
+    if (previewedValue !== undefined && (target.expected === previewedValue || target.normalizedFrom === previewedValue)) {
+      return [{ targetId: "default", kind: "saved" }];
+    }
+    let observed: string;
+    try { observed = await run.operation.client.getMyName(run.controller.signal); }
+    catch { return [{ targetId: "default", kind: "uncertain" }]; }
+    return [{ targetId: "default", kind: previewedValue !== undefined && observed === previewedValue ? "saved" : "failed" }];
+  }
+  return locked;
+}
+
 export function startTelegram(b: SessionRuntime) {
   const state = b.state;
   const botId = state?.telegram?.active ? state.telegram.config.botId : undefined;
@@ -689,6 +1113,7 @@ export function startTelegram(b: SessionRuntime) {
   const moving = b.telegram.movingAssignment === state?.telegram?.config.assignmentId;
   const run: TelegramRun = { controller: new AbortController(), writes: new Map() };
   b.telegram.run = run;
+  (b.telegram as TelegramRuntime & { displayNameTitleChanged?: () => void }).displayNameTitleChanged = () => displayNameTitleChanged(b);
   const signal = run.controller.signal;
   b.telegram.verificationPending = true;
   b.coordinator.status(b);
@@ -793,6 +1218,7 @@ export function startTelegram(b: SessionRuntime) {
       b.coordinator.schedulePump(b);
       maybeStartTyping(b);
       initialAvatar(b, accounts, run, operation, fence);
+      void requestTelegramDisplayName(b);
       await pollTelegram(operation.client, {
         signal, fence, retryInitialConflict: moving, allowedUpdates: ["message", "message_reaction", "my_chat_member", "callback_query"], handle: update => admitTelegram(b, operation, update, fence, signal),
         onContact: () => {
@@ -813,6 +1239,7 @@ export function startTelegram(b: SessionRuntime) {
       if (error instanceof TelegramLockCleanupError && signal.aborted) b.ctx.ui.notify(error.message, "warning");
       if (!signal.aborted && b.coordinator.bound(b)) telegramError(b, error);
     } finally {
+      run.nameSync?.stop();
       run.controller.abort();
       await Promise.allSettled([...run.writes.keys(), run.typingTask]);
       await run.metadataRefresh;
@@ -1457,10 +1884,34 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
       fence();
       await accounts.setManagementEnabled(operation, signal);
     }
-    const url = accounts.managedBotLink(operation);
+    const suggestion = suggestBotName();
+    const creationObserved = suggestion.displayName;
+    const creationSnapshot: EditorSnapshot = { generation: "", revision: "", targetIds: ["default"],
+      observed: [{ id: "default", name: creationObserved, shown: creationObserved, readable: true }], ambiguousOperationIds: [] };
+    let creationEdit: DisplayNameCommit | undefined;
+    const edited = await editDisplayName(b.ctx, signal, {
+      provider: "telegram", limit: displayNameLimits.telegram,
+      scopeLine: "Telegram default display name — shown in every chat except dedicated language names.",
+      audienceLine: "Visible to everyone who can see this bot in Telegram.",
+      prefill: { kind: "source", value: "{bot_name} · Pi Bots" },
+      initial: creationSnapshot, creation: true,
+      resolve: needed => {
+        invalidateDisplayNameContext();
+        return resolveDisplayNameValues(needed, { provider: "telegram", botId: "", cwd: b.ctx.cwd,
+          sessionName: telegramSessionName(b), generatedName: suggestion.nickname, signal });
+      },
+      disclosures: ["The rendered name and suggested handle are sent to Telegram when the creation link opens. Telegram creates the bot with that public name."],
+      snapshot: async () => creationSnapshot,
+      commit: async edit => { creationEdit = edit; return [{ targetId: "default", kind: "saved" }]; },
+    });
+    fence();
+    if (!Array.isArray(edited) || !creationEdit) return;
+    const renderedName = creationEdit.kind === "dynamic" ? creationEdit.previewedValue : creationEdit.value;
+    const url = accounts.managedBotLink(operation, undefined, renderedName, suggestion.nickname);
     let registered: RegisteredTelegramAccount | undefined;
     const expired = await waitForTelegram(b.ctx, signal, "Waiting for Telegram bot registration\n\n" + url +
-      "\n\nFinish registration in Telegram or recover an existing registration.", async signal => {
+      "\n\nSuggested public display name: " + renderedName +
+      "\nFinish registration in Telegram or recover an existing registration.", async signal => {
       const check = () => { signal.throwIfAborted(); fence(); };
       await pollTelegram(operation.client, { signal, fence: check, allowedUpdates: ["managed_bot"], shouldStop: () => !!registered,
         handle: async update => {
@@ -1473,6 +1924,34 @@ export async function registerManaged(b: SessionRuntime, manager: TelegramAccoun
       });
     });
     if (!registered && expired && b.coordinator.bound(b)) throw new ConfigError("Telegram registration expired. If you already created a bot, import its token.");
+    if (registered?.fresh && registered.managedSetup && !registered.needsAttention) {
+      fence();
+      const setup = registered.managedSetup;
+      const shown = (value: string) => value.length > 80 ? value.slice(0, 80) + "…" : value;
+      let observed: string | undefined;
+      try { observed = await accounts.observedDisplayName(setup.botId, setup.generation, signal); }
+      catch {
+        b.ctx.ui.notify("Telegram display name for @" + registered.username + " (" + setup.botId + ") could not be verified; no name settings were attached.", "warning");
+      }
+      fence();
+      if (observed !== undefined && observed !== renderedName) {
+        b.ctx.ui.notify("Telegram name for @" + registered.username + " (" + setup.botId + ") shows \"" + shown(observed) + "\", not the suggested name. It was left unchanged and no automatic naming was attached; use the Display name field to edit it.", "warning");
+      } else if (observed !== undefined && creationEdit.kind === "dynamic") {
+        const automated = await b.ctx.ui.confirm("Automatically update this bot's display name?",
+          "Bot @" + registered.username + " (" + setup.botId + ") currently shows \"" + shown(observed) + "\". " +
+          "Pi Bots can automatically set its Telegram default display name to \"" + shown(renderedName) + "\" (source: " + creationEdit.source + ") and update it when this session's context changes. " +
+          "The name is public. Declining leaves the current name unchanged.", { signal });
+        fence();
+        try {
+          await accounts.attachCreatedDisplayName(setup, suggestion.nickname, automated ? creationEdit.source : undefined, observed, signal);
+        } catch {
+          b.ctx.ui.notify("Telegram display-name settings for @" + registered.username + " could not be saved; use the Display name field to edit it.", "warning");
+        }
+      } else if (observed !== undefined) {
+        try { await accounts.attachCreatedDisplayName(setup, suggestion.nickname, undefined, observed, signal); }
+        catch { b.ctx.ui.notify("Telegram display-name settings for @" + registered.username + " could not be saved; use the Display name field to edit it.", "warning"); }
+      }
+    }
     return registered;
   } finally { await operation.close(); }
 }
