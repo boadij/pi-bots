@@ -73,7 +73,7 @@ test('Slack registration joins exact auth, bot and app hello identities before p
   await assert.rejects(register(), /already registered/);
   if (process.platform !== 'win32') {
     chmodSync(join(dir, 'pi-bots', 'slack', 'account-' + key), 0o644);
-    assert.throws(() => accounts.list(), /storage/);
+    assert.deepEqual(accounts.list(), [account]);
   }
 });
 

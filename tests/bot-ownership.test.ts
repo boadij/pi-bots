@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -57,4 +57,22 @@ test('registry discovery and recovery reject keys outside the provider namespace
     assert.deepEqual(store.staleLocks(), []);
     assert.deepEqual(store.reservations(), []);
   }
+});
+
+test('broad agent, base, provider and file modes reopen a synthetic account', { skip: process.platform === 'win32' ? 'Unix modes' : false }, t => {
+  const outer = mkdtempSync(join(tmpdir(), 'pi-bots-registry-outer-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  chmodSync(outer, 0o700);
+  const agent = join(outer, 'agent');
+  mkdirSync(agent);
+  const store = new BotRegistry(agent, 'telegram', id => id === '123');
+  store.ensure();
+  store.write('account-123', { botId: '123', token: 'synthetic' });
+  chmodSync(agent, 0o777);
+  chmodSync(join(agent, 'pi-bots'), 0o777);
+  chmodSync(store.root, 0o777);
+  chmodSync(join(store.root, 'account-123'), 0o666);
+  const fresh = new BotRegistry(agent, 'telegram', id => id === '123');
+  fresh.ensure();
+  assert.deepEqual(fresh.read('account-123'), { botId: '123', token: 'synthetic' });
 });

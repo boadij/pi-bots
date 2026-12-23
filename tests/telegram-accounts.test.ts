@@ -94,7 +94,8 @@ test('credentials are protected, redacted, verified, and replace only the same u
     assert.equal(statSync(f.root).mode & 0o777, 0o700);
     assert.equal(statSync(file).mode & 0o777, 0o600);
     chmodSync(file, 0o644);
-    assert.throws(() => f.accounts.list(), /unsafe/);
+    assert.equal(f.accounts.list()[0]?.botId, '100');
+    assert.doesNotMatch(JSON.stringify(f.accounts.list()), /fixture_agent|token|generation/);
     chmodSync(file, 0o600);
   }
   linkSync(file, join(f.dir, 'unexpected-link'));

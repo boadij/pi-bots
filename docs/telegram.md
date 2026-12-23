@@ -228,7 +228,7 @@ No automatic garbage collection of received files, submitted snapshots or unrefe
 
 ## Credentials, ownership and recovery
 
-The registry at `<agent-dir>/pi-bots/telegram/` stores verified IDs, credentials and per-bot policy (including chat/sender IDs, names, access and membership evidence). Tokens are plaintext at rest. Unix-like systems request owner-only modes (0700 directories, 0600 files), validate ownership and reject unsafe types/links. See [Windows limitations](behavior.md#platform-requirements); same-user processes are not isolated.
+The registry at `<agent-dir>/pi-bots/telegram/` stores verified IDs, credentials and per-bot policy (including chat/sender IDs, names, access and membership evidence). Tokens are plaintext at rest. Unix-like systems request owner-only modes (0700 directories, 0600 files) when creating registry entries and reject unsafe types/links, but do not admit or reject existing entries by owner or mode; operators control profile access. See [Windows limitations](behavior.md#platform-requirements); same-user processes are not isolated.
 
 A persistent reservation binds one bot to a session/assignment; an exclusive operation lock protects reception and changes. Closure releases only the runtime lock. Explicit confirmed moves fence the old receiver, which keeps its execution/history and reports the move as information. A detached session may clear its obsolete binding, not another assignment. New writes require current identity, credential generation, assignment, lock and settings revision. No automatic webhook removal. Locks are local, not distributed: do not use the same token in another receiver/profile/machine.
 

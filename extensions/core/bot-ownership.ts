@@ -19,9 +19,8 @@ export class BotLockCleanupError extends Error {
 }
 export const storageError = () => new Error('Bot account storage is invalid, unsafe or unavailable.');
 
-function protect(stat: BigIntStats, directory: boolean, forbidden: bigint) {
-  if ((directory ? !stat.isDirectory() : !stat.isFile()) ||
-    (process.platform !== 'win32' && ((stat.mode & forbidden) !== 0n || Number(stat.uid) !== process.getuid?.()))) throw storageError();
+function protect(stat: BigIntStats, directory: boolean) {
+  if (directory ? !stat.isDirectory() : !stat.isFile()) throw storageError();
 }
 
 function sameFile(expected: BigIntStats, actual: BigIntStats) {
@@ -34,13 +33,13 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function directory(path: string, privateDirectory: boolean, readOnly: boolean) {
+function directory(path: string, readOnly: boolean) {
   if (!readOnly) {
     try { mkdirSync(path, { mode: 0o700 }); syncDirectory(dirname(path)); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw storageError();
     }
   }
-  protect(lstatSync(path, { bigint: true }), true, privateDirectory ? 0o077n : 0o022n);
+  protect(lstatSync(path, { bigint: true }), true);
 }
 
 // A crash can leave the staging link of a completed no-replace claim. Do not
@@ -66,7 +65,7 @@ function read(path: string, configuration = false): Record<string, unknown> | un
     if (absent(error)) return undefined;
     throw storageError();
   }
-  protect(entry, false, 0o077n);
+  protect(entry, false);
   // Windows requires a trusted private profile: Node does not expose ACL
   // validation or atomic no-follow opens on that platform.
   const flags = process.platform === 'win32' ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -74,12 +73,12 @@ function read(path: string, configuration = false): Record<string, unknown> | un
   try { fd = openSync(path, flags); } catch { throw storageError(); }
   try {
     const stat = fstatSync(fd, { bigint: true });
-    protect(stat, false, 0o077n);
+    protect(stat, false);
     if (!sameFile(entry, stat) || (!configuration && stat.size > 65536n) ||
       (!localLinks(path, stat) && fstatSync(fd, { bigint: true }).nlink !== 1n)) throw storageError();
     const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(fd)));
     const current = lstatSync(path, { bigint: true });
-    protect(current, false, 0o077n);
+    protect(current, false);
     if (!sameFile(stat, current) || !value || typeof value !== 'object' || Array.isArray(value)) throw storageError();
     return value as Record<string, unknown>;
   } catch { throw storageError(); } finally { closeSync(fd); }
@@ -133,8 +132,8 @@ export class BotRegistry {
   }
 
   ensure(readOnly = false) {
-    directory(this.#base, false, readOnly);
-    directory(this.root, true, readOnly);
+    directory(this.#base, readOnly);
+    directory(this.root, readOnly);
   }
 
   write(name: string, value: object, replace = false) {
