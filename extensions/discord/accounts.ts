@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { readdirSync } from 'node:fs';
 import {
   BotRegistry, BotOwnershipError, matchesBotOwner, nonce, ownerOf, sameBinding, sameCredential, storageError,
   type BotOwner, type BotLockInfo,
@@ -86,9 +85,8 @@ export class DiscordAccounts {
   }
 
   list(): DiscordAccount[] {
-    this.#store.ensure();
-    return readdirSync(this.#store.root).filter(name => name.startsWith('account-')).sort().flatMap(name => {
-      const credential = this.#credential(name.slice(8));
+    return this.#store.accountIds().flatMap(botId => {
+      const credential = this.#credential(botId);
       return credential ? [account(credential)] : [];
     });
   }

@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, renameSync, unlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
   type BigIntStats,
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -17,11 +17,43 @@ export class BotOwnershipError extends Error {}
 export class BotLockCleanupError extends Error {
   constructor() { super('Bot runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }
 }
-export const storageError = () => new Error('Bot account storage is invalid, unsafe or unavailable.');
+export type BotStorageReason = 'invalid' | 'exposed-base' | 'exposed-provider' | 'access' | 'read-only' | 'no-space' | 'wrong-type' | 'flush' | 'enumeration' | 'unavailable' | 'may-changed' | 'unsupported-link';
+const storageMessages: Record<BotStorageReason, string> = {
+  invalid: 'Bot account storage is invalid, unsafe or unavailable.',
+  'exposed-base': 'Bot storage: pi-bots allows other writers and the profile is not private. Use a private local profile volume.',
+  'exposed-provider': 'Bot storage: the provider directory is not owner-private. Use a private local profile volume.',
+  access: 'Bot storage is not accessible. Check the profile directory permissions, then retry.',
+  'read-only': 'Bot storage is on a read-only filesystem. Use a writable private local profile volume.',
+  'no-space': 'Bot storage has no space or quota. Free space in the private profile volume, then retry.',
+  'wrong-type': 'Bot storage path is not a directory. Replace the entry with a real private directory, then retry.',
+  flush: 'Bot storage directory could not be flushed. It may have changed; inspect it before retrying.',
+  enumeration: 'Bot storage could not be listed. Check the profile directory permissions, then retry.',
+  unavailable: 'Bot storage is unavailable. Check the private profile volume, then retry.',
+  'may-changed': 'Bot storage may have changed. Inspect it before retrying.',
+  'unsupported-link': 'Bot storage does not support the required private claim. Use a local filesystem for the private profile volume.',
+};
+/** Safe, fixed-reason storage failure: never carries raw fs text, paths or contents. Distinct from BotOwnershipError. */
+export class BotStorageError extends Error {
+  readonly reason: BotStorageReason;
+  constructor(reason: BotStorageReason = 'invalid') { super(storageMessages[reason]); this.reason = reason; }
+}
+/** True for directory creation/access/enumeration failures, as opposed to a damaged individual record ('invalid'). */
+export const isBotStorageDirectoryError = (error: unknown): error is BotStorageError =>
+  error instanceof BotStorageError && error.reason !== 'invalid';
+export const storageError = (reason: BotStorageReason = 'invalid') => new BotStorageError(reason);
+function errnoReason(error: unknown, fallback: BotStorageReason): BotStorageReason {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  if (code === 'EACCES' || code === 'EPERM') return 'access';
+  if (code === 'EROFS') return 'read-only';
+  if (code === 'ENOSPC' || code === 'EDQUOT') return 'no-space';
+  if (code === 'ENOTDIR' || code === 'EISDIR' || code === 'ELOOP') return 'wrong-type';
+  return fallback;
+}
+const effectiveUid = () => process.geteuid?.() ?? process.getuid?.();
 
 function protect(stat: BigIntStats, directory: boolean, forbidden: bigint) {
   if ((directory ? !stat.isDirectory() : !stat.isFile()) ||
-    (process.platform !== 'win32' && ((stat.mode & forbidden) !== 0n || Number(stat.uid) !== process.getuid?.()))) throw storageError();
+    (process.platform !== 'win32' && ((stat.mode & forbidden) !== 0n || Number(stat.uid) !== effectiveUid()))) throw storageError();
 }
 
 function sameFile(expected: BigIntStats, actual: BigIntStats) {
@@ -34,13 +66,44 @@ function syncDirectory(path: string) {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function directory(path: string, privateDirectory: boolean, readOnly: boolean) {
+/** Returns false only for a missing entry in read-only mode (absence, creating nothing). */
+function directory(path: string, kind: 'base' | 'provider', readOnly: boolean, agentDir?: string): boolean {
   if (!readOnly) {
-    try { mkdirSync(path, { mode: 0o700 }); syncDirectory(dirname(path)); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw storageError();
+    let created = false;
+    try { mkdirSync(path, { mode: 0o700 }); created = true; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw storageError(errnoReason(error, 'unavailable'));
+    }
+    if (created) {
+      try {
+        // New base only: the agent dir may be a trusted profile alias; flush its real target.
+        // Managed base/provider entries themselves are never resolved (lstat below rejects links).
+        const parent = kind === 'base' && agentDir !== undefined && process.platform !== 'win32' ? realpathSync(agentDir) : dirname(path);
+        syncDirectory(parent);
+      } catch { throw storageError('flush'); } // Creation may have happened; never report this as a mkdir failure.
     }
   }
-  protect(lstatSync(path, { bigint: true }), true, privateDirectory ? 0o077n : 0o022n);
+  let stat: BigIntStats;
+  try { stat = lstatSync(path, { bigint: true }); }
+  catch (error) {
+    if (readOnly && absent(error)) return false;
+    throw storageError(errnoReason(error, 'unavailable'));
+  }
+  if (!stat.isDirectory()) throw storageError('wrong-type');
+  if (process.platform !== 'win32') {
+    if (Number(stat.uid) !== effectiveUid()) throw storageError('invalid');
+    if (kind === 'provider') { if ((stat.mode & 0o077n) !== 0n) throw storageError('exposed-provider'); }
+    else if ((stat.mode & 0o022n) !== 0n) {
+      // Exceptional path only: a broad owned base behind a private owned agent directory.
+      let agentOk = false;
+      try {
+        const agent = statSync(agentDir!, { bigint: true });
+        agentOk = agent.isDirectory() && Number(agent.uid) === effectiveUid() && (agent.mode & 0o077n) === 0n;
+      } catch { agentOk = false; }
+      if (!agentOk) throw storageError('exposed-base');
+    }
+  }
+  return true;
 }
 
 // A crash can leave the staging link of a completed no-replace claim. Do not
@@ -116,11 +179,13 @@ export function sameCredential(current: Credential, expected?: Credential) {
 
 export class BotRegistry {
   readonly #base: string;
+  readonly #agentDir: string;
   readonly root: string;
   readonly #validId: (id: unknown) => boolean;
   readonly #pathId: (id: string) => boolean;
 
   constructor(agentDir: string, provider: 'telegram' | 'discord' | 'slack', validId: (id: unknown) => boolean) {
+    this.#agentDir = agentDir;
     this.#base = join(agentDir, 'pi-bots');
     this.root = join(this.#base, provider);
     this.#validId = validId;
@@ -133,31 +198,52 @@ export class BotRegistry {
   }
 
   ensure(readOnly = false) {
-    directory(this.#base, false, readOnly);
-    directory(this.root, true, readOnly);
+    if (!directory(this.#base, 'base', readOnly, this.#agentDir)) return;
+    directory(this.root, 'provider', readOnly);
+  }
+
+  /** Entry names in the provider root. Unreadable storage throws a safe BotStorageError, never []. */
+  entries(readOnly = false): string[] {
+    this.ensure(readOnly);
+    try { return readdirSync(this.root); }
+    catch (error) {
+      if (readOnly && absent(error)) return [];
+      throw storageError(errnoReason(error, 'enumeration') === 'wrong-type' ? 'enumeration' : errnoReason(error, 'enumeration'));
+    }
+  }
+
+  /** Sorted registered account IDs (suffix after 'account-'), preserving provider suffix semantics. */
+  accountIds(readOnly = false): string[] {
+    return this.entries(readOnly).filter(name => name.startsWith('account-')).sort().map(name => name.slice(8));
   }
 
   write(name: string, value: object, replace = false) {
     const temp = join(this.root, '.tmp-' + randomUUID());
     const target = join(this.root, name);
+    let published = false;
     try {
       const fd = openSync(temp, 'wx', 0o600);
       try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); } finally { closeSync(fd); }
-      if (replace) renameSync(temp, target);
-      else { linkSync(temp, target); unlinkSync(temp); }
+      if (replace) { renameSync(temp, target); published = true; }
+      else { linkSync(temp, target); published = true; unlinkSync(temp); }
       syncDirectory(this.root);
     } catch (error) {
       try { unlinkSync(temp); } catch { /* No temporary file or storage unavailable. */ }
-      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      if (published) throw storageError('may-changed');
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') {
         if (name === 'registry.lock') throw new RegistryBusy('Bot registry is busy; check local ownership if it persists.');
         throw new Error('Bot account or operation is already claimed.');
       }
-      throw storageError();
+      if (!replace && (code === 'EMLINK' || code === 'EXDEV' || code === 'EOPNOTSUPP' || code === 'ENOTSUP')) throw storageError('unsupported-link');
+      throw storageError(errnoReason(error, 'unavailable'));
     }
   }
 
   delete(name: string) {
-    try { unlinkSync(join(this.root, name)); syncDirectory(this.root); } catch { throw storageError(); }
+    let removed = false;
+    try { unlinkSync(join(this.root, name)); removed = true; syncDirectory(this.root); }
+    catch (error) { throw storageError(removed ? 'may-changed' : errnoReason(error, 'unavailable')); }
   }
 
   removeConfiguration(botId: string) {
@@ -167,7 +253,7 @@ export class BotRegistry {
       if (absent(error)) return;
       throw new Error('Bot registration removed, but local configuration cleanup is incomplete.');
     }
-    syncDirectory(this.root);
+    try { syncDirectory(this.root); } catch { throw new Error('Bot registration removed, but local configuration cleanup is incomplete.'); }
   }
 
   lockInfo(name: string): BotLockInfo | undefined {
@@ -222,8 +308,7 @@ export class BotRegistry {
 
   // Ownership must remain inspectable even when an account credential is missing or damaged.
   reservations(): { botId: string; reservation: BotOwner }[] {
-    this.ensure();
-    return readdirSync(this.root).filter(name => name.startsWith('owner-') && this.#pathId(name.slice(6))).sort().flatMap(name => {
+    return this.entries().filter(name => name.startsWith('owner-') && this.#pathId(name.slice(6))).sort().flatMap(name => {
       const botId = name.slice(6);
       const reservation = this.reservation(botId);
       return reservation ? [{ botId, reservation }] : [];
@@ -236,8 +321,7 @@ export class BotRegistry {
 
   // These are held locks, not proof of stale processes. Never recover based on PID or age alone.
   staleLocks(readOnly = false): BotLockInfo[] {
-    this.ensure(readOnly);
-    return readdirSync(this.root).filter(name => name === 'registry.lock' || this.#operationName(name))
+    return this.entries(readOnly).filter(name => name === 'registry.lock' || this.#operationName(name))
       .flatMap(name => this.lockInfo(name) ?? []);
   }
 

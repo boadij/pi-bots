@@ -20,6 +20,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
 | [0042: Slack manager profile storage](0042-slack-manager-profile-storage.md) | How is manager authority reused separately from bot credentials, and who protects it at rest? |
 | [0043: Session-switch continuity](0043-session-switch-continuity.md) | How do bots follow deliberate in-process /new, /resume and /fork without moving history? |
+| [0045: Bot account storage trust](0045-bot-account-storage-trust.md) | Which Unix profile layouts may hold shared bot credentials: private owned parent + broad owned base accepted, exposed pair (incl. 0777/0777) rejected? |
 
 <a name="superseded"></a>
 

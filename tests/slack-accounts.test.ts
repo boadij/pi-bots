@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import https from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { SlackAccounts, slackConfig, verifySlackAccess, verifySlackSender } from '../extensions/slack/accounts.ts';
 import { SlackClient } from '../extensions/slack/slack.ts';
+import { BotStorageError } from '../extensions/core/bot-ownership.ts';
 
 const key = 'T1-A1', botToken = 'xoxb-fixture', appToken = 'xapp-fixture';
 const expected = { teamId: 'T1', appId: 'A1' };
@@ -215,4 +216,23 @@ test('Slack native access fails closed for ambiguous peers, shared or inaccessib
   unlinkSync(join(dir, 'pi-bots', 'slack', 'config-' + key));
   assert.throws(authority.fence);
   assert.throws(() => accounts.bindingSnapshot(key));
+});
+
+test('exposed pair fails closed before provider creation; a private parent accepts a broad owned base', { skip: process.platform === 'win32' }, t => {
+  const { dir, accounts } = fixture(t);
+  const base = join(dir, 'pi-bots');
+  mkdirSync(base);
+  chmodSync(base, 0o777);
+  chmodSync(dir, 0o755);
+  assert.throws(() => accounts.list(), (error: unknown) => {
+    assert.ok(error instanceof BotStorageError);
+    assert.equal(error.reason, 'exposed-base');
+    assert.match(error.message, /allows other writers/);
+    assert.ok(!error.message.includes(dir));
+    return true;
+  });
+  assert.equal(existsSync(join(base, 'slack')), false);
+  chmodSync(dir, 0o700);
+  assert.deepEqual(accounts.list(), []);
+  assert.equal(statSync(join(base, 'slack')).mode & 0o777, 0o700);
 });

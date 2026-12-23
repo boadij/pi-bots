@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import test, { type TestContext } from "node:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { discordControls } from "../extensions/discord/setup.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { discordSettings, type DiscordControls } from "../extensions/discord/settings.ts";
 import { botVersion } from "../extensions/version.ts";
+import { ConfigError } from "../extensions/core/model.ts";
 import { configurationNotice, operationalStatus, renderStatus, statusDetails } from "../extensions/presentation.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import type { TelegramBotPolicy, TelegramConfig } from "../extensions/telegram/model.ts";
@@ -796,4 +797,31 @@ test("GitHub removal is a direct settings action and cancellation leaves the edi
   });
   assert.equal(removes, 2);
   assert.equal(draft.botDirty, false);
+});
+
+test("Empty Discord settings open offline at the first menu without a token prompt", async t => {
+  const s = discordSetup(t);
+  s.controls.verify = () => async () => assert.fail("no transport before the first menu");
+  let firstRows: string[] | undefined;
+  await discordSettings(async (_ctx, _signal, _title, rows) => {
+    firstRows = rows.map(row => row.id);
+    return undefined;
+  }, s.b, new AbortController().signal, s.controls);
+  assert.deepEqual(firstRows, ["import"]);
+  assert.deepEqual(s.completions, []);
+});
+
+test("Discord settings surface the safe storage diagnostic for a blocked tree", { skip: process.platform === "win32" }, async t => {
+  const s = discordSetup(t);
+  const dir = s.b.coordinator.agentDir();
+  mkdirSync(join(dir, "pi-bots"));
+  chmodSync(join(dir, "pi-bots"), 0o777);
+  chmodSync(dir, 0o755);
+  await assert.rejects(s.run(), (error: unknown) => {
+    assert.ok(error instanceof ConfigError);
+    assert.match(error.message, /allows other writers/);
+    assert.ok(!error.message.includes(dir));
+    assert.doesNotMatch(error.message, /fixture-token/);
+    return true;
+  });
 });

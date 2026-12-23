@@ -10,6 +10,7 @@ import {
   type TelegramAccount, type RegisteredTelegramAccount, type TelegramOwner,
 } from "./accounts.ts";
 import { TelegramError } from "./telegram.ts";
+import { BotStorageError, isBotStorageDirectoryError } from "../core/bot-ownership.ts";
 import { promptSecret, selectSettingsAction, type SettingsRow } from "../settings.ts";
 import type { SessionRuntime } from "../core/session.ts";
 import {
@@ -42,7 +43,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   };
   const report = (error: unknown) => {
     if (!signal.aborted || error instanceof TelegramLockCleanupError) ctx.ui.notify(
-      error instanceof ConfigError || error instanceof TelegramError || error instanceof TelegramOwnershipError || error instanceof TelegramLockCleanupError ? error.message :
+      error instanceof ConfigError || error instanceof BotStorageError || error instanceof TelegramError || error instanceof TelegramOwnershipError || error instanceof TelegramLockCleanupError ? error.message :
         "Telegram operation failed. Check the token, authorization and local ownership, then retry.", "warning");
   };
   const importAccount = async (role: TelegramAccount["role"], replacement?: TelegramAccount, title = "Telegram bot token") => {
@@ -640,7 +641,12 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     try {
       let registered: TelegramAccount[] = [];
       try { registered = accounts.list().filter(account => account.role === "agent"); }
-      catch (error) { report(error); }
+      catch (error) {
+        // Directory/enumeration failures are fatal to this menu (outer catch reports once);
+        // a damaged credential still warns and leaves reservations/locks/recovery reachable.
+        if (isBotStorageDirectoryError(error)) throw error;
+        report(error);
+      }
       const reservations = accounts.reservations();
       const locks = accounts.staleLocks();
       const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId),

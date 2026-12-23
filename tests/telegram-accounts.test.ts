@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import timers from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import { projectTelegramConfig, validTelegramBotConfiguration } from '../extensi
 import { SessionCoordinator, type SessionRuntime } from '../extensions/core/session.ts';
 import { telegramSettings } from '../extensions/telegram/settings.ts';
 import { pollTelegram, type TelegramUpdate } from '../extensions/telegram/telegram.ts';
+import { BotStorageError, isBotStorageDirectoryError } from '../extensions/core/bot-ownership.ts';
 
 const token = '100:fixture_agent';
 const managerToken = '200:fixture_manager';
@@ -580,4 +581,97 @@ test('interrupted assignment removal needs no credential', async t => {
   assert.equal(await f.accounts.removeRegistration('100', incomplete, async () => true), true);
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
+});
+
+test('exposed pair fails closed before provider creation; a private parent accepts a broad owned base', { skip: process.platform === 'win32' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-bots-telegram-storage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const agent = join(dir, 'agent');
+  mkdirSync(agent);
+  chmodSync(agent, 0o755);
+  const base = join(agent, 'pi-bots');
+  mkdirSync(base);
+  chmodSync(base, 0o777);
+  const accounts = new TelegramAccounts(agent);
+  assert.throws(() => accounts.list(), (error: unknown) => {
+    assert.ok(error instanceof BotStorageError);
+    assert.equal(error.reason, 'exposed-base');
+    assert.match(error.message, /allows other writers/);
+    assert.ok(!error.message.includes(dir));
+    return true;
+  });
+  assert.equal(existsSync(join(base, 'telegram')), false);
+  chmodSync(agent, 0o700);
+  assert.deepEqual(accounts.list(), []);
+  assert.equal(statSync(join(base, 'telegram')).mode & 0o777, 0o700);
+});
+
+test('a damaged Telegram credential is invalid storage, not a directory failure, and reservations stay readable', async t => {
+  const f = await reserved(t);
+  writeFileSync(join(f.root, 'account-100'), '{"botId":"100"}\n');
+  assert.throws(() => f.accounts.list(), (error: unknown) =>
+    error instanceof BotStorageError && error.reason === 'invalid' && !isBotStorageDirectoryError(error));
+  assert.deepEqual(f.accounts.reservation('100'), owner);
+});
+
+test('blocked Telegram storage reports one safe notice and opens no menu', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  mkdirSync(join(f.dir, 'pi-bots'));
+  chmodSync(join(f.dir, 'pi-bots'), 0o777);
+  chmodSync(f.dir, 0o755);
+  const notices: string[] = [];
+  const b = {
+    coordinator: { registry: () => f.accounts, bound: () => true },
+    ctx: { ui: { confirm: () => false, notify: (message: string) => { notices.push(message); } } },
+  } as unknown as SessionRuntime;
+  await telegramSettings(async () => assert.fail('no menu should open'), b, new AbortController().signal);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /allows other writers/);
+  assert.doesNotMatch(notices[0], /fixture_agent/);
+  assert.ok(!notices[0].includes(f.dir));
+});
+
+test('empty Telegram settings open offline at the first menu without a token prompt or transport', async t => {
+  const f = fixture(t);
+  const b = {
+    coordinator: { registry: () => f.accounts, bound: () => true, agentDir: () => f.dir },
+    ctx: { ui: {
+      confirm: () => assert.fail('no confirmation before the first menu'),
+      custom: () => assert.fail('no token prompt before the first menu'),
+      notify: () => assert.fail('no notice for empty storage'),
+    } },
+  } as unknown as SessionRuntime;
+  let firstRows: string[] | undefined;
+  await telegramSettings(async (_ctx, _signal, _title, rows) => {
+    firstRows = rows.map(row => row.id);
+    return undefined;
+  }, b, new AbortController().signal);
+  assert.deepEqual(firstRows, ['create', 'import', 'creation-accounts']);
+  assert.deepEqual(f.calls, []);
+});
+
+test('damaged Telegram credential still navigates to incomplete-connection recovery without transport', async t => {
+  const f = await reserved(t);
+  writeFileSync(join(f.root, 'account-100'), '{"botId":"100"}\n');
+  const notices: string[] = [];
+  const b = {
+    id: 'session',
+    coordinator: { registry: () => f.accounts, bound: () => true, agentDir: () => f.dir },
+    ctx: { ui: {
+      confirm: () => false,
+      custom: () => assert.fail('no token prompt during recovery navigation'),
+      notify: (message: string) => { notices.push(message); },
+    } },
+  } as unknown as SessionRuntime;
+  const callsBefore = f.calls.length;
+  const menus: string[][] = [];
+  const actions = ['100', undefined, undefined];
+  await telegramSettings(async (_ctx, _signal, _title, rows) => {
+    menus.push(rows.map(row => row.id));
+    return actions.shift();
+  }, b, new AbortController().signal);
+  assert.ok(notices.length >= 1 && notices.every(notice => notice === 'Bot account storage is invalid, unsafe or unavailable.'));
+  assert.ok(menus[1]?.includes('repair'), 'recovery row reachable: ' + menus[1]);
+  assert.ok(menus[1]?.includes('remove'));
+  assert.equal(f.calls.length, callsBefore);
 });
