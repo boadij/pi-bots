@@ -1,5 +1,5 @@
 import { suggestBotName } from "../core/bot-name.ts";
-import { BotStorageError, matchesBotOwner } from "../core/bot-ownership.ts";
+import { matchesBotOwner } from "../core/bot-ownership.ts";
 import { Inbox } from "../core/inbox.ts";
 import { ConfigError } from "../core/model.ts";
 import type { SessionCoordinator, SessionRuntime } from "../core/session.ts";
@@ -385,15 +385,11 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     if (error instanceof ConfigError) throw error;
     let pending: SlackIntent | undefined;
     try { pending = provision.status().pending; }
-    catch (statusError) {
-      if (statusError instanceof BotStorageError) throw new ConfigError(statusError.message);
-      throw new ConfigError("Check access to the private Slack registration directory.");
-    }
+    catch { throw new ConfigError("Check access to the private Slack registration directory."); }
     if (pending?.phase === "install" || pending?.phase === "register") throw new ConfigError("Verify installation for " + pending.appId +
       " in Slack. Resume registration or import that app’s bot and app tokens under Resolve pending operation. Do not reinstall.");
     if (pending?.phase === "approval") throw new ConfigError("Review workspace approval at https://api.slack.com/apps/" + pending.appId + "/oauth then resume via Review approval.");
     if (pending) throw new ConfigError("Check the app at https://api.slack.com/apps before resolving the pending Slack operation in /bot-config.");
-    if (error instanceof BotStorageError) throw new ConfigError(error.message);
     throw new ConfigError("Slack settings could not be completed. Check tokens, scopes, conversation membership and bot assignment.");
   }
 }

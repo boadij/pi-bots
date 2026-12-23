@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { BotRegistry, BotStorageError, isBotStorageDirectoryError, storageError } from '../extensions/core/bot-ownership.ts';
+import { BotRegistry } from '../extensions/core/bot-ownership.ts';
 
 const slackKey = (id: unknown) => typeof id === 'string' && /^T[A-Za-z0-9]+-A[A-Za-z0-9]+$/.test(id);
 
@@ -61,99 +59,20 @@ test('registry discovery and recovery reject keys outside the provider namespace
   }
 });
 
-const unixOnly = process.platform === 'win32' ? { skip: 'Unix modes' } : {};
-function fixture(t: { after(fn: () => void): void }) {
-  const dir = mkdtempSync(join(tmpdir(), 'pi-bots-registry-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
-const valid = (id: unknown) => id === '123';
-
-test('private agent accepts owned broad base; exposed pair rejected before provider creation', unixOnly, t => {
-  const dir = fixture(t);
-  chmodSync(dir, 0o700);
-  const base = join(dir, 'pi-bots');
-  const store = new BotRegistry(dir, 'telegram', valid);
-  mkdirSync(base); chmodSync(base, 0o777);
+test('broad agent, base, provider and file modes reopen a synthetic account', { skip: process.platform === 'win32' ? 'Unix modes' : false }, t => {
+  const outer = mkdtempSync(join(tmpdir(), 'pi-bots-registry-outer-'));
+  t.after(() => rmSync(outer, { recursive: true, force: true }));
+  chmodSync(outer, 0o700);
+  const agent = join(outer, 'agent');
+  mkdirSync(agent);
+  const store = new BotRegistry(agent, 'telegram', id => id === '123');
   store.ensure();
-  assert.equal(lstatSync(store.root).mode & 0o777, 0o700);
-
-  const exposed = mkdtempSync(join(tmpdir(), 'pi-bots-registry-exposed-'));
-  t.after(() => rmSync(exposed, { recursive: true, force: true }));
-  chmodSync(exposed, 0o755);
-  mkdirSync(join(exposed, 'pi-bots')); chmodSync(join(exposed, 'pi-bots'), 0o777);
-  const bad = new BotRegistry(exposed, 'telegram', valid);
-  assert.throws(() => bad.ensure(), (e: unknown) => e instanceof BotStorageError && e.reason === 'exposed-base' && !e.message.includes(exposed));
-  assert.equal(existsSync(bad.root), false);
-});
-
-test('provider 0755 and managed symlinks rejected; read-only creates nothing', unixOnly, t => {
-  const dir = fixture(t);
-  const store = new BotRegistry(dir, 'telegram', valid);
-  assert.deepEqual(store.entries(true), []);
-  assert.equal(existsSync(join(dir, 'pi-bots')), false);
-  store.ensure(); chmodSync(store.root, 0o755);
-  assert.throws(() => store.ensure(), (e: unknown) => e instanceof BotStorageError && e.reason === 'exposed-provider');
-
-  const dir2 = fixture(t);
-  const target = join(dir2, 'real'); mkdirSync(target);
-  symlinkSync(target, join(dir2, 'pi-bots'));
-  const linked = new BotRegistry(dir2, 'telegram', valid);
-  assert.throws(() => linked.ensure(), (e: unknown) => isBotStorageDirectoryError(e) && e.reason === 'wrong-type');
-});
-
-test('trusted agent alias succeeds on first attempt; accountIds centralised', unixOnly, t => {
-  const real = fixture(t); chmodSync(real, 0o700);
-  const linkParent = fixture(t);
-  const alias = join(linkParent, 'agent');
-  symlinkSync(real, alias);
-  const store = new BotRegistry(alias, 'telegram', valid);
-  store.ensure(); // first attempt through the alias
-  store.write('account-123', { v: 1 }); store.write('account-456', { v: 2 }); store.write('owner-123', {});
-  assert.deepEqual(store.accountIds(), ['123', '456']);
-  assert.deepEqual(store.entries().sort(), ['account-123', 'account-456', 'owner-123']);
-  assert.ok(storageError() instanceof BotStorageError);
-  assert.equal(storageError().message, 'Bot account storage is invalid, unsafe or unavailable.');
-});
-
-const coded = (code: string) => Object.assign(new Error('synthetic ' + code), { code });
-
-test('failed creation flush stays a flush failure after the directory exists', unixOnly, async t => {
-  const dir = fixture(t);
-  const store = new BotRegistry(dir, 'telegram', valid);
-  const realFsync = fs.fsyncSync;
-  let failed = false;
-  const mock = t.mock.method(fs, 'fsyncSync', (...args: Parameters<typeof realFsync>) => {
-    if (!failed) { failed = true; throw coded('EACCES'); }
-    return realFsync(...args);
-  });
-  syncBuiltinESMExports();
-  try {
-    assert.throws(() => store.ensure(), (e: unknown) => e instanceof BotStorageError && e.reason === 'flush');
-  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(existsSync(join(dir, 'pi-bots')), true);
-});
-
-test('noncanonical agent path checks the actual containing directory of the base', unixOnly, t => {
-  // agentDir spelling: <root>/link/../agent where link -> <root>/exposed/sub.
-  // join() collapses it to <root>/agent/pi-bots, but stat follows the link:
-  // <root>/exposed/agent. The two spellings name different directories.
-  const root = fixture(t);
-  const exposed = join(root, 'exposed');
-  mkdirSync(join(exposed, 'sub'), { recursive: true });
-  mkdirSync(join(exposed, 'agent')); mkdirSync(join(root, 'agent'));
-  symlinkSync(join(exposed, 'sub'), join(root, 'link'));
-  const spelling = root + '/link/../agent'; // literal: join() would collapse the '..' lexically
-  // Actual containing dir <root>/agent is exposed (0755); the spelled path
-  // resolves to private <root>/exposed/agent. Broad base must be rejected.
-  chmodSync(join(root, 'agent'), 0o755); chmodSync(join(exposed, 'agent'), 0o700);
-  mkdirSync(join(root, 'agent', 'pi-bots')); chmodSync(join(root, 'agent', 'pi-bots'), 0o777);
-  const bad = new BotRegistry(spelling, 'telegram', valid);
-  assert.throws(() => bad.ensure(), (e: unknown) => e instanceof BotStorageError && e.reason === 'exposed-base');
-  assert.equal(existsSync(bad.root), false);
-  // Reverse: actual containing dir private, spelled target exposed -> accepted.
-  chmodSync(join(root, 'agent'), 0o700); chmodSync(join(exposed, 'agent'), 0o755);
-  const good = new BotRegistry(spelling, 'telegram', valid);
-  good.ensure();
-  assert.equal(lstatSync(good.root).mode & 0o777, 0o700);
+  store.write('account-123', { botId: '123', token: 'synthetic' });
+  chmodSync(agent, 0o777);
+  chmodSync(join(agent, 'pi-bots'), 0o777);
+  chmodSync(store.root, 0o777);
+  chmodSync(join(store.root, 'account-123'), 0o666);
+  const fresh = new BotRegistry(agent, 'telegram', id => id === '123');
+  fresh.ensure();
+  assert.deepEqual(fresh.read('account-123'), { botId: '123', token: 'synthetic' });
 });

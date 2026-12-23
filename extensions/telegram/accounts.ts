@@ -1,4 +1,5 @@
 import { randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { readdirSync } from 'node:fs';
 import {
   BotRegistry, BotOwnershipError as TelegramOwnershipError, matchesBotOwner as matchesTelegramOwner,
   type BotLockInfo as TelegramLockInfo, type BotOwner as TelegramOwner,
@@ -105,8 +106,9 @@ export class TelegramAccounts {
   }
 
   list(): TelegramAccount[] {
-    return this.#store.accountIds().flatMap(botId => {
-      const credential = this.#credential(botId);
+    this.#store.ensure();
+    return readdirSync(this.#store.root).filter(name => name.startsWith('account-')).sort().flatMap(name => {
+      const credential = this.#credential(name.slice(8));
       return credential ? [publicAccount(credential)] : [];
     });
   }

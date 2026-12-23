@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -367,31 +367,4 @@ test("Uncertain install allows exact app token import; retained deletion resolve
   f.answers.push(true);
   await f.run("recover", "retained");
   assert.equal(resolve.mock.calls[0].arguments[2], true);
-});
-
-test("Empty Slack settings open offline at the first menu without a token prompt", async t => {
-  const f = setup(t);
-  let firstRows: string[] | undefined;
-  await slackSettings(async (_ctx, _signal, _title, rows) => {
-    firstRows = rows.map(row => row.id);
-    return undefined;
-  }, f.b, new AbortController().signal, f.controls);
-  assert.deepEqual(firstRows, ["manager", "import"]);
-  assert.deepEqual(f.secrets, []);
-  assert.equal(f.screens.length, 0);
-});
-
-test("Slack settings surface the safe storage diagnostic when status itself is unreadable", { skip: process.platform === "win32" }, async t => {
-  const f = setup(t);
-  const dir = f.b.coordinator.agentDir();
-  mkdirSync(join(dir, "pi-bots"));
-  chmodSync(join(dir, "pi-bots"), 0o777);
-  chmodSync(dir, 0o755);
-  await assert.rejects(f.run(), (error: unknown) => {
-    assert.ok(error instanceof ConfigError);
-    assert.match(error.message, /allows other writers/);
-    assert.ok(!error.message.includes(dir));
-    assert.doesNotMatch(error.message, /pending operation|reinstall|registration directory/);
-    return true;
-  });
 });

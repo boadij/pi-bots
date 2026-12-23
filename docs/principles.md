@@ -10,7 +10,7 @@
 - **Cross-provider parity.** Treat capabilities as shared product requirements unless native platform behavior or trust boundaries justify a difference. Share demonstrated common mechanisms, not speculative frameworks or artificial symmetry.
 - **Self-explanatory, adaptive interfaces.** Organize around intent, familiar terms and effects, not implementation structure. Show objects by identity, their actions in their details and creation at an obvious entry point. Keep controls, selections and essential information accessible in narrow or short views and after resize. Progressively reveal detail; prefer fixing ambiguous interfaces to explaining them.
 - **Continuity and actionable feedback.** Preserve valid configurations, accepted history and user intent. Recover automatically only when unambiguous. Make uncertainty and required intervention clear. Delivery is not task completion.
-- **Operator responsibility.** This is self-hosted software, not a compliance framework. Operators own secure deployment, privacy, consent, retention, encryption, third-party processing and applicable law and terms. Pi Bots owns its technical safeguards and accurate disclosure. Do not shift deployment obligations into software-enforced compliance workflows or release gates; address requirements that apply directly to the project. See [deployment responsibilities](behavior.md#deployment-responsibilities).
+- **Trust the operator.** Assume expertise. Operators own their deployment; Pi Bots owns its behavior and safeguards. Don’t turn deployment choices into prompts or checks. Surface failures and decisions that need attention. Keep reference docs brief and easy to find. See [deployment responsibilities](behavior.md#deployment-responsibilities).
 
 ## Engineering
 

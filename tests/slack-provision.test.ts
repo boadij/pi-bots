@@ -136,8 +136,8 @@ test('replacement verifies the original manager and scopes; each action reloads 
   assert.equal(provision.status().pending, undefined);
 });
 
-test('legacy metadata needs explicit replacement; malformed or exposed credentials fail closed', async t => {
-  const { provision, restart, registry, calls, root } = fixture(t);
+test('legacy metadata needs explicit replacement; malformed credentials fail closed', async t => {
+  const { provision, restart, registry, calls, root, saved } = fixture(t);
   registry.ensure();
   registry.write('manager', { manager, managed: [] });
   await assert.rejects(provision.create('Orbit'), /Replace manager token/);
@@ -148,7 +148,9 @@ test('legacy metadata needs explicit replacement; malformed or exposed credentia
   if (process.platform !== 'win32') {
     assert.equal(statSync(path).mode & 0o777, 0o600);
     chmodSync(path, 0o644);
-    await assert.rejects(provision.create('Orbit'), /storage is invalid/);
+    assert.deepEqual(restart().status().manager, manager);
+    assert.equal(saved(), token);
+    assert.ok(!JSON.stringify(restart().status()).includes(token));
     chmodSync(path, 0o600);
   }
   registry.write('manager', { manager, managed: [], token: token + '!' }, true);

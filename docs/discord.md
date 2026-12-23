@@ -91,7 +91,7 @@ Incoming attachments can become verified [local snapshots](behavior.md#artifacts
 
 ## Credentials and ownership
 
-The private Pi profile stores the token separately from bot policy, in the shared protected registry whose Unix storage trust — owner-private provider storage, the private-parent exception for a broad owned base, and rejection of exposed agent/base pairs including `0777`/`0777` — is defined once in [bot account storage](behavior.md#bot-account-storage) ([0045](adr/0045-bot-account-storage-trust.md)). Do not run another receiver with the same token; local ownership cannot exclude another machine or profile. If exposed, reset the token in Discord. Pause the bot, choose **Replace token** for the same identity and resume after verification.
+The operator-controlled Pi profile stores the token, plaintext at rest, separately from bot policy. Do not run another receiver with the same token; local ownership cannot exclude another machine or profile. If exposed, reset the token in Discord. Pause the bot, choose **Replace token** for the same identity and resume after verification.
 
 - **Pause bot** keeps the assignment. Choose **Resume bot** to restart communication. **Disconnect bot** keeps the registration and permissions available for reuse.
 - Confirming a move replaces the assignment. The bot keeps its operator, senders, conversations and outgoing permissions; each Pi session keeps its history. Old buttons do not authorize a new assignment.

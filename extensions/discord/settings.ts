@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { BotStorageError, matchesBotOwner } from "../core/bot-ownership.ts";
+import { matchesBotOwner } from "../core/bot-ownership.ts";
 import { Inbox } from "../core/inbox.ts";
 import { ConfigError, object } from "../core/model.ts";
 import type { SessionRuntime } from "../core/session.ts";
@@ -361,7 +361,6 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
   } catch (error) {
     if (signal.aborted) return;
     if (error instanceof ConfigError) throw error;
-    if (error instanceof BotStorageError) throw new ConfigError(error.message);
     throw new ConfigError("Discord settings could not be completed. Check bot access, registration and assignment in /bot-config.");
   }
 }
