@@ -180,3 +180,27 @@ test('unsupported hard link is diagnosed without publishing the target', unixOnl
   } finally { mock.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(store.read('account-123'), undefined);
 });
+
+test('noncanonical agent path checks the actual containing directory of the base', unixOnly, t => {
+  // agentDir spelling: <root>/link/../agent where link -> <root>/exposed/sub.
+  // join() collapses it to <root>/agent/pi-bots, but stat follows the link:
+  // <root>/exposed/agent. The two spellings name different directories.
+  const root = fixture(t);
+  const exposed = join(root, 'exposed');
+  mkdirSync(join(exposed, 'sub'), { recursive: true });
+  mkdirSync(join(exposed, 'agent')); mkdirSync(join(root, 'agent'));
+  symlinkSync(join(exposed, 'sub'), join(root, 'link'));
+  const spelling = root + '/link/../agent'; // literal: join() would collapse the '..' lexically
+  // Actual containing dir <root>/agent is exposed (0755); the spelled path
+  // resolves to private <root>/exposed/agent. Broad base must be rejected.
+  chmodSync(join(root, 'agent'), 0o755); chmodSync(join(exposed, 'agent'), 0o700);
+  mkdirSync(join(root, 'agent', 'pi-bots')); chmodSync(join(root, 'agent', 'pi-bots'), 0o777);
+  const bad = new BotRegistry(spelling, 'telegram', valid);
+  assert.throws(() => bad.ensure(), (e: unknown) => e instanceof BotStorageError && e.reason === 'exposed-base');
+  assert.equal(existsSync(bad.root), false);
+  // Reverse: actual containing dir private, spelled target exposed -> accepted.
+  chmodSync(join(root, 'agent'), 0o700); chmodSync(join(exposed, 'agent'), 0o755);
+  const good = new BotRegistry(spelling, 'telegram', valid);
+  good.ensure();
+  assert.equal(lstatSync(good.root).mode & 0o777, 0o700);
+});

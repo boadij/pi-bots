@@ -17,7 +17,7 @@ export class BotOwnershipError extends Error {}
 export class BotLockCleanupError extends Error {
   constructor() { super('Bot runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }
 }
-export type BotStorageReason = 'invalid' | 'exposed-base' | 'exposed-provider' | 'access' | 'read-only' | 'no-space' | 'wrong-type' | 'flush' | 'enumeration' | 'unavailable' | 'may-changed' | 'unsupported-link';
+export type BotStorageReason = 'invalid' | 'exposed-base' | 'exposed-provider' | 'access' | 'read-only' | 'no-space' | 'wrong-type' | 'flush' | 'enumeration' | 'unavailable' | 'may-changed' | 'unsupported-link' | 'owner-mismatch';
 const storageMessages: Record<BotStorageReason, string> = {
   invalid: 'Bot account storage is invalid, unsafe or unavailable.',
   'exposed-base': 'Bot storage: pi-bots allows other writers and the profile is not private. Use a private local profile volume.',
@@ -31,6 +31,7 @@ const storageMessages: Record<BotStorageReason, string> = {
   unavailable: 'Bot storage is unavailable. Check the private profile volume, then retry.',
   'may-changed': 'Bot storage may have changed. Inspect it before retrying.',
   'unsupported-link': 'Bot storage does not support the required private claim. Use a local filesystem for the private profile volume.',
+  'owner-mismatch': 'Bot storage directory belongs to another OS user. Check the profile volume\'s user mapping.',
 };
 /** Safe, fixed-reason storage failure: never carries raw fs text, paths or contents. Distinct from BotOwnershipError. */
 export class BotStorageError extends Error {
@@ -67,7 +68,8 @@ function syncDirectory(path: string) {
 }
 
 /** Returns false only for a missing entry in read-only mode (absence, creating nothing). */
-function directory(path: string, kind: 'base' | 'provider', readOnly: boolean, agentDir?: string): boolean {
+function directory(path: string, kind: 'base' | 'provider', readOnly: boolean): boolean {
+  const parent = dirname(path);
   if (!readOnly) {
     let created = false;
     try { mkdirSync(path, { mode: 0o700 }); created = true; }
@@ -78,8 +80,8 @@ function directory(path: string, kind: 'base' | 'provider', readOnly: boolean, a
       try {
         // New base only: the agent dir may be a trusted profile alias; flush its real target.
         // Managed base/provider entries themselves are never resolved (lstat below rejects links).
-        const parent = kind === 'base' && agentDir !== undefined && process.platform !== 'win32' ? realpathSync(agentDir) : dirname(path);
-        syncDirectory(parent);
+        const flushParent = kind === 'base' && process.platform !== 'win32' ? realpathSync(parent) : parent;
+        syncDirectory(flushParent);
       } catch { throw storageError('flush'); } // Creation may have happened; never report this as a mkdir failure.
     }
   }
@@ -91,13 +93,13 @@ function directory(path: string, kind: 'base' | 'provider', readOnly: boolean, a
   }
   if (!stat.isDirectory()) throw storageError('wrong-type');
   if (process.platform !== 'win32') {
-    if (Number(stat.uid) !== effectiveUid()) throw storageError('invalid');
+    if (Number(stat.uid) !== effectiveUid()) throw storageError('owner-mismatch');
     if (kind === 'provider') { if ((stat.mode & 0o077n) !== 0n) throw storageError('exposed-provider'); }
     else if ((stat.mode & 0o022n) !== 0n) {
       // Exceptional path only: a broad owned base behind a private owned agent directory.
       let agentOk = false;
       try {
-        const agent = statSync(agentDir!, { bigint: true });
+        const agent = statSync(parent, { bigint: true });
         agentOk = agent.isDirectory() && Number(agent.uid) === effectiveUid() && (agent.mode & 0o077n) === 0n;
       } catch { agentOk = false; }
       if (!agentOk) throw storageError('exposed-base');
@@ -179,13 +181,11 @@ export function sameCredential(current: Credential, expected?: Credential) {
 
 export class BotRegistry {
   readonly #base: string;
-  readonly #agentDir: string;
   readonly root: string;
   readonly #validId: (id: unknown) => boolean;
   readonly #pathId: (id: string) => boolean;
 
   constructor(agentDir: string, provider: 'telegram' | 'discord' | 'slack', validId: (id: unknown) => boolean) {
-    this.#agentDir = agentDir;
     this.#base = join(agentDir, 'pi-bots');
     this.root = join(this.#base, provider);
     this.#validId = validId;
@@ -198,7 +198,7 @@ export class BotRegistry {
   }
 
   ensure(readOnly = false) {
-    if (!directory(this.#base, 'base', readOnly, this.#agentDir)) return;
+    if (!directory(this.#base, 'base', readOnly)) return;
     directory(this.root, 'provider', readOnly);
   }
 

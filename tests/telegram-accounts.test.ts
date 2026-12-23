@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsSync, { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -628,6 +629,31 @@ test('blocked Telegram storage reports one safe notice and opens no menu', { ski
   assert.equal(notices.length, 1);
   assert.match(notices[0], /allows other writers/);
   assert.doesNotMatch(notices[0], /fixture_agent/);
+  assert.ok(!notices[0].includes(f.dir));
+});
+
+test('Telegram storage owned by another OS user reports one safe notice and opens no menu', { skip: process.platform === 'win32' }, async t => {
+  const f = fixture(t);
+  f.accounts.list(); // create the private base/provider directories
+  const real = fsSync.lstatSync;
+  const mock = t.mock.method(fsSync, 'lstatSync', ((path: string, options?: { bigint?: boolean }) => {
+    const stat = real(path, { ...options, bigint: true }) as BigIntStats;
+    if (options?.bigint && path.endsWith('pi-bots')) {
+      return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: stat.uid + 1n });
+    }
+    return stat;
+  }) as typeof real);
+  syncBuiltinESMExports();
+  const notices: string[] = [];
+  const b = {
+    coordinator: { registry: () => f.accounts, bound: () => true },
+    ctx: { ui: { confirm: () => false, notify: (message: string) => { notices.push(message); } } },
+  } as unknown as SessionRuntime;
+  try {
+    await telegramSettings(async () => assert.fail('no menu should open'), b, new AbortController().signal);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /another OS user/);
   assert.ok(!notices[0].includes(f.dir));
 });
 
