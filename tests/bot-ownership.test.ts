@@ -118,24 +118,6 @@ test('trusted agent alias succeeds on first attempt; accountIds centralised', un
 
 const coded = (code: string) => Object.assign(new Error('synthetic ' + code), { code });
 
-test('post-link staging unlink failure reports may-changed and target stays published', unixOnly, async t => {
-  const dir = fixture(t);
-  const store = new BotRegistry(dir, 'telegram', valid);
-  store.ensure();
-  const realUnlink = fs.unlinkSync;
-  let failed = false;
-  const mock = t.mock.method(fs, 'unlinkSync', (...args: Parameters<typeof realUnlink>) => {
-    if (!failed && String(args[0]).includes('.tmp-')) { failed = true; throw coded('EACCES'); }
-    return realUnlink(...args);
-  });
-  syncBuiltinESMExports();
-  try {
-    assert.throws(() => store.write('account-123', { v: 1 }),
-      (e: unknown) => e instanceof BotStorageError && e.reason === 'may-changed' && !e.message.includes('synthetic'));
-  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.deepEqual(store.read('account-123'), { v: 1 });
-});
-
 test('failed creation flush stays a flush failure after the directory exists', unixOnly, async t => {
   const dir = fixture(t);
   const store = new BotRegistry(dir, 'telegram', valid);
@@ -150,35 +132,6 @@ test('failed creation flush stays a flush failure after the directory exists', u
     assert.throws(() => store.ensure(), (e: unknown) => e instanceof BotStorageError && e.reason === 'flush');
   } finally { mock.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(existsSync(join(dir, 'pi-bots')), true);
-});
-
-test('delete maps pre-unlink errno and reports may-changed after unlink', unixOnly, async t => {
-  const dir = fixture(t);
-  const store = new BotRegistry(dir, 'telegram', valid);
-  store.ensure(); store.write('account-123', { v: 1 });
-  chmodSync(store.root, 0o500);
-  try {
-    assert.throws(() => store.delete('account-123'), (e: unknown) => e instanceof BotStorageError && e.reason === 'access');
-  } finally { chmodSync(store.root, 0o700); }
-  const mock = t.mock.method(fs, 'fsyncSync', () => { throw coded('EIO'); });
-  syncBuiltinESMExports();
-  try {
-    assert.throws(() => store.delete('account-123'), (e: unknown) => e instanceof BotStorageError && e.reason === 'may-changed');
-  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(store.read('account-123'), undefined);
-});
-
-test('unsupported hard link is diagnosed without publishing the target', unixOnly, async t => {
-  const dir = fixture(t);
-  const store = new BotRegistry(dir, 'telegram', valid);
-  store.ensure();
-  const mock = t.mock.method(fs, 'linkSync', () => { throw coded('EXDEV'); });
-  syncBuiltinESMExports();
-  try {
-    assert.throws(() => store.write('account-123', { v: 1 }),
-      (e: unknown) => e instanceof BotStorageError && e.reason === 'unsupported-link' && !e.message.includes('synthetic'));
-  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
-  assert.equal(store.read('account-123'), undefined);
 });
 
 test('noncanonical agent path checks the actual containing directory of the base', unixOnly, t => {

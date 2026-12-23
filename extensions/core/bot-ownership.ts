@@ -17,7 +17,7 @@ export class BotOwnershipError extends Error {}
 export class BotLockCleanupError extends Error {
   constructor() { super('Bot runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }
 }
-export type BotStorageReason = 'invalid' | 'exposed-base' | 'exposed-provider' | 'access' | 'read-only' | 'no-space' | 'wrong-type' | 'flush' | 'enumeration' | 'unavailable' | 'may-changed' | 'unsupported-link' | 'owner-mismatch';
+export type BotStorageReason = 'invalid' | 'exposed-base' | 'exposed-provider' | 'access' | 'read-only' | 'no-space' | 'wrong-type' | 'flush' | 'enumeration' | 'unavailable' | 'may-changed' | 'owner-mismatch';
 const storageMessages: Record<BotStorageReason, string> = {
   invalid: 'Bot account storage is invalid, unsafe or unavailable.',
   'exposed-base': 'Bot storage: pi-bots allows other writers and the profile is not private. Use a private local profile volume.',
@@ -30,7 +30,6 @@ const storageMessages: Record<BotStorageReason, string> = {
   enumeration: 'Bot storage could not be listed. Check the profile directory permissions, then retry.',
   unavailable: 'Bot storage is unavailable. Check the private profile volume, then retry.',
   'may-changed': 'Bot storage may have changed. Inspect it before retrying.',
-  'unsupported-link': 'Bot storage does not support the required private claim. Use a local filesystem for the private profile volume.',
   'owner-mismatch': 'Bot storage directory belongs to another OS user. Check the profile volume\'s user mapping.',
 };
 /** Safe, fixed-reason storage failure: never carries raw fs text, paths or contents. Distinct from BotOwnershipError. */
@@ -235,15 +234,14 @@ export class BotRegistry {
         if (name === 'registry.lock') throw new RegistryBusy('Bot registry is busy; check local ownership if it persists.');
         throw new Error('Bot account or operation is already claimed.');
       }
-      if (!replace && (code === 'EMLINK' || code === 'EXDEV' || code === 'EOPNOTSUPP' || code === 'ENOTSUP')) throw storageError('unsupported-link');
-      throw storageError(errnoReason(error, 'unavailable'));
+      throw storageError();
     }
   }
 
   delete(name: string) {
     let removed = false;
     try { unlinkSync(join(this.root, name)); removed = true; syncDirectory(this.root); }
-    catch (error) { throw storageError(removed ? 'may-changed' : errnoReason(error, 'unavailable')); }
+    catch { throw storageError(removed ? 'may-changed' : 'invalid'); }
   }
 
   removeConfiguration(botId: string) {

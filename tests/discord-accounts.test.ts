@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, unlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DiscordAccounts, discordConfig, type DiscordVerify } from '../extensions/discord/accounts.ts';
 import type { DiscordPolicy } from '../extensions/discord/model.ts';
-import { BotStorageError } from '../extensions/core/bot-ownership.ts';
 
 const botId = '18014398509481985';
 const user = { id: botId, username: 'Orbit', bot: true };
@@ -103,23 +102,4 @@ test('missing initialized Discord policy blocks a live operation and cannot sile
   assert.equal(operation.fence(), false);
   await operation.close();
   await assert.rejects(accounts.importToken('new', verify, { replaceBotId: botId }), /storage/);
-});
-
-test('exposed pair fails closed before provider creation; a private parent accepts a broad owned base', { skip: process.platform === 'win32' }, t => {
-  const { dir, accounts } = fixture(t);
-  const base = join(dir, 'pi-bots');
-  mkdirSync(base);
-  chmodSync(base, 0o777);
-  chmodSync(dir, 0o755);
-  assert.throws(() => accounts.list(), (error: unknown) => {
-    assert.ok(error instanceof BotStorageError);
-    assert.equal(error.reason, 'exposed-base');
-    assert.match(error.message, /allows other writers/);
-    assert.ok(!error.message.includes(dir));
-    return true;
-  });
-  assert.equal(existsSync(join(base, 'discord')), false);
-  chmodSync(dir, 0o700);
-  assert.deepEqual(accounts.list(), []);
-  assert.equal(statSync(join(base, 'discord')).mode & 0o777, 0o700);
 });

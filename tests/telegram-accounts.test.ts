@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import fsSync, { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import fsSync, { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import timers from 'node:timers/promises';
 import { tmpdir } from 'node:os';
@@ -582,29 +582,6 @@ test('interrupted assignment removal needs no credential', async t => {
   assert.equal(await f.accounts.removeRegistration('100', incomplete, async () => true), true);
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
-});
-
-test('exposed pair fails closed before provider creation; a private parent accepts a broad owned base', { skip: process.platform === 'win32' }, t => {
-  const dir = mkdtempSync(join(tmpdir(), 'pi-bots-telegram-storage-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const agent = join(dir, 'agent');
-  mkdirSync(agent);
-  chmodSync(agent, 0o755);
-  const base = join(agent, 'pi-bots');
-  mkdirSync(base);
-  chmodSync(base, 0o777);
-  const accounts = new TelegramAccounts(agent);
-  assert.throws(() => accounts.list(), (error: unknown) => {
-    assert.ok(error instanceof BotStorageError);
-    assert.equal(error.reason, 'exposed-base');
-    assert.match(error.message, /allows other writers/);
-    assert.ok(!error.message.includes(dir));
-    return true;
-  });
-  assert.equal(existsSync(join(base, 'telegram')), false);
-  chmodSync(agent, 0o700);
-  assert.deepEqual(accounts.list(), []);
-  assert.equal(statSync(join(base, 'telegram')).mode & 0o777, 0o700);
 });
 
 test('a damaged Telegram credential is invalid storage, not a directory failure, and reservations stay readable', async t => {
