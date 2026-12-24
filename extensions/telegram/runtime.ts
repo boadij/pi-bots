@@ -27,6 +27,7 @@ import {
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
 import { generateAvatar } from "./avatar.ts";
+import { shuffleAvatar } from "../core/avatar.ts";
 import type { SessionRuntime, SessionCoordinator } from "../core/session.ts";
 import { prepareLocalFile, published, WritePreparationError, type AttachmentInput, type ReplyTransaction } from "../core/publication.ts";
 import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.ts";
@@ -285,10 +286,10 @@ function trackAvatar(run: TelegramRun, work: Promise<void>): Promise<void> {
   return work;
 }
 
-async function applyAvatar(operation: TelegramOperation, handle: string, fence: () => void, signal: AbortSignal) {
+async function applyAvatar(operation: TelegramOperation, handle: string, fence: () => void, signal: AbortSignal, shuffle = false) {
   fence();
   let bytes: Buffer;
-  try { bytes = generateAvatar(handle); }
+  try { bytes = shuffle ? shuffleAvatar() : generateAvatar(handle); }
   catch { throw new ConfigError("Telegram avatar generation failed. Install Pi Bots dependencies (npm ci in a checkout)."); }
   fence();
   try { await operation.client.setProfilePhoto(bytes, signal); }
@@ -317,7 +318,7 @@ function initialAvatar(b: SessionRuntime, accounts: TelegramAccounts, run: Teleg
   })());
 }
 
-export async function setTelegramAvatar(b: SessionRuntime, expected: BindingSnapshot, signal: AbortSignal) {
+export async function setTelegramAvatar(b: SessionRuntime, expected: BindingSnapshot, signal: AbortSignal, shuffle = false) {
   const accounts = b.coordinator.registry();
   const botId = expected.configuration.policy.botId;
   const active = b.state?.telegram?.active;
@@ -339,7 +340,7 @@ export async function setTelegramAvatar(b: SessionRuntime, expected: BindingSnap
     fence();
     const identity = await operation.client.getMe(cancel);
     if (identity.botId !== botId) throw new TelegramError("credential", true);
-    await applyAvatar(operation, identity.username, fence, cancel);
+    await applyAvatar(operation, identity.username, fence, cancel, shuffle);
   };
   if (run) {
     if (run.avatarTask) throw new ConfigError("Avatar update in progress. Try again shortly.");

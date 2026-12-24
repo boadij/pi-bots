@@ -5,10 +5,13 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { DiscordClient } from "../extensions/discord/discord.ts";
 import { discordControls } from "../extensions/discord/setup.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { discordSettings, type DiscordControls } from "../extensions/discord/settings.ts";
+import { generateDiscordAvatar } from "../extensions/discord/avatar.ts";
+import { renderAvatar } from "../extensions/core/avatar.ts";
 import { botVersion } from "../extensions/version.ts";
 import { configurationNotice, operationalStatus, renderStatus, statusDetails } from "../extensions/presentation.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
@@ -102,6 +105,21 @@ function fixture(views: ((component: Component) => void)[], answers: boolean[] =
   return { draft, controller, completions, ctx: { ui } as unknown as ExtensionContext };
 }
 
+const nodeCrypto = createRequire(import.meta.url)("node:crypto") as typeof import("node:crypto");
+const fixedShuffleUUID = "123e4567-e89b-12d3-a456-426614174000";
+// Only the shuffleAvatar caller draws the fixed UUID; every other randomUUID
+// caller (lock keys, temp names, revisions) keeps the real generator.
+function shuffleDraws(t: TestContext) {
+  let draws = 0;
+  const original = nodeCrypto.randomUUID;
+  const mocked = t.mock.method(nodeCrypto, "randomUUID", (...args: Parameters<typeof original>) => {
+    if (new Error().stack?.includes("shuffleAvatar")) { draws++; return fixedShuffleUUID as ReturnType<typeof original>; }
+    return original(...args);
+  });
+  syncBuiltinESMExports();
+  return { get draws() { return draws; }, restore() { mocked.mock.restore(); syncBuiltinESMExports(); } };
+}
+
 function discordSetup(t: TestContext, owner = true) {
   const dir = mkdtempSync(join(tmpdir(), "pi-discord-settings-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -135,7 +153,7 @@ function discordSetup(t: TestContext, owner = true) {
     if (action === "201") assert.match(rows.find(row => row.id === action)!.label, /Work › bot/);
     return action;
   }, b, controller.signal, controls);
-  return { run, accounts, prompts, completions, b, controls, allow() { accept = true; } };
+  return { run, accounts, prompts, completions, b, controls, allow() { accept = true; }, refuse() { accept = false; } };
 }
 
 test("Discord requires explicit scope with the operator; reconnect reuses grants but moves require approval", async t => {
@@ -255,6 +273,72 @@ test("Discord selection shows the name and bot settings retain the ID across res
   await discordSettings(selectSettingsAction, b, controller.signal, controls);
 });
 
+test("Discord shuffle avatar is adjacent, confirmed once, and reachable at constrained widths", async t => {
+  const { b, controls, allow, refuse, prompts, run } = discordSetup(t);
+  allow();
+  await run("import", "200", "201", "all");
+  const uploads: string[] = [];
+  controls.avatar = async (_snapshot, dataUri) => { uploads.push(dataUri); };
+  let editIds: string[] = [], editLabels: string[] = [];
+  const runAction = async (action: string) => {
+    const actions: (string | undefined)[] = [action];
+    await discordSettings(async (_ctx, _signal, _title, rows) => {
+      if (rows.some(row => row.id === "avatar")) { editIds = rows.map(row => row.id); editLabels = rows.map(row => row.label); }
+      return actions.shift();
+    }, b, new AbortController().signal, controls);
+  };
+  const expectedShuffle = renderAvatar(fixedShuffleUUID);
+  const draws = shuffleDraws(t);
+  try {
+    await runAction("shuffle-avatar");
+    const at = editIds.indexOf("avatar");
+    assert.ok(at >= 0);
+    assert.equal(editIds[at + 1], "shuffle-avatar");
+    assert.equal(editLabels[at + 1], "Shuffle avatar");
+    assert.equal(draws.draws, 1);
+    assert.equal(uploads.length, 1);
+    assert.deepEqual([...Buffer.from(uploads[0]!.replace(/^data:image\/jpeg;base64,/, ""), "base64").subarray(0, 2)], [0xff, 0xd8]);
+    assert.ok(Buffer.from(uploads[0]!.replace(/^data:image\/jpeg;base64,/, ""), "base64").equals(expectedShuffle));
+    assert.match(prompts.at(-1)!, /Bot · #101/);
+    assert.match(prompts.at(-1)!, /random/);
+    refuse();
+    await runAction("shuffle-avatar");
+    assert.equal(draws.draws, 1, "a declined shuffle must not draw");
+    assert.equal(uploads.length, 1, "a declined shuffle must not upload");
+    allow();
+    await runAction("avatar");
+    assert.equal(draws.draws, 1, "the default avatar must not draw");
+    assert.equal(uploads.length, 2);
+    assert.equal(uploads[1], "data:image/jpeg;base64," + generateDiscordAvatar("101").toString("base64"));
+    assert.doesNotMatch(prompts.at(-1)!, /random/);
+  } finally { draws.restore(); }
+  const view = (component: Component) => {
+    const advanceTo = (expected: RegExp) => {
+      for (let step = 0; step < 12; step++) {
+        const at60 = stripVTControlCharacters(component.render(60).join("\n"));
+        if (expected.test(at60)) {
+          assert.match(at60, /Bot · #101/);
+          assert.match(stripVTControlCharacters(component.render(100).join("\n")), expected);
+          return;
+        }
+        keys(down)(component);
+      }
+      assert.fail("avatar row not reachable at constrained height: " + expected);
+    };
+    advanceTo(/Generate π avatar/);
+    advanceTo(/Shuffle avatar/);
+    for (const width of [60, 100, 32]) {
+      const screen = stripVTControlCharacters(component.render(width).join("\n"));
+      assert.match(screen, /Bot · #101/);
+      assert.match(screen, /Shuffle avatar/);
+    }
+    keys(esc)(component);
+  };
+  const { ctx, controller } = fixture([view], [], 12);
+  Object.assign(b.ctx.ui, { custom: ctx.ui.custom });
+  await discordSettings(selectSettingsAction, b, controller.signal, controls);
+});
+
 test("A live Discord assignment is not listening until READY; reconnection does not hide coverage limitations", () => {
   let ready = false;
   const b = { github: {}, telegram: {}, holds: new Map(),
@@ -350,6 +434,58 @@ test("Outgoing feedback blocks typing and files without clearing their settings"
   assert.match(prompts[1], /typing for work started elsewhere/i);
   assert.match(prompts[1], /local file permission/i);
   assert.deepEqual(saved, [{ ...config, writesEnabled: true }, config]);
+});
+
+test("Telegram shuffle avatar sits beside the default, cancels without writing, and stays readable when resized", async t => {
+  const { b, config, prompts } = telegramAccess();
+  const actions: (string | undefined)[] = [config.botId, "shuffle-avatar"];
+  const menus: { id: string; label: string }[][] = [];
+  const draws = shuffleDraws(t);
+  try {
+    await telegramSettings(async (_ctx, _signal, _title, rows) => {
+      if (rows.some(row => row.id === "avatar")) menus.push(rows.map(({ id, label }) => ({ id, label })));
+      return actions.shift();
+    }, b, new AbortController().signal);
+  } finally { draws.restore(); }
+  assert.equal(draws.draws, 0, "a declined shuffle must not draw");
+  const menu = menus[0]!;
+  const at = menu.findIndex(row => row.id === "avatar");
+  assert.ok(at >= 0);
+  assert.deepEqual(menu[at + 1], { id: "shuffle-avatar", label: "Shuffle avatar" });
+  assert.equal(prompts.length, 1, "the fixture declines the first confirmation, so no avatar write is attempted");
+  assert.match(prompts[0]!, /random/);
+  let completed = 0;
+  const view = (component: Component) => {
+    const advanceTo = (expected: RegExp) => {
+      for (let step = 0; step < 12; step++) {
+        const at60 = stripVTControlCharacters(component.render(60).join("\n"));
+        if (expected.test(at60)) {
+          assert.match(at60, /Telegram/);
+          assert.match(at60, /@Review_bot/);
+          const at100 = stripVTControlCharacters(component.render(100).join("\n"));
+          assert.match(at100, expected);
+          assert.match(at100, /@Review_bot/);
+          return;
+        }
+        keys(down)(component);
+      }
+      assert.fail("avatar row not reachable at constrained height: " + expected);
+    };
+    advanceTo(/Set Pi Bots avatar/);
+    advanceTo(/Shuffle avatar/);
+    for (const width of [60, 100, 32]) {
+      const screen = stripVTControlCharacters(component.render(width).join("\n"));
+      assert.match(screen, /Telegram/);
+      assert.match(screen, /@Review_bot/);
+      assert.match(screen, /Shuffle avatar/);
+    }
+    completed++;
+    keys(esc)(component);
+  };
+  const { ctx, controller } = fixture([keys(enter), view, keys(esc)], [], 12);
+  Object.assign(b.ctx.ui, { custom: ctx.ui.custom });
+  await telegramSettings(selectSettingsAction, b, controller.signal);
+  assert.equal(completed, 1, "the resized Telegram bot menu assertions must run to completion");
 });
 
 test("Disconnected Telegram settings edit only registered policy and become read-only after a move", async t => {

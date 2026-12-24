@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { shuffleAvatar } from "../core/avatar.ts";
 import { matchesBotOwner } from "../core/bot-ownership.ts";
 import { Inbox } from "../core/inbox.ts";
 import { ConfigError, object } from "../core/model.ts";
@@ -263,6 +264,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
       { id: "senders", label: "Additional senders", value: String(p.senderIds.length) + " ›", description: "Operator #" + p.operatorId },
       ...keys.map(id => ({ id, label: switches[id][0], description: switches[id][1], value: p[id] ? "Allowed" : "Blocked" })),
       { id: "avatar", label: "Generate π avatar" },
+      { id: "shuffle-avatar", label: "Shuffle avatar" },
       { id: "toggle", label: active ? "Pause bot" : "Resume bot" },
       ...(!active ? [{ id: "token", label: "Replace token" }] : []),
       { id: "disconnect", label: "Disconnect bot" },
@@ -279,9 +281,12 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
         next = { ...p, channels: p.channels.filter(c => c.channelId !== id) };
       }
     } else if (action === "senders") next = await senders(s, p);
-    else if (action === "avatar") {
-      if (await confirm("Replace avatar for " + label(s) + "?", "Overwrite the current Discord profile picture with a generated π avatar.")) {
-        await controls.avatar(s, "data:image/jpeg;base64," + generateDiscordAvatar(s.botId).toString("base64"));
+    else if (action === "avatar" || action === "shuffle-avatar") {
+      const shuffle = action === "shuffle-avatar";
+      if (await confirm("Replace avatar for " + label(s) + "?", shuffle
+        ? "Overwrite the current Discord profile picture with a new random generated π avatar."
+        : "Overwrite the current Discord profile picture with a generated π avatar.")) {
+        await controls.avatar(s, "data:image/jpeg;base64," + (shuffle ? shuffleAvatar() : generateDiscordAvatar(s.botId)).toString("base64"));
       }
     } else if (action === "toggle") {
       if (active) await coordinator.pauseBinding(b, signal, "discord");
