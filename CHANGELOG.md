@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.17.0](https://github.com/boadij/pi-bots/compare/v0.16.0...v0.17.0) (2026-12-24)
+
+
+### Features
+
+* expand bot names, soften avatar backgrounds and add shuffle ([#200](https://github.com/boadij/pi-bots/issues/200)) ([ae9cf52](https://github.com/boadij/pi-bots/commit/ae9cf5264ac6c24f9ac288ce6f62a189cdfd4683))
+
+
+### Fixes
+
+* check actual bot storage parent and explain owner mismatch ([6adec29](https://github.com/boadij/pi-bots/commit/6adec29b1599fde2424face7d33df222f363d47b))
+* respect operator-managed bot profile permissions ([6f853d2](https://github.com/boadij/pi-bots/commit/6f853d26ae2780495b9c66dd7c77b5b984cd7f73))
+* respect operator-managed bot profile permissions ([#199](https://github.com/boadij/pi-bots/issues/199)) ([4ead8cd](https://github.com/boadij/pi-bots/commit/4ead8cd21a20479ae72cc4840b7f8105b2455ffe))
+* support private-parent bot storage and explain storage failures ([fcf5186](https://github.com/boadij/pi-bots/commit/fcf5186b5a05f1795e3e59a68e5359467f0ca91c))
+
+
+### Refactoring
+
+* trim expanded bot storage diagnostics and duplicate tests ([df19576](https://github.com/boadij/pi-bots/commit/df1957681c40371b5395fb9efb2064c46eccd2b0))
+
+
+### Documentation
+
+* restore AGENTS.md code map to main ([d1d7f9d](https://github.com/boadij/pi-bots/commit/d1d7f9dd554bd5845bebf9e0e47f82d18e282e86))
+
+
+### Other Changes
+
+* **deps:** update dependency oxlint to v1.99.0 ([#194](https://github.com/boadij/pi-bots/issues/194)) ([8643a51](https://github.com/boadij/pi-bots/commit/8643a51b7aaab67b976310f37298cc4d9d7e89ba))
+* **deps:** update pi sdk to v1.11.0 ([#196](https://github.com/boadij/pi-bots/issues/196)) ([84e0082](https://github.com/boadij/pi-bots/commit/84e008259edffcd496a1d2c1293418cd5e1fdeb7))
+
 ## [0.16.0](https://github.com/boadij/pi-bots/compare/v0.15.1...v0.16.0) (2026-12-20)
 
 
