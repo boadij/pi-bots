@@ -5,10 +5,13 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { DiscordClient } from "../extensions/discord/discord.ts";
 import { discordControls } from "../extensions/discord/setup.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { discordSettings, type DiscordControls } from "../extensions/discord/settings.ts";
+import { generateDiscordAvatar } from "../extensions/discord/avatar.ts";
+import { renderAvatar } from "../extensions/core/avatar.ts";
 import { botVersion } from "../extensions/version.ts";
 import { configurationNotice, operationalStatus, renderStatus, statusDetails } from "../extensions/presentation.ts";
 import type { SessionRuntime } from "../extensions/core/session.ts";
@@ -135,7 +138,7 @@ function discordSetup(t: TestContext, owner = true) {
     if (action === "201") assert.match(rows.find(row => row.id === action)!.label, /Work › bot/);
     return action;
   }, b, controller.signal, controls);
-  return { run, accounts, prompts, completions, b, controls, allow() { accept = true; } };
+  return { run, accounts, prompts, completions, b, controls, allow() { accept = true; }, refuse() { accept = false; } };
 }
 
 test("Discord requires explicit scope with the operator; reconnect reuses grants but moves require approval", async t => {
@@ -253,6 +256,39 @@ test("Discord selection shows the name and bot settings retain the ID across res
   await discordSettings(selectSettingsAction, b, controller.signal, controls);
   identity.botId = "999";
   await discordSettings(selectSettingsAction, b, controller.signal, controls);
+});
+
+test("Discord shuffle avatar uploads once when accepted and not when declined", async t => {
+  const { controls, allow, refuse, prompts, run } = discordSetup(t);
+  allow();
+  await run("import", "200", "201", "all");
+  const uploads: string[] = [];
+  controls.avatar = async (_snapshot, dataUri) => { uploads.push(dataUri); };
+  refuse();
+  await run("shuffle-avatar");
+  assert.deepEqual(uploads, []);
+  allow();
+  const nodeCrypto = createRequire(import.meta.url)("node:crypto") as typeof import("node:crypto");
+  const generated: string[] = [];
+  const original = nodeCrypto.randomUUID;
+  const mocked = t.mock.method(nodeCrypto, "randomUUID", (...args: Parameters<typeof original>) => {
+    const value = original(...args);
+    generated.push(value);
+    return value;
+  });
+  syncBuiltinESMExports();
+  try {
+    await run("shuffle-avatar");
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(uploads.length, 1);
+  assert.ok(generated.some(uuid => uploads[0] === "data:image/jpeg;base64," + renderAvatar(uuid).toString("base64")));
+  assert.match(prompts.at(-1)!, /Bot · #101/);
+  await run("avatar");
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[1], "data:image/jpeg;base64," + generateDiscordAvatar("101").toString("base64"));
 });
 
 test("A live Discord assignment is not listening until READY; reconnection does not hide coverage limitations", () => {

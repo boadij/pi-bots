@@ -1,5 +1,5 @@
 import { createRequire } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 
 const palette = ['f8f2e9','b978ed','35aff0','ff8429','71eac0','288df1','98f5ef','fa59a6','ffca25'];
@@ -97,8 +97,8 @@ const white: Rgb = [255,255,255];
 
 function windowsScene(x: number, y: number): Rgb {
   if (Math.abs(x) < 11 || Math.abs(y) < 11) return [229,254,255];
-  if (x < 0) return y < 0 ? [127,210,239] : [61,126,198];
-  return y < 0 ? [85,164,230] : [42,78,157];
+  if (x < 0) return y < 0 ? [144,216,241] : [88,144,206];
+  return y < 0 ? [109,177,234] : [72,103,171];
 }
 
 // Lightweight frost wallpaper; no Apple icon and no full-size buffers.
@@ -118,22 +118,22 @@ function linuxScene(x: number, y: number, sin: number): Rgb {
   const q = x + Math.min(0, sin*128);
   // Bounded prompt check: the strokes and underscore cannot reach outside this box.
   if (q > -70 && q < 65 && y > 165 && y < 240 && (stroke(q,y,-51,181,-24,202,9) || stroke(q,y,-24,202,-51,223,9) || (-4 < q && q < 52 && 210 < y && y < 226))) return [239,255,246];
-  if (y > 124) return [13,26,54];
+  if (y > 124) return [63,67,74];
   if (y < -96-.36*x) return [181,250,255];
   if (y < -24-.36*x) return [73,221,236];
-  return [22,154,192];
+  return [108,191,213];
 }
 
 const dockerBubbles: Array<[number, number, number]> = [[-194,62,41],[-218,-13,22],[102,-169,43],[45,-218,20]];
 const dockerHull: number[][] = [[-86,3],[86,3],[59,33],[-60,33]];
 function dockerScene(x: number, y: number, sinA: number, sinB: number): Rgb {
-  let color: Rgb = [22,57,104];
-  if (y > 50+19*sinA) color = [50,137,205];
-  if (y > 108+25*sinB) color = [39,90,189];
+  let color: Rgb = [184,221,248];
+  if (y > 50+19*sinA) color = [117,194,238];
+  if (y > 108+25*sinB) color = [72,143,214];
   for (const [cx,cy,r] of dockerBubbles) {
     if ((x-cx)**2+(y-cy)**2 < r*r) {
       const hx = cx-.29*r, hy = cy-.32*r;
-      color = (x-hx)**2+(y-hy)**2 < (.32*r)**2 ? [255,251,240] : [111,213,242];
+      color = (x-hx)**2+(y-hy)**2 < (.32*r)**2 ? [255,251,240] : [86,181,231];
     }
   }
   // Three cargo blocks above a tapered hull in the lower water.
@@ -158,6 +158,10 @@ for (const [a,b,c] of [
     const t=i/16, u=1-t;
     tuxBody.push(p.map((v,j)=>u**3*v+3*u*u*t*a[j]+3*u*t*t*b[j]+t**3*c[j]));
   }
+}
+
+export function shuffleAvatar(): Buffer {
+  return renderAvatar(randomUUID());
 }
 
 export function renderAvatar(seed: string, environment: AvatarEnvironment = detectEnvironment()): Buffer {

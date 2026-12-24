@@ -518,7 +518,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (state.telegram.active && !b.telegram.run && telegramReady(state)) rows.push({ id: "retry", label: "Retry connection" });
           if (state.telegram.active || telegramReady(state)) rows.push({ id: "lifecycle", label: state.telegram.active ? "Pause bot" : "Resume bot", description: "Control receiving and sending through this bot; keep configuration and history." });
         }
-        if (snapshot && state.telegram.activatedAt) rows.push({ id: "avatar", label: "Set Pi Bots avatar", description: "Generate a profile picture from this bot’s handle and this device’s coarse environment." });
+        if (snapshot && state.telegram.activatedAt) {
+          rows.push({ id: "avatar", label: "Set Pi Bots avatar", description: "Generate a profile picture from this bot’s handle and this device’s coarse environment." });
+          rows.push({ id: "shuffle-avatar", label: "Shuffle avatar", description: "Generate a random profile picture and replace the current one." });
+        }
         if (!lock) rows.push({ id: "replace", label: "Replace bot token", description: "Verify a new token for this same Telegram bot." });
         if (snapshot) rows.push({ id: "disconnect", label: "Disconnect bot", description: "Stop listening; keep the registered bot and history." });
         rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Disconnect and remove the local token and settings, not the Telegram bot or history." });
@@ -598,8 +601,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             await saveAccess(latest => ({ ...latest, writesEnabled: enable }));
           }
         }
-        if (action === "avatar" && snapshot && await confirm("Set avatar for " + name + "?", "Replaces the current Telegram profile picture, if any.")) {
-          await setTelegramAvatar(b, snapshot, signal);
+        if ((action === "avatar" || action === "shuffle-avatar") && snapshot && await confirm(
+          action === "shuffle-avatar" ? "Shuffle avatar for " + name + "?" : "Set avatar for " + name + "?",
+          action === "shuffle-avatar" ? "Replaces the current Telegram profile picture, if any, with a new random design." : "Replaces the current Telegram profile picture, if any.")) {
+          await setTelegramAvatar(b, snapshot, signal, action === "shuffle-avatar");
           guard();
           ctx.ui.notify("Telegram profile picture set.", "info");
         }
