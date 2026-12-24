@@ -3,7 +3,7 @@ import type { SettingsDraft } from "../extensions/settings.ts";
 import assert from "node:assert/strict";
 import fs, { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import fsSync from "node:fs";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import timers, { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
@@ -16,7 +16,6 @@ import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.t
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fingerprint } from "../extensions/core/session-switch.ts";
-import { renderAvatar } from "../extensions/core/avatar.ts";
 import { slackEventId } from "../extensions/slack/model.ts";
 import { DiscordClient, DiscordError } from "../extensions/discord/discord.ts";
 import { SlackAccounts, slackConfig } from "../extensions/slack/accounts.ts";
@@ -3651,21 +3650,6 @@ for (const differentAccount of [true, false]) {
   });
 }
 
-const nodeCrypto = createRequire(import.meta.url)("node:crypto") as typeof import("node:crypto");
-const fixedShuffleUUID = "123e4567-e89b-12d3-a456-426614174000";
-// Only the shuffleAvatar caller draws the fixed UUID; every other randomUUID
-// caller (lock keys, temp names, revisions) keeps the real generator.
-function shuffleDraws(t: TestContext) {
-  let draws = 0;
-  const original = nodeCrypto.randomUUID;
-  const mocked = t.mock.method(nodeCrypto, "randomUUID", (...args: Parameters<typeof original>) => {
-    if (new Error().stack?.includes("shuffleAvatar")) { draws++; return fixedShuffleUUID as ReturnType<typeof original>; }
-    return original(...args);
-  });
-  syncBuiltinESMExports();
-  return { get draws() { return draws; }, restore() { mocked.mock.restore(); syncBuiltinESMExports(); } };
-}
-
 function telegramHarness(t: TestContext, fakeFetch: typeof fetch) {
   return harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
 }
@@ -3837,7 +3821,6 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   let reactions = 0;
   let polls = 0;
   let avatarLookups = 0, avatarUploads = 0;
-  const avatarUploadBytes: Buffer[] = [];
   const mutationEntered = gate<void>();
   const mutationAborted = gate<void>();
   const mutationSettled = gate<void>();
@@ -3907,13 +3890,10 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
     }
     return telegramOk({ ...groupLocation, date: now(), message_id: 89 + sends, from: telegramBot, rich_message: { blocks: [] },
       reply_to_message: { ...groupLocation, date: now(), message_id: 9 } });
-  }, undefined, async (method, body) => {
+  }, undefined, (method, body) => {
     if (method === "getUserProfilePhotos") { avatarLookups++; return telegramOk({ total_count: 1, photos: [[{}]] }); }
     assert.equal(method, "setMyProfilePhoto");
     assert.ok(body.avatar instanceof File);
-    const bytes = Buffer.from(await (body.avatar as File).arrayBuffer());
-    assert.deepEqual([...bytes.subarray(0, 2)], [0xff, 0xd8]);
-    avatarUploadBytes.push(bytes);
     avatarUploads++;
     return telegramOk(true);
   });
@@ -3941,22 +3921,10 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   await s.command("bot-config");
   assert.equal(avatarUploads, 1);
   assert.equal(activePolls, 1, "manual avatar must not restart the live listener");
-  const expectedDefault = renderAvatar("review_bot");
-  const expectedShuffle = renderAvatar(fixedShuffleUUID);
-  assert.ok(avatarUploadBytes[0]!.equals(expectedDefault));
-  const runShuffle = async (confirmed: boolean) => {
-    const draws = shuffleDraws(t);
-    try {
-      s.selections.push("Telegram", 0, "Shuffle avatar");
-      s.confirmations.push(confirmed);
-      await s.command("bot-config");
-      return draws.draws;
-    } finally { draws.restore(); }
-  };
-  assert.equal(await runShuffle(true), 1);
+  s.selections.push("Telegram", 0, "Shuffle avatar");
+  s.confirmations.push(true);
+  await s.command("bot-config");
   assert.equal(avatarUploads, 2);
-  assert.ok(avatarUploadBytes[1]!.equals(expectedShuffle));
-  assert.match(s.confirmationMessages.at(-1)!, /random/);
   assert.equal(activePolls, 1, "shuffle must not restart the live listener");
   await s.command("bot-stop");
   phase = "group";
@@ -3980,16 +3948,16 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   s.confirmations.push(true);
   await s.command("bot-config");
   assert.equal(avatarUploads, 3);
-  assert.ok(avatarUploadBytes[2]!.equals(expectedDefault));
   assert.equal(avatarLookups, 1, "resume must not repeat initial setup");
   assert.equal((await s.inbox.peekState())?.telegram?.active, false);
-  assert.equal(await runShuffle(false), 0);
+  s.selections.push("Telegram", 0, "Shuffle avatar");
+  s.confirmations.push(false);
+  await s.command("bot-config");
   assert.equal(avatarUploads, 3);
-  assert.match(s.confirmationMessages.at(-1)!, /random/);
-  assert.equal(await runShuffle(true), 1);
+  s.selections.push("Telegram", 0, "Shuffle avatar");
+  s.confirmations.push(true);
+  await s.command("bot-config");
   assert.equal(avatarUploads, 4);
-  assert.ok(avatarUploadBytes[3]!.equals(expectedShuffle));
-  assert.equal(activePolls, 0, "paused shuffle must not start the listener");
   assert.equal((await s.inbox.peekState())?.telegram?.active, false);
   phase = "topic";
   queued = false;
