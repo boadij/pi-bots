@@ -1026,6 +1026,72 @@ test("GitHub feedback bounds preflight and mutation failures across restart with
   assert.equal((await s.state())!.messages["edit:action"].status, "delivered");
 });
 
+for (const reopen of [false, true]) {
+  test("GitHub feedback retries short quota failures with a long discovery interval: " + (reopen ? "reopened" : "uninterrupted"), async t => {
+    const clock = pollClock(t);
+    const started = Date.now();
+    const providerRetryAt = started + 30_000;
+    const retryAt = started + 60_000;
+    const discoveryAt = started + 1_200_000;
+    const scans: number[] = [];
+    const verifications: number[] = [];
+    const accountChecks: number[] = [];
+    const h = await harness(t, async () => { scans.push(Date.now()); return noMessages; },
+      async () => { accountChecks.push(Date.now()); return account; }, undefined, undefined, {
+      ...feedbackTransport,
+      async verifyTarget(...args) {
+        verifications.push(Date.now());
+        if (verifications.length === 1) throw new GithubError("limited", 429, providerRetryAt);
+        return feedbackTransport.verifyTarget(...args);
+      },
+    });
+    const id = "feedback-short-quota";
+    const s = h.session(id);
+    const saved = state(id, s.file, true);
+    saved.github.config.pollIntervalSeconds = 1200;
+    await confirmOnDisk(s, saved, original("confirmed"));
+    await s.inbox.saveState(saved);
+    const eyes = async () => (await s.state())!.messages.confirmed.feedback!.eyes;
+    await s.start();
+    await clock.scheduled();
+    assert.deepEqual(await eyes(), { status: "queued", recovery: {
+      attempts: 1, firstAttemptAt: new Date(started).toISOString(), retryAt: new Date(retryAt).toISOString(),
+    } });
+    assert.deepEqual(scans, []);
+
+    if (reopen) {
+      await s.shutdown();
+      await clock.tick(providerRetryAt - retryAt); // Reopen when the provider cooldown ends.
+      await s.start();
+      await clock.scheduled();
+      await s.command("bot-status");
+      assert.match(s.notifications.at(-1) ?? "", /Delivery feedback retrying: 1/);
+    }
+
+    if (!reopen) {
+      await clock.tick(providerRetryAt - retryAt - 1);
+      await clock.scheduled();
+      assert.deepEqual(accountChecks, [started]);
+    }
+    await clock.tick(-1);
+    await clock.scheduled();
+    assert.deepEqual(verifications, [started]);
+    const scansBeforeRetry = [...scans];
+    if (!reopen) assert.deepEqual(scansBeforeRetry, []);
+    await clock.tick();
+    await clock.scheduled();
+    assert.deepEqual(verifications, [started, retryAt + 999]);
+    assert.deepEqual(await eyes(), { status: "applied", accountId: account.id });
+    assert.deepEqual(scans, scansBeforeRetry);
+    if (!reopen) {
+      await clock.tick();
+      await clock.scheduled();
+      assert.equal(scans[0], discoveryAt);
+    }
+    assert.equal(h.sent.length, 0);
+  });
+}
+
 test("GitHub feedback preserves a crash reservation and a provider cooldown beyond the recovery window", async t => {
   const clock = pollClock(t);
   const started = Date.now();

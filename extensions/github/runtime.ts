@@ -344,7 +344,8 @@ export function startPoll(b: SessionRuntime) {
   let failures = 0;
   let maintenanceDue = 0;
   let feedbackRequested = false;
-  let cooldownUntil = 0;
+  let cooldownUntil = 0; // Discovery/reaction backoff, including poll cadence.
+  let feedbackCooldownUntil = 0;
   const { config } = githubState(b)!.github;
   const primary = config.pollIntervalSeconds * 1000;
   const discovery = config.repositories.map(repo => ({ repo, entries: groups.flatMap(([group, kinds, nested]) => {
@@ -683,7 +684,7 @@ export function startPoll(b: SessionRuntime) {
         const action = record.feedback?.[kind];
         if (!action || action.status === "applied" || ineligibleFeedback.get(action) === state.replies || !matchesFeedbackConfig(record, kind, config) ||
             (action.status === "attempted" && action.accountId !== account.id)) continue;
-        const decision = githubFeedbackDecision(action, now, cooldownUntil);
+        const decision = githubFeedbackDecision(action, now, feedbackCooldownUntil);
         if ("due" in decision) candidates.set(kind + ":" + record.messageId, { record, kind, action, due: decision.due });
       }
     }
@@ -711,7 +712,7 @@ export function startPoll(b: SessionRuntime) {
       feedbackQueue.delete(key);
       feedbackQueue.add(key);
       const { record: r, kind, action } = candidates.get(key)!;
-      const decision = githubFeedbackDecision(action, Date.now(), cooldownUntil);
+      const decision = githubFeedbackDecision(action, Date.now(), feedbackCooldownUntil);
       if (!("due" in decision) || decision.due > Date.now()) continue;
       const reservationKey = kind + ":" + r.deliveryId;
       const exactRecord = (expected: FeedbackAction) =>
@@ -815,19 +816,22 @@ export function startPoll(b: SessionRuntime) {
     b.github.pollTimer.unref();
   }
 
+  const nextAfterFailure = () => Math.min(cooldownUntil, feedbackDeadline());
+
   b.github.wakeFeedback = () => {
     if (!live()) return;
     feedbackRequested = true;
     // Re-arm an idle coordinator, but never start a second concurrent tick.
     if (b.github.pollTimer) {
       clearTimeout(b.github.pollTimer);
-      arm(cooldownUntil || Date.now());
+      arm(cooldownUntil ? nextAfterFailure() : Date.now());
     }
   };
   async function tick() {
     if (!live()) return;
     b.github.pollTimer = undefined;
-    if (Date.now() < cooldownUntil) { arm(cooldownUntil); return; }
+    const discoveryReady = Date.now() >= cooldownUntil;
+    if (!discoveryReady && Date.now() < feedbackDeadline()) { arm(nextAfterFailure()); return; }
     syncReactionQueue();
     const { account, accountLogin, activatedAt, priorScopes } = githubState(b)!.github;
     // REST's since is exclusive; admission still applies the inclusive cutoff.
@@ -854,9 +858,10 @@ export function startPoll(b: SessionRuntime) {
     };
     const ownsAuthError = () => live() && b.github.authEpoch === authEpoch + Number(fenced);
     let feedbackQuota = 0;
-    const pollCooldown = (error: unknown) => Math.max(
-      Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures, 5)),
+    const providerDeadline = (error: unknown) => Math.max(
       (error instanceof GithubError ? error.retryAt : undefined) ?? 0, context.retryAt ?? 0);
+    const pollCooldown = (error: unknown) => Math.max(
+      Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures, 5)), providerDeadline(error));
     try {
       if (pinnedEpoch !== authEpoch) {
         pinned = undefined;
@@ -899,17 +904,20 @@ export function startPoll(b: SessionRuntime) {
       b.coordinator.schedulePump(b);
       const maintenance = feedbackRequested || Date.now() >= Math.min(maintenanceDue, feedbackDeadline());
       const runFeedbackFirst = feedbackFirst;
-      feedbackFirst = !feedbackFirst;
+      if (discoveryReady) feedbackFirst = !feedbackFirst;
       // Alternate ordering so a sweep that exhausts this tick's quota does not always go first.
       const runReactionsFirst = reactionsFirst;
-      reactionsFirst = !reactionsFirst;
+      if (discoveryReady) reactionsFirst = !reactionsFirst;
       const maintain = async () => {
         feedbackRequested = false;
-        await pollFeedback(operation, error => feedbackQuota = pollCooldown(error));
-        if (checkTurn()) maintenanceDue = Date.now() + primary;
+        await pollFeedback(operation, error => {
+          feedbackQuota = pollCooldown(error);
+          return Math.max(feedbackCooldownUntil, providerDeadline(error));
+        });
+        if (checkTurn() && discoveryReady) maintenanceDue = Date.now() + primary;
       };
       // ponytail: bounded serial reaction slices; long discovery sweeps may delay coverage.
-      let budget = reactionBatch;
+      let budget = discoveryReady ? reactionBatch : 0;
       const respectQuota = () => {
         if (context.retryAt !== undefined) throw new GithubError("GitHub rate limit", 429, context.retryAt);
       };
@@ -922,9 +930,9 @@ export function startPoll(b: SessionRuntime) {
       };
       if (maintenance && runFeedbackFirst) await maintain();
       if (!checkTurn()) return;
-      if (runReactionsFirst) await react();
+      if (runReactionsFirst && budget > 0) await react();
       if (!checkTurn()) return;
-      for (const { repo, entries } of discovery) {
+      for (const { repo, entries } of discoveryReady ? discovery : []) {
         const now = Date.now();
         const ready = entries.filter(({ key }) => groupDue(key) <= now);
         if (!ready.length) continue;
@@ -1010,9 +1018,12 @@ export function startPoll(b: SessionRuntime) {
         if (!await react()) break;
       }
       if (!checkTurn()) return;
-      failures = 0;
-      cooldownUntil = 0;
-      b.github.problem = undefined;
+      feedbackCooldownUntil = 0;
+      if (discoveryReady) {
+        failures = 0;
+        cooldownUntil = 0;
+        b.github.problem = undefined;
+      }
     } catch (error) {
       if (!live()) return;
       // An optional quota response still applies if the mandatory recheck also failed.
@@ -1027,7 +1038,10 @@ export function startPoll(b: SessionRuntime) {
       b.github.problem = rateLimited
         ? { kind: "retrying", label: "waiting to retry", detail: "GitHub rate limit; waiting to retry." }
         : { kind: "retrying", detail: "GitHub polling failed; incomplete scans will retry from their checkpoint." };
-      cooldownUntil = feedbackQuota || pollCooldown(error);
+      cooldownUntil = Math.max(cooldownUntil, feedbackQuota || pollCooldown(error));
+      // Quota blocks all provider calls until its deadline; the remaining
+      // polling backoff only delays discovery and reaction scans.
+      feedbackCooldownUntil = providerDeadline(error) || cooldownUntil;
       failures++;
     }
     if (!live()) return;
@@ -1036,7 +1050,7 @@ export function startPoll(b: SessionRuntime) {
     b.coordinator.status(b);
     let next = Math.min(otherDeadline(), feedbackDeadline());
     for (const [id, work] of queue) if (queuedTarget(id)) next = Math.min(next, work.due);
-    arm(cooldownUntil || next);
+    arm(cooldownUntil ? nextAfterFailure() : next);
   }
   void tick();
 }
