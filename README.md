@@ -41,14 +41,14 @@ pi install npm:pi-bots
 ### GitHub
 
 1. Authenticate [GitHub CLI](https://cli.github.com/) and open a saved Pi session in your repository.
-2. Run `/bot @reviewer` in Pi.
+2. Open `/bot` → **GitHub**, set the handle to `@reviewer`, and choose **Save & connect**.
 3. Post a new comment from your authorized GitHub account: `@reviewer Review this PR and reply here.`
 
 Use [the GitHub guide](docs/github.md) to address agents with labels and reactions, restrict conversations or include relevant thread context.
 
 ### Telegram
 
-1. Open a saved Pi session and run `/bot-config` → **Telegram**.
+1. Open a saved Pi session and run `/bot` → **Telegram**.
 2. Create, select or import a bot and connect it.
 3. If prompted, open the pairing link in Telegram, press Start and confirm the chat and sender in Pi. Send the bot a message.
 
@@ -57,7 +57,7 @@ Use [the Telegram guide](docs/telegram.md) for groups, forwards, files and inlin
 ### Discord
 
 1. Create a dedicated bot in the [Discord Developer Portal](https://discord.com/developers/applications).
-2. In a saved Pi session, open `/bot-config` → **Discord** → **Import bot**. Enter the bot token and follow the prompts to authorize your account and a conversation.
+2. In a saved Pi session, open `/bot` → **Discord** → **Import bot**. Enter the bot token and follow the prompts to authorize your account and a conversation.
 3. In an authorized server channel, mention the bot: `@Atlas What changed in the latest patch?`
 
 See the [Discord guide](docs/discord.md) for installation, DMs, threads and the Message Content setting for broader conversations.
@@ -65,7 +65,7 @@ See the [Discord guide](docs/discord.md) for installation, DMs, threads and the 
 ### Slack
 
 1. [Set up a private workspace manager](docs/slack.md#workspace-manager) once, or bring a dedicated Slack app.
-2. In a saved Pi session, open `/bot-config` → **Slack** to create or import a bot. Review the operator and DM, then confirm the connection to activate it.
+2. In a saved Pi session, open `/bot` → **Slack** to create or import a bot. Review the operator and DM, then confirm the connection to activate it.
 3. Message the bot in Slack. To use a channel, [select and authorize it in Pi](docs/slack.md#who-can-reach-pi). Invite the bot to private channels first.
 
 Keep Pi running; terminated sessions cannot receive requests. All connections to the same session share model context, not separate privacy boundaries.
@@ -74,11 +74,11 @@ Keep Pi running; terminated sessions cannot receive requests. All connections to
 
 Give independent Pi sessions their own identities, instructions and models:
 
-| Run in each Pi session | Write in GitHub |
+| Set as the GitHub handle in each Pi session | Write in GitHub |
 | :--- | :--- |
-| `/bot @developer` | `@developer Fix this issue.` |
-| `/bot @reviewer` | `@reviewer Check the patch for edge cases.` |
-| `/bot @release` | `@release Draft the release notes.` |
+| `@developer` | `@developer Fix this issue.` |
+| `@reviewer` | `@reviewer Check the patch for edge cases.` |
+| `@release` | `@release Draft the release notes.` |
 
 Use a separate bot per session on Telegram, Discord and Slack. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
 
@@ -86,10 +86,11 @@ Use a separate bot per session on Telegram, Discord and Slack. Work with Pi Bots
 
 | In Pi | What it does |
 | :--- | :--- |
-| `/bot [handle]` | Resume configured listeners or set up GitHub |
-| `/bot-config` | Configure connections, permissions and accounts |
+| `/bot` | Manage connections, permissions and accounts; choose **Connect** or **Resume** explicitly |
 | `/bot-status` | Check listeners and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
 | `/bot-stop` | Pause communication without losing accepted history |
+
+`/bot` replaces the former configuration command and no longer takes a handle or resumes bots when opened.
 
 > [!IMPORTANT]
 > Pi Bots is self-hosted software. Operators are responsible for secure operation, privacy, consent, applicable laws and platform terms, including third-party processing. [Understand the data and deployment responsibilities](docs/behavior.md#deployment-responsibilities).

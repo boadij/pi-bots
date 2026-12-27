@@ -26,7 +26,7 @@ import { renderStatus } from "../presentation.ts";
 type SlackReceiver = Pick<SlackRuntime, "deliveryAccess" | "status" | "live" | "start" | "stop" | "executing" | "activity" | "wakeFeedback" | "publish">;
 type SlackConstructor = new (b: SessionRuntime, options: { accounts: SlackAccounts; wakeDelivery(): void; changed(): void }) => SlackReceiver;
 
-export type BotOperation = "activate" | "config" | "status" | "stop";
+export type BotOperation = "menu" | "status" | "stop";
 export type SessionRuntime = {
   ctx: ExtensionContext;
   id: string;
@@ -151,7 +151,7 @@ export class SessionCoordinator {
     const accounts = new SlackAccounts(dir);
     const guard = () => {
       signal.throwIfAborted();
-      if (!this.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot-config.");
+      if (!this.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot.");
     };
     const owns = (snapshot: SlackSnapshot, assignmentId: string) => matchesBotOwner(snapshot.reservation,
       { sessionId: b.id, sessionFile: b.file, assignmentId });
@@ -159,7 +159,7 @@ export class SessionCoordinator {
       guard();
       snapshot = structuredClone(snapshot);
       const config = slackConfig(snapshot);
-      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Slack bot moved. Reopen /bot-config.");
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Slack bot moved. Reopen /bot.");
       await this.stopSlack(b);
       await this.serialized(() => accounts.withAuthority(snapshot, async () => {
         guard();
@@ -179,7 +179,7 @@ export class SessionCoordinator {
       const config = b.state?.slack?.config;
       if (!config) throw new ConfigError("Configure a Slack bot first.");
       const snapshot = accounts.bindingSnapshot(slackAccountKey(config));
-      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Slack bot moved. Reopen /bot-config.");
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Slack bot moved. Reopen /bot.");
       if (b.state?.slack?.active && b.slack?.live() && samePersistedValue(config, slackConfig(snapshot))) return;
       await apply(snapshot, true);
     };
@@ -187,11 +187,11 @@ export class SessionCoordinator {
       guard();
       snapshot = structuredClone(snapshot);
       const config = b.state?.slack?.config;
-      if (!config || (snapshot && slackAccountKey(config) !== slackAccountKey(snapshot))) throw new ConfigError("Slack binding changed. Reopen /bot-config.");
+      if (!config || (snapshot && slackAccountKey(config) !== slackAccountKey(snapshot))) throw new ConfigError("Slack binding changed. Reopen /bot.");
       const key = slackAccountKey(config);
       const verifyAbsent = () => {
         if (accounts.reservation(key) || accounts.list().some(bot => slackAccountKey(bot) === key)) {
-          throw new ConfigError("Slack registration or assignment exists. Reopen /bot-config.");
+          throw new ConfigError("Slack registration or assignment exists. Reopen /bot.");
         }
       };
       if (!snapshot) verifyAbsent();
@@ -224,14 +224,14 @@ export class SessionCoordinator {
     const accounts = new DiscordAccounts(this.agentDir());
     const guard = () => {
       signal.throwIfAborted();
-      if (!this.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot-config.");
+      if (!this.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot.");
     };
     const owns = (snapshot: DiscordSnapshot, assignmentId: string) => matchesBotOwner(snapshot.reservation,
       { sessionId: b.id, sessionFile: b.file, assignmentId });
     const apply = async (snapshot: DiscordSnapshot, active: boolean) => {
       guard();
       const config = discordConfig(snapshot);
-      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Discord bot moved. Reopen /bot-config.");
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Discord bot moved. Reopen /bot.");
       await this.stopDiscord(b);
       await this.serialized(() => accounts.withAuthority(snapshot, async () => {
         guard();
@@ -249,14 +249,14 @@ export class SessionCoordinator {
       const config = b.state?.discord?.config;
       if (!config) throw new ConfigError("Configure a Discord bot first.");
       const snapshot = accounts.bindingSnapshot(config.botId);
-      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Discord bot moved. Reopen /bot-config.");
+      if (!owns(snapshot, config.assignmentId)) throw new ConfigError("Discord bot moved. Reopen /bot.");
       if (b.state?.discord?.active && b.discord?.live() && samePersistedValue(config, discordConfig(snapshot))) return;
       await apply(snapshot, true);
     };
     const disconnect = async (snapshot: DiscordSnapshot) => {
       guard();
       const config = b.state?.discord?.config;
-      if (!config || config.botId !== snapshot.botId) throw new ConfigError("Discord binding changed. Reopen /bot-config.");
+      if (!config || config.botId !== snapshot.botId) throw new ConfigError("Discord binding changed. Reopen /bot.");
       await this.stopDiscord(b);
       await this.serialized(async () => {
         guard();
@@ -346,7 +346,7 @@ export class SessionCoordinator {
       await runtime.start();
     } catch {
       const name = provider === "discord" ? "Discord" : "Slack";
-      if (current()) b.ctx.ui.notify(name + " could not start. Check the saved assignment and registration in /bot-config.", "error");
+      if (current()) b.ctx.ui.notify(name + " could not start. Check the saved assignment and registration in /bot.", "error");
     }
   }
 
@@ -963,7 +963,7 @@ export class SessionCoordinator {
         ? { active: true, activatedAt: at, config: freshTelegramScope(retained, at), policyRevision: revision }
         : { active: false, config: retained, policyRevision: revision };
       if (!await this.commit(b, { ...this.sessionHistory(b), telegram: binding })) {
-        return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot-config" };
+        return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot" };
       }
       let name = label;
       try { name = "Telegram @" + (accounts.list().find(account => account.botId === botId)?.username ?? botId); } catch { /* label already safe */ }
@@ -1010,7 +1010,7 @@ export class SessionCoordinator {
       claimed = prepared.config;
     }
     if (!await this.commit(b, { ...this.sessionHistory(b), discord: { active: source.active, config: claimed } })) {
-      return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot-config" };
+      return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot" };
     }
     // Commit already stands; a username lookup failure only defers the label.
     let discordLabel = label;
@@ -1060,7 +1060,7 @@ export class SessionCoordinator {
       claimed = prepared.config;
     }
     if (!await this.commit(b, { ...this.sessionHistory(b), slack: { active: source.active, config: claimed } })) {
-      return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot-config" };
+      return { moved: false, label, reason: "assignment moved but the destination binding could not be finished; finish it in /bot" };
     }
     return { moved: true, label: "Slack " + key };
   }
@@ -1240,7 +1240,7 @@ export class SessionCoordinator {
         if (error instanceof SessionWriterBusy) {
           b.writerBusy = error;
           b.blocked = true;
-          b.problem = error.message + " Use /bot-config to inspect ownership.";
+          b.problem = error.message + " Use /bot to inspect ownership.";
           this.status(b);
         } else if (error instanceof UnsupportedInboxVersion) {
           b.unsupportedInbox = true;

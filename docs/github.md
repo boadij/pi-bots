@@ -8,15 +8,13 @@ Use GitHub issues, pull requests and Discussions to talk to a Pi session. No Git
 
 Authenticate [GitHub CLI](https://cli.github.com/) and open a saved Pi session in your repository.
 
-```text
-/bot @reviewer
-```
+Open `/bot` → **GitHub**, set the handle to `@reviewer`, and choose **Save & connect**.
 
 From your authorized GitHub account, post a **new** comment: `@reviewer Review this change and reply here.`
 
 First setup verifies the selected account, resolves the handle (explicit value, profile default or verified bot login), discovers the repository and authorizes the verified normal CLI identity. If the normal identity cannot be verified, select senders explicitly.
 
-Bare `/bot` resumes configured eligible listeners independently; with neither configured it initializes GitHub. `/bot <handle>` affects only GitHub; repeating the unchanged active handle is a no-op. Discovery continues after activation, starting at the next whole second rather than reading historical messages. Polling defaults to 30 seconds; nested reviews and Discussions target five-minute scans. Neither is a delivery deadline.
+Open `/bot` → **GitHub** and choose **Connect bot** or **Resume bot**. Set the handle in settings, not as a command argument. Discovery continues after activation, starting at the next whole second rather than reading historical messages. Polling defaults to 30 seconds; nested reviews and Discussions target five-minute scans. Neither is a delivery deadline.
 
 ## Addressing rules
 
@@ -43,9 +41,9 @@ The verified original target Markdown and event actor form the provenance. React
 
 ## Configuration and reception windows
 
-Open `/bot-config` → **GitHub**. The first action is **Connect bot**, **Pause bot** or **Resume bot**. With no edits, Escape goes back without starting the bot.
+Open `/bot` → **GitHub**. The first action is **Connect bot**, **Pause bot** or **Resume bot**. With no edits, Escape goes back without starting the bot.
 
-After editing, choose **Save & connect** to apply the first bot configuration or **Save changes** to update an existing bot or just the defaults. Saving only defaults never connects a bot. A paused bot stays paused. At the top level, selecting the save action or pressing Escape validates the edits and returns to the provider list on success. Within a field, Escape cancels that edit; within a category, it goes back.
+After editing, choose **Save & connect** to apply the first bot configuration or **Save changes** to update an existing bot or just the defaults. Saving only defaults never connects a bot. A paused bot stays paused. Only the save action applies edits. Escape exits without applying the draft. Within a field, Escape cancels that edit; within a category, it goes back.
 
 If saving fails, the editor shows the error and keeps unapplied edits. If the bot settings were applied but the defaults failed to save, **Save changes** retries only the defaults. **Discard changes** abandons unsaved edits.
 

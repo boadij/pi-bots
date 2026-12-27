@@ -75,7 +75,7 @@ async function resolveConfig(gh: Github, draft: SettingsDraft, signal: AbortSign
   for (const saved of requested) {
     signal.throwIfAborted();
     const checked = await gh.repository(saved.nameWithOwner, signal);
-    if (saved.id !== undefined && checked.id !== saved.id) throw new ConfigError("Repository identity changed. Explicitly reselect the repository in /bot-config.");
+    if (saved.id !== undefined && checked.id !== saved.id) throw new ConfigError("Repository identity changed. Explicitly reselect the repository in /bot.");
     const { id, nameWithOwner } = saved.id === undefined ? checked : saved;
     if (!repositories.some(repo => repo.id === id)) repositories.push({ id, nameWithOwner });
     if (!checked.discussionsEnabled && sources.some(kind => kind === "discussion" || kind === "discussion_comment")) {
@@ -324,7 +324,7 @@ function pauseAuth(b: SessionRuntime, keepCommand?: AbortController) {
   if (b.command?.provider === "github" && b.command !== keepCommand) b.command.abort();
   return b.coordinator.serialized(async () => {
     if (hasGitHub(b.state) && await b.coordinator.commit(b, { ...b.state, github: { ...b.state.github, active: false } }) && b.coordinator.bound(b)) {
-      const detail = "GitHub authentication changed or expired. Use /bot to revalidate, or /bot-config to select an account.";
+      const detail = "GitHub authentication changed or expired. Use /bot to revalidate, or /bot to select an account.";
       b.github.problem = { kind: "blocked", label: "authentication required", detail };
       b.ctx.ui.notify(detail, "warning");
       b.coordinator.status(b);
@@ -1179,7 +1179,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
           try { discovered = await operation.discover(signal); }
           catch (error) {
             if (error instanceof GithubError && (error.status === 401 || error.status === 429 || error.retryAt !== undefined)) throw error;
-            throw new ConfigError("Unable to discover a GitHub repository. Use /bot-config to select one explicitly.");
+            throw new ConfigError("Unable to discover a GitHub repository. Use /bot to select one explicitly.");
           }
           proposed.repositories = [{ id: discovered.id, nameWithOwner: discovered.nameWithOwner }];
         }
@@ -1189,7 +1189,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         // sender lookup. Only a new bot without explicit senders does.
         let sender;
         try { sender = accountLogin === undefined ? account : (await pinIdentity()).account; }
-        catch { guard(); throw new ConfigError("Cannot verify a default authorized sender. Choose one explicitly in /bot-config."); }
+        catch { guard(); throw new ConfigError("Cannot verify a default authorized sender. Choose one explicitly in /bot."); }
         proposed = { ...proposed, authors: [sender] };
       }
       try { resolved = await resolveConfig(operation, proposed, signal); }
@@ -1212,7 +1212,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
           config.contextSince = saved.config.contextSince;
         } else {
           guard();
-          if (!ctx.hasUI) throw new ConfigError("Confirm conversation context in /bot-config.");
+          if (!ctx.hasUI) throw new ConfigError("Confirm conversation context in /bot.");
           if (!await ctx.ui.confirm("Include conversation context for " + config.handle + " using @" + account.login + "?",
             "When an authorized request arrives, include and retain relevant contributions from the same configured conversation, including other authors' content. Pi Bots uses verified current snapshots, not a reconstruction of the conversation at request time. These may include posts and edits made after the request but before Pi Bots fetches context. These contributions do not authorize requests.", { signal })) {
             throw new ConfigError("Conversation context not confirmed. Turn it off to save without context.");

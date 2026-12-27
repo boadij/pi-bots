@@ -1,4 +1,4 @@
-import { getAgentDir, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
 import { Github } from "./github/github.ts";
 import { editSettings, selectSettingsAction } from "./settings.ts";
@@ -113,18 +113,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       reason: event.reason, previousSessionFile: event.previousSessionFile,
       id: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile(),
     });
-    if (ctx.mode === "tui") {
-      const wrapAutocomplete: AutocompleteProviderFactory = current => ({
-        triggerCharacters: current.triggerCharacters,
-        async getSuggestions(lines, line, col, options) {
-          if (line === 0 && lines[line]?.slice(0, col).startsWith("/bot ")) return null;
-          return current.getSuggestions(lines, line, col, options);
-        },
-        applyCompletion: current.applyCompletion.bind(current),
-        shouldTriggerFileCompletion: current.shouldTriggerFileCompletion?.bind(current),
-      });
-      ctx.ui.addAutocompleteProvider(wrapAutocomplete);
-    }
     await coordinator.start(ctx, switchTicket);
   });
   pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));

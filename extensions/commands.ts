@@ -14,7 +14,7 @@ import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
 import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/session.ts";
 import { githubState, removeGitHub, githubConfiguration } from "./github/runtime.ts";
-import { telegramError, startTelegram, activateTelegram } from "./telegram/runtime.ts";
+import { telegramError, startTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
 import { botVersion } from "./version.ts";
 import { slackBotLabel, slackMessageSummary, slackReplyDestination, discordBotLabel, discordMessageSummary, oneLine, operationalStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
@@ -165,18 +165,14 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         return;
       }
     }
-    if (op !== "activate" && arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }
-    const canReset = () => op === "config" && b.unsupportedInbox;
-    const blocked = () => b.blocked && op !== "status" && !canReset() && !(op === "config" && b.writerBusy);
+    if (arg) { ctx.ui.notify("This command takes no arguments.", "warning"); return; }
+    const canReset = () => op === "menu" && b.unsupportedInbox;
+    const blocked = () => b.blocked && op !== "status" && !canReset() && !(op === "menu" && b.writerBusy);
     if (blocked() && !(op === "stop" && b.command)) { ctx.ui.notify(b.problem ?? "Inbox storage is blocked.", "error"); return; }
-    if (op === "activate" && ["config", "inbox", "stop"].includes(arg)) {
-      ctx.ui.notify("Use /bot-" + (arg === "inbox" ? "status" : arg) + " instead.", "warning");
-      return;
-    }
     let replaced = false;
     while (b.command) {
-      if (op !== "config" && op !== "stop") {
-        ctx.ui.notify("Another bot command is in progress. Use /bot-config to reopen or /bot-stop to pause.", "warning");
+      if (op !== "menu" && op !== "stop") {
+        ctx.ui.notify("Another bot command is in progress. Use /bot to reopen or /bot-stop to pause.", "warning");
         return;
       }
       const previous = b.command;
@@ -196,15 +192,15 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
     const live = () => coordinator.bound(b) && b.command === command && !signal.aborted;
     const guard = () => {
       signal.throwIfAborted();
-      if (!live() || b.blocked) throw new ConfigError("The bot session changed; reopen /bot-config.");
+      if (!live() || b.blocked) throw new ConfigError("The bot session changed; reopen /bot.");
     };
     const diagnostic = (error: unknown) => error instanceof ConfigError || error instanceof TelegramOwnershipError ? error.message : error instanceof GithubError ?
       "GitHub validation failed. Check gh authentication and repository access." : "Bot command failed. Check Pi Bots storage and retry.";
     const { pinIdentity, apply } = githubConfiguration(b, ctx, command, live, guard);
     try {
       if (op === "status") { await inspectInbox(b, ctx, signal); return; }
-      if (op === "config" && !ctx.hasUI) { ctx.ui.notify("Configuration requires interactive Pi.", "warning"); return; }
-      if (op === "config" || op === "activate") {
+      if (op === "menu" && !ctx.hasUI) { ctx.ui.notify("Configuration requires interactive Pi.", "warning"); return; }
+      if (op === "menu") {
         try {
           if (!b.writer && (b.writerBusy || !canReset())) {
             const observed = b.writerBusy?.observed;
@@ -256,7 +252,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           if (error instanceof SessionWriterBusy) {
             b.writerBusy = error;
             b.blocked = true;
-            b.problem = error.message + " Use /bot-config to inspect ownership.";
+            b.problem = error.message + " Use /bot to inspect ownership.";
             coordinator.status(b);
             ctx.ui.notify(b.problem, "warning");
             return;
@@ -270,48 +266,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
         return;
       }
       // A replaced configuration may have cancelled a paused-for-edit receiver.
-      if (replaced && op === "config" && b.state?.telegram?.active) startTelegram(b);
-      if (op === "activate") {
-        const hasOther = !!(b.state?.telegram || b.state?.discord || b.state?.slack);
-        const s = githubState(b);
-        if (s?.github.active && b.github.poll && !b.github.poll.signal.aborted && (!arg || arg === s.github.config.handle) && (arg || !hasOther)) {
-          ctx.ui.notify("Already active as " + s.github.config.handle + " · " + (operationalStatus(b).github.label ?? "active") + "; see /bot-status.", "info");
-          return;
-        }
-        if (arg || b.state?.github || !hasOther) {
-          command.provider = "github";
-          try {
-            if (arg) validateHandle(arg);
-            if (arg || !b.state?.github?.active || !b.github.poll || b.github.poll.signal.aborted) {
-              const draft = settingsDraft(s, s ? undefined : await readGlobalSettings(coordinator.agentDir()));
-              if (arg) draft.handle = arg;
-              await apply(draft, true);
-              if (live()) ctx.ui.notify("Activated as " + githubState(b)!.github.config.handle + " · " +
-                githubState(b)!.github.config.repositories.map(repo => repo.nameWithOwner).join(", ") +
-                " · GitHub account: " + githubState(b)!.github.account.login + " (source discovery continues)", "info");
-            }
-          } catch (error) {
-            if (arg || !hasOther || !live()) throw error;
-            ctx.ui.notify(diagnostic(error), "warning");
-          }
-        }
-        if (!arg && b.state?.telegram && live()) {
-          command.provider = "telegram";
-          try { await activateTelegram(b, signal); }
-          catch (error) { if (live()) telegramError(b, error); }
-        }
-        if (!arg && b.state?.discord && discord && live()) {
-          command.provider = "discord";
-          try { await discord(b, signal).resume(); }
-          catch (error) { if (live()) ctx.ui.notify(error instanceof ConfigError ? error.message : "Unable to resume Discord. Check /bot-status.", "error"); }
-        }
-        if (!arg && b.state?.slack && live()) {
-          command.provider = "slack";
-          try { await coordinator.slackControls(b, signal).resume(); }
-          catch (error) { if (live()) ctx.ui.notify(error instanceof ConfigError ? error.message : "Unable to resume Slack. Check /bot-status.", "error"); }
-        }
-        return;
-      }
+      if (replaced && op === "menu" && b.state?.telegram?.active) startTelegram(b);
       const profile = coordinator.agentDir();
       let selectedProvider: string | undefined;
       for (;;) {
@@ -457,8 +412,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
   }
 
   const commands: [string, BotOperation, string][] = [
-    ["bot", "activate", "Activate or resume bots ([handle] selects GitHub)"],
-    ["bot-config", "config", "Configure bot settings"],
+    ["bot", "menu", "Manage bots"],
     ["bot-status", "status", "Show bot status, inspect messages and review uncertain sends"],
     ["bot-stop", "stop", "Pause all configured bots"],
   ];

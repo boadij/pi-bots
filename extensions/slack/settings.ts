@@ -26,7 +26,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
   const provision = new SlackProvision(dir, accounts);
   const guard = () => {
     signal.throwIfAborted();
-    if (!coordinator.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot-config.");
+    if (!coordinator.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot.");
   };
   const label = (s: SlackSnapshot) => slackBotLabel(b, s) + " · " + s.teamId + " / " + s.appId;
   async function choose(title: string, rows: SettingsRow[], selected?: string) {
@@ -389,7 +389,7 @@ export async function slackSettings(select: typeof selectSettingsAction, b: Sess
     if (pending?.phase === "install" || pending?.phase === "register") throw new ConfigError("Verify installation for " + pending.appId +
       " in Slack. Resume registration or import that app’s bot and app tokens under Resolve pending operation. Do not reinstall.");
     if (pending?.phase === "approval") throw new ConfigError("Review workspace approval at https://api.slack.com/apps/" + pending.appId + "/oauth then resume via Review approval.");
-    if (pending) throw new ConfigError("Check the app at https://api.slack.com/apps before resolving the pending Slack operation in /bot-config.");
+    if (pending) throw new ConfigError("Check the app at https://api.slack.com/apps before resolving the pending Slack operation in /bot.");
     throw new ConfigError("Slack settings could not be completed. Check tokens, scopes, conversation membership and bot assignment.");
   }
 }

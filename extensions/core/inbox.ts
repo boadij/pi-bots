@@ -149,7 +149,7 @@ export async function saveGlobalSettings(agentDir: string, settings: GlobalSetti
 // Mutations are serialized by the session coordinator.
 export type SessionWriterInfo = { nonce: string; pid: number };
 export class UnsupportedInboxVersion extends Error {
-  constructor() { super("Unsupported inbox version. Use /bot-config to start fresh in this session; existing data was not modified."); }
+  constructor() { super("Unsupported inbox version. Use /bot to start fresh in this session; existing data was not modified."); }
 }
 export class SessionWriterBusy extends Error {
   readonly observed: SessionWriterInfo;

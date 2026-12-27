@@ -252,7 +252,7 @@ export class SlackRuntime {
       return true;
     } catch (error) {
       if (error instanceof SlackError && ["user_not_found", "channel_not_found", "not_in_channel"].includes(error.code ?? "")) return true;
-      if (this.live()) this.#warn("Could not apply Slack invitation. Check Conversations in /bot-config.");
+      if (this.live()) this.#warn("Could not apply Slack invitation. Check Conversations in /bot.");
       // Withhold ACK without throwing through the socket and forcing a reconnect. Redelivery is not guaranteed.
       return false;
     }

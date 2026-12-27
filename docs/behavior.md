@@ -123,7 +123,7 @@ Because the design is publicly visible, this characteristic is disclosed coarsel
 
 ## Inbox and recovery
 
-Settings (`/bot-config`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.
+Settings (`/bot`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.
 
 Run `/bot-status`. Select a pending, held or uncertain item to inspect it, or **Details** for diagnostics. With no inspectable work, no interactive UI or another active command, status reports diagnostics without opening a menu. Viewing a message/context is read-only. Work being delivered is not editable. Recovery actions require the session writer and functioning storage.
 
@@ -134,7 +134,7 @@ Run `/bot-status`. Select a pending, held or uncertain item to inspect it, or **
 | Delivery unconfirmed | Check Pi history. **Retry delivery** only if duplicate execution is acceptable. |
 | Send unconfirmed | Inspect the external destination. GitHub's outgoing text is not stored in the publication record; do not repost to repair registration. |
 | Storage failure | Check saved state and reload; never reset to bypass an error. |
-| Session writer locked | Stop the actual owner, then open `/bot-config` and confirm recovery if the lock remains. |
+| Session writer locked | Stop the actual owner, then open `/bot` and confirm recovery if the lock remains. |
 
 **Mark as reviewed** removes an uncertain send from the review list, not history. It neither confirms nor registers nor resends it, even after disconnect or reassignment.
 
@@ -142,7 +142,7 @@ PID and lock age alone do not prove abandonment. Inspect invalid/empty locks onl
 
 ### Status and troubleshooting
 
-The provider list in `/bot-config` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for live readiness, full identity, scope, coverage, feedback and publication diagnostics (including detached history).
+The provider list in `/bot` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for live readiness, full identity, scope, coverage, feedback and publication diagnostics (including detached history).
 
 | Status | Meaning |
 | --- | --- |
@@ -179,7 +179,7 @@ If upgrading from `bot_reply`, change callers and tool allowlists (including Cod
 
 To start fresh in an incompatible saved session:
 
-1. Stop other runtimes and open `/bot-config`.
+1. Stop other runtimes and open `/bot`.
 2. Confirm **Start fresh in this Pi session?**. Under exclusive ownership Pi Bots archives incompatible state and canonical artifacts in `archive-<id>/`. Existing public links, transcript, credentials, profile preferences and other sessions remain untouched.
 3. Reconfigure connections. No old receipts, deduplication or publication intents are imported. Inspect old uncertain publications before retrying.
 

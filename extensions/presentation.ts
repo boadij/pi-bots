@@ -465,11 +465,11 @@ export function statusDetails(b: SessionRuntime): string {
   if (b.switchHold) parts.unshift(b.switchHold);
   if (b.problem) parts.unshift(b.problem);
   else if (!parts.length) parts.push(operational.github.readiness === "connecting…" ?
-    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure.");
+    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to configure or resume bots.");
   if (b.state) parts.push(historyDetails(operational).trimStart());
   if (b.holds.size) parts.push([...new Set(b.holds.values())].join("\n"));
   if (!b.blocked) {
-    if (operational.tgMoved || operational.telegram.readiness === "finish setup") parts.unshift("Use /bot-config to connect Telegram.");
+    if (operational.tgMoved || operational.telegram.readiness === "finish setup") parts.unshift("Use /bot to connect Telegram.");
     if (operational.github.readiness === "paused" || operational.telegram.readiness === "paused" || operational.discord.readiness === "paused" ||
         operational.slack.readiness === "paused") parts.unshift("Use /bot to resume paused listeners.");
   }

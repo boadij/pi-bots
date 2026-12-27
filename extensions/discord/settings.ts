@@ -43,7 +43,7 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
   const accounts = new DiscordAccounts(coordinator.agentDir());
   const guard = () => {
     signal.throwIfAborted();
-    if (!coordinator.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot-config.");
+    if (!coordinator.bound(b) || b.blocked) throw new ConfigError("Session changed. Reopen /bot.");
   };
   const choose = async (title: string, rows: SettingsRow[], selected?: string) => {
     guard();
@@ -366,6 +366,6 @@ export async function discordSettings(select: typeof selectSettingsAction, b: Se
   } catch (error) {
     if (signal.aborted) return;
     if (error instanceof ConfigError) throw error;
-    throw new ConfigError("Discord settings could not be completed. Check bot access, registration and assignment in /bot-config.");
+    throw new ConfigError("Discord settings could not be completed. Check bot access, registration and assignment in /bot.");
   }
 }
