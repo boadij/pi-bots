@@ -467,6 +467,7 @@ export function statusDetails(b: SessionRuntime): string {
   } catch {
     parts.unshift("GitHub registry evidence cannot be verified. No lock can be released from /bot while that evidence is damaged.");
   }
+  if (!b.state?.github && b.state?.githubSetup && b.github.problem) parts.unshift(b.github.problem.detail);
   if (b.switchNotice) parts.unshift(b.switchNotice);
   if (b.switchHold) parts.unshift(b.switchHold);
   if (b.problem) parts.unshift(b.problem);

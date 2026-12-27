@@ -26,7 +26,7 @@ import { registerBot } from "../extensions/index.ts";
 import { Inbox, envelope, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import { digest, hasGitHub, hasTelegram, isTelegramRecord, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
 import { telegramEventId, telegramReactionEventId, updateConversationReception, type TelegramReply } from "../extensions/telegram/model.ts";
-import { githubPolicy, isGitHubContext, isGitHubUuid, type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
+import { githubPolicy, isGitHubContext, isGitHubUuid, matchesContext, type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -7717,6 +7717,185 @@ test("GitHub initial switch: source fence lost after detach holds completion wit
   assert.equal(srcAfter?.github, undefined);
   assert.equal(srcAfter?.githubMove?.moveId, destAfter?.githubMove?.moveId, "paired markers retained for repair, no duplicate owners");
   assert.ok(dst.notifications.some(message => message.includes("markers retained")), "explained locally: " + dst.notifications.join(" | "));
+});
+
+test("ER1: GitHub polling re-arms after registry contention", async t => {
+  const clock = pollClock(t);
+  let scans = 0;
+  const h = await harness(t, async () => { scans++; return noMessages; });
+  const a = await h.startGitHub("contention");
+  await clock.scheduled();
+  const before = scans;
+  const store = new BotRegistry(h.dir, "github", isGitHubUuid);
+  await store.mutateRuntime(async () => {
+    await clock.tick();
+    await nextTurn();
+    assert.equal(scans, before);
+  });
+  await clock.tick();
+  await clock.scheduled();
+  assert.ok(scans > before);
+  await a.shutdown();
+});
+
+test("GitHub polling retries a fenced post-await turn, but not after replacement", async t => {
+  const clock = pollClock(t);
+  const started = gate<void>();
+  const finish = gate<void>();
+  let scans = 0;
+  let stall = false;
+  const h = await harness(t, async () => {
+    scans++;
+    if (!stall) return noMessages;
+    stall = false;
+    started.release();
+    await finish.promise;
+    return { ...noMessages, messages: [original("fenced-scan")] };
+  });
+  const a = await h.startGitHub("post-await-lock");
+  await clock.scheduled();
+  stall = true;
+  await clock.tick();
+  await started.promise;
+  const store = new BotRegistry(h.dir, "github", isGitHubUuid);
+  await store.mutateRuntime(async () => {
+    finish.release();
+    await clock.scheduled();
+    assert.equal((await a.state())?.messages["fenced-scan"], undefined);
+  });
+  const before = scans;
+  await clock.tick();
+  await clock.scheduled();
+  assert.ok(scans > before);
+  await h.session("replacement-after-lock").start();
+  const retired = scans;
+  await clock.tick();
+  await nextTurn();
+  assert.equal(scans, retired);
+});
+
+test("ER1: removed unclaimed GitHub setup target does not strand previous owner", async t => {
+  const h = await harness(t);
+  const a = h.session("aborted-setup");
+  await a.inbox.saveState(state("aborted-setup", a.file, false));
+  await a.start();
+  const before = (await a.state())!;
+  await a.shutdown();
+  await a.inbox.saveState({ ...before, githubSetup: { ...before.github, botId: randomUUID(),
+    policyRevision: randomUUID(), assignmentId: randomUUID(), legacyHistorySince: undefined } });
+  await a.start();
+  assert.equal((await a.observeState())?.githubSetup, undefined);
+  assert.equal((await a.state())?.github.assignmentId, before.github.assignmentId);
+});
+
+test("ER1: exact stopped GitHub operation can be released without changing owner", async t => {
+  const h = await harness(t);
+  const a = h.session("operation-release");
+  await a.inbox.saveState(state("operation-release", a.file, false));
+  await a.start();
+  const before = (await a.state())!.github;
+  const store = new BotRegistry(h.dir, "github", isGitHubUuid);
+  const name = "runtime-" + before.botId;
+  store.write(name, { nonce: randomUUID(), pid: 0x7ffffffe });
+  a.selections.push("github", "release-operation");
+  await a.command("bot");
+  assert.equal(store.lockInfo(name), undefined);
+  assert.equal((await a.state())?.github.assignmentId, before.assignmentId);
+});
+
+for (const claimed of [false, true]) test("ER1: interrupted GitHub setup " + (claimed ? "finishes only B" : "does not restore A across a claim gap"), async t => {
+  const h = await harness(t);
+  const a = h.session("setup-gap");
+  await a.inbox.saveState(state("setup-gap", a.file, false));
+  await a.start();
+  const before = (await a.state())!;
+  await a.shutdown();
+  const registry = new GitHubAccounts(h.dir);
+  const previous = registry.bindingSnapshot(before.github.botId!);
+  const target = await registry.createVerified({ displayName: "B", account, policy: githubPolicy(before.github.config) });
+  const prepared = { ...before.github, botId: target.registration.botId, policyRevision: target.registration.revision,
+    assignmentId: randomUUID(), legacyHistorySince: undefined };
+  await a.inbox.saveState({ ...before, githubSetup: prepared });
+  await registry.release(previous, () => {});
+  if (claimed) await registry.claimBinding(target, { sessionId: before.sessionId, sessionFile: a.file,
+    assignmentId: prepared.assignmentId }, () => {});
+  await a.start();
+  if (claimed) {
+    assert.equal((await a.observeState())?.githubSetup?.assignmentId, prepared.assignmentId);
+    a.selections.push("github", "finish-setup");
+  } else {
+    assert.equal((await a.observeState())?.githubSetup, undefined);
+    a.selections.push("github", "clear-projection");
+  }
+  await a.command("bot");
+  assert.equal((await a.state())?.github.botId, claimed ? prepared.botId : undefined);
+  assert.equal(registry.bindingSnapshot(previous.registration.botId).reservation, undefined);
+});
+
+test("ER1: stopped operation recovery rejects a changed nonce and a live PID", async t => {
+  const h = await harness(t);
+  const a = h.session("operation-race");
+  await a.inbox.saveState(state("operation-race", a.file, false));
+  await a.start();
+  const store = new BotRegistry(h.dir, "github", isGitHubUuid);
+  const name = "runtime-" + (await a.state())!.github.botId;
+  store.write(name, { nonce: randomUUID(), pid: 0x7ffffffe });
+  const confirm = gate<boolean>();
+  a.confirmations.push(confirm.promise);
+  a.selections.push("github", "release-operation");
+  const pending = a.command("bot");
+  await waitFor(() => a.confirmationTitles.length);
+  store.write(name, { nonce: randomUUID(), pid: process.pid }, true);
+  const live = store.lockInfo(name);
+  confirm.release(true);
+  await pending;
+  assert.deepEqual(store.lockInfo(name), live);
+  a.selections.push("github", "release-operation");
+  await a.command("bot");
+  assert.equal(a.confirmationTitles.length, 1);
+  assert.deepEqual(store.lockInfo(name), live);
+});
+
+for (const repair of [false, true]) test("fresh GitHub move grants survive clock rollback and " +
+  (repair ? "interrupted completion" : "a round trip"), async t => {
+  const h = await harness(t);
+  const a = h.session("fresh-grant-a");
+  const b = h.session("fresh-grant-b");
+  const saved = state("fresh-grant-a", a.file, true);
+  saved.github.config.contextSince = new Date(Date.now() + 60_000).toISOString();
+  const rootId = "issue-1";
+  const snapshot = { rootId, author: { ...account, kind: "user" as const }, publishedAt: reactionAt };
+  await a.inbox.acceptGitHubBatch(saved, [{ ...original("request", "@bot request", reactionAt), ...target("request"), snapshot }], [{
+    coverage: { rootId, status: "bounded", accountId: account.id, contextSince: saved.github.config.contextSince },
+    candidates: [{ ...target("background"), url: original("background").url, body: "Old context", snapshot }],
+  }]);
+  const pending = Object.values(saved.messages).find(isGitHubContext);
+  assert.ok(pending && matchesContext(pending.source, saved.github));
+  saved.github.active = false;
+  await a.inbox.saveState(saved);
+  await a.start();
+  if (repair) {
+    const move = GitHubAccounts.prototype.moveOwnership;
+    let interrupted = false;
+    t.mock.method(GitHubAccounts.prototype, "moveOwnership", function (this: GitHubAccounts, ...args: Parameters<typeof move>) {
+      if (!interrupted) { interrupted = true; return Promise.reject(new Error("interrupted transfer")); }
+      return move.apply(this, args);
+    });
+  }
+  await a.shutdown({ reason: "new", targetSessionFile: b.file });
+  await b.start({ reason: "new", previousSessionFile: a.file });
+  if (repair) {
+    assert.equal((await b.observeState())?.githubMove?.direction, "incoming");
+    await b.start();
+  }
+  const grant = (await b.state())!.github.config.contextSince!;
+  assert.ok(grant > saved.github.config.contextSince);
+  await b.shutdown({ reason: "resume", targetSessionFile: a.file });
+  await a.start({ reason: "resume", previousSessionFile: b.file });
+  const returned = (await a.state())!;
+  assert.ok(returned.github.config.contextSince! > grant);
+  assert.equal(JSON.stringify(returned.messages[pending.messageId]), JSON.stringify(pending));
+  assert.equal(matchesContext(pending.source, { ...returned.github, active: true }), false);
 });
 
 test("switching identical GitHub registrations never inherits or resets durable feedback", async t => {

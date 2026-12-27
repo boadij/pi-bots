@@ -241,9 +241,10 @@ export class BotRegistry {
   }
 
   /** Verify the old operation stopped, or hold the matching session writer for reconnect. Registry recovery requires all profile writers stopped. */
-  recoverLock(observed: BotLockInfo, owner?: BotOwner): void {
+  recoverLock(observed: BotLockInfo, owner?: BotOwner, fence?: () => void): void {
     const { name, nonce: key } = observed;
     const recover = () => {
+      fence?.();
       if (owner && (!name.startsWith('runtime-') || !matchesBotOwner(this.reservation(name.slice(8)), owner))) {
         throw new BotOwnershipError('Bot assignment changed. Select the bot again.');
       }

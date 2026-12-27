@@ -205,6 +205,18 @@ export type GitHubRecord = GitHubActiveRecord | GitHubContextRecord;
 export const isGitHubContextSource = (source: GitHubRecord["source"]): source is GitHubContextSource => source.trigger.kind === "context";
 export const isGitHubContext = (record: GitHubRecord): record is GitHubContextRecord => isGitHubContextSource(record.source);
 
+// A clock rollback or a rapid regrant must not revive pending context or old coverage.
+export function newContextGrant(messages: ProviderState["messages"], previous?: string) {
+  let time = Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0);
+  for (const record of Object.values(messages)) {
+    if (record.source.provider !== "github") continue;
+    const source = record.source;
+    const grant = "contextSince" in source ? source.contextSince : source.contextCoverage?.contextSince;
+    if (grant) time = Math.max(time, Date.parse(grant) + 1);
+  }
+  return new Date(time).toISOString();
+}
+
 export type GitHubProjection = { botId: string; assignmentId: string; policyRevision: string };
 export type GitHubAdoption = GitHubProjection & { bindingDigest: string; legacyHistorySince?: string };
 

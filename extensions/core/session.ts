@@ -20,7 +20,7 @@ import {
   startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { projectTelegramConfig } from "../telegram/model.ts";
-import { canonicalRepositoryIds, githubPolicy, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
+import { canonicalRepositoryIds, githubPolicy, newContextGrant, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
 
@@ -355,8 +355,7 @@ export class SessionCoordinator {
     return new GitHubAccounts(this.agentDir());
   }
 
-  githubSnapshot(b: SessionRuntime) {
-    const binding = b.state?.github;
+  githubSnapshot(b: SessionRuntime, binding = b.state?.github) {
     if (!binding?.botId || !binding.assignmentId || b.state?.githubAdoption) throw new ConfigError("GitHub assignment is not finalized.");
     const accounts = this.githubAccounts();
     if (accounts.registryLock()) throw new ConfigError("GitHub registry is locked.");
@@ -413,6 +412,55 @@ export class SessionCoordinator {
     }
   }
 
+  async resolveGitHubSetup(b: SessionRuntime, restart = true): Promise<"ready" | "finish" | "held"> {
+    if (!b.state?.githubSetup) return "ready";
+    const accounts = this.githubAccounts();
+    const prepared = b.state.githubSetup;
+    const previous = b.state.github;
+    const classify = () => {
+      if (!this.bound(b) || !b.writer?.fence() || b.blocked ||
+        b.state?.githubSetup !== prepared || b.state.github !== previous || accounts.registryLock()) return "held";
+      const assignments = accounts.setupReservations().filter(({ reservation }) => reservation.sessionId === b.id);
+      if (assignments.length > 1) return "held";
+      const [entry] = assignments;
+      if (!entry) {
+        // Empty first connect or the release-before-claim gap. Clear only
+        // the preparation; a displaced old projection is never resumed.
+        return "discard";
+      }
+      if (entry.botId === prepared.botId &&
+        matchesBotOwner(entry.reservation, { sessionId: b.id, sessionFile: b.file, assignmentId: prepared.assignmentId! })) {
+        const target = accounts.bindingSnapshot(entry.botId);
+        return target.registration.revision === prepared.policyRevision &&
+          sameAssignment(target.reservation, entry.reservation) ? "finish" : "held";
+      }
+      if (entry.botId === previous?.botId && previous?.assignmentId) {
+        const current = this.githubSnapshot(b);
+        return sameAssignment(current.reservation, entry.reservation) ? "discard" : "held";
+      }
+      return "held";
+    };
+    const resolve = async () => {
+      try {
+        const result = classify();
+        if (result !== "discard") return result;
+        if (!await this.commit(b, { ...b.state!, githubSetup: undefined }, () => {
+          try { if (classify() === "discard") return; } catch { /* Loss of registry proof. */ }
+          throw new ConfigError("GitHub setup evidence changed before discard.");
+        })) return "held";
+        if (restart && previous?.active && !b.github.poll) {
+          try {
+            this.githubSnapshot(b);
+            b.github.problem = undefined;
+            void startPoll(b);
+          } catch { /* A revoked projection stays non-runnable. */ }
+        }
+        return "ready";
+      } catch { return "held"; }
+    };
+    return restart ? this.serialized(resolve) : resolve();
+  }
+
   async finishGitHubSetup(b: SessionRuntime, signal: AbortSignal) {
     const prepared = b.state?.githubSetup;
     if (!prepared?.botId || !prepared.assignmentId) return false;
@@ -451,7 +499,7 @@ export class SessionCoordinator {
   }
 
   startReceiver(b: SessionRuntime) {
-    if (b.state?.github?.active && !b.state.githubAdoption && b.github.problem?.label !== "registry hold") void startPoll(b);
+    if (b.state?.github?.active && !b.state.githubSetup && !b.state.githubAdoption && b.github.problem?.label !== "registry hold") void startPoll(b);
     if (b.state?.telegram?.active && !b.telegram.problem) startTelegram(b);
     if (b.state?.discord?.active) this.startDiscord(b);
     if (b.state?.slack?.active) this.startSlack(b);
@@ -712,6 +760,11 @@ export class SessionCoordinator {
     };
   }
 
+  private githubMoveConfig(binding: NonNullable<GitHubMoveMarker["binding"]>, state: ProviderState) {
+    return binding.config.contextSince ? { ...binding.config,
+      contextSince: newContextGrant(state.messages, binding.config.contextSince) } : binding.config;
+  }
+
   private githubMovedProjection(marker: GitHubMoveMarker, reclaim = false) {
     const ownership = marker.ownership;
     return ownership && { botId: ownership.botId, policyRevision: ownership.policyRevision,
@@ -929,7 +982,7 @@ export class SessionCoordinator {
           try { prove = await this.githubTransfer(marker, bothFence, b.life.signal); }
           catch { hold("GitHub registry transfer is held. Inspect /bot-status and reopen to retry."); return; }
           const window = receptionWindow(undefined, local.reactionTargets, marker.binding!.config);
-          const github = { ...marker.binding!, ...this.githubMovedProjection(marker), activatedAt: window.activatedAt, checkpoints: window.checkpoints,
+          const github = { ...marker.binding!, config: this.githubMoveConfig(marker.binding!, local), ...this.githubMovedProjection(marker), activatedAt: window.activatedAt, checkpoints: window.checkpoints,
             moveId: marker.moveId, moveSourceId: marker.sourceSessionId, moveSourceFile: marker.sourceSessionFile };
           if (!await this.commit(b, { ...local, github, githubMove: undefined }, prove ?? bothFence)) {
             hold("GitHub move completion could not be saved; reopen this session to retry repair.");
@@ -1375,7 +1428,7 @@ export class SessionCoordinator {
       return { moved: false, label, reason: "registry transfer is held; markers retained, reopen to repair", detached: true };
     }
     const window = receptionWindow(undefined, this.sessionHistory(b).reactionTargets, skeleton.config);
-    const github = { ...skeleton, ...this.githubMovedProjection(incoming), activatedAt: window.activatedAt, checkpoints: window.checkpoints, moveId,
+    const github = { ...skeleton, config: this.githubMoveConfig(skeleton, this.sessionHistory(b)), ...this.githubMovedProjection(incoming), activatedAt: window.activatedAt, checkpoints: window.checkpoints, moveId,
       moveSourceId: ticket.sourceId, moveSourceFile: ticket.sourceFile };
     try { fence(); } catch {
       return { moved: false, label, reason: "source writer changed before destination completion; markers retained for repair (no replay)", detached: true };
@@ -1444,6 +1497,10 @@ export class SessionCoordinator {
       if (b.state) await this.repairGitHubMove(b);
       if (switchTicket && this.bound(b) && !b.blocked) await this.switchMove(b, switchTicket);
       await this.adoptGitHub(b, uninterruptedLegacy && !b.state?.github?.moveId);
+      const setup = await this.resolveGitHubSetup(b, false);
+      if (setup === "held" || setup === "finish") b.github.problem = { kind: "blocked", label: "setup hold",
+        detail: setup === "finish" ? "Use /bot → GitHub → Finish setup to verify the prepared assignment." :
+          "GitHub setup ownership could not be verified. Reopen after checking registry evidence." };
       if (hasTelegram(b.state)) {
         try {
           const accounts = this.registry();

@@ -91,6 +91,12 @@ Resume verifies the saved identity without silent fallback. Missing/changed iden
 
 **Defaults for new bots** stores concrete profile preferences in `<agent-dir>/pi-bots/settings.json`. Clear the handle to derive it from verified login. **Use default on save** copies the draft's proposed default, not a live link. Saving preferences does not change existing bots. Named defaults are independently verified; binding and preference saves are not atomic and concurrent preference saves may race. Retry an unapplied preference separately.
 
+A stranded **bot operation** lock is separate. With the matching session writer and assignment, /bot → GitHub can offer **Release stopped GitHub operation** for that bot. Independently verify the operation stopped before confirming. Pi refuses live, unverifiable or changed evidence, and rechecks the owner and lock together. Reopen to retry; this does not release the registry lock or change ownership.
+
+If a switch was interrupted before the target took ownership, Pi discards its preparation only when the old owner or the empty slot can be verified. If ownership already transferred, use **Finish setup**; the former owner cannot resume. After a release-before-claim interruption, clear the disconnected projection and connect explicitly. Conflicting evidence stays held.
+
+Short registry contention pauses GitHub operations while authority is unavailable. The same polling generation rechecks with bounded backoff; a stopped or replaced generation does not retry. Fresh transfers keep the context preference but issue a new grant; ordinary edits that preserve consent retain the existing grant.
+
 ## GitHub conversation context
 
 **Incoming requests → Include conversation context** (off by default) can include relevant contributions by other verified authors, including bots and people not authorized to address the session. Confirm the separate grant on save.

@@ -48,7 +48,11 @@ export class GitHubAccounts {
 
   // This is a refusal check, not proof that all profile writers are stopped.
   canRecoverRegistryLock(observed: BotLockInfo) {
-    if (observed.name !== "registry.lock" || observed.pid === process.pid || observed.pid > 0x7fffffff) return false;
+    return observed.name === "registry.lock" && this.operationStopped(observed);
+  }
+
+  operationStopped(observed: BotLockInfo) {
+    if (observed.pid === process.pid || observed.pid > 0x7fffffff) return false;
     try { process.kill(observed.pid, 0); return false; }
     catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
   }
@@ -57,6 +61,22 @@ export class GitHubAccounts {
     const current = this.staleLocks()[0];
     if (!current || !samePersistedValue(current, observed) || !this.canRecoverRegistryLock(current)) throw changed();
     this.#store.recoverLock(current);
+  }
+
+  recoverOperation(expected: GitHubSnapshot, owner: BotOwner, fence: () => void) {
+    const { lock, registration } = expected;
+    if (!lock || lock.name !== "runtime-" + registration.botId || !isGitHubUuid(owner.assignmentId)) throw changed();
+    this.#store.recoverLock(lock, owner, () => {
+      fence();
+      const current = this.#current(expected);
+      if (!current.lock || !samePersistedValue(current.lock, lock) ||
+        !matchesBotOwner(current.reservation, owner) || !this.operationStopped(current.lock)) throw changed();
+    });
+  }
+
+  setupReservations() {
+    this.#store.ensure();
+    return this.#store.reservations();
   }
 
   list() {

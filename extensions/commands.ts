@@ -336,16 +336,41 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           ctx.ui.notify("GitHub registry lock released. Reopen the session to retry ordinary recovery. No bot was started.", "info");
           return;
         }
-        const preparation = b.state?.githubSetup;
-        if (preparation?.botId) {
-          const savedPreparation = registry.bindingSnapshot(preparation.botId);
-          if (savedPreparation.reservation?.assignmentId === preparation.assignmentId) {
-            const action = await selectAction(ctx, signal, "Interrupted GitHub setup", [
-              { id: "finish-setup", label: "Finish setup", value: savedPreparation.registration.displayName },
-            ]);
-            if (action === "finish-setup") await coordinator.finishGitHubSetup(b, signal);
-            return;
+        const setup = await coordinator.resolveGitHubSetup(b);
+        if (setup === "held") throw new ConfigError("GitHub setup ownership is unclear. Inspect /bot-status and reopen; no assignment was changed.");
+
+        const projected = setup === "finish" ? b.state?.githubSetup : b.state?.github;
+        let operation: GitHubSnapshot | undefined;
+        if (projected?.botId) {
+          try { operation = coordinator.githubSnapshot(b, projected); } catch { /* Normal settings diagnose a stale projection. */ }
+        }
+        if (operation?.lock && projected?.assignmentId && !b.github.operation && !b.github.initialVerificationPending) {
+          const lock = operation.lock;
+          if (!registry.operationStopped(lock)) {
+            throw new ConfigError("GitHub operation lock is live or cannot be verified stopped. Reopen after it stops.");
           }
+          if (await selectAction(ctx, signal, "GitHub operation needs recovery", [
+            { id: "release-operation", label: "Release stopped GitHub operation", value: "PID " + lock.pid },
+          ]) !== "release-operation") return;
+          guard();
+          if (!await ctx.ui.confirm("Release stopped GitHub operation (PID " + lock.pid + ")?",
+            "Confirm you independently verified the old operation stopped. Only this bot's operation lock will be released.", { signal })) return;
+          guard();
+          const owner = { sessionId: b.id, sessionFile: b.file, assignmentId: projected.assignmentId };
+          registry.recoverOperation(operation, owner, () => {
+            guard();
+            if (!b.writer?.fence() || (setup === "finish" ? b.state?.githubSetup : b.state?.github) !== projected || b.github.operation ||
+              b.github.initialVerificationPending) throw new ConfigError("GitHub operation or session changed.");
+          });
+          ctx.ui.notify("GitHub operation lock released. Reopen this session to retry.", "info");
+          return;
+        }
+        if (setup === "finish") {
+          const action = await selectAction(ctx, signal, "Interrupted GitHub setup", [
+            { id: "finish-setup", label: "Finish setup", value: b.state?.githubSetup?.config.handle },
+          ]);
+          if (action === "finish-setup") await coordinator.finishGitHubSetup(b, signal);
+          return;
         }
         let savedDefaults = await readGlobalSettings(profile);
         guard();

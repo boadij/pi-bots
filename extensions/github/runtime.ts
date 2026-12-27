@@ -7,7 +7,7 @@ import {
   type ReactionPageResult, type ScanGroup, type ScanResult, type ContextBudget,
 } from "./github.ts";
 import {
-  SOURCE_KINDS, githubPolicy, githubEligibleReplies, githubHistoryEligible, githubProvenance, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
+  SOURCE_KINDS, newContextGrant, githubPolicy, githubEligibleReplies, githubHistoryEligible, githubProvenance, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
   matchesThreadScope, sameThread, addressesTarget, receiptLabelName, receptionWindow,
   sameContextScope, validAccountLogin, canonicalRepositoryIds, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
   githubFeedbackDecision, githubFeedbackLimit, githubFeedbackWindow, matchesFeedbackConfig, type FeedbackRecovery,
@@ -45,18 +45,6 @@ const groups: [ScanGroup, SourceKind[], boolean][] = [
 
 function csv(input: string): string[] {
   return [...new Set(input.split(",").map(item => item.trim()).filter(Boolean))];
-}
-
-// A clock rollback or a rapid regrant must not revive pending context or old coverage.
-function newContextGrant(messages: GitHubState["messages"], previous?: string) {
-  let time = Math.max(Date.now(), previous ? Date.parse(previous) + 1 : 0);
-  for (const record of Object.values(messages)) {
-    if (!isGitHubRecord(record)) continue;
-    const source = record.source;
-    const grant = "contextSince" in source ? source.contextSince : source.contextCoverage?.contextSince;
-    if (grant) time = Math.max(time, Date.parse(grant) + 1);
-  }
-  return new Date(time).toISOString();
 }
 
 async function resolveConfig(gh: Github, draft: SettingsDraft, signal: AbortSignal) {
@@ -399,12 +387,20 @@ export async function startPoll(b: SessionRuntime) {
     if (b.github.poll === poll) {
       stopPoll(b);
       b.github.problem = { kind: "blocked", label: "registry hold",
-        detail: "GitHub registry or assignment could not be verified. Inspect /bot → GitHub and reopen this session." };
+        detail: "GitHub registry, assignment or operation lock could not be verified. Use /bot → GitHub to inspect recovery options, then reopen." };
       b.coordinator.status(b);
     }
     return;
   }
-  const live = () => b.coordinator.bound(b) && b.github.poll === poll && !signal.aborted && !b.blocked && githubLive(b);
+  const boundGeneration = () => b.coordinator.bound(b) && b.github.poll === poll && !signal.aborted && !b.blocked;
+  let interrupted = false;
+  let authorityFailures = 0;
+  const live = () => {
+    if (!boundGeneration() || interrupted) return false;
+    if (githubLive(b)) return true;
+    interrupted = true;
+    return false;
+  };
   const due = new Map<string, number>();
   let failures = 0;
   let maintenanceDue = 0;
@@ -898,8 +894,22 @@ export async function startPoll(b: SessionRuntime) {
     }
   };
   async function tick() {
-    if (!live()) return;
+    if (!boundGeneration()) return;
     b.github.pollTimer = undefined;
+    interrupted = false;
+    try { await pollTurn(); }
+    finally {
+      if (boundGeneration() && interrupted && !b.github.pollTimer) {
+        b.github.verification = "unverified";
+        b.github.problem = { kind: "retrying", detail: "GitHub registry authority is temporarily unavailable; retrying." };
+        b.coordinator.status(b);
+        arm(Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(authorityFailures++, 5)));
+      } else if (!interrupted) authorityFailures = 0;
+    }
+  }
+
+  async function pollTurn() {
+    if (!live()) return;
     const discoveryReady = Date.now() >= cooldownUntil;
     if (!discoveryReady && Date.now() < feedbackDeadline()) { arm(nextAfterFailure()); return; }
     syncReactionQueue();
