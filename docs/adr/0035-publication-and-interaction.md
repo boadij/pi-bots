@@ -1,6 +1,6 @@
 # 0035: Publication and interaction
 
-**Status:** Accepted. The session activity decision below supersedes contextual activity in [0024](0024-telegram-activity-indicators.md) and later Discord/Slack behavior.
+**Status:** Accepted, amended for bounded GitHub receipt feedback and session-wide activity. The session activity decision below supersedes contextual activity in [0024](0024-telegram-activity-indicators.md) and later Discord/Slack behavior.
 
 ## Context
 
@@ -14,7 +14,7 @@ Persist an intent under original authority, exact tool-call ID, request fingerpr
 
 Native interaction is communication, not task control. Reactions are interpreted by the agent. Telegram inline keyboards bind exact labels and callback identities to the registered publication, bot and assignment. Because clicks have no native time, verify the original keyboard and continuous chat/sender grants since intent creation; deduplicate query IDs. Dismiss the spinner neutrally regardless of write permission or receipt, then use durable receipts to drive the shared keyboard highlight. No button grants tool approval.
 
-Receipt feedback is native, authority-fenced and independent of publication retries and activity.
+Receipt feedback is native, authority-fenced and independent of publication retries and activity. GitHub stores independent recovery evidence for eyes and the exact receipt label. It durably reserves each mutation round before submission and limits recovery to three rounds within ten minutes, honoring provider deadlines. Possibly submitted actions stay with their original account; verified actions never replay. Confirmed rejection and unknown application are distinct; expiry does not require an inbox write.
 
 Session activity follows Pi's native execution: set transient working state at `agent_start` and clear it at `agent_settled`, not at intermediate `agent_end`, delivery or publication. Retry, automatic compaction and queued continuations remain part of the same execution. Reconcile from live authority when a provider becomes ready or policy changes. Pause and loss of authority stop the affected indicator; a session switch never transfers working state.
 
@@ -38,4 +38,4 @@ A confirmed publication with failed registration remains published and must not 
 
 ## Current contracts and implementation
 
-[Publishing messages](../behavior.md#publishing-messages) · [Telegram destinations](../telegram.md#telegram-destinations) · [Inline buttons](../telegram.md#telegram-inline-buttons) · [Publication implementation](../../extensions/core/publication.ts)
+[Publishing messages](../behavior.md#publishing-messages) · [Telegram destinations](../telegram.md#telegram-destinations) · [Inline buttons](../telegram.md#telegram-inline-buttons) · [GitHub receipt feedback](../github.md#confirmed-delivery-feedback) · [Publication implementation](../../extensions/core/publication.ts)

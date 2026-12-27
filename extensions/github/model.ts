@@ -66,9 +66,34 @@ export type ReplyIntent = ReplyIntentBase & (
   | { status: "uncertain"; reviewedAt?: string; contentId?: never; url?: never; publishedAt?: never }
   | { status: "published"; contentId: string; url: string; publishedAt: string }
 );
+export const githubFeedbackWindow = 600_000;
+export const githubFeedbackLimit = 3;
+export type FeedbackStop = "rejected" | "exhausted" | "unverified";
+export type FeedbackRecovery = { attempts: number; firstAttemptAt: string } &
+  ({ retryAt: string; stop?: never } | { stop: FeedbackStop; retryAt?: never });
 export type FeedbackAction =
-  | { status: "queued" }
-  | { status: "attempted" | "applied"; accountId: string };
+  | { status: "queued"; recovery?: FeedbackRecovery }
+  | { status: "attempted"; accountId: string; recovery?: FeedbackRecovery }
+  | { status: "applied"; accountId: string; recovery?: never };
+
+export function githubFeedbackDecision(action: FeedbackAction, now: number, cooldown = 0):
+  { status: "applied" } | { status: "unresolved"; reason: FeedbackStop } | { status: "pending" | "retrying"; due: number } {
+  if (action.status === "applied") return { status: "applied" };
+  const recovery = action.recovery;
+  if (recovery?.stop) return { status: "unresolved", reason: recovery.stop };
+  const due = Math.max(now, cooldown, recovery ? Date.parse(recovery.retryAt) : 0);
+  if (recovery && (recovery.attempts >= githubFeedbackLimit || due >= Date.parse(recovery.firstAttemptAt) + githubFeedbackWindow)) {
+    return { status: "unresolved", reason: "exhausted" };
+  }
+  return { status: action.status === "attempted" || recovery ? "retrying" : "pending", due };
+}
+
+export function matchesFeedbackConfig(record: GitHubRecord, kind: "eyes" | "label", config: BotConfig): boolean {
+  const intent = record.feedback;
+  return record.status === "delivered" && !!intent?.[kind] && intent.handle === config.handle &&
+    matchesScope(record.source, config) && matchesSender(record.source.sender, config) &&
+    (kind === "eyes" || intent.label?.name === receiptLabelName(config.receiptLabelSuffix));
+}
 export type DeliveryFeedback = {
   handle: string;
   eyes: FeedbackAction;
@@ -446,10 +471,23 @@ function sourceThread(source: unknown): ThreadFilter["kind"] {
     source === "discussion" || source === "discussion_comment" ? "discussion" : "pull_request";
 }
 
+const canonicalFeedbackTime = (v: unknown): v is string =>
+  typeof v === "string" && timestamp(v) && new Date(v).toISOString() === v;
+
+function validFeedbackRecovery(v: unknown): boolean {
+  if (!object(v) || typeof v.attempts !== "number" || !Number.isInteger(v.attempts) ||
+      v.attempts < 1 || v.attempts > githubFeedbackLimit || !canonicalFeedbackTime(v.firstAttemptAt)) return false;
+  return Object.hasOwn(v, "stop") ?
+    onlyKeys(v, "attempts", "firstAttemptAt", "stop") && (v.stop === "rejected" || v.stop === "exhausted" || v.stop === "unverified") :
+    onlyKeys(v, "attempts", "firstAttemptAt", "retryAt") && canonicalFeedbackTime(v.retryAt) && v.retryAt >= v.firstAttemptAt;
+}
+
 function validFeedbackAction(v: unknown, ...extra: string[]): boolean {
-  return object(v) && (v.status === "queued" ? onlyKeys(v, "status", ...extra) :
-    (v.status === "attempted" || v.status === "applied") && canonicalId(v.accountId) &&
-    onlyKeys(v, "status", "accountId", ...extra));
+  if (!object(v)) return false;
+  if (v.status === "applied") return canonicalId(v.accountId) && onlyKeys(v, "status", "accountId", ...extra);
+  if (Object.hasOwn(v, "recovery") && !validFeedbackRecovery(v.recovery)) return false;
+  return v.status === "queued" ? onlyKeys(v, "status", "recovery", ...extra) :
+    v.status === "attempted" && canonicalId(v.accountId) && onlyKeys(v, "status", "accountId", "recovery", ...extra);
 }
 
 function validFeedback(v: unknown, record: Record<string, unknown>, source: Omit<IncomingMessage, "body">): boolean {

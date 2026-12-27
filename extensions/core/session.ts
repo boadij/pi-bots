@@ -413,7 +413,6 @@ export class SessionCoordinator {
   clearProviderDiagnostics(b: SessionRuntime, provider: ProviderId) {
     if (provider === "github") {
       b.github.problem = undefined;
-      b.github.feedbackProblem = undefined;
       b.github.initialVerificationPending = false;
       b.github.coverage.clear();
       b.github.rejected.clear();

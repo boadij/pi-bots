@@ -811,7 +811,19 @@ test("current feedback ownership and interrupted publication recovery remain dur
     label: { name: labelName, status: "applied", accountId: "historical" } };
   await inbox.saveState(registered);
   assert.deepEqual(await inbox.loadState(), registered);
+  const budget = { attempts: 1, firstAttemptAt: cutoff, retryAt: cutoff };
+  const withEyes = (eyes: unknown) =>
+    ({ ...registered, messages: { [message.id]: { ...currentRecord, feedback: { ...currentRecord.feedback, eyes } } } });
+  const valid = withEyes({ status: "queued", recovery: budget });
+  await writeFile(statePath, JSON.stringify(valid));
+  assert.deepEqual(await inbox.loadState(), valid);
   for (const bad of [
+    withEyes({ status: "applied", accountId: "historical", recovery: budget }),
+    ...[null, {}, { ...budget, attempts: 0 }, { ...budget, attempts: 4 }, { ...budget, attempts: 1.1 },
+      { ...budget, firstAttemptAt: cutoff.replace(".000Z", "Z") }, { ...budget, retryAt: "2000-01-01T00:00:00.000Z" },
+      { ...budget, stop: "exhausted" }, { ...budget, error: "private details" },
+      { attempts: 1, firstAttemptAt: cutoff, stop: "403" }, { attempts: 1, firstAttemptAt: cutoff },
+    ].map(recovery => withEyes({ status: "queued", recovery })),
     { ...registered, github: { ...registered.github, activatedAt: "never" } },
     { ...registered, github: { ...registered.github, accountLogin: "--user" } },
     { ...registered, replies: { different: reply } },

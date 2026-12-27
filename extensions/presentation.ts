@@ -1,6 +1,6 @@
 import { getMarkdownTheme, type ExtensionContext, type MessageRenderer } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, MouseRegion, Text, TruncatedText, stripTerminalSequences } from "@earendil-works/pi-tui";
-import { REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isGitHubContextSource, matchesScope, reactionEmoji, type GitHubRecord } from "./github/model.ts";
+import { REACTION_CONTENTS, RECEIPT_PREFIX, SOURCE_KINDS, isGitHubContextSource, matchesScope, reactionEmoji, githubFeedbackDecision, matchesFeedbackConfig, type GitHubRecord } from "./github/model.ts";
 import { SlackAccounts } from "./slack/accounts.ts";
 import { slackAccountKey, slackReference, slackReplyTarget, validSlackSource, type SlackIdentity, type SlackReply, type SlackSource } from "./slack/model.ts";
 import { DiscordAccounts } from "./discord/accounts.ts";
@@ -257,14 +257,23 @@ export function operationalStatus(b: SessionRuntime) {
   const deliveries = { github: 0, telegram: 0, discord: 0, slack: 0 };
   const sends = { github: 0, telegram: 0, discord: 0, slack: 0 };
   const gh = s?.github;
-  let held = 0;
+  const feedback = { pending: 0, retrying: 0, rejected: 0, unresolved: 0, held: 0, inactive: 0 };
+  const now = Date.now();
   for (const record of Object.values(s?.messages ?? {})) {
     inbox[record.status]++;
     if (record.status === "pending" || record.status === "dispatching") pending[record.source.provider]++;
     if (record.status === "uncertain" || b.holds.has(record.messageId)) deliveries[record.source.provider]++;
     if (gh && isGitHubRecord(record) && record.feedback) {
-      for (const action of [record.feedback.eyes, record.feedback.label]) {
-        if (action?.status === "attempted" && action.accountId !== gh.account.id) held++;
+      for (const kind of ["eyes", "label"] as const) {
+        const action = record.feedback[kind];
+        if (!action) continue;
+        const decision = githubFeedbackDecision(action, now);
+        if (decision.status === "unresolved") feedback[decision.reason === "rejected" ? "rejected" : "unresolved"]++;
+        else if (decision.status !== "applied") {
+          if (action.status === "attempted" && action.accountId !== gh.account.id) feedback.held++;
+          else if (!gh.active || !gh.config.writesEnabled || !matchesFeedbackConfig(record, kind, gh.config)) feedback.inactive++;
+          else feedback[decision.status]++;
+        }
       }
     }
   }
@@ -282,7 +291,7 @@ export function operationalStatus(b: SessionRuntime) {
   }
   const tg = s?.telegram;
   const tgMoved = !!tg && b.telegram.movedAssignment === tg.config.assignmentId;
-  const degraded = gh && (b.github.feedbackProblem || held || b.github.reactionCoverage?.degraded ||
+  const degraded = gh && (feedback.retrying || feedback.rejected || feedback.unresolved || feedback.held || b.github.reactionCoverage?.degraded ||
     [...b.github.coverage.values()].some(issue => !issue.endsWith(": Discussions disabled")) ||
     [...b.github.rejected.values(), ...b.github.unverifiedPublications.values()].some(Boolean));
   const feedbackIssue = tg?.config.writesEnabled && [...(b.telegram.feedbackProblems?.keys() ?? [])]
@@ -324,7 +333,7 @@ export function operationalStatus(b: SessionRuntime) {
     sharedBlocked: !!b.problem || (tgMoved && b.telegram.problem?.kind === "blocked"),
     sharedHistory: [!gh && github.history, (!tg || tgMoved) && telegram.history, !dc && discord.history, !sl && slack.history].filter(Boolean).join(" · "),
     tgMoved,
-    inbox, replies, uncertainReplies, unreviewed, held,
+    inbox, replies, uncertainReplies, unreviewed, feedback,
   };
 }
 
@@ -358,7 +367,7 @@ export function statusDetails(b: SessionRuntime): string {
     const rejected = [...b.github.rejected.values()].reduce((sum, n) => sum + n, 0);
     const unverified = [...b.github.unverifiedPublications.values()].reduce((sum, n) => sum + n, 0);
     const { readiness } = operational.github;
-    const { held } = operational;
+    const { feedback } = operational;
     return (readiness === "listening" ? "Listening as " : readiness === "paused" ? "Paused: " :
       "Configured active; connecting/unverified as ") + config.handle +
       "\nGitHub account: " + (state.github.accountLogin ?? "normal CLI credentials") + " (last verified: " + state.github.account.login + ")" +
@@ -370,8 +379,13 @@ export function statusDetails(b: SessionRuntime): string {
       "\nCheck for new requests: Every " + config.pollIntervalSeconds + "s; nested scans target five minutes" +
       "\nReaction targets in scope: " + Object.values(state.reactionTargets).filter(target => matchesScope(target, config)).length +
       (b.github.reactionCoverage ? "\n" + b.github.reactionCoverage.detail : "") +
-      (b.github.feedbackProblem ? "\n" + b.github.feedbackProblem : "") +
-      (held ? "\n" + held + " feedback operations held: attempted by another GitHub account." : "") +
+      (feedback.pending ? "\nDelivery feedback pending: " + feedback.pending : "") +
+      (feedback.retrying ? "\nDelivery feedback retrying: " + feedback.retrying : "") +
+      (feedback.rejected ? "\nDelivery feedback rejected: " + feedback.rejected + ". Check the configured receipt label." : "") +
+      (feedback.unresolved ? "\nDelivery feedback unresolved: " + feedback.unresolved +
+        ". Automatic recovery stopped; inspect the target, label and account permissions on GitHub." : "") +
+      (feedback.held ? "\n" + feedback.held + " feedback operations held: attempted by another GitHub account." : "") +
+      (feedback.inactive ? "\nDelivery feedback inactive under current settings: " + feedback.inactive : "") +
       "\nOutgoing messages & feedback: " + outgoingPermissionLabel(config.writesEnabled) + "\nDelivery confirmation label: " + deliveryLabel(config.receiptLabelSuffix, config.writesEnabled) +
       "\nSource availability is determined during polling. Initial source discovery continues after activation." +
       "\nScope window starts " + state.github.activatedAt + " (unchanged scope keeps its earlier window)" +
