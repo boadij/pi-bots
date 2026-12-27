@@ -1026,11 +1026,12 @@ test("GitHub feedback bounds preflight and mutation failures across restart with
   assert.equal((await s.state())!.messages["edit:action"].status, "delivered");
 });
 
-for (const reopen of [false, true]) {
-  test("GitHub feedback retries short quota failures with a long discovery interval: " + (reopen ? "reopened" : "uninterrupted"), async t => {
+for (const [reopen, withDeadline] of [[false, true], [true, true], [false, false], [true, false]]) {
+  const mode = (reopen ? "reopened" : "uninterrupted") + (withDeadline ? " with provider deadline" : " without provider deadline");
+  test("GitHub feedback retries short quota failures with a long discovery interval: " + mode, async t => {
     const clock = pollClock(t);
     const started = Date.now();
-    const providerRetryAt = started + 30_000;
+    const quotaEndsAt = started + (withDeadline ? 30_000 : 15_000);
     const retryAt = started + 60_000;
     const discoveryAt = started + 1_200_000;
     const scans: number[] = [];
@@ -1041,7 +1042,7 @@ for (const reopen of [false, true]) {
       ...feedbackTransport,
       async verifyTarget(...args) {
         verifications.push(Date.now());
-        if (verifications.length === 1) throw new GithubError("limited", 429, providerRetryAt);
+        if (verifications.length === 1) throw new GithubError("limited", 429, withDeadline ? quotaEndsAt : undefined);
         return feedbackTransport.verifyTarget(...args);
       },
     });
@@ -1061,7 +1062,7 @@ for (const reopen of [false, true]) {
 
     if (reopen) {
       await s.shutdown();
-      await clock.tick(providerRetryAt - retryAt); // Reopen when the provider cooldown ends.
+      await clock.tick(quotaEndsAt - retryAt); // Reopen when the quota cooldown ends.
       await s.start();
       await clock.scheduled();
       await s.command("bot-status");
@@ -1069,7 +1070,7 @@ for (const reopen of [false, true]) {
     }
 
     if (!reopen) {
-      await clock.tick(providerRetryAt - retryAt - 1);
+      await clock.tick(quotaEndsAt - retryAt - 1);
       await clock.scheduled();
       assert.deepEqual(accountChecks, [started]);
     }

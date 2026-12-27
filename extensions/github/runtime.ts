@@ -857,11 +857,19 @@ export function startPoll(b: SessionRuntime) {
       for (const work of queue.values()) work.sweep = undefined;
     };
     const ownsAuthError = () => live() && b.github.authEpoch === authEpoch + Number(fenced);
-    let feedbackQuota = 0;
-    const providerDeadline = (error: unknown) => Math.max(
-      (error instanceof GithubError ? error.retryAt : undefined) ?? 0, context.retryAt ?? 0);
-    const pollCooldown = (error: unknown) => Math.max(
-      Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures, 5)), providerDeadline(error));
+    const failureDeadlines = (error: unknown) => {
+      const now = Date.now();
+      const backoff = now + 15_000 * 2 ** Math.min(failures, 5);
+      const provider = Math.max(
+        (error instanceof GithubError ? error.retryAt : undefined) ?? 0, context.retryAt ?? 0);
+      return {
+        discovery: Math.max(now + primary, backoff, provider),
+        // A quota response without a deadline uses the failure backoff, not the discovery cadence.
+        quota: context.retryAt !== undefined || isQuotaError(error)
+          ? Math.max(feedbackCooldownUntil, provider || backoff) : undefined,
+      };
+    };
+    let feedbackFailure: ReturnType<typeof failureDeadlines> | undefined;
     try {
       if (pinnedEpoch !== authEpoch) {
         pinned = undefined;
@@ -911,8 +919,8 @@ export function startPoll(b: SessionRuntime) {
       const maintain = async () => {
         feedbackRequested = false;
         await pollFeedback(operation, error => {
-          feedbackQuota = pollCooldown(error);
-          return Math.max(feedbackCooldownUntil, providerDeadline(error));
+          feedbackFailure = failureDeadlines(error);
+          return feedbackFailure.quota ?? 0;
         });
         if (checkTurn() && discoveryReady) maintenanceDue = Date.now() + primary;
       };
@@ -1027,7 +1035,7 @@ export function startPoll(b: SessionRuntime) {
     } catch (error) {
       if (!live()) return;
       // An optional quota response still applies if the mandatory recheck also failed.
-      const rateLimited = context.retryAt !== undefined || isQuotaError(error);
+      const deadlines = feedbackFailure ?? failureDeadlines(error);
       // A 401 from a superseded epoch follows the ordinary retry path;
       // only the current turn or its own fence may pause this generation.
       if (isAuthRejection(error) && ownsAuthError()) {
@@ -1035,13 +1043,11 @@ export function startPoll(b: SessionRuntime) {
         await pauseAuth(b);
         return;
       }
-      b.github.problem = rateLimited
+      b.github.problem = deadlines.quota !== undefined
         ? { kind: "retrying", label: "waiting to retry", detail: "GitHub rate limit; waiting to retry." }
         : { kind: "retrying", detail: "GitHub polling failed; incomplete scans will retry from their checkpoint." };
-      cooldownUntil = Math.max(cooldownUntil, feedbackQuota || pollCooldown(error));
-      // Quota blocks all provider calls until its deadline; the remaining
-      // polling backoff only delays discovery and reaction scans.
-      feedbackCooldownUntil = providerDeadline(error) || cooldownUntil;
+      cooldownUntil = Math.max(cooldownUntil, deadlines.discovery);
+      feedbackCooldownUntil = deadlines.quota ?? cooldownUntil;
       failures++;
     }
     if (!live()) return;
