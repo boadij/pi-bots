@@ -1,6 +1,6 @@
 # 0035: Publication and interaction
 
-**Status:** Accepted (consolidation of existing decisions; no runtime change).
+**Status:** Accepted (consolidation of existing decisions, amended for bounded GitHub receipt feedback).
 
 ## Context
 
@@ -14,7 +14,7 @@ Persist an intent under original authority, exact tool-call ID, request fingerpr
 
 Native interaction is communication, not task control. Reactions are interpreted by the agent. Telegram inline keyboards bind exact labels and callback identities to the registered publication, bot and assignment. Because clicks have no native time, verify the original keyboard and continuous chat/sender grants since intent creation; deduplicate query IDs. Dismiss the spinner neutrally regardless of write permission or receipt, then use durable receipts to drive the shared keyboard highlight. No button grants tool approval.
 
-Receipt feedback is native, authority-fenced and independent of publication retries. Typing exposes activity: session-wide disclosure requires confirmed selection of a private recipient; otherwise associate indicators only with actual eligible human request execution (explicit addressing in groups). Do not reconstruct or replay activity history.
+Receipt feedback is native, authority-fenced and independent of publication retries. GitHub stores independent recovery evidence for eyes and the exact receipt label. It durably reserves each mutation round before submission and limits recovery to three rounds within ten minutes, honoring provider deadlines. Possibly submitted actions stay with their original account; verified actions never replay. Confirmed rejection and unknown application are distinct; expiry does not require an inbox write. Typing exposes activity: session-wide disclosure requires confirmed selection of a private recipient; otherwise associate indicators only with actual eligible human request execution (explicit addressing in groups). Do not reconstruct or replay activity history.
 
 ## Consequences
 
@@ -30,4 +30,4 @@ A confirmed publication with failed registration remains published and must not 
 
 ## Current contracts and implementation
 
-[Publishing messages](../behavior.md#publishing-messages) · [Telegram destinations](../telegram.md#telegram-destinations) · [Inline buttons](../telegram.md#telegram-inline-buttons) · [Publication implementation](../../extensions/core/publication.ts)
+[Publishing messages](../behavior.md#publishing-messages) · [Telegram destinations](../telegram.md#telegram-destinations) · [Inline buttons](../telegram.md#telegram-inline-buttons) · [GitHub receipt feedback](../github.md#confirmed-delivery-feedback) · [Publication implementation](../../extensions/core/publication.ts)

@@ -135,6 +135,8 @@ export class GithubError extends Error {
 }
 
 export class GithubDestinationRejected extends GithubError {}
+/** An exact feedback prerequisite was absent in a verified, complete result. */
+export class GithubFeedbackRejected extends GithubError {}
 
 class RepositoryMismatch extends GithubError {}
 class ResponseTooLarge extends GithubError {}
@@ -709,8 +711,8 @@ export class Github {
       throw new GithubWriteRejected("GitHub rejected the write", status);
     }
     if (status && status >= 400) throw new GithubError("GitHub API request failed (HTTP " + status + ")", status);
-    if (reaction && result && Object.hasOwn(result, "errors") && !Array.isArray(result.errors)) {
-      throw new GithubError("Invalid GitHub reaction error envelope");
+    if (result && Object.hasOwn(result, "errors") && !Array.isArray(result.errors)) {
+      throw new GithubError(reaction ? "Invalid GitHub reaction error envelope" : "Invalid GitHub API error envelope");
     }
     if (errors.length) {
       const category = errors.every(error => error?.type === "FORBIDDEN") ? 403 : errors.every(error => error?.type === "NOT_FOUND") ? 404 : undefined;
@@ -955,6 +957,9 @@ export class Github {
     const { repository: raw } = await this.#graphql("query($owner:String!,$repo:String!,$name:String!) { repository(owner:$owner,name:$repo) { id label(name:$name) { id name } } }",
       { owner, repo, name }, signal);
     const repository = required(raw);
+    if (repository.id === destination.repository.id && repository.label === null) {
+      throw new GithubFeedbackRejected("Configured GitHub receipt label does not exist");
+    }
     const label = obj(repository.label);
     if (repository.id !== destination.repository.id || label?.name !== name || !str(label?.id)) throw new GithubError("Configured GitHub receipt label was not found or verified");
     this.#labels.set(destination, { id: label.id, name });

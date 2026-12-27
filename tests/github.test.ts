@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { Github, GithubDestinationRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github/github.ts";
+import { Github, GithubDestinationRejected, GithubFeedbackRejected, GithubError, GithubWriteRejected, validateReplyBody } from "../extensions/github/github.ts";
 
 import { Inbox } from "../extensions/core/inbox.ts";
 import { isGitHubRecord, type GitHubState } from "../extensions/core/model.ts";
@@ -1197,7 +1197,10 @@ test("feedback verifies exact reaction subject and same-repository existing labe
         subject { id } reaction { id content user { __typename id login } reactable { __typename id } }
       } }
     ` },
-    gql({ repository: { id: "other-repo", label: { id: "L", name } } }, "name=" + name),
+    gql({ repository: { id: "other-repo", label: null } }, "name=" + name),
+    { ...gql({}, "name=" + name), value: { data: { repository: { id: repo.id, label: null } },
+      errors: [{ type: "FORBIDDEN", path: ["repository", "label"] }] } },
+    gql({ repository: { id: repo.id, label: null } }, "name=" + name),
     gql({ repository: { id: repo.id, label: { id: "L", name } } }, "name=" + name),
     { ...mockMutation({ labelable: labeledRoot }, { id: pullRoot.id, label: "L" }), queryDocument: `
       mutation($id:ID!,$label:ID!) { operation:addLabelsToLabelable(input:{labelableId:$id,labelIds:[$label]}) {
@@ -1211,6 +1214,8 @@ test("feedback verifies exact reaction subject and same-repository existing labe
   const dest = await gh.verifyTarget(target);
   await gh.ensureEyes(dest, actor);
   await assert.rejects(gh.resolveReceiptLabel(dest, name), /not found or verified/);
+  await assert.rejects(gh.resolveReceiptLabel(dest, name), error => error instanceof GithubError && !(error instanceof GithubFeedbackRejected));
+  await assert.rejects(gh.resolveReceiptLabel(dest, name), GithubFeedbackRejected);
   await assert.rejects(gh.ensureLabel(dest, "L"), GithubWriteRejected);
   const label = await gh.resolveReceiptLabel(dest, name);
   await gh.ensureLabel(dest, label);

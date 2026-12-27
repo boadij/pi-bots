@@ -10,7 +10,7 @@ import timers, { setImmediate as nextTurn, setTimeout as delay } from "node:time
 import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { AutocompleteProvider } from "@earendil-works/pi-tui";
-import { GithubDestinationRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
+import { GithubDestinationRejected, GithubFeedbackRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { randomUUID } from "node:crypto";
@@ -949,12 +949,16 @@ async function confirmOnDisk(s: ReturnType<Awaited<ReturnType<typeof harness>>["
   saved.messages[incoming.id] = { ...record, status: "dispatching", dispatchedAt: new Date().toISOString(), envelopeDigest: digest(text) };
 }
 
-test("failed eyes do not block receipt labels or inbound scans; status keeps the feedback failure", async t => {
+test("GitHub feedback bounds preflight and mutation failures across restart without replaying delivery or labels", async t => {
+  const clock = pollClock(t);
+  const started = Date.now();
   const seen: string[] = [];
+  let verifications = 0;
   const verified = new WeakMap<object, Github>();
   const h = await harness(t, async () => noMessages, undefined, undefined, undefined, {
     async verifyTarget(target, signal) {
       assert.equal(target.contentId, "target-id");
+      if (++verifications === 1) throw new GithubError("verification unavailable", 404);
       const result = await feedbackTransport.verifyTarget(target, signal);
       verified.set(result, this as unknown as Github);
       return result;
@@ -977,17 +981,132 @@ test("failed eyes do not block receipt labels or inbound scans; status keeps the
   const s = h.session("feedback");
   const saved = state("feedback", s.file, true);
   saved.github.config.receiptLabelSuffix = "seen";
+  saved.github.config.pollIntervalSeconds = 1200;
   await confirmOnDisk(s, saved, { ...original("edit:action"), contentId: "target-id", trigger: { kind: "edited", editId: "action" } });
   await s.inbox.saveState(saved);
   await s.start();
-  await waitFor(async () => (await s.state())?.github.checkpoints["repo:issue_comments"]);
-  const record = (await s.state())!.messages["edit:action"];
-  assert.equal(record.status, "delivered");
-  assert.deepEqual(record.feedback, { handle: "@bot", eyes: { status: "attempted", accountId: account.id },
-    label: { name: "pi-bots:received:seen", status: "applied", accountId: account.id } });
-  assert.deepEqual(seen, ["eyes:target-id", "pi-bots:received:seen", "issue-1:label-id"]);
+  await clock.scheduled();
+  const feedback = async () => (await s.state())!.messages["edit:action"].feedback!;
+  const label = { name: "pi-bots:received:seen", status: "applied", accountId: account.id };
+  const time = (offset: number) => new Date(started + offset).toISOString();
+  assert.ok((await s.state())?.github.checkpoints["repo:issue_comments"]);
+  assert.deepEqual(await feedback(), { handle: "@bot", eyes: { status: "queued",
+    recovery: { attempts: 1, firstAttemptAt: time(0), retryAt: time(60_000) } }, label });
+  await s.shutdown();
+  await clock.tick(-60_000); // Retire the stopped generation's timer without advancing time.
+  await s.start();
+  await clock.scheduled();
   await s.command("bot-status");
-  assert.match(s.notifications.at(-1) ?? "", /Delivery feedback degraded: 1 reaction and 0 label/);
+  assert.match(s.notifications.at(-1) ?? "", /Delivery feedback retrying: 1/);
+  assert.deepEqual(seen, ["pi-bots:received:seen", "issue-1:label-id"]);
+  await clock.tick(-1);
+  await clock.scheduled();
+  assert.equal(verifications, 2);
+  await clock.tick();
+  await clock.scheduled();
+  assert.deepEqual((await feedback()).eyes, { status: "attempted", accountId: account.id,
+    recovery: { attempts: 2, firstAttemptAt: time(0), retryAt: time(180_999) } });
+  await clock.tick();
+  await clock.scheduled();
+  const exhausted = await feedback();
+  assert.deepEqual(exhausted, { handle: "@bot", eyes: { status: "attempted", accountId: account.id,
+    recovery: { attempts: 3, firstAttemptAt: time(0), stop: "exhausted" } }, label });
+  await s.shutdown();
+  await s.start();
+  await s.configure({ pollIntervalSeconds: "42" });
+  await clock.tick();
+  await clock.scheduled();
+  assert.deepEqual(await feedback(), exhausted);
+  await s.command("bot-status");
+  assert.match(s.notifications.at(-1) ?? "", /Delivery feedback unresolved: 1/);
+  assert.equal(verifications, 4);
+  assert.deepEqual(seen, ["pi-bots:received:seen", "issue-1:label-id", "eyes:target-id", "eyes:target-id"]);
+  assert.equal(h.sent.length, 0);
+  assert.deepEqual((await s.state())!.replies, {});
+  assert.equal((await s.state())!.messages["edit:action"].status, "delivered");
+});
+
+test("GitHub feedback preserves a crash reservation and a provider cooldown beyond the recovery window", async t => {
+  const clock = pollClock(t);
+  const started = Date.now();
+  const release = gate<void>();
+  let verifications = 0;
+  let writes = 0;
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, {
+    ...feedbackTransport,
+    async verifyTarget(...args) {
+      if (++verifications === 2) throw new GithubError("limited", 403, started + 660_000);
+      return feedbackTransport.verifyTarget(...args);
+    },
+    async ensureEyes() {
+      writes++;
+      await release.promise;
+      throw new GithubError("lost response");
+    },
+  });
+  const s = h.session("feedback-crash");
+  const saved = state("feedback-crash", s.file, true);
+  await confirmOnDisk(s, saved, original("confirmed"));
+  await s.inbox.saveState(saved);
+  await s.start();
+  try {
+    await waitFor(() => writes === 1);
+    const eyes = async () => (await s.state())!.messages.confirmed.feedback!.eyes;
+    const time = (offset: number) => new Date(started + offset).toISOString();
+    assert.deepEqual(await eyes(), { status: "attempted", accountId: account.id,
+      recovery: { attempts: 1, firstAttemptAt: time(0), retryAt: time(60_000) } });
+    // Reopen while the old mutation has no response. The reservation is the only evidence.
+    await s.shutdown();
+    await s.start();
+    await clock.scheduled();
+    assert.equal(verifications, 1);
+    await clock.tick();
+    await clock.scheduled();
+    assert.equal(verifications, 1);
+    await clock.tick();
+    await clock.scheduled();
+    const limited = await eyes();
+    assert.deepEqual(limited, { status: "attempted", accountId: account.id,
+      recovery: { attempts: 2, firstAttemptAt: time(0), retryAt: time(660_000) } });
+    await s.shutdown();
+    await s.start();
+    await s.command("bot-status");
+    assert.match(s.notifications.at(-1) ?? "", /Delivery feedback unresolved: 1/);
+    await clock.tick();
+    await clock.scheduled();
+    assert.deepEqual(await eyes(), limited);
+    assert.equal(verifications, 2);
+    assert.equal(writes, 1);
+    assert.equal(h.sent.length, 0);
+  } finally { release.release(); }
+});
+
+test("verified GitHub label rejection stops only the rejected action", async t => {
+  const clock = pollClock(t);
+  let lookups = 0;
+  let labels = 0;
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, {
+    ...feedbackTransport,
+    async resolveReceiptLabel() { lookups++; throw new GithubFeedbackRejected("missing configured label"); },
+    async ensureLabel() { labels++; },
+  });
+  const s = h.session("feedback-rejected");
+  const saved = state("feedback-rejected", s.file, true);
+  saved.github.config.receiptLabelSuffix = "seen";
+  await confirmOnDisk(s, saved, original("confirmed"));
+  await s.inbox.saveState(saved);
+  await s.start();
+  await clock.scheduled();
+  const feedback = (await s.state())!.messages.confirmed.feedback!;
+  assert.equal(feedback.eyes.status, "applied");
+  assert.partialDeepStrictEqual(feedback.label, { status: "queued", name: "pi-bots:received:seen",
+    recovery: { attempts: 1, stop: "rejected" } });
+  await clock.tick();
+  await clock.scheduled();
+  assert.equal(lookups, 1);
+  assert.equal(labels, 0);
+  await s.command("bot-status");
+  assert.match(s.notifications.at(-1) ?? "", /Delivery feedback rejected: 1/);
 });
 
 test("feedback target verification does not block stop or submit after the poll is fenced", async t => {
@@ -1036,6 +1155,7 @@ test("confirmed read-only delivery is not backfilled when writes are enabled lat
 
 test("feedback batches are bounded and rotate past failures until backoff expires", async t => {
   const clock = pollClock(t);
+  const started = Date.now();
   const attempts: string[] = [];
   const h = await harness(t, async () => noMessages, undefined, undefined, undefined, {
     ...feedbackTransport,
@@ -1054,8 +1174,11 @@ test("feedback batches are bounded and rotate past failures until backoff expire
   await clock.tick();
   await clock.scheduled();
   assert.deepEqual(attempts, ["first", "second", "third", "fourth", "fifth"]);
-  await clock.tick();
-  await clock.scheduled();
+  while (Date.now() < started + 60_000) {
+    await clock.tick();
+    await clock.scheduled();
+    if (Date.now() < started + 60_000) assert.equal(attempts.length, 5);
+  }
   assert.deepEqual(attempts, ["first", "second", "third", "fourth", "fifth", "first"]);
 });
 
@@ -2129,7 +2252,7 @@ test("mixed reaction targets and paginated continuations progress at their own d
     seen = calls.length;
     assert.equal(h.repositoryCalls(), 1);
     assert.equal(scans, 2);
-    assert.equal(feedback.length, 4);
+    assert.equal(feedback.length, 5);
     if (sizes[0] === 8) {
       const current = (await s.state())!;
       assert.equal(current.reactionTargets["target-0"].checkpointAt, undefined);
@@ -3272,13 +3395,15 @@ test("named candidate failure leaves live authority intact; switching carries qu
     ...feedbackTransport,
     async ensureEyes() {
       eyesCalls++;
-      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "attempted", accountId: account.id });
+      assert.partialDeepStrictEqual((await s.state())?.messages.confirmed.feedback?.eyes,
+        { status: "attempted", accountId: account.id, recovery: { attempts: 1 } });
       eyesStarted = true;
       await oldEyes.promise;
     },
     async ensureLabel() {
-      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.label,
-        { status: "attempted", name: "pi-bots:received:seen", accountId: named.id });
+      const label = (await s.state())?.messages.confirmed.feedback?.label;
+      assert.partialDeepStrictEqual(label, { status: "attempted", name: "pi-bots:received:seen", accountId: named.id,
+        recovery: { attempts: 1 } });
       labels++;
     },
   });
@@ -3630,19 +3755,27 @@ for (const differentAccount of [true, false]) {
     const s = h.session("feedback-before-submit");
     const saved = state("feedback-before-submit", s.file, true);
     await confirmOnDisk(s, saved, original("confirmed"));
+    const now = Date.now();
+    const queued = { status: "queued", ...(!differentAccount ? { recovery: { attempts: 1,
+      firstAttemptAt: new Date(now - 65_000).toISOString(), retryAt: new Date(now - 5000).toISOString() } } : {}) };
+    Object.assign(saved.messages.confirmed, { status: "delivered", deliveredAt: new Date(now).toISOString(),
+      feedback: { handle: saved.github.config.handle, eyes: queued } });
+    const attempts = differentAccount ? 1 : 2;
     await s.inbox.saveState(saved);
     await s.start();
     try {
       await waitFor(() => gateReached);
-      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "attempted", accountId: account.id });
+      assert.partialDeepStrictEqual((await s.state())?.messages.confirmed.feedback?.eyes,
+        { status: "attempted", accountId: account.id, recovery: { attempts } });
       assert.deepEqual(calls, []);
       await s.configure({ accountEdited: true, account: { kind: "named", login: named.login } });
-      assert.deepEqual(transitionAction, { status: "queued" });
+      assert.deepEqual(transitionAction, queued);
       await waitFor(() => calls.length);
       assert.deepEqual(calls, [named.login]);
       releaseOld.release();
       await nextTurn();
-      assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "attempted", accountId: named.id });
+      assert.partialDeepStrictEqual((await s.state())?.messages.confirmed.feedback?.eyes,
+        { status: "attempted", accountId: named.id, recovery: { attempts } });
     } finally { releaseOld.release(); releaseNew.release(); }
     await waitFor(async () => (await s.state())?.messages.confirmed.feedback?.eyes.status === "applied");
     assert.deepEqual((await s.state())?.messages.confirmed.feedback?.eyes, { status: "applied", accountId: named.id });

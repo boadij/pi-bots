@@ -1,14 +1,15 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   downloadGitHubAttachment, type GitHubAttachmentBudget,
-  Github, GithubDestinationRejected, GithubError, GithubWriteRejected, knownReplyTargets, parseConversationRoot,
+  Github, GithubDestinationRejected, GithubFeedbackRejected, GithubError, GithubWriteRejected, knownReplyTargets, parseConversationRoot,
   validateReplyBody, type PublishedReply, type ReplyDestination, type ReactionFailure, type ReactionPageRequest,
   type ReactionPageResult, type ScanGroup, type ScanResult, type ContextBudget,
 } from "./github.ts";
 import {
   SOURCE_KINDS, validateHandle, matchingOwnedReply, matchesDelivery, matchesScope,
-  matchesThreadScope, sameThread, addressesTarget, matchesSender, receiptLabelName, receptionWindow,
+  matchesThreadScope, sameThread, addressesTarget, receiptLabelName, receptionWindow,
   sameContextScope, validAccountLogin, canonicalRepositoryIds, type FeedbackAction, type BotConfig, type GitHubActiveRecord, type IncomingMessage,
+  githubFeedbackDecision, githubFeedbackLimit, githubFeedbackWindow, matchesFeedbackConfig, type FeedbackRecovery,
   isGitHubContext, matchesReception, sameConversation, contextId, snapshotMaterial,
   githubAttachmentBytes, githubAttachmentReferences, type GitHubAttachment,
   type ReplyIntent, type SourceKind,
@@ -28,6 +29,8 @@ const overlap = 300_000;
 const nestedInterval = 300_000;
 const reactionBatch = 16;
 const feedbackBatch = 4;
+const feedbackBackoff = (attempts: number) => attempts === 1 ? 60_000 : 120_000;
+const feedbackTime = (at: number) => new Date(Math.min(at, 253402300799999)).toISOString();
 const reactionCursorLimit = 10_000;
 
 const groups: [ScanGroup, SourceKind[], boolean][] = [
@@ -112,6 +115,7 @@ type FeedbackReservation = {
   record: GitHubActiveRecord;
   kind: "eyes" | "label";
   action: FeedbackAction;
+  priorRecovery?: FeedbackRecovery;
 };
 
 function exactFeedbackRecord(messages: GitHubState["messages"], { record, kind, action }: FeedbackReservation) {
@@ -120,10 +124,10 @@ function exactFeedbackRecord(messages: GitHubState["messages"], { record, kind, 
       latest.feedback?.handle === record.feedback?.handle && latest.feedback?.[kind] === action) return latest;
 }
 
-function queuedFeedback(previous: GitHubActiveRecord, kind: FeedbackReservation["kind"]): GitHubActiveRecord {
+function queuedFeedback(previous: GitHubActiveRecord, { kind, priorRecovery }: FeedbackReservation): GitHubActiveRecord {
   const feedback = previous.feedback!;
-  return { ...previous, feedback: { ...feedback, [kind]: kind === "eyes" ?
-    { status: "queued" } : { status: "queued", name: feedback.label!.name } } };
+  const queued = { status: "queued" as const, ...(priorRecovery ? { recovery: priorRecovery } : {}) };
+  return { ...previous, feedback: { ...feedback, [kind]: kind === "eyes" ? queued : { ...queued, name: feedback.label!.name } } };
 }
 
 type Verification = "unverified" | "verified" | "revalidating";
@@ -140,7 +144,6 @@ export type GitHubRuntime = {
   problem?: { kind: "retrying" | "blocked"; detail: string; label?: string };
   coverage: Map<string, string>;
   reactionCoverage?: { degraded: boolean; detail: string };
-  feedbackProblem?: string;
   feedbackReservations: Map<string, FeedbackReservation>;
   rejected: Map<string, number>;
   unverifiedPublications: Map<string, number>;
@@ -333,7 +336,6 @@ export function startPoll(b: SessionRuntime) {
   stopPoll(b);
   b.github.initialVerificationPending = true;
   b.coordinator.status(b);
-  b.github.feedbackProblem = undefined;
   const poll = new AbortController();
   const { signal } = poll;
   b.github.poll = poll;
@@ -664,111 +666,147 @@ export function startPoll(b: SessionRuntime) {
     return requests.length;
   }
 
-  type FeedbackWork = { messageId: string; kind: "eyes" | "label"; due: number; failures: number };
-  const feedbackQueue = new Map<string, FeedbackWork>();
+  const feedbackQueue = new Set<string>();
+  const ineligibleFeedback = new WeakMap<FeedbackAction, GitHubState["replies"]>();
 
-  async function pollFeedback(operation: Github, primary: number) {
+  function feedbackCandidates() {
+    const state = githubState(b);
+    const candidates = new Map<string, FeedbackReservation & {
+      action: Exclude<FeedbackAction, { status: "applied" }>; due: number;
+    }>();
+    if (!live() || !state?.github.config.writesEnabled) return candidates;
+    const { config, account } = state.github;
+    const now = Date.now();
+    for (const record of Object.values(state.messages)) {
+      if (!isGitHubRecord(record) || isGitHubContext(record)) continue;
+      for (const kind of ["eyes", "label"] as const) {
+        const action = record.feedback?.[kind];
+        if (!action || action.status === "applied" || ineligibleFeedback.get(action) === state.replies || !matchesFeedbackConfig(record, kind, config) ||
+            (action.status === "attempted" && action.accountId !== account.id)) continue;
+        const decision = githubFeedbackDecision(action, now, cooldownUntil);
+        if ("due" in decision) candidates.set(kind + ":" + record.messageId, { record, kind, action, due: decision.due });
+      }
+    }
+    return candidates;
+  }
+
+  function feedbackDeadline() {
+    let next = Infinity;
+    for (const candidate of feedbackCandidates().values()) next = Math.min(next, candidate.due);
+    return next;
+  }
+
+  async function pollFeedback(operation: Github, quotaDeadline: (error: unknown) => number) {
     const authority = captureWrite(b.coordinator, b.ctx);
     if (!authority) return;
     const { config, account, signal } = authority;
-    const eligible = new Set<string>();
-    for (const record of Object.values(githubState(b)!.messages)) {
-      if (record.status !== "delivered" || !isGitHubRecord(record) || isGitHubContext(record)) continue;
-      const intent = record.feedback;
-      if (!intent || ((!intent.eyes || intent.eyes.status === "applied") && (!intent.label || intent.label.status === "applied")) || intent.handle !== config.handle ||
-          !matchesScope(record.source, config) || !matchesSender(record.source.sender, config)) continue;
-      for (const kind of ["eyes", "label"] as const) {
-        const action = intent[kind];
-        if (!action || action.status === "applied" ||
-            (kind === "label" && intent.label?.name !== receiptLabelName(config.receiptLabelSuffix))) continue;
-        if (action.status === "attempted" && action.accountId !== account.id) continue;
-        const key = kind + ":" + record.messageId;
-        eligible.add(key);
-        if (!feedbackQueue.has(key)) feedbackQueue.set(key, { messageId: record.messageId, kind, due: 0, failures: 0 });
-      }
-    }
-    const report = () => {
-      if (!authority.live()) return;
-      const failed = [...feedbackQueue.values()].filter(work => work.failures > 0);
-      b.github.feedbackProblem = failed.length ? "Delivery feedback degraded: " + failed.filter(work => work.kind === "eyes").length +
-        " reaction and " + failed.filter(work => work.kind === "label").length + " label operations waiting to retry." : undefined;
-    };
-    for (const key of feedbackQueue.keys()) if (!eligible.has(key)) feedbackQueue.delete(key);
-    const batch = [...feedbackQueue].filter(([, work]) => work.due <= Date.now()).slice(0, feedbackBatch);
-    if (!batch.length) { report(); return; }
+    const candidates = feedbackCandidates();
+    for (const key of feedbackQueue) if (!candidates.has(key)) feedbackQueue.delete(key);
+    for (const key of candidates.keys()) feedbackQueue.add(key);
+    const batch = [...feedbackQueue].filter(key => candidates.get(key)!.due <= Date.now()).slice(0, feedbackBatch);
+    if (!batch.length) return;
     const gh = await authority.pin(operation);
-    for (const [key, work] of batch) {
+    for (const key of batch) {
       if (!authority.live()) break;
       feedbackQueue.delete(key);
-      feedbackQueue.set(key, work);
-      const r = githubState(b)!.messages[work.messageId];
-      if (!r || !isGitHubRecord(r) || isGitHubContext(r)) continue;
-      const intent = r.feedback!;
-      const action = intent[work.kind]!;
-      if (action.status === "applied") { feedbackQueue.delete(key); continue; }
-      const reservationKey = work.kind + ":" + r.deliveryId;
+      feedbackQueue.add(key);
+      const { record: r, kind, action } = candidates.get(key)!;
+      const decision = githubFeedbackDecision(action, Date.now(), cooldownUntil);
+      if (!("due" in decision) || decision.due > Date.now()) continue;
+      const reservationKey = kind + ":" + r.deliveryId;
       const exactRecord = (expected: FeedbackAction) =>
-        exactFeedbackRecord(b.state?.messages ?? {}, { record: r, kind: work.kind, action: expected });
-      const update = (expected: FeedbackAction, next: FeedbackAction, requireLive: boolean) => b.coordinator.serialized(async () => {
-        if (!authority.sameSession() || (requireLive && !authority.live())) return;
+        exactFeedbackRecord(b.state?.messages ?? {}, { record: r, kind, action: expected });
+      if (!exactRecord(action)) continue;
+      const started = Date.now();
+      const attempts = (action.recovery?.attempts ?? (action.status === "attempted" ? 1 : 0)) + 1;
+      // A legacy attempted action already spent one round, but has no historical clock.
+      let firstAttemptAt = action.recovery?.firstAttemptAt ?? (action.status === "queued" ? feedbackTime(started) : undefined);
+      const budget = () => ({ attempts, firstAttemptAt: firstAttemptAt ??= feedbackTime(Date.now()) });
+      const expired = () => firstAttemptAt !== undefined && Date.now() >= Date.parse(firstAttemptAt) + githubFeedbackWindow;
+      const exhausted = (): FeedbackAction => ({ ...action, recovery: { ...budget(), stop: "exhausted" } });
+      const recovery = (error?: unknown): FeedbackRecovery => {
+        const provider = isQuotaError(error) ? quotaDeadline(error) : 0;
+        const base = budget();
+        if (provider) return { ...base, retryAt: feedbackTime(Math.max(provider, Date.now() + feedbackBackoff(attempts))) };
+        if (error instanceof GithubFeedbackRejected) return { ...base, stop: "rejected" };
+        if (error instanceof GithubDestinationRejected || error instanceof WritePreparationError) return { ...base, stop: "unverified" };
+        if (attempts === githubFeedbackLimit) return { ...base, stop: "exhausted" };
+        return { ...base, retryAt: feedbackTime(Date.now() + feedbackBackoff(attempts)) };
+      };
+      const update = (expected: FeedbackAction, next: FeedbackAction, mode: "reserve" | "outcome") => b.coordinator.serialized(async () => {
+        if (!authority.sameSession() || (mode === "reserve" && !authority.live())) return;
         const latest = exactRecord(expected);
         const feedback = latest?.feedback;
         if (!feedback) return;
-        const replacement = work.kind === "eyes" ? next : { ...next, name: intent.label!.name };
-        if (!await b.coordinator.patchRecord(b, { ...latest, feedback: { ...feedback, [work.kind]: replacement } })) return;
-        if (next.status === "attempted") b.github.feedbackReservations.set(reservationKey, { record: r, kind: work.kind, action: replacement });
+        const lapsed = mode === "reserve" && expired();
+        const value = lapsed ? exhausted() : next;
+        const replacement = kind === "eyes" ? value : { ...value, name: r.feedback!.label!.name };
+        if (!await b.coordinator.patchRecord(b, { ...latest, feedback: { ...feedback, [kind]: replacement } }) || lapsed) return;
+        if (mode === "reserve" && action.status === "queued") {
+          b.github.feedbackReservations.set(reservationKey, { record: r, kind, action: replacement, priorRecovery: action.recovery });
+        }
         return replacement;
       });
-      let attempted = action;
-      let reserved = false;
+      let attempted: FeedbackAction | undefined;
+      let invoked = false;
+      let failed = false;
       try {
         const body = await b.inbox.readArtifact(r);
         authority.assertLive();
-        if (!matchesDelivery(r, body, githubState(b)!.github.config, githubState(b)!.replies)) { feedbackQueue.delete(key); continue; }
+        const { replies } = githubState(b)!;
+        if (!matchesDelivery(r, body, config, replies)) { ineligibleFeedback.set(action, replies); continue; }
         const destination = await gh.verifyTarget(r.source, signal);
         authority.assertLive(destination);
-        const labelId = work.kind === "label" ? await gh.resolveReceiptLabel(destination, intent.label!.name, signal) : undefined;
-        if (action.status === "queued") {
-          await authority.checkCredential(gh, destination);
-          // A crash after this commit may hold even an unsubmitted operation.
-          const saved = await update(action, { status: "attempted", accountId: account.id }, true);
-          if (!saved) continue;
-          attempted = saved;
-          reserved = true;
-        } else if (!await b.coordinator.serialized(async () => authority.live() && exactRecord(action))) {
-          continue;
-        }
+        const labelId = kind === "label" ? await gh.resolveReceiptLabel(destination, r.feedback!.label!.name, signal) : undefined;
+        await authority.checkCredential(gh, destination);
+        // Every mutation, including a retry, must have a durable reservation.
+        attempted = await update(action, { status: "attempted", accountId: account.id, recovery: recovery() }, "reserve");
+        if (!attempted) continue;
         await authority.checkCredential(gh, destination);
         authority.assertLive(destination);
         if (!exactRecord(attempted)) continue;
-        // Once invoked, even a throwing mutation may have reached GitHub.
-        // Release the known-unsent reservation synchronously, before invocation.
-        if (reserved) {
+        if (expired()) {
+          failed = true;
+          await update(attempted, exhausted(), "outcome");
+          continue;
+        }
+        // No await between releasing the known-unsent reservation and invoking.
+        if (action.status === "queued") {
           if (b.github.feedbackReservations.get(reservationKey)?.action !== attempted) continue;
           b.github.feedbackReservations.delete(reservationKey);
-          reserved = false;
         }
+        invoked = true;
         if (labelId === undefined) await gh.ensureEyes(destination, account, signal);
         else await gh.ensureLabel(destination, labelId, signal);
-        if (await update(attempted, { status: "applied", accountId: account.id }, false)) b.coordinator.status(b);
-        feedbackQueue.delete(key);
+        if (await update(attempted, { status: "applied", accountId: account.id }, "outcome")) b.coordinator.status(b);
       } catch (error) {
-        // A stale 401 cannot pause the new credential. Quota errors still cool
-        // down the live generation, including when recheck itself fenced it.
-        if (live() && (isQuotaError(error) ||
-          (error instanceof GithubError && error.status === 401 && authority.live()))) throw error;
-        if (!authority.live()) break;
-        work.due = Date.now() + Math.min(900_000, Math.max(primary, 60_000) * 2 ** Math.min(work.failures++, 5));
+        const quota = isQuotaError(error);
+        // A recheck can fence this credential while still reporting a real
+        // transport failure. A stopped generation or a passive auth hold is different.
+        const passive = isAuthRejection(error) || !live() ||
+          (error instanceof WritePreparationError && error.reason !== "destination_rejected");
+        if (quota || !passive) {
+          failed = true;
+          const result = recovery(error);
+          await update(attempted ?? action, invoked || action.status === "attempted" ?
+            { status: "attempted", accountId: account.id, recovery: result } : { status: "queued", recovery: result }, "outcome");
+        }
+        // Quota cools this generation even when the credential recheck fenced it.
+        if (live() && (quota || (isAuthRejection(error) && authority.live()))) throw error;
       } finally {
-        if (reserved) await b.coordinator.serialized(async () => {
-          if (!authority.sameSession() || b.github.feedbackReservations.get(reservationKey)?.action !== attempted) return;
+        if (attempted && !invoked && !failed && action.status === "attempted") {
+          // A fenced retry never changed the original account or proved the earlier write absent.
+          if (await update(attempted, action, "outcome")) b.github.wakeFeedback?.();
+        }
+        if (attempted && !invoked && action.status === "queued") await b.coordinator.serialized(async () => {
+          const reservation = b.github.feedbackReservations.get(reservationKey);
+          if (!authority.sameSession() || !attempted || !reservation || reservation.action !== attempted) return;
           const latest = exactRecord(attempted);
-          if (latest) await b.coordinator.patchRecord(b, queuedFeedback(latest, work.kind));
+          if (latest) await b.coordinator.patchRecord(b, queuedFeedback(latest, reservation));
           b.github.feedbackReservations.delete(reservationKey);
         });
       }
     }
-    report();
   }
 
   function arm(deadline: number) {
@@ -815,6 +853,10 @@ export function startPoll(b: SessionRuntime) {
       for (const work of queue.values()) work.sweep = undefined;
     };
     const ownsAuthError = () => live() && b.github.authEpoch === authEpoch + Number(fenced);
+    let feedbackQuota = 0;
+    const pollCooldown = (error: unknown) => Math.max(
+      Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures, 5)),
+      (error instanceof GithubError ? error.retryAt : undefined) ?? 0, context.retryAt ?? 0);
     try {
       if (pinnedEpoch !== authEpoch) {
         pinned = undefined;
@@ -855,7 +897,7 @@ export function startPoll(b: SessionRuntime) {
         b.coordinator.status(b);
       }
       b.coordinator.schedulePump(b);
-      const maintenance = feedbackRequested || Date.now() >= maintenanceDue;
+      const maintenance = feedbackRequested || Date.now() >= Math.min(maintenanceDue, feedbackDeadline());
       const runFeedbackFirst = feedbackFirst;
       feedbackFirst = !feedbackFirst;
       // Alternate ordering so a sweep that exhausts this tick's quota does not always go first.
@@ -863,7 +905,7 @@ export function startPoll(b: SessionRuntime) {
       reactionsFirst = !reactionsFirst;
       const maintain = async () => {
         feedbackRequested = false;
-        await pollFeedback(operation, primary);
+        await pollFeedback(operation, error => feedbackQuota = pollCooldown(error));
         if (checkTurn()) maintenanceDue = Date.now() + primary;
       };
       // ponytail: bounded serial reaction slices; long discovery sweeps may delay coverage.
@@ -985,14 +1027,14 @@ export function startPoll(b: SessionRuntime) {
       b.github.problem = rateLimited
         ? { kind: "retrying", label: "waiting to retry", detail: "GitHub rate limit; waiting to retry." }
         : { kind: "retrying", detail: "GitHub polling failed; incomplete scans will retry from their checkpoint." };
-      const retryAt = error instanceof GithubError ? error.retryAt : undefined;
-      cooldownUntil = Math.max(Date.now() + Math.max(primary, 15_000 * 2 ** Math.min(failures++, 5)), retryAt ?? 0, context.retryAt ?? 0);
+      cooldownUntil = feedbackQuota || pollCooldown(error);
+      failures++;
     }
     if (!live()) return;
     syncReactionQueue();
     updateReactionCoverage();
     b.coordinator.status(b);
-    let next = otherDeadline();
+    let next = Math.min(otherDeadline(), feedbackDeadline());
     for (const [id, work] of queue) if (queuedTarget(id)) next = Math.min(next, work.due);
     arm(cooldownUntil || next);
   }
@@ -1022,7 +1064,7 @@ export async function removeGitHub(b: SessionRuntime, signal: AbortSignal) {
     const messages = { ...state.messages };
     for (const reservation of b.github.feedbackReservations.values()) {
       const record = exactFeedbackRecord(messages, reservation);
-      if (record) messages[record.messageId] = queuedFeedback(record, reservation.kind);
+      if (record) messages[record.messageId] = queuedFeedback(record, reservation);
     }
     if (!await b.coordinator.commit(b, { ...state, github: undefined, messages })) return false;
     b.github.feedbackReservations.clear();
@@ -1192,7 +1234,7 @@ export function githubConfiguration(b: SessionRuntime, ctx: ExtensionContext, co
         const messages = { ...b.state?.messages };
         for (const reservation of b.github.feedbackReservations.values()) {
           const record = exactFeedbackRecord(messages, reservation);
-          if (record) messages[record.messageId] = queuedFeedback(record, reservation.kind);
+          if (record) messages[record.messageId] = queuedFeedback(record, reservation);
         }
         const { reactionTargets, ...reception } = window;
         if (!await b.coordinator.commit(b, {

@@ -129,7 +129,9 @@ Writes require initial verification and recovery. Independently verified writes 
 
 After [confirmed delivery](behavior.md#delivery), with writes enabled, Pi Bots ensures 👀 on the source or reaction target. To additionally label the issue/PR, configure a **Delivery confirmation label** suffix for an existing `pi-bots:received:<suffix>` label. Blank disables it; complete name at most 50 characters, no controls. Pi Bots never creates/removes labels; reserved labels do not trigger reception. No Discussion labels.
 
-Eyes and labels have independent feedback state. Queued actions can follow account changes if eligible; attempted ones remain tied to the original account and may be held after crashes. Changing suffix does not retarget pending feedback. Applied feedback is not restored after manual removal. No backfill when writes were off.
+Eyes and labels recover independently. Each gets up to three rounds, including failed verification, within ten minutes of starting. Retries wait at least one minute after the first failure and two after the second, and honor longer GitHub rate-limit deadlines. A restart does not reset those limits. A definite rejection or an unsafe target stops automatic recovery; an unverified outcome can mean the feedback already appeared on GitHub.
+
+Queued actions can follow account changes if eligible. Once a submission may have occurred, only the original account can recover it. Changing suffix does not retarget pending feedback. Verified feedback is not restored after manual removal, and turning writes on does not backfill feedback. Use `/bot-status` to distinguish pending, retrying, held, rejected and unresolved feedback. Inspect the target, exact label and account permissions on GitHub if recovery stops. Feedback never resends the original delivery or an outgoing message.
 
 ## Limits
 
