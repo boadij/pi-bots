@@ -15,7 +15,6 @@ const link = (team: string, channel: string) => "https://app.slack.com/client/" 
 const switches = {
   writesEnabled: ["Outgoing messages & feedback", "Allow publishing in authorized Slack conversations."],
   uploadsEnabled: ["Send local files", "Allow local file uploads when outgoing messages are enabled."],
-  activityEnabled: ["Share activity", "Allow Slack working status while handling requests."],
 } as const;
 const keys = Object.keys(switches) as (keyof typeof switches)[];
 

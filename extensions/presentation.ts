@@ -91,7 +91,8 @@ export function deliveryLabel(suffix: string | undefined, allowed: boolean): str
 }
 
 export function typingScopeLabel(config: TelegramConfig): string {
-  const scope = config.activityChatId ? "Entire session: " + telegramChatLabel(config, config.activityChatId) : "Request chats only";
+  if (!config.activityChatId) return "Off";
+  const scope = "Entire session: " + telegramChatLabel(config, config.activityChatId);
   return config.writesEnabled ? scope : "Inactive · " + scope;
 }
 
@@ -458,8 +459,7 @@ export function statusDetails(b: SessionRuntime): string {
       "\nAuthorized conversations: " + (config.channels.map(({ channelId, mode }) => slackReference({ ...config, channelId }) +
         (mode === "all" ? " (entire conversation)" : " (addressed only)")).join(", ") || "none") +
       "\nOutgoing messages & feedback: " + outgoingPermissionLabel(config.writesEnabled) +
-      "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled) +
-      "\nShare session activity: " + outgoingPermissionLabel(config.activityEnabled));
+      "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled));
   }
   if (b.switchNotice) parts.unshift(b.switchNotice);
   if (b.switchHold) parts.unshift(b.switchHold);

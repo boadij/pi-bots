@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { TelegramTypingRoute } from "./telegram.ts";
 import { isDeepStrictEqual } from "node:util";
 import {
   type FileArtifact, validFileArtifact, type RecordBase, type ProviderRecord, samePersistedValue, type ProviderState, type TelegramState, isTelegramRecord, validChoiceRows, submittedContext, digest,
@@ -934,14 +933,7 @@ export function eligibleTelegramStandalone(config: TelegramConfig, destination: 
   return (topicId === 1 || topic !== undefined) && topic?.state !== "closed" && topic?.state !== "hidden";
 }
 
-/** Derive native action parameters only from the accepted route and compatible current topology. */
-export function telegramTypingRoute(state: TelegramState, source: TelegramSource, hasTopicsEnabled: boolean): TelegramTypingRoute | undefined {
-  if (source.senderBot || source.addressing.kind === "unaddressed" || !matchesTelegramBinding(source, state.telegram) ||
-    (source.callback && !matchesTelegramScope(source, state.telegram, [], "delivery"))) return;
-  return telegramActionRoute(state, source, hasTopicsEnabled);
-}
-
-function telegramActionRoute(state: TelegramState, source: TelegramSource, hasTopicsEnabled: boolean): TelegramTypingRoute | undefined {
+function telegramCallbackTopic(state: TelegramState, source: TelegramSource, hasTopicsEnabled: boolean): "thread" | "general" | undefined {
   const { config } = state.telegram;
   const { botId, chatId, topicId } = source.target;
   const current = config.metadata?.chats[chatId];
@@ -954,19 +946,19 @@ function telegramActionRoute(state: TelegramState, source: TelegramSource, hasTo
   if (!chatId.startsWith("-")) {
     if (chatId !== source.senderId) return;
     if (!hasTopicsEnabled) return topicId === undefined && !source.context?.chat.isForum && !received?.context?.chat.isForum &&
-      !current?.isForum && !Object.keys(current?.topics ?? {}).length ? { botId, chatId } : undefined;
+      !current?.isForum && !Object.keys(current?.topics ?? {}).length ? "general" : undefined;
     if (!topicId || received?.target.topicId !== topicId || current?.isForum === false ||
       source.context?.chat.isForum === false || received.context?.chat.isForum === false) return;
     const status = current?.topics?.[topicId]?.state;
     if (status === "closed" || status === "hidden") return;
-    return { botId, chatId, messageThreadId: topicId };
+    return "thread";
   }
   const agrees = (chat?: TelegramChat) => chat && chat.type === current?.type && !!chat.isForum === !!current.isForum;
   if (!agrees(source.context?.chat) || (received && !agrees(received.context?.chat))) return;
   const logical = logicalTopic(root);
   if (!eligibleTelegramStandalone(config, { botId, chatId, topicId: logical })) return;
-  if (logical === undefined || logical === 1) return { botId, chatId };
-  if (logical === topicId) return { botId, chatId, messageThreadId: logical };
+  if (logical === undefined || logical === 1) return "general";
+  if (logical === topicId) return "thread";
 }
 
 export function resolveTelegramCallback(state: TelegramState, input: TelegramCallbackInput):
@@ -1008,8 +1000,8 @@ export function resolveTelegramCallback(state: TelegramState, input: TelegramCal
     reference: { origin: "published", messageId, author: { id: botId, bot: true },
       content: { format: "text", digest: known.bodyDigest }, ...(known.attachment ? { attachment: known.attachment } : {}) },
   };
-  const route = telegramActionRoute(state, source, input.isTopicMessage);
-  if (!route || (route.messageThreadId !== undefined) !== input.isTopicMessage) return;
+  const topic = telegramCallbackTopic(state, source, input.isTopicMessage);
+  if (!topic || (topic === "thread") !== input.isTopicMessage) return;
   return { source, body };
 }
 

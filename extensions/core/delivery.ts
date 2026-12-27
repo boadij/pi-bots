@@ -34,7 +34,7 @@ function hasPersistedTranscript(file: string | undefined): boolean {
   }
 }
 
-export function userEnvelopeText(content: unknown): string | undefined {
+function userEnvelopeText(content: unknown): string | undefined {
   if (typeof content === "string") return content;
   if (Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && typeof content[0].text === "string") {
     return content[0].text;
@@ -118,15 +118,6 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
     }
   }
   if (messages && await b.coordinator.commit(b, { ...s, messages }) && b.coordinator.bound(b)) {
-    // Native execution and a durable receipt are separate observations. Neither
-    // a passive append nor restored history alone should start contextual typing.
-    for (const prior of outstanding) {
-      const record = messages[prior.messageId];
-      if (isDiscordRecord(record) && record.status === "delivered" && !isPassiveDelivery(record) &&
-        b.discordExecution?.delete(record.deliveryId)) b.discord?.activity(record);
-      if (isSlackRecord(record) && record.status === "delivered" && !isPassiveDelivery(record) &&
-        b.slackExecution?.delete(record.deliveryId)) b.slack?.activity(record);
-    }
     if (queuedSlackFeedback) b.slack?.wakeFeedback();
     if (queuedDiscordFeedback) b.discord?.wakeFeedback();
     if (queuedGitHubFeedback) b.github.wakeFeedback?.();

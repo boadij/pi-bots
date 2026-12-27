@@ -4,13 +4,12 @@ import { Github } from "./github/github.ts";
 import { editSettings, selectSettingsAction } from "./settings.ts";
 import { SessionCoordinator } from "./core/session.ts";
 import { captureWrite, publishGitHub } from "./github/runtime.ts";
-import { digest, isDiscordRecord, isSlackRecord } from "./core/model.ts";
 import { validSlackButtons } from "./slack/model.ts";
 import { validDiscordButtons } from "./discord/model.ts";
 import { validTelegramButtons } from "./telegram/model.ts";
-import { observeTelegramMove, beginTelegramActivity, observeTelegramActivity, endTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
+import { observeTelegramMove, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { destinationProvider, sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
-import { githubMessageType, telegramMessageType, discordMessageType, slackMessageType, userEnvelopeText, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
+import { githubMessageType, telegramMessageType, discordMessageType, slackMessageType, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderDiscordMessage, renderSlackMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
 import { registerCommands } from "./commands.ts";
 import { consumeSwitchTicket } from "./core/session-switch.ts";
@@ -128,15 +127,15 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await coordinator.start(ctx, switchTicket);
   });
   pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));
-  pi.on("agent_start", (_event, ctx) => {
+  const activity = (ctx: ExtensionContext, working: boolean) => {
     const b = coordinator.current;
-    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
-    beginTelegramActivity(b, ctx);
-    b.discordExecution = new Set();
-    b.discord?.executing(true);
-    b.slackExecution = new Set();
-    b.slack?.executing(true);
-  });
+    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
+        (b.file && b.file !== ctx.sessionManager.getSessionFile())) return;
+    b.working = working;
+    reconcileTelegramActivity(b);
+    b.discord?.reconcileActivity();
+  };
+  pi.on("agent_start", (_event, ctx) => activity(ctx, true));
   const wakeDelivery = (_event: unknown, ctx: ExtensionContext) => {
     const b = coordinator.current;
     if (b && b.id === ctx.sessionManager.getSessionId()) coordinator.schedulePump(b);
@@ -145,27 +144,6 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.on("turn_start", wakeDelivery);
   pi.on("session_compact", wakeDelivery);
   pi.on("session_compact_failed", wakeDelivery);
-  pi.on("message_start", ({ message }, ctx) => {
-    const b = coordinator.current;
-    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
-    const text = message.role === "user" ? userEnvelopeText(message.content) :
-      message.role === "custom" && typeof message.content === "string" ? message.content : undefined;
-    if (text === undefined) return;
-    if (b.telegram.activity && (message.role === "user" || message.role === "custom" && message.customType === telegramMessageType)) {
-      observeTelegramActivity(b, ctx, text);
-    }
-    const candidate = (execution: Set<string> | undefined, type: string) => execution && execution.size < 32 &&
-      (message.role === "user" || message.role === "custom" && message.customType === type);
-    const discord = candidate(b.discordExecution, discordMessageType) && b.discord?.live();
-    const slack = candidate(b.slackExecution, slackMessageType) && b.slack?.live();
-    if ((!discord && !slack) || ctx.isIdle()) return;
-    const hash = digest(text);
-    const matches = Object.values(b.state?.messages ?? {}).filter(r => r.status === "dispatching" && r.envelopeDigest === hash &&
-      (discord && isDiscordRecord(r) || slack && isSlackRecord(r)) && !isPassiveDelivery(r));
-    if (matches.length !== 1) return;
-    const record = matches[0];
-    (isSlackRecord(record) ? b.slackExecution : b.discordExecution)?.add(record.deliveryId);
-  });
   pi.on("message_end", (event, ctx) => {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
@@ -173,15 +151,8 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     if (Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" || r.status === "uncertain")) coordinator.schedulePump(b);
   });
   pi.on("agent_settled", (_event, ctx) => {
-    const b = coordinator.current;
-    if (b && b.id === ctx.sessionManager.getSessionId()) {
-      endTelegramActivity(b, ctx);
-      b.discordExecution = undefined;
-      b.discord?.executing(false);
-      b.slackExecution = undefined;
-      b.slack?.executing(false);
-    }
-    coordinator.settled(ctx);
+    try { activity(ctx, false); }
+    finally { coordinator.settled(ctx); }
   });
 }
 

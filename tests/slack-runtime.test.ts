@@ -34,7 +34,7 @@ async function fixture(t: TestContext, extraChannels: string[] = []) {
   const coordinator = new SessionCoordinator({ sendUserMessage(text: string) { sent.push(text); } } as never, () => dir, () => { throw new Error(); });
   t.mock.method(coordinator, "status", () => {});
   const b: SessionRuntime = { id, file, ctx, inbox, coordinator, life: new AbortController(), holds: new Map(),
-    blocked: false, telegram: {}, github: {} as never };
+    blocked: false, telegram: {}, working: false, github: {} as never };
   t.after(async () => { clearTimeout(b.pumpTimer); await b.slack?.stop(); await b.writer?.close(); await rm(dir, { recursive: true, force: true }); });
   coordinator.current = b;
   const identity = { teamId: "T1", appId: "A1", userId: "U1", botId: "B1", name: "bot" };
@@ -47,8 +47,8 @@ async function fixture(t: TestContext, extraChannels: string[] = []) {
   assert.ok(await coordinator.commit(b, { ...coordinator.sessionHistory(b), slack: { active: true, config: slackConfig(snapshot) } }));
   let socket!: Parameters<SlackClient["socket"]>[0];
   const bot = new SlackClient("fixture");
-  const calls: string[] = [], statuses: unknown[] = [];
-  const processing = deferred(), reacted = deferred();
+  const calls: string[] = [];
+  const reacted = deferred();
   const control = { member: (_channel: string) => true, current: true, failDownload: false, uncertain: false, closed: 0, botUser: false };
   bot.socket = async options => { options.fence(); assert.equal(options.appId, "A1"); socket = options; return { async stop() {} }; };
   bot.request = async (method, options) => {
@@ -69,7 +69,6 @@ async function fixture(t: TestContext, extraChannels: string[] = []) {
         throw new SlackError(false, "already_reacted");
       }
       case "files.info": return { file: { id: body.file, size: 2, name: "test.txt" } };
-      case "assistant.threads.setStatus": statuses.push(body); processing.resolve(); return {};
       case "chat.postMessage": {
         if (control.uncertain) throw new SlackError(true);
         return { channel: body.channel, ts: later, message: { ts: later, bot_id: "B1", thread_ts: body.thread_ts } };
@@ -99,7 +98,7 @@ async function fixture(t: TestContext, extraChannels: string[] = []) {
     type: body.type === "block_actions" ? "interactive" : "events_api", envelope_id: "env", body, ack });
   const send = async (id: string, buttons?: string[][]) => (await runtime.publish(replyTransaction(coordinator, ctx, id, "slack"),
     ctx, id, { destination: "slack:T1:A1:C1", body: "choose", buttons })).structuredContent;
-  return { runtime, b, sent, inbox, start, calls, control, dispatch, statuses, processing, send, reacted,
+  return { runtime, b, sent, inbox, start, calls, control, dispatch, send, reacted,
     async received() { await wake.promise; wake = deferred(); },
     async deferred() { await problem.promise; problem = deferred(); } };
 }
@@ -238,26 +237,6 @@ test("verified published buttons and reactions use stored context; ambiguous wri
   assert.equal((await f.send("lost")).status, "uncertain");
   assert.equal((await f.send("lost")).status, "uncertain");
   assert.equal(f.calls.filter(c => c === "chat.postMessage").length, 2);
-});
-
-test("only delivered execution sets status on its exact root; stop clears and fences late callbacks", async t => {
-  const f = await fixture(t);
-  await f.dispatch(event(message));
-  await f.received();
-  await f.dispatch(event({ ...message, ts: later, thread_ts: ts, text: "next" }, "Ev2"));
-  await f.received();
-  const record = Object.values(f.b.state!.messages)[1];
-  assert.ok(isSlackRecord(record));
-  f.runtime.executing(true);
-  f.runtime.activity(record);
-  assert.deepEqual(f.statuses, []);
-  record.status = "delivered";
-  f.runtime.activity(record);
-  await f.processing.promise;
-  await f.runtime.stop();
-  assert.deepEqual(f.statuses, ["is processing…", ""].map(status => ({ channel_id: "C1", thread_ts: ts, status })));
-  assert.equal(f.control.closed, 1);
-  await assert.rejects(f.dispatch(event(message)));
 });
 
 test("DM actor requires native human proof; durable receipt feedback treats an existing reaction as applied", async t => {

@@ -60,7 +60,7 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 | [0021: Unified conversation publication](0021-unified-conversation-publication.md) | Accepted | [0035](0035-publication-and-interaction.md) |
 | [0022: Telegram attachments and binary artifacts](0022-telegram-attachments.md) | Accepted; workspace scope superseded by 0023 | [0036](0036-content-integrity-and-file-exchange.md) |
 | [0023: Local file upload authorization](0023-local-file-upload-authorization.md) | Accepted; new grant lifetime superseded by 0031 | [0036](0036-content-integrity-and-file-exchange.md) |
-| [0024: Telegram activity indicators](0024-telegram-activity-indicators.md) | Accepted | [0035](0035-publication-and-interaction.md) |
+| [0024: Telegram activity indicators](0024-telegram-activity-indicators.md) | Contextual typing superseded by session activity | [0035](0035-publication-and-interaction.md) |
 | [0025: Telegram inline buttons](0025-telegram-inline-buttons.md) | Accepted | [0035](0035-publication-and-interaction.md) |
 | [0026: Request-driven GitHub conversation context](0026-github-conversation-context.md) | Accepted; startup-only association superseded by 0032 | [0037](0037-model-context-and-conversational-participation.md) |
 | [0027: Telegram forwards and external replies](0027-telegram-forwards-and-external-replies.md) | Accepted | [0036](0036-content-integrity-and-file-exchange.md) |
