@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.18.0](https://github.com/boadij/pi-bots/compare/v0.17.0...v0.18.0) (2026-12-27)
+
+
+### Features
+
+* unify bot management and save GitHub bot registrations ([#205](https://github.com/boadij/pi-bots/issues/205)) ([e1b0a44](https://github.com/boadij/pi-bots/commit/e1b0a4483084593aa8fbc5fbbc956786fb0a8b70)), refs [#182](https://github.com/boadij/pi-bots/issues/182) [#147](https://github.com/boadij/pi-bots/issues/147)
+
+
+### Fixes
+
+* **github:** persist bounded delivery feedback recovery ([#204](https://github.com/boadij/pi-bots/issues/204)) ([6cd882d](https://github.com/boadij/pi-bots/commit/6cd882d71720cfd6b57ce191030f1b3a9d847704))
+
+
+### Refactoring
+
+* derive bot activity from Pi session execution ([#203](https://github.com/boadij/pi-bots/issues/203)) ([e174fbc](https://github.com/boadij/pi-bots/commit/e174fbcdc61698241b6f5cf2bc8366ed590598c4)), refs [#191](https://github.com/boadij/pi-bots/issues/191)
+
+
+### Other Changes
+
+* **deps:** update pi sdk to v1.12.0 ([#201](https://github.com/boadij/pi-bots/issues/201)) ([93a945e](https://github.com/boadij/pi-bots/commit/93a945e6a3713af98c0f9f975df3382eff3c517f))
+
 ## [0.17.0](https://github.com/boadij/pi-bots/compare/v0.16.0...v0.17.0) (2026-12-24)
 
 
