@@ -52,7 +52,8 @@ parentPort.on("message", message => {
     permit?.();
     permit = undefined;
   } else if (message.presence && shard.status === WebSocketShardStatus.Ready) {
-    void shard.send({ op: 3, d: message.presence }).catch(() => report({ failed: true }));
+    // Presence is best-effort; a failed update is not a receiver failure.
+    void shard.send({ op: 3, d: message.presence }).catch(() => {});
   }
 });
 void shard.connect().catch(() => report({ failed: true }));

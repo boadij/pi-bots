@@ -20,7 +20,7 @@ import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { KeybindingsManager, TUI_KEYBINDINGS, isFocusable, type Component } from "@earendil-works/pi-tui";
-import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft } from "../extensions/settings.ts";
+import { editSettings, promptSecret, selectSettingsAction, waitForTelegram, type SettingsDraft, type SettingsRow } from "../extensions/settings.ts";
 
 initTheme("dark");
 
@@ -346,10 +346,28 @@ test("Typing indicator scope requires disclosure, can be cleared and ends with s
   const at = new Date().toISOString();
   const { b, config, prompts, saved } = telegramAccess({ "22": at, "23": at, "-24": at }, { "22": at, "25": at });
   const actions = [config.botId, "outgoing", "activity", "22", "activity", "22", "activity", "off", "activity", "22", undefined, "senders", "22", "remove"];
-  await telegramSettings(async (_ctx, _signal, title, rows) => {
-    if (title === "Typing indicator scope") assert.deepEqual(rows.map(row => row.id), ["off", "22"]);
+  const narrow = fixture([component => {
+    for (const width of [72, 32, 60]) {
+      const lines = component.render(width);
+      assert.ok(lines.length <= 15);
+      assert.match(stripVTControlCharacters(lines.join(" ")), /Off/);
+      keys(down)(component);
+      assert.match(stripVTControlCharacters(component.render(width).join(" ")), /Entire session:.*22/);
+      keys(up)(component);
+    }
+    keys(esc)(component);
+  }], [], 15);
+  let scope: readonly SettingsRow[] | undefined;
+  let initial: string | undefined;
+  await telegramSettings(async (_ctx, _signal, title, rows, selected) => {
+    if (title === "Typing indicator scope" && !scope) { scope = rows; initial = selected; }
     return actions.shift();
   }, b, new AbortController().signal);
+  assert.ok(scope);
+  assert.deepEqual(scope.map(row => row.id), ["off", "22"]);
+  assert.equal(scope[0].label, "Off");
+  assert.equal(initial, "off");
+  await selectSettingsAction(narrow.ctx, narrow.controller.signal, "Typing indicator scope", scope, initial);
   assert.match(prompts[0]!, /22.*including work started elsewhere/);
   assert.equal(prompts[0], prompts[1]);
   const selected = { ...config, activityChatId: "22" };

@@ -12,7 +12,7 @@ export type SlackPolicy = {
   channels: SlackGrant[];
   writesEnabled: boolean;
   uploadsEnabled: boolean;
-  activityEnabled: boolean;
+  activityEnabled: boolean; // Legacy field retained verbatim for registration and move compatibility.
 };
 export type SlackConfig = SlackPolicy & SlackIdentity & {
   assignmentId: string;

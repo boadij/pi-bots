@@ -8,7 +8,7 @@ import {
   type TelegramCallbackCandidate, type TelegramKeyboardMarkup, validTelegramCallbackId, validTelegramKeyboardMarkup,
   type TelegramGroupDetails, type TelegramChat, type TelegramProfile,
 } from "./model.ts";
-import { digest, onlyKeys, positiveInteger, safeFileName } from "../core/model.ts";
+import { digest, onlyKeys, safeFileName } from "../core/model.ts";
 
 export type TelegramIdentity = Pick<TelegramProfile, "name" | "username" | "usernames"> & {
   botId: string;
@@ -161,7 +161,6 @@ async function download(response: Response, expected: number | undefined, signal
   return { bytes: bytes.subarray(0, size) };
 }
 
-export type TelegramTypingRoute = { botId: string; chatId: string; messageThreadId?: number };
 type Method = "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
   "sendRichMessage" | "sendDocument" | "editMessageReplyMarkup" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
@@ -424,11 +423,9 @@ export class TelegramClient {
     }
   }
 
-  async typing({ botId, chatId, messageThreadId }: TelegramTypingRoute, signal: AbortSignal): Promise<void> {
-    if (botId !== this.#botId || typeof chatId !== "string" || !decimal(chatId, true) ||
-      (messageThreadId !== undefined && !positiveInteger(messageThreadId))) throw new TelegramError("invalid_request", true);
-    if (await this.#call("sendChatAction", { chat_id: Number(chatId), message_thread_id: messageThreadId,
-      action: "typing" }, signal, AbortSignal.timeout(3_000)) !== true) invalid();
+  async typing({ botId, chatId }: { botId: string; chatId: string }, signal: AbortSignal): Promise<void> {
+    if (botId !== this.#botId || typeof chatId !== "string" || !decimal(chatId)) throw new TelegramError("invalid_request", true);
+    if (await this.#call("sendChatAction", { chat_id: Number(chatId), action: "typing" }, signal, AbortSignal.timeout(3_000)) !== true) invalid();
   }
 
   async answerCallbackQuery(queryId: string, signal?: AbortSignal): Promise<void> {
