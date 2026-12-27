@@ -73,6 +73,37 @@ test("adoption resumes after the exact owner write, never overwriting a mismatch
   assert.deepEqual(accounts.bindingSnapshot(registration.botId), adopted);
 });
 
+test("registry recovery leaves a partial adoption intact and refuses a live or replaced lock", async t => {
+  const { accounts, store } = fixture(t);
+  const registration = { ...draft, botId: randomUUID(), revision: randomUUID() };
+  const expected = owner("legacy");
+  store.mutate(() => store.prepareClaim(registration.botId, expected, {})());
+  const pid = 0x7ffffffe;
+  store.write("registry.lock", { nonce: randomUUID(), pid });
+  const [observed] = accounts.staleLocks();
+  assert.ok(observed);
+  assert.throws(() => store.mutate(() => assert.fail("busy registry admitted a writer")), /registry is busy/);
+  assert.deepEqual(store.reservation(registration.botId), expected);
+  assert.equal(store.read("config-" + registration.botId), undefined);
+
+  store.write("registry.lock", { nonce: randomUUID(), pid: process.pid }, true);
+  assert.throws(() => accounts.recoverLock(observed), /changed/);
+  const [liveLock] = accounts.staleLocks();
+  assert.ok(liveLock);
+  assert.throws(() => accounts.recoverLock(liveLock), /changed/);
+  assert.deepEqual(accounts.registryLock(), liveLock);
+
+  store.write("registry.lock", { nonce: randomUUID(), pid }, true);
+  const [stoppedLock] = accounts.staleLocks();
+  assert.ok(stoppedLock);
+  accounts.recoverLock(stoppedLock);
+  assert.equal(accounts.registryLock(), undefined);
+  assert.deepEqual(store.reservation(registration.botId), expected);
+  assert.equal(store.read("config-" + registration.botId), undefined);
+  assert.deepEqual((await accounts.adopt(registration, expected, live)).reservation, expected);
+  assert.deepEqual(store.reservations(), [{ botId: registration.botId, reservation: expected }]);
+});
+
 test("registry discovery uses UUIDs and invalid profile evidence fails closed", async t => {
   const { accounts, store } = fixture(t);
   const snapshot = await accounts.createVerified(draft);

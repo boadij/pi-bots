@@ -2,6 +2,8 @@
 
 **Status:** Accepted. Supersedes the parts of [0033](0033-session-architecture-and-authority.md), [0038](0038-telegram-identity-policy-and-ownership.md), [0039](0039-discord-authority-and-transport.md), [0040](0040-slack-provisioning-and-reception.md) and the provider guides that said forks/new sessions always start inactive and that a bot moves only at an explicit manual step. All other decisions in those records remain in effect.
 
+The GitHub no-registry decision and its registered-move commit point are superseded by [0046](0046-github-registration-and-ownership.md). The legacy marker format and other providers’ decisions remain in effect.
+
 ## Context
 
 Pi owners switching sessions in-process (/new, /resume another saved session, persisted /fork) had to manually re-move every bot, even though the switch is deliberate and the old receivers have stopped. Pi rebuilds extension instances and the event bus on every replacement, so correlation cannot use module state or pi.events; stock Pi 1.10.0 was proven (native runtime test) to share one JS realm across freshly loaded instances. Fileless/in-memory sessions expose no transcript paths and cannot be correlated safely.

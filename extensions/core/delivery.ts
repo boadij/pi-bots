@@ -1,13 +1,13 @@
 import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { contextPreview, githubFiles, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
+import { contextPreview, githubEligibleReplies, githubFiles, githubHistoryEligible, isGitHubContext, matchesContext, matchesDelivery, sameConversation, type GitHubContextRecord } from "../github/model.ts";
 import { envelope } from "./inbox.ts";
 import { matchesSlackDelivery, slackFiles } from "../slack/model.ts";
 import { discordFiles, matchesDiscordDelivery } from "../discord/model.ts";
 import { digest, isSlackRecord, isDiscordRecord, isTelegramRecord, isGitHubRecord, hasGitHub, hasTelegram, type ProviderRecord } from "./model.ts";
 import { isTelegramInteraction, matchesTelegramDelivery, telegramFiles, telegramFeedbackRecords } from "../telegram/model.ts";
 import type { SessionRuntime } from "./session.ts";
-import { queueGitHubFeedback } from "../github/runtime.ts";
+import { githubLive, queueGitHubFeedback } from "../github/runtime.ts";
 import { telegramLive, queueTelegramFeedback, telegramFeedback } from "../telegram/runtime.ts";
 
 const receiptGrace = 30_000;
@@ -134,9 +134,9 @@ export async function reconcile(b: SessionRuntime, restoring = false) {
   }
 }
 
-export function patchRecord(b: SessionRuntime, record: ProviderRecord) {
+export function patchRecord(b: SessionRuntime, record: ProviderRecord, fence?: () => void) {
   const s = b.state!;
-  return b.coordinator.commit(b, { ...s, messages: { ...s.messages, [record.messageId]: record } });
+  return b.coordinator.commit(b, { ...s, messages: { ...s.messages, [record.messageId]: record } }, fence);
 }
 
 export function schedulePump(b: SessionRuntime, delay = 0) {
@@ -214,8 +214,9 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   let slackChecks = 4;
   let deferredSlack = false;
   const run = b.telegram.run;
+  const githubReplies = hasGitHub(s) ? githubEligibleReplies(s) : {};
   const live = (r: ProviderRecord) => b.coordinator.bound(b) && !b.blocked && (isGitHubRecord(r)
-    ? !!s.github?.active && b.github.poll === poll && b.github.verification === "verified" && b.github.authEpoch === authEpoch
+    ? !!s.github?.active && githubLive(b) && b.github.poll === poll && b.github.verification === "verified" && b.github.authEpoch === authEpoch
     : isTelegramRecord(r) ? !!s.telegram?.active && telegramLive(b, run)
     : isSlackRecord(r) ? !!s.slack?.active && !!slack && b.slack === slack && slack.live()
     : !!s.discord?.active && !!discord && b.discord === discord && discord.live());
@@ -263,6 +264,10 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
       b.holds.set(r.messageId, "excluded by current configuration");
       continue;
     }
+    if (isGitHubRecord(r) && hasGitHub(s) && !githubHistoryEligible(s, r.githubProvenance, r.receivedAt)) {
+      b.holds.set(r.messageId, "GitHub history belongs to another bot or has no verifiable legacy continuity");
+      continue;
+    }
     if (!live(r)) continue;
     if (isSlackRecord(r)) {
       const { channelId } = r.source.target;
@@ -293,7 +298,7 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
     if (!b.coordinator.bound(b)) return;
     if (!live(r)) continue;
     const eligible = githubContext(r) ? matchesContext(r.source, s.github!) :
-      isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, s.replies) :
+      isGitHubRecord(r) ? matchesDelivery(r, body, s.github!.config, githubReplies) :
       isSlackRecord(r) ? matchesSlackDelivery(r.source, s.slack!.config) :
       isDiscordRecord(r) ? matchesDiscordDelivery(r.source, s.discord!.config) :
       matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames);

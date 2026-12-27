@@ -41,7 +41,7 @@ pi install npm:pi-bots
 ### GitHub
 
 1. Authenticate [GitHub CLI](https://cli.github.com/) and open a saved Pi session in your repository.
-2. Open `/bot` → **GitHub**, set the handle to `@reviewer`, and choose **Save & connect**.
+2. Open `/bot` → **GitHub**, create a saved bot, set the handle to `@reviewer`, and choose **Save & connect**.
 3. Post a new comment from your authorized GitHub account: `@reviewer Review this PR and reply here.`
 
 Use [the GitHub guide](docs/github.md) to address agents with labels and reactions, restrict conversations or include relevant thread context.
@@ -90,7 +90,7 @@ Use a separate bot per session on Telegram, Discord and Slack. Work with Pi Bots
 | `/bot-status` | Check listeners and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
 | `/bot-stop` | Pause communication without losing accepted history |
 
-`/bot` replaces the former configuration command and no longer takes a handle or resumes bots when opened.
+`/bot` replaces `/bot-config` and no longer takes a handle or resumes bots when opened.
 
 > [!IMPORTANT]
 > Pi Bots is self-hosted software. Operators are responsible for secure operation, privacy, consent, applicable laws and platform terms, including third-party processing. [Understand the data and deployment responsibilities](docs/behavior.md#deployment-responsibilities).

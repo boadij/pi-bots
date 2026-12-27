@@ -68,7 +68,29 @@ export type ReactionTarget = {
   thread: ThreadFilter;
   checkpointAt?: string;
 };
+export type GitHubProvenance = { botId: string; sessionId: string };
+
+export function githubProvenance(state: { sessionId: string; github: GitHubBinding }): GitHubProvenance | undefined {
+  return state.github.botId ? { botId: state.github.botId, sessionId: state.sessionId } : undefined;
+}
+
+export function githubHistoryEligible(state: { sessionId: string; github: GitHubBinding }, evidence: GitHubProvenance | undefined, recordedAt: string): boolean {
+  return evidence ? evidence.botId === state.github.botId && evidence.sessionId === state.sessionId :
+    !state.github.botId || (!!state.github.legacyHistorySince && Date.parse(recordedAt) >= Date.parse(state.github.legacyHistorySince));
+}
+
+export function githubEligibleReplies(state: { sessionId: string; github: GitHubBinding; replies: ProviderState["replies"] }) {
+  return Object.fromEntries(Object.entries(state.replies).filter(([, reply]) =>
+    reply.provider === "github" && githubHistoryEligible(state, reply.githubProvenance, reply.startedAt)));
+}
+
+function validGitHubProvenance(value: unknown): boolean {
+  return value === undefined || (object(value) && onlyKeys(value, "botId", "sessionId") && isGitHubUuid(value.botId) &&
+    typeof value.sessionId === "string" && /^[A-Za-z0-9_-]+$/.test(value.sessionId));
+}
+
 type ReplyIntentBase = {
+  githubProvenance?: GitHubProvenance;
   id: string;
   accountId: string;
   handle: string;
@@ -170,8 +192,9 @@ export type GitHubContextSource = GitHubSnapshot & ContextGrant & {
   requestId: string;
   revisionKey: string;
 };
-export type GitHubContextRecord = RecordBase & { source: GitHubContextSource; feedback?: never };
-export type GitHubActiveRecord = RecordBase & {
+type GitHubRecordBase = RecordBase & { githubProvenance?: GitHubProvenance };
+export type GitHubContextRecord = GitHubRecordBase & { source: GitHubContextSource; feedback?: never };
+export type GitHubActiveRecord = GitHubRecordBase & {
   source: Omit<IncomingMessage, "body"> & {
     provider: "github";
     attachments?: { accountId: string; items: GitHubAttachment[]; omitted: number };
@@ -182,7 +205,19 @@ export type GitHubRecord = GitHubActiveRecord | GitHubContextRecord;
 export const isGitHubContextSource = (source: GitHubRecord["source"]): source is GitHubContextSource => source.trigger.kind === "context";
 export const isGitHubContext = (record: GitHubRecord): record is GitHubContextRecord => isGitHubContextSource(record.source);
 
-export type GitHubBinding = {
+export type GitHubProjection = { botId: string; assignmentId: string; policyRevision: string };
+export type GitHubAdoption = GitHubProjection & { bindingDigest: string; legacyHistorySince?: string };
+
+export function validateGitHubAdoption(value: unknown): void {
+  if (value !== undefined && (!object(value) || !onlyKeys(value, "botId", "assignmentId", "policyRevision", "bindingDigest", "legacyHistorySince") ||
+    (value.legacyHistorySince !== undefined && !timestamp(value.legacyHistorySince)) ||
+    !isGitHubUuid(value.botId) || !isGitHubUuid(value.assignmentId) || !isGitHubUuid(value.policyRevision) || !sha256(value.bindingDigest))) {
+    throw new Error("Invalid GitHub adoption intent");
+  }
+}
+
+export type GitHubBinding = Partial<GitHubProjection> & {
+  legacyHistorySince?: string;
   account: GitHubIdentity;
   accountLogin?: string;
   active: boolean;
@@ -198,19 +233,29 @@ export type GitHubBinding = {
   // clean up a matching source outgoing marker under its writer.
   moveSourceId?: string;
   moveSourceFile?: string;
+  moveOwnership?: GitHubMoveOwnership;
 };
 
-// Non-runnable move evidence kept out of the github slot. Issue #147
-// (session-independent GitHub logical-bot configuration) preserves
-// duplicate accounts/handles/scopes and prescribes no ownership registry,
-// so it does not by itself prove a crash-safe detach from the source
-// inbox; this narrow marker protocol is that proof for one deliberate
-// switch. #147 itself (reusable configured bots after disconnect,
-// management parity) remains future work. Incoming lives
-// on the destination before the source detach; outgoing lives on the
-// source after its github slot is atomically removed. Paths are derived
-// from the validated session IDs, never from ticket paths.
+// Non-runnable move evidence keeps detach and completion separate from
+// registry ownership. Incoming lives on the destination before detach;
+// outgoing lives on the source after its binding is removed. Legacy
+// markers without registry evidence retain their original digest format.
+export type GitHubMoveOwnership = {
+  botId: string;
+  sourceAssignmentId: string;
+  targetAssignmentId: string;
+  policyRevision: string;
+};
+
+function validGitHubMoveOwnership(value: unknown): value is GitHubMoveOwnership {
+  return object(value) && onlyKeys(value, "botId", "sourceAssignmentId", "targetAssignmentId", "policyRevision") &&
+    [value.botId, value.sourceAssignmentId, value.targetAssignmentId, value.policyRevision].every(isGitHubUuid) &&
+    value.sourceAssignmentId !== value.targetAssignmentId;
+}
+
 export type GitHubMoveMarker = {
+  ownership?: GitHubMoveOwnership;
+  reclaim?: true;
   moveId: string;
   direction: "incoming" | "outgoing";
   sourceSessionId: string;
@@ -489,8 +534,9 @@ export function matchesReplyPermalink(value: unknown, repository: Repository, th
 
 function validReply(v: unknown, id: string): v is GitHubReply {
   if (!object(v) || v.provider !== "github" || !nonempty(id) || v.id !== id || !canonicalId(v.accountId) || !nonempty(v.handle) ||
-    !validLocator(v) || !canonicalId(v.destinationId) || !sha256(v.bodyDigest) || !timestamp(v.startedAt)) return false;
-  const base = ["id", "accountId", "handle", "repository", "thread", "destinationId", "bodyDigest", "startedAt", "status", "provider"];
+    !validLocator(v) || !canonicalId(v.destinationId) || !sha256(v.bodyDigest) || !timestamp(v.startedAt) ||
+    !validGitHubProvenance(v.githubProvenance)) return false;
+  const base = ["githubProvenance", "id", "accountId", "handle", "repository", "thread", "destinationId", "bodyDigest", "startedAt", "status", "provider"];
   if (v.status === "published") return canonicalId(v.contentId) && v.contentId !== v.destinationId &&
     nonempty(v.url) && timestamp(v.publishedAt) && onlyKeys(v, ...base, "contentId", "url", "publishedAt");
   if (v.status === "uncertain") return onlyKeys(v, ...base, "reviewedAt") && (v.reviewedAt === undefined || timestamp(v.reviewedAt));
@@ -729,7 +775,9 @@ export function validateGitHubMoveMarker(marker: unknown): asserts marker is Git
   const absolute = (value: unknown): value is string => typeof value === "string" && value.length > 0 && !value.includes("\0") &&
     (value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value));
   if (!object(marker) || !validMoveId || !onlyKeys(marker, "moveId", "direction", "sourceSessionId", "sourceSessionFile",
-      "targetSessionId", "targetSessionFile", "sourceCwd", "fingerprint", "scopeDigest", "binding") ||
+      "targetSessionId", "targetSessionFile", "sourceCwd", "fingerprint", "scopeDigest", "binding", "ownership", "reclaim") ||
+    (marker.ownership !== undefined && (!validGitHubMoveOwnership(marker.ownership) || !sha256(marker.scopeDigest))) ||
+    (marker.reclaim !== undefined && (marker.reclaim !== true || !marker.ownership || marker.direction !== "outgoing")) ||
     (marker.scopeDigest !== undefined && !sha256(marker.scopeDigest)) ||
     (marker.direction !== "incoming" && marker.direction !== "outgoing") ||
     !sessionId(marker.sourceSessionId) || !sessionId(marker.targetSessionId) ||
@@ -746,12 +794,18 @@ export function validateGitHubMoveMarker(marker: unknown): asserts marker is Git
 
 export function validateGitHubBinding(gh: unknown): void {
   if (gh !== undefined && (!object(gh) || !onlyKeys(gh, "account", "accountLogin", "active", "config", "activatedAt",
-      "priorScopes", "checkpoints", "moveId", "moveSourceId", "moveSourceFile") || typeof gh.active !== "boolean" ||
+      "priorScopes", "checkpoints", "moveId", "moveSourceId", "moveSourceFile", "moveOwnership", "botId", "assignmentId", "policyRevision", "legacyHistorySince") ||
+      typeof gh.active !== "boolean" ||
+      ([gh.botId, gh.assignmentId, gh.policyRevision].some(value => value !== undefined) &&
+        ![gh.botId, gh.assignmentId, gh.policyRevision].every(isGitHubUuid)) ||
+      (gh.legacyHistorySince !== undefined && (!timestamp(gh.legacyHistorySince) || !gh.botId)) ||
       (gh.moveId !== undefined && (typeof gh.moveId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(gh.moveId))) ||
       (gh.moveSourceId !== undefined && (typeof gh.moveSourceId !== "string" || !/^[A-Za-z0-9_-]+$/.test(gh.moveSourceId))) ||
       (gh.moveSourceFile !== undefined && (typeof gh.moveSourceFile !== "string" || !gh.moveSourceFile ||
         !(gh.moveSourceFile.startsWith("/") || /^[A-Za-z]:[\\/]/.test(gh.moveSourceFile)) || gh.moveSourceFile.includes("\0"))) ||
       ((gh.moveId === undefined) !== (gh.moveSourceId === undefined)) ||
+      (gh.moveOwnership !== undefined && (!validGitHubMoveOwnership(gh.moveOwnership) || !gh.moveId ||
+        gh.botId !== gh.moveOwnership.botId || gh.assignmentId !== gh.moveOwnership.targetAssignmentId)) ||
       !identity(gh.account) || (gh.accountLogin !== undefined && !validAccountLogin(gh.accountLogin)) ||
       !timestamp(gh.activatedAt) ||
       !validConfig(gh.config) || !validScopeHistory(gh.priorScopes, gh.config, gh.activatedAt) ||
@@ -776,7 +830,8 @@ export function validateGitHubReply(reply: unknown, id: string, targets: Record<
 
 export function validateGitHubRecord(record: Record<string, unknown>, id: string, replyIndex: Record<string, GitHubReply>): void {
   const keys = ["messageId", "deliveryId", "artifactPath", "fileName", "contentDigest", "status", "source",
-    "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest"];
+    "receivedAt", "dispatchedAt", "deliveredAt", "envelopeDigest", "githubProvenance"];
+  if (!validGitHubProvenance(record.githubProvenance)) throw new Error("Invalid GitHub record provenance");
   if (validContextSource(record.source, id) && onlyKeys(record, ...keys)) return;
   if (!object(record.source) || record.source.provider !== "github" || !validSource(record.source, id, true) || !onlyKeys(record, ...keys, "feedback") ||
       (record.feedback !== undefined && !validFeedback(record.feedback, record, record.source)) ||

@@ -10,16 +10,17 @@ import { SlackRuntime } from "../slack/runtime.ts";
 import { SlackAccounts, slackConfig, type SlackSnapshot } from "../slack/accounts.ts";
 import { isSlackAccountKey, slackAccountKey } from "../slack/model.ts";
 import type { Github } from "../github/github.ts";
+import { GitHubAccounts } from "../github/accounts.ts";
 import { Inbox, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter } from "./inbox.ts";
 import { ConfigError, samePersistedValue, type ProviderId, hasSlack, hasDiscord, hasGitHub, hasTelegram, type ProviderRecord, type ProviderState } from "./model.ts";
 import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts";
-import { type GitHubRuntime, githubRuntime, stopPoll, startPoll } from "../github/runtime.ts";
+import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
   startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { projectTelegramConfig } from "../telegram/model.ts";
-import { canonicalRepositoryIds, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
+import { canonicalRepositoryIds, githubPolicy, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
 
@@ -87,8 +88,8 @@ export class SessionCoordinator {
     return matchesTelegramOwner(accounts.reservation(botId), telegramOwner(b));
   }
 
-  patchRecord(b: SessionRuntime, record: ProviderRecord) {
-    return patchRecord(b, record);
+  patchRecord(b: SessionRuntime, record: ProviderRecord, fence?: () => void) {
+    return patchRecord(b, record, fence);
   }
 
   telegramLive(b: SessionRuntime) {
@@ -350,8 +351,107 @@ export class SessionCoordinator {
     }
   }
 
+  githubAccounts() {
+    return new GitHubAccounts(this.agentDir());
+  }
+
+  githubSnapshot(b: SessionRuntime) {
+    const binding = b.state?.github;
+    if (!binding?.botId || !binding.assignmentId || b.state?.githubAdoption) throw new ConfigError("GitHub assignment is not finalized.");
+    const accounts = this.githubAccounts();
+    if (accounts.registryLock()) throw new ConfigError("GitHub registry is locked.");
+    const snapshot = accounts.bindingSnapshot(binding.botId);
+    if (!matchesBotOwner(snapshot.reservation, { sessionId: b.id, sessionFile: b.file, assignmentId: binding.assignmentId }) ||
+      snapshot.registration.revision !== binding.policyRevision ||
+      !samePersistedValue(snapshot.registration.account, binding.account) ||
+      snapshot.registration.accountLogin !== binding.accountLogin ||
+      !samePersistedValue(snapshot.registration.policy, githubPolicy(binding.config))) {
+      throw new ConfigError("GitHub assignment or registration does not match this session.");
+    }
+    return snapshot;
+  }
+
+  private async adoptGitHub(b: SessionRuntime, legacyContinuity: boolean) {
+    const state = b.state;
+    const binding = state?.github;
+    if (!state || !binding || state.githubMove || b.blocked || !this.bound(b)) return;
+    try {
+      if (binding.botId) { this.githubSnapshot(b); return; }
+      const accounts = this.githubAccounts();
+      const intent = state.githubAdoption ?? {
+        botId: randomUUID(), assignmentId: randomUUID(), policyRevision: randomUUID(), bindingDigest: fingerprint(binding),
+        legacyHistorySince: legacyContinuity ? binding.priorScopes?.[0]?.cutoff ?? binding.activatedAt : undefined,
+      };
+      if (!state.githubAdoption && !await this.commit(b, { ...state, githubAdoption: intent })) return;
+      const fence = () => {
+        if (!this.bound(b) || !b.writer?.fence() || b.blocked ||
+          !b.state?.githubAdoption || !samePersistedValue(b.state.githubAdoption, intent) || fingerprint(b.state?.github ?? null) !== intent.bindingDigest) {
+          throw new ConfigError("GitHub adoption evidence changed.");
+        }
+      };
+      const registration = { botId: intent.botId, revision: intent.policyRevision, displayName: binding.config.handle,
+        account: binding.account, accountLogin: binding.accountLogin, policy: githubPolicy(binding.config) };
+      const owner = { sessionId: b.id, sessionFile: b.file, assignmentId: intent.assignmentId };
+      await accounts.adopt(registration, owner, fence, b.life.signal);
+      fence();
+      const prove = () => {
+        fence();
+        try {
+          const current = accounts.bindingSnapshot(intent.botId);
+          if (!accounts.registryLock() && samePersistedValue(current.registration, registration) &&
+            sameAssignment(current.reservation, owner) && !current.lock) return;
+        } catch { /* Missing or damaged registry never finalizes adoption. */ }
+        throw new ConfigError("GitHub adoption proof changed.");
+      };
+      if (!await this.commit(b, { ...b.state!, githubAdoption: undefined, github: { ...binding, botId: intent.botId,
+        assignmentId: intent.assignmentId, policyRevision: intent.policyRevision, legacyHistorySince: intent.legacyHistorySince } }, prove)) {
+        throw new ConfigError("GitHub adoption was not finalized.");
+      }
+    } catch {
+      if (this.bound(b)) b.github.problem = { kind: "blocked", label: "registry hold",
+        detail: "GitHub assignment is held. Inspect /bot → GitHub; if the registry lock was stranded, release it only after verifying all profile writers are stopped, then reopen this session." };
+    }
+  }
+
+  async finishGitHubSetup(b: SessionRuntime, signal: AbortSignal) {
+    const prepared = b.state?.githubSetup;
+    if (!prepared?.botId || !prepared.assignmentId) return false;
+    const accounts = this.githubAccounts();
+    const owner = { sessionId: b.id, sessionFile: b.file, assignmentId: prepared.assignmentId };
+    const prove = () => {
+      if (!this.bound(b) || !b.writer?.fence() || b.blocked || signal.aborted ||
+        !b.state?.githubSetup || !samePersistedValue(b.state.githubSetup, prepared) || accounts.registryLock()) {
+        throw new ConfigError("GitHub setup is not ready to finish.");
+      }
+      const current = accounts.bindingSnapshot(prepared.botId!);
+      if (current.lock || !matchesBotOwner(current.reservation, owner) || current.registration.revision !== prepared.policyRevision ||
+        !samePersistedValue(current.registration.account, prepared.account) ||
+        current.registration.accountLogin !== prepared.accountLogin ||
+        !samePersistedValue(current.registration.policy, githubPolicy(prepared.config))) {
+        throw new ConfigError("GitHub setup lacks exact ownership proof. Select the saved bot to retry or inspect /bot-status.");
+      }
+    };
+    prove();
+    const gh = await b.github.gh.pin(signal, prepared.accountLogin);
+    if ((await gh.account(signal)).id !== prepared.account.id) throw new ConfigError("Saved GitHub credential changed; setup remains held.");
+    for (const repository of prepared.config.repositories) {
+      prove();
+      if ((await gh.repository(repository.nameWithOwner, signal)).id !== repository.id) {
+        throw new ConfigError("Saved GitHub repository identity changed; setup remains held.");
+      }
+    }
+    if (await gh.recheck(prepared.account, signal, prove) !== "same") throw new ConfigError("Saved GitHub credential changed; setup remains held.");
+    return this.serialized(async () => {
+      prove();
+      if (!await this.commit(b, { ...b.state!, github: prepared, githubSetup: undefined }, prove)) return false;
+      b.github.problem = undefined;
+      if (prepared.active) void startPoll(b);
+      return true;
+    });
+  }
+
   startReceiver(b: SessionRuntime) {
-    if (b.state?.github?.active) startPoll(b);
+    if (b.state?.github?.active && !b.state.githubAdoption && b.github.problem?.label !== "registry hold") void startPoll(b);
     if (b.state?.telegram?.active && !b.telegram.problem) startTelegram(b);
     if (b.state?.discord?.active) this.startDiscord(b);
     if (b.state?.slack?.active) this.startSlack(b);
@@ -367,6 +467,7 @@ export class SessionCoordinator {
 
   private async stopReceivers(b: SessionRuntime, provider?: ProviderId) {
     await Promise.all([
+      (!provider || provider === "github") && b.github.closing,
       (!provider || provider === "discord") && this.stopDiscord(b).catch(() => {
         (b.stopFailures ??= new Set()).add("discord");
         b.ctx.ui.notify("Discord shutdown failed. Check bot ownership before reconnecting.", "error");
@@ -389,6 +490,7 @@ export class SessionCoordinator {
 
   async commit(b: SessionRuntime, next: ProviderState, fence?: () => void): Promise<boolean> {
     if (!this.bound(b) || b.blocked) return false;
+    let refused = false;
     try {
       if (!await this.claimWriter(b)) return false;
       const file = b.ctx.sessionManager.getSessionFile();
@@ -400,13 +502,16 @@ export class SessionCoordinator {
         b.file = file;
       }
       if (b.file) next.sessionFile = b.file;
-      await b.inbox.saveState(next, fence);
+      await b.inbox.saveState(next, fence && (() => {
+        try { fence(); }
+        catch (error) { refused = error instanceof ConfigError; throw error; }
+      }));
       b.state = next;
       if (bindDiscord) this.startDiscord(b);
       if (bindSlack) this.startSlack(b);
       return true;
     } catch {
-      if (this.bound(b)) this.failStorage(b);
+      if (!refused && this.bound(b)) this.failStorage(b);
       return false;
     }
   }
@@ -474,7 +579,18 @@ export class SessionCoordinator {
   private bindingFingerprints(state: ProviderState | undefined): Record<string, string> {
     const out: Record<string, string> = {};
     if (!state) return out;
-    if (state.github) out.github = fingerprint(state.github);
+    if (state.github && !state.githubSetup && !state.githubAdoption) {
+      if (!state.github.botId) out.github = fingerprint(state.github);
+      else {
+        try {
+          const accounts = this.githubAccounts();
+          if (!accounts.registryLock()) {
+            const snapshot = accounts.bindingSnapshot(state.github.botId);
+            out.github = fingerprint({ binding: state.github, owner: snapshot.reservation, revision: snapshot.registration.revision });
+          }
+        } catch { /* Missing or damaged registry is never a move ticket. */ }
+      }
+    }
     if (state.telegram) {
       let reservation: BotOwner | undefined;
       try { reservation = this.registry().reservation(state.telegram.config.botId); } catch { /* fingerprint records absence */ }
@@ -540,7 +656,7 @@ export class SessionCoordinator {
   // Clear a source outgoing marker only when every recorded field matches
   // the completed destination's move metadata; otherwise preserve it.
   private async clearGitHubOutgoingHeld(inbox: Inbox, writer: SessionWriter,
-    expected: { moveId: string; sourceSessionId: string; sourceSessionFile: string; targetSessionId: string; targetSessionFile: string; fingerprint: string; scopeDigest?: string },
+    expected: { moveId: string; sourceSessionId: string; sourceSessionFile: string; targetSessionId: string; targetSessionFile: string; fingerprint: string; scopeDigest?: string; ownership?: GitHubMoveMarker["ownership"] },
     localFence?: () => void) {
     try {
       const state = await inbox.peekState();
@@ -549,7 +665,8 @@ export class SessionCoordinator {
       if (!state || marker?.direction !== "outgoing" || marker.moveId !== expected.moveId ||
         marker.sourceSessionId !== expected.sourceSessionId || marker.sourceSessionFile !== expected.sourceSessionFile ||
         marker.targetSessionId !== expected.targetSessionId || marker.targetSessionFile !== expected.targetSessionFile ||
-        marker.fingerprint !== expected.fingerprint ||
+        marker.fingerprint !== expected.fingerprint || marker.reclaim ||
+        !samePersistedValue(marker.ownership ?? {}, expected.ownership ?? {}) ||
         (expected.scopeDigest !== undefined && marker.scopeDigest !== expected.scopeDigest)) return false;
       await inbox.saveState({ ...state, githubMove: undefined }, () => {
         if (!writer.fence()) throw new Error("Session writer changed");
@@ -560,10 +677,46 @@ export class SessionCoordinator {
   }
 
   private githubMarkerPair(a: GitHubMoveMarker, b: GitHubMoveMarker) {
-    return a.moveId === b.moveId && a.fingerprint === b.fingerprint && a.scopeDigest === b.scopeDigest && a.sourceCwd === b.sourceCwd &&
+    return samePersistedValue(a.ownership ?? {}, b.ownership ?? {}) &&
+      a.moveId === b.moveId && a.fingerprint === b.fingerprint && a.scopeDigest === b.scopeDigest && a.sourceCwd === b.sourceCwd &&
       a.sourceSessionId === b.sourceSessionId && a.sourceSessionFile === b.sourceSessionFile &&
       a.targetSessionId === b.targetSessionId && a.targetSessionFile === b.targetSessionFile &&
       ((a.direction === "incoming" && b.direction === "outgoing") || (a.direction === "outgoing" && b.direction === "incoming"));
+  }
+
+  private async githubTransfer(marker: GitHubMoveMarker, fence: () => void, signal: AbortSignal, reclaim = false, prepared = marker.binding) {
+    const ownership = marker.ownership;
+    if (!ownership) return;
+    if (reclaim !== (marker.reclaim === true)) throw new ConfigError("GitHub move disposition changed.");
+    const source = { sessionId: marker.sourceSessionId, sessionFile: marker.sourceSessionFile, assignmentId: ownership.sourceAssignmentId };
+    const target = { sessionId: marker.targetSessionId, sessionFile: marker.targetSessionFile, assignmentId: ownership.targetAssignmentId };
+    const accounts = this.githubAccounts();
+    const verifiedScope = () => {
+      fence();
+      const { registration } = accounts.bindingSnapshot(ownership.botId);
+      if (!prepared || registration.revision !== ownership.policyRevision || registration.accountLogin !== prepared.accountLogin ||
+        !samePersistedValue(registration.account, prepared.account) ||
+        !samePersistedValue(registration.policy, githubPolicy(prepared.config))) {
+        throw new ConfigError("Registered GitHub move policy cannot be verified.");
+      }
+    };
+    await accounts.moveOwnership(ownership.botId, ownership.policyRevision,
+      reclaim ? target : source, reclaim ? source : target, verifiedScope, signal);
+    return () => {
+      try {
+        verifiedScope();
+        const latest = accounts.bindingSnapshot(ownership.botId);
+        if (!accounts.registryLock() && !latest.lock && sameAssignment(latest.reservation, reclaim ? source : target)) return;
+      } catch { /* No authoritative owner: keep the move evidence. */ }
+      throw new ConfigError("GitHub registry ownership changed before move completion.");
+    };
+  }
+
+  private githubMovedProjection(marker: GitHubMoveMarker, reclaim = false) {
+    const ownership = marker.ownership;
+    return ownership && { botId: ownership.botId, policyRevision: ownership.policyRevision,
+      assignmentId: reclaim ? ownership.sourceAssignmentId : ownership.targetAssignmentId,
+      ...(!reclaim && { moveOwnership: ownership }) };
   }
 
   // Settle a completed move's source cleanup and retire the local receipt
@@ -580,7 +733,7 @@ export class SessionCoordinator {
     const retire = (writerFence: () => void) => {
       const current = b.state?.github;
       if (current?.moveId !== moveId || !b.state) return this.commit(b, b.state!, writerFence).then(() => false);
-      const { moveId: _m, moveSourceId: _sid, moveSourceFile: _sfile, ...rest } = current;
+      const { moveId: _m, moveSourceId: _sid, moveSourceFile: _sfile, moveOwnership: _owner, ...rest } = current;
       return this.commit(b, { ...b.state, github: rest }, writerFence);
     };
     if (sourceId === b.id) {
@@ -596,7 +749,7 @@ export class SessionCoordinator {
       const cleared = await this.clearGitHubOutgoingHeld(claimed.inbox, claimed.writer, {
         moveId, sourceSessionId: sourceId, sourceSessionFile: sourceFile,
         targetSessionId: b.id, targetSessionFile: b.file!,
-        fingerprint: this.githubStableFingerprint(this.githubSkeleton(binding)),
+        fingerprint: this.githubStableFingerprint(this.githubSkeleton(binding)), ownership: binding.moveOwnership,
       }, bothFence);
       if (!cleared) return false;
       return await retire(bothFence);
@@ -616,7 +769,7 @@ export class SessionCoordinator {
       return !!state && !state.github && incoming?.direction === "incoming" && !!incoming.binding &&
         this.githubMarkerPair(marker, incoming) &&
         this.githubStableFingerprint(incoming.binding) === marker.fingerprint &&
-        incoming.scopeDigest === this.githubScopeDigest(incoming.binding) && !existsSync(otherFile);
+        incoming.scopeDigest === this.githubScopeDigest(incoming.binding) && (marker.reclaim || !existsSync(otherFile));
     };
     if (!await validatePeer()) return false;
     // Explicit operator confirmation for this specific observed peer, using
@@ -641,6 +794,17 @@ export class SessionCoordinator {
     if (!marker && !(completed?.moveId && completed.moveSourceId && completed.moveSourceFile)) return;
     const hold = (message: string) => { b.switchHold = message; };
     if (marker) {
+      if (marker.ownership) {
+        try {
+          if (this.githubAccounts().registryLock()) {
+            hold("GitHub registry locked; move evidence retained. Inspect /bot-status.");
+            return;
+          }
+        } catch {
+          hold("GitHub registry cannot be verified; move evidence retained. Inspect /bot-status.");
+          return;
+        }
+      }
       // Local role must match the marker exactly, with a distinct other end.
       const localIsSource = marker.direction === "outgoing";
       const localId = localIsSource ? marker.sourceSessionId : marker.targetSessionId;
@@ -689,7 +853,8 @@ export class SessionCoordinator {
         }
         if (localIsSource) {
           if (other?.github?.moveId === marker.moveId && other.github.moveSourceId === marker.sourceSessionId &&
-            other.github.moveSourceFile === marker.sourceSessionFile &&
+            other.github.moveSourceFile === marker.sourceSessionFile && !marker.reclaim &&
+            samePersistedValue(other.github.moveOwnership ?? {}, marker.ownership ?? {}) &&
             this.githubStableFingerprint(this.githubSkeleton(other.github)) === marker.fingerprint) {
             if (await this.commit(b, { ...local, githubMove: undefined }, bothFence)) return;
           }
@@ -703,10 +868,24 @@ export class SessionCoordinator {
             this.githubMarkerPair(marker, incoming) &&
             this.githubStableFingerprint(incoming.binding) === marker.fingerprint &&
             incoming.scopeDigest === this.githubScopeDigest(incoming.binding) &&
-            !existsSync(otherFile)) {
+            (marker.reclaim || !existsSync(otherFile))) {
             const window = receptionWindow(undefined, local.reactionTargets, incoming.binding.config);
-            const restored = { ...incoming.binding, activatedAt: window.activatedAt, checkpoints: window.checkpoints };
-            if (!await this.commit(b, { ...local, github: restored, githubMove: undefined }, bothFence)) {
+            let prove: (() => void) | undefined;
+            if (marker.ownership) {
+              const disposition = { ...marker, reclaim: true as const };
+              if (!marker.reclaim && !await this.commit(b, { ...local, githubMove: disposition }, () => {
+                bothFence();
+                if (existsSync(otherFile)) throw new ConfigError("The destination transcript was saved before reclaim.");
+              })) {
+                hold("GitHub reclaim decision was not saved; reopen to recheck the destination.");
+                return;
+              }
+              local = b.state!;
+              try { prove = await this.githubTransfer(disposition, bothFence, b.life.signal, true, incoming.binding); }
+              catch { hold("GitHub registry reclaim is held. Inspect /bot-status and reopen to retry."); return; }
+            }
+            const restored = { ...incoming.binding, ...this.githubMovedProjection(incoming, true), activatedAt: window.activatedAt, checkpoints: window.checkpoints };
+            if (!await this.commit(b, { ...local, github: restored, githubMove: undefined }, prove ?? bothFence)) {
               hold("GitHub restoration could not be saved; inspect /bot-status. Nothing was replayed.");
               return;
             }
@@ -722,6 +901,9 @@ export class SessionCoordinator {
         }
         if (!other) { hold("An unfinished GitHub move points to a missing source session; inspect /bot-status."); return; }
         if (other.github && !other.githubMove && marker.binding &&
+          (!marker.ownership || (marker.ownership.botId === other.github.botId &&
+            marker.ownership.sourceAssignmentId === other.github.assignmentId &&
+            marker.ownership.policyRevision === other.github.policyRevision)) &&
           this.githubStableFingerprint(this.githubSkeleton(other.github)) === marker.fingerprint &&
           samePersistedValue(this.githubSkeleton(other.github), marker.binding)) {
           // Source never detached: the preparation was never committed. Discard it exactly.
@@ -731,6 +913,7 @@ export class SessionCoordinator {
           return;
         }
         if (!other.github && other.githubMove?.direction === "outgoing" && this.githubMarkerPair(marker, other.githubMove)) {
+          if (other.githubMove.reclaim) { hold("GitHub move is being reclaimed by its source; the destination remains held."); return; }
           const allowed = await this.githubSwitchAllowed(b, marker.binding!, marker.sourceCwd);
           if (!allowed.ok) { hold("GitHub move cannot finish: " + allowed.reason + ". Inspect /bot-status; the source slot stays detached."); return; }
           // Discovery awaited: re-read and revalidate both sides under the held writers.
@@ -742,10 +925,13 @@ export class SessionCoordinator {
             hold("GitHub move changed during repair checks; inspect /bot-status. Nothing was replayed.");
             return;
           }
+          let prove: (() => void) | undefined;
+          try { prove = await this.githubTransfer(marker, bothFence, b.life.signal); }
+          catch { hold("GitHub registry transfer is held. Inspect /bot-status and reopen to retry."); return; }
           const window = receptionWindow(undefined, local.reactionTargets, marker.binding!.config);
-          const github = { ...marker.binding!, activatedAt: window.activatedAt, checkpoints: window.checkpoints,
+          const github = { ...marker.binding!, ...this.githubMovedProjection(marker), activatedAt: window.activatedAt, checkpoints: window.checkpoints,
             moveId: marker.moveId, moveSourceId: marker.sourceSessionId, moveSourceFile: marker.sourceSessionFile };
-          if (!await this.commit(b, { ...local, github, githubMove: undefined }, bothFence)) {
+          if (!await this.commit(b, { ...local, github, githubMove: undefined }, prove ?? bothFence)) {
             hold("GitHub move completion could not be saved; reopen this session to retry repair.");
             return;
           }
@@ -782,7 +968,7 @@ export class SessionCoordinator {
       const cleared = await this.clearGitHubOutgoingHeld(claimed.inbox, claimed.writer, {
         moveId: completed!.moveId!, sourceSessionId: completed!.moveSourceId!, sourceSessionFile: completed!.moveSourceFile!,
         targetSessionId: b.id, targetSessionFile: b.file!,
-        fingerprint: this.githubStableFingerprint(this.githubSkeleton(completed!)),
+        fingerprint: this.githubStableFingerprint(this.githubSkeleton(completed!)), ownership: completed!.moveOwnership,
       }, () => {
         if (!this.bound(b) || !b.writer?.fence() || b.state?.github?.moveId !== completed!.moveId) {
           throw new Error("Session writer changed");
@@ -798,7 +984,7 @@ export class SessionCoordinator {
       // so restarts neither warn nor probe the former source again.
       const current = b.state?.github;
       if (current?.moveId === completed!.moveId) {
-        const { moveId: _moveId, moveSourceId: _sid, moveSourceFile: _sfile, ...rest } = current!;
+        const { moveId: _moveId, moveSourceId: _sid, moveSourceFile: _sfile, moveOwnership: _owner, ...rest } = current!;
         const fence = () => {
           if (!this.bound(b) || !b.writer?.fence() || !claimed.writer.fence()) throw new Error("Session writer changed");
         };
@@ -850,7 +1036,15 @@ export class SessionCoordinator {
           }
         }
         if (b.state?.[provider]) {
-          if (provider === "github") { skipped.push(provider + " stayed in the source session: destination already has one (destination wins)"); continue; }
+          if (provider === "github") {
+            try {
+              if (b.state.github?.botId) this.githubSnapshot(b);
+              skipped.push(provider + " stayed in the source session: destination already has one (destination wins)");
+            } catch {
+              skipped.push(provider + " stayed in the source session: destination GitHub ownership could not be verified");
+            }
+            continue;
+          }
           const classification = this.nativeDestinationClass(b, provider);
           if (classification === "valid") { skipped.push(provider + " stayed in the source session: destination already has one (destination wins)"); continue; }
           if (classification === "unknown") { skipped.push(provider + " stayed in the source session: destination assignment could not be verified"); continue; }
@@ -1069,6 +1263,25 @@ export class SessionCoordinator {
     preliminaryBinding: ProviderState["github"], sourceInbox: Inbox, sourceWriter: SessionWriter) {
     const source = sourceState.github!;
     const label = "GitHub @" + source.config.handle;
+    if (sourceState.githubAdoption) return { moved: false, label, reason: "legacy adoption is incomplete" };
+    const ownership = source.botId && source.assignmentId && source.policyRevision ? {
+      botId: source.botId, sourceAssignmentId: source.assignmentId, targetAssignmentId: randomUUID(), policyRevision: source.policyRevision,
+    } : undefined;
+    const verifySourceOwnership = () => {
+      if (!ownership) return;
+      try {
+        const accounts = this.githubAccounts();
+        const snapshot = accounts.bindingSnapshot(ownership.botId);
+        if (!accounts.registryLock() && !snapshot.lock && snapshot.registration.revision === ownership.policyRevision &&
+          matchesBotOwner(snapshot.reservation, { sessionId: ticket.sourceId, sessionFile: ticket.sourceFile,
+            assignmentId: ownership.sourceAssignmentId }) && samePersistedValue(snapshot.registration.account, source.account) &&
+          snapshot.registration.accountLogin === source.accountLogin &&
+          samePersistedValue(snapshot.registration.policy, githubPolicy(source.config))) return;
+      } catch { /* Missing or damaged registry never authorizes a detach. */ }
+      throw new ConfigError("GitHub registry ownership could not be verified.");
+    };
+    try { verifySourceOwnership(); }
+    catch { return { moved: false, label, reason: "GitHub registry ownership could not be verified" }; }
     if (this.sessionHistory(b).githubMove) {
       return { moved: false, label, reason: "an unfinished GitHub move in this destination needs repair first" };
     }
@@ -1086,7 +1299,7 @@ export class SessionCoordinator {
       moveId, sourceSessionId: ticket.sourceId, sourceSessionFile: ticket.sourceFile,
       targetSessionId: b.id, targetSessionFile: b.file!, sourceCwd: ticket.sourceCwd,
       fingerprint: this.githubStableFingerprint(skeleton),
-      scopeDigest: this.githubScopeDigest(skeleton),
+      scopeDigest: this.githubScopeDigest(skeleton), ownership,
     } satisfies Omit<GitHubMoveMarker, "direction" | "binding">;
     // Every destination commit in this path fences BOTH writers; a lost
     // source fence holds the move with markers retained, never blind-completes.
@@ -1103,7 +1316,8 @@ export class SessionCoordinator {
       if (destMarker && (destMarker.direction !== "outgoing" || destMarker.moveId !== source.moveId ||
         destMarker.sourceSessionId !== b.id || destMarker.sourceSessionFile !== b.file ||
         destMarker.targetSessionId !== ticket.sourceId || destMarker.targetSessionFile !== ticket.sourceFile ||
-        destMarker.fingerprint !== common.fingerprint)) {
+        destMarker.fingerprint !== common.fingerprint || destMarker.reclaim ||
+        !samePersistedValue(destMarker.ownership ?? {}, source.moveOwnership ?? {}))) {
         return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in this destination; inspect /bot-status first" };
       }
       if (destMarker && b.state && !await this.commit(b, { ...b.state, githubMove: undefined }, fence)) {
@@ -1120,49 +1334,59 @@ export class SessionCoordinator {
         if (earlierMarker && (earlierMarker.direction !== "outgoing" || earlierMarker.moveId !== source.moveId ||
           earlierMarker.sourceSessionId !== source.moveSourceId || earlierMarker.sourceSessionFile !== source.moveSourceFile ||
           earlierMarker.targetSessionId !== ticket.sourceId || earlierMarker.targetSessionFile !== ticket.sourceFile ||
-          earlierMarker.fingerprint !== common.fingerprint)) {
+          earlierMarker.fingerprint !== common.fingerprint || earlierMarker.reclaim ||
+          !samePersistedValue(earlierMarker.ownership ?? {}, source.moveOwnership ?? {}))) {
           return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in its source session; inspect /bot-status there first" };
         }
         if (earlierMarker && !await this.clearGitHubOutgoingHeld(earlier.inbox, earlier.writer, {
           moveId: source.moveId, sourceSessionId: source.moveSourceId, sourceSessionFile: source.moveSourceFile!,
-          targetSessionId: ticket.sourceId, targetSessionFile: ticket.sourceFile, fingerprint: common.fingerprint,
+          targetSessionId: ticket.sourceId, targetSessionFile: ticket.sourceFile, fingerprint: common.fingerprint, ownership: source.moveOwnership,
         }, () => { if (!sourceWriter.fence() || !b.writer?.fence()) throw new Error("Session writer changed"); })) {
           return { moved: false, label, reason: "an earlier GitHub move cleanup is pending in its source session; inspect /bot-status there first" };
         }
       } finally { await earlier.writer.close(); }
     }
     const incoming: GitHubMoveMarker = { ...common, direction: "incoming", binding: skeleton };
+    const prepareFence = () => { fence(); verifySourceOwnership(); };
     try { fence(); } catch { return { moved: false, label, reason: "source writer changed during the switch; move held" }; }
-    if (!await this.commit(b, { ...this.sessionHistory(b), githubMove: incoming }, fence)) {
+    try { verifySourceOwnership(); }
+    catch { return { moved: false, label, reason: "source owner changed during the switch; move held" }; }
+    if (!await this.commit(b, { ...this.sessionHistory(b), githubMove: incoming }, prepareFence)) {
       return { moved: false, label, reason: "destination could not save the move preparation", stop: true };
     }
     try {
       const latest = await sourceInbox.peekState();
-      if (!latest?.github || this.githubStableFingerprint(this.githubSkeleton(latest.github)) !== common.fingerprint) throw new Error("changed");
-      await sourceInbox.saveState({ ...latest, github: undefined, githubMove: { ...common, direction: "outgoing" } }, fence);
+      if (!latest?.github || !samePersistedValue(latest.github, source)) throw new Error("changed");
+      await sourceInbox.saveState({ ...latest, github: undefined, githubMove: { ...common, direction: "outgoing" } }, prepareFence);
     } catch {
+      const latest = await sourceInbox.peekState().catch(() => undefined);
       const current = b.state;
-      if (current?.githubMove?.direction === "incoming" && current.githubMove.moveId === moveId) {
+      if (latest?.github && !latest.githubMove && samePersistedValue(latest.github, source) &&
+        current?.githubMove && samePersistedValue(current.githubMove, incoming)) {
         const { githubMove: _removed, ...rest } = current;
         await this.commit(b, rest, fence);
+        return { moved: false, label, reason: "source detach did not complete" };
       }
-      return { moved: false, label, reason: "source binding changed before detach" };
+      return { moved: false, label, reason: "source detach could not be verified; markers retained for repair", detached: true };
+    }
+    let prove: (() => void) | undefined;
+    try { prove = await this.githubTransfer(incoming, fence, b.life.signal); }
+    catch {
+      return { moved: false, label, reason: "registry transfer is held; markers retained, reopen to repair", detached: true };
     }
     const window = receptionWindow(undefined, this.sessionHistory(b).reactionTargets, skeleton.config);
-    const github = { ...skeleton, activatedAt: window.activatedAt, checkpoints: window.checkpoints, moveId,
+    const github = { ...skeleton, ...this.githubMovedProjection(incoming), activatedAt: window.activatedAt, checkpoints: window.checkpoints, moveId,
       moveSourceId: ticket.sourceId, moveSourceFile: ticket.sourceFile };
     try { fence(); } catch {
       return { moved: false, label, reason: "source writer changed before destination completion; markers retained for repair (no replay)", detached: true };
     }
-    if (!await this.commit(b, { ...this.sessionHistory(b), github, githubMove: undefined }, fence)) {
+    if (!await this.commit(b, { ...this.sessionHistory(b), github, githubMove: undefined }, prove ?? fence)) {
       return { moved: false, label, reason: "move detached but destination completion could not be saved; markers retained, reopen this session to repair (no replay)", detached: true, stop: true };
     }
-    try {
-      const latest = await sourceInbox.peekState();
-      if (latest?.githubMove?.direction === "outgoing" && latest.githubMove.moveId === moveId) {
-        await sourceInbox.saveState({ ...latest, githubMove: undefined }, fence);
-      }
-    } catch { /* Source-side repair clears a matching outgoing marker on its next open. */ }
+    await this.clearGitHubOutgoingHeld(sourceInbox, sourceWriter, incoming, () => {
+      fence();
+      if (b.state?.github?.moveId !== moveId) throw new ConfigError("GitHub move receipt changed.");
+    });
     return { moved: true, label };
   }
 
@@ -1180,6 +1404,8 @@ export class SessionCoordinator {
       await settleTelegram(old);
       await stopped;
       await this.tail;
+      try { await settleGitHubReservations(old); }
+      catch { old.ctx.ui.notify("GitHub feedback reservation cleanup failed; persisted recovery was retained.", "warning"); }
       await old.writer?.close();
       if (this.current !== old) return;
     }
@@ -1214,8 +1440,10 @@ export class SessionCoordinator {
       const restored = snapshot ? await b.inbox.loadState() : undefined;
       if (!this.bound(b)) return;
       b.state = restored;
+      const uninterruptedLegacy = !!b.state?.github && !b.state.github.moveId && !b.state.githubMove;
       if (b.state) await this.repairGitHubMove(b);
       if (switchTicket && this.bound(b) && !b.blocked) await this.switchMove(b, switchTicket);
+      await this.adoptGitHub(b, uninterruptedLegacy && !b.state?.github?.moveId);
       if (hasTelegram(b.state)) {
         try {
           const accounts = this.registry();
@@ -1275,6 +1503,11 @@ export class SessionCoordinator {
     try { await settleTelegram(b); } catch { telegramSettled = false; }
     await stopped;
     await this.tail;
+    try { await settleGitHubReservations(b); }
+    catch {
+      (b.stopFailures ??= new Set()).add("github");
+      b.ctx.ui.notify("GitHub feedback reservation cleanup failed; persisted recovery was retained.", "warning");
+    }
     // Publish correlation only after retirement settled, while the source
     // writer is still ours, and never for a provider whose stop failed.
     const reason = event?.reason;

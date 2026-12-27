@@ -130,6 +130,8 @@ test("production handlers: cold start, /new twice before first message, chained 
   t.after(async () => { await runtime.dispose().catch(() => {}); await cleanup(); });
   assert.equal(runtime.session.sessionManager.getSessionId(), sourceId);
   assert.equal(existsSync(sourceFile), false, "no transcript before first message");
+  const source = (await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github;
+  assert.ok(source?.botId && source.assignmentId, "legacy binding adopted before the native switch");
   const first = await runtime.newSession();
   assert.equal(first.cancelled, false);
   const midId = runtime.session.sessionManager.getSessionId();
@@ -139,6 +141,8 @@ test("production handlers: cold start, /new twice before first message, chained 
     return state?.github ? state : undefined;
   });
   assert.deepEqual(mid.github!.checkpoints, {}, "fresh cutoff on first move");
+  assert.equal(mid.github!.botId, source.botId);
+  assert.notEqual(mid.github!.assignmentId, source.assignmentId);
   assert.equal(existsSync(midFile), false);
   const second = await runtime.newSession();
   assert.equal(second.cancelled, false);
@@ -149,6 +153,8 @@ test("production handlers: cold start, /new twice before first message, chained 
     return state?.github ? state : undefined;
   });
   assert.ok(final.github!.moveId && final.github!.moveId !== mid.github!.moveId, "fresh assignment evidence per move");
+  assert.equal(final.github!.botId, source.botId);
+  assert.notEqual(final.github!.assignmentId, mid.github!.assignmentId);
   assert.equal((await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github, undefined);
   assert.equal((await new Inbox(agentDir, midId, midFile).peekState())?.github, undefined, "intermediate session detached");
 });

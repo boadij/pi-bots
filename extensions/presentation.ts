@@ -461,6 +461,12 @@ export function statusDetails(b: SessionRuntime): string {
       "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled) +
       "\nShare session activity: " + outgoingPermissionLabel(config.activityEnabled));
   }
+  try {
+    if (b.coordinator.githubAccounts().registryLock()) parts.unshift(
+      "GitHub registry locked. If verified stopped, use /bot → GitHub → Release registry lock, then reopen the session.");
+  } catch {
+    parts.unshift("GitHub registry evidence cannot be verified. No lock can be released from /bot while that evidence is damaged.");
+  }
   if (b.switchNotice) parts.unshift(b.switchNotice);
   if (b.switchHold) parts.unshift(b.switchHold);
   if (b.problem) parts.unshift(b.problem);

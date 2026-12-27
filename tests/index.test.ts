@@ -11,6 +11,8 @@ import { test, type TestContext } from "node:test";
 import { initTheme, type AutocompleteProviderFactory, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type MessageRenderer, type Theme, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { GithubDestinationRejected, GithubFeedbackRejected, GithubError, GithubWriteRejected, Github, type ReactionPageRequest, type ReactionPageResult } from "../extensions/github/github.ts";
 import { Check } from "typebox/value";
+import { GitHubAccounts } from "../extensions/github/accounts.ts";
+import { BotRegistry } from "../extensions/core/bot-ownership.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -24,7 +26,7 @@ import { registerBot } from "../extensions/index.ts";
 import { Inbox, envelope, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import { digest, hasGitHub, hasTelegram, isTelegramRecord, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
 import { telegramEventId, telegramReactionEventId, updateConversationReception, type TelegramReply } from "../extensions/telegram/model.ts";
-import { type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
+import { githubPolicy, isGitHubContext, isGitHubUuid, type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
 
 const account = { id: "account", login: "sender" };
 const repository = { id: "repo", nameWithOwner: "owner/repo", discussionsEnabled: false };
@@ -110,11 +112,12 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
     verifyThread: async () => ({ id: "I_123", thread: { repositoryId: repository.id, kind: "issue", number: 123 } }),
     scan, reactionPages, ...feedback, ...replyTransport,
   } as unknown as Github;
-  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>, remove?: () => Promise<boolean>, run?: (draft: SettingsDraft) => Promise<string | undefined>) => Promise<void>;
+  type SettingsScript = (draft: SettingsDraft, save: (draft: SettingsDraft) => Promise<string | undefined>, remove?: () => Promise<boolean>,
+    run?: (draft: SettingsDraft) => Promise<string | undefined>, switchBot?: () => Promise<boolean>) => Promise<void>;
   const settings = new Map<ExtensionContext, { edits: SettingsScript[]; values: Map<string, string | undefined>;
     choose: (title: string) => string | number | undefined }>();
-  registerBot(api, () => dir, () => github, async (ctx, draft, { save, remove, lifecycle }) => {
-    await settings.get(ctx)?.edits.shift()?.(draft, save, remove, lifecycle?.run);
+  registerBot(api, () => dir, () => github, async (ctx, draft, { save, remove, lifecycle, switchBot }) => {
+    await settings.get(ctx)?.edits.shift()?.(draft, save, remove, lifecycle?.run, switchBot);
   }, telegramFetch, async (ctx, _signal, title, rows) => {
     const fixture = settings.get(ctx);
     for (const row of rows) fixture?.values.set(row.id, row.value);
@@ -181,6 +184,7 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
     const values = new Map<string, string | undefined>();
     settings.set(ctx, { edits, values, choose: title => {
       selectionTitles.push(title);
+      if (title === "Saved GitHub bots" && edits.length && !selections.length) return "create";
       return selections.shift();
     } });
     // Observe atomic state snapshots without invoking ownership/entry checks
@@ -628,7 +632,10 @@ test("write settings can be changed and cleared without resetting reception; act
   await s.inbox.saveState(saved);
   await s.configure({ writesEnabled: false, receiptLabelSuffix: "seen" });
   const configured = (await s.state())!;
-  assert.deepEqual(configured, { ...saved, github: { ...saved.github, config: { ...saved.github.config, writesEnabled: false, receiptLabelSuffix: "seen" } } });
+  assert.ok(configured.github.botId && configured.github.assignmentId && configured.github.policyRevision);
+  assert.equal(configured.github.active, saved.github.active);
+  assert.equal(configured.github.activatedAt, saved.github.activatedAt);
+  assert.deepEqual(configured.github.config, { ...saved.github.config, writesEnabled: false, receiptLabelSuffix: "seen" });
 
   await s.connectGitHub("@bot");
   assert.deepEqual((await s.state())?.github.config, configured.github.config);
@@ -747,9 +754,10 @@ test("opening configuration without saving never connects or changes paused stat
   const saved = state("config-cancelled", s.file, false);
   await s.inbox.saveState(saved);
   await s.start();
+  const adopted = await s.state();
   await s.command("bot"); // No save is requested.
   assert.equal(h.pinCalls(), 0);
-  assert.deepEqual(await s.state(), saved);
+  assert.deepEqual(await s.state(), adopted);
 });
 
 for (const interruption of ["stop", "replacement"] as const) {
@@ -762,6 +770,7 @@ for (const interruption of ["stop", "replacement"] as const) {
     const saved = state("interrupted", s.file, false);
     await s.inbox.saveState(saved);
     await s.start();
+    const adopted = await s.state();
     const command = s.connectGitHub("@bot");
     try {
       await waitFor(() => checking);
@@ -774,7 +783,7 @@ for (const interruption of ["stop", "replacement"] as const) {
       const statuses = [...current.statuses];
       const previousStatusCount = s.statuses.length;
       await command;
-      assert.deepEqual(await s.state(), saved);
+      assert.deepEqual(await s.state(), adopted);
       assert.equal(scans, 0);
       if (interruption === "replacement") {
         assert.equal(s.statuses.length, previousStatusCount);
@@ -1401,14 +1410,15 @@ test("first transcript binding preserves current reception cutoffs", async t => 
   delete saved.sessionFile;
   await new Inbox(h.dir, id, undefined).saveState(saved);
   await session.start();
-  assert.equal((await session.state())?.sessionFile, undefined);
+  const adopted = await session.state();
+  assert.equal(adopted?.sessionFile, undefined);
   session.bind();
   await session.settled();
   const rebound = await waitFor(async () => {
     const current = await session.state();
     return current?.sessionFile ? current : undefined;
   });
-  assert.deepEqual(rebound, { ...saved, sessionFile: session.file });
+  assert.deepEqual(rebound, { ...adopted, sessionFile: session.file });
 });
 
 test("competing session writer cannot recover publication intents", async t => {
@@ -1440,7 +1450,10 @@ test("competing session writer cannot recover publication intents", async t => {
     assert.equal((await s.inbox.peekState())?.replies.intent.status, "publishing");
   } finally { await writer.close(); }
   await s.command("bot");
-  assert.deepEqual(await s.observeState(), { ...saved, replies: { intent: { ...saved.replies.intent, status: "uncertain" } } });
+  const acquired = await s.observeState();
+  assert.ok(acquired?.github?.botId);
+  assert.deepEqual(acquired.messages, saved.messages);
+  assert.deepEqual(acquired.replies, { intent: { ...saved.replies.intent, status: "uncertain" } });
   assert.ok(s.selectionTitles.includes("Pi Bots settings · " + botVersion));
   assert.equal(h.sent.length, 0);
 });
@@ -1637,8 +1650,8 @@ test("a rebound repository name cannot change kept scope without explicit resele
   t.mock.method(h.github, "repository", async () => rebound);
   const s = h.session("repo-identity");
   await s.inbox.saveState(state("repo-identity", s.file, false));
-  const saved = await s.state();
   await s.start();
+  const saved = await s.state();
   await s.configure({ pollIntervalSeconds: "42" });
   assert.deepEqual(await s.state(), saved);
   assert.match(s.notifications.at(-1) ?? "", /explicitly reselect/i);
@@ -1661,9 +1674,10 @@ for (const switchedAccount of [false, true]) {
     const saved = state("config-credential-change", s.file, false);
     await s.inbox.saveState(saved);
     await s.start();
+    const adopted = await s.state();
     await s.configure({ handle: "@new", authorLogins: "proposed", pollIntervalSeconds: "42" });
     assert.equal(credential, "replacement");
-    assert.deepEqual(await s.state(), saved);
+    assert.deepEqual(await s.state(), adopted);
     assert.match(s.notifications.at(-1) ?? "", switchedAccount ? /authentication changed/i : /retry/i);
     assert.notEqual(s.statuses.at(-1), "● GH · connecting…");
   });
@@ -7703,6 +7717,162 @@ test("GitHub initial switch: source fence lost after detach holds completion wit
   assert.equal(srcAfter?.github, undefined);
   assert.equal(srcAfter?.githubMove?.moveId, destAfter?.githubMove?.moveId, "paired markers retained for repair, no duplicate owners");
   assert.ok(dst.notifications.some(message => message.includes("markers retained")), "explained locally: " + dst.notifications.join(" | "));
+});
+
+test("switching identical GitHub registrations never inherits or resets durable feedback", async t => {
+  const clock = pollClock(t);
+  const calls: string[] = [];
+  const h = await harness(t, async () => noMessages, undefined, undefined, undefined, {
+    ...feedbackTransport,
+    async ensureEyes(destination) { calls.push(destination.destinationId); },
+    async ensureLabel(destination) { calls.push(destination.destinationId); },
+  });
+  const a = h.session("feedback-identical-bots");
+  const registry = new GitHubAccounts(h.dir);
+  const initial = state("feedback-identical-bots", a.file, true);
+  initial.github.config.receiptLabelSuffix = "seen";
+  const apiPolicy = githubPolicy(initial.github.config);
+  const config = { account, policy: apiPolicy };
+  const botA = await registry.createVerified({ ...config, displayName: "Identical" });
+  const botB = await registry.createVerified({ ...config, displayName: "Identical" });
+  const sessionId = initial.sessionId;
+  const assignmentId = randomUUID();
+  await registry.claimBinding(botA, { sessionId, sessionFile: a.file, assignmentId }, () => {});
+  initial.github = { ...initial.github, botId: botA.registration.botId, policyRevision: botA.registration.revision, assignmentId };
+  await confirmOnDisk(a, initial, original("exhausted"));
+  await confirmOnDisk(a, initial, original("queued-A"));
+  initial.github.active = false;
+  const exhausted = { handle: "@bot", eyes: { status: "attempted" as const, accountId: account.id,
+    recovery: { attempts: 3, firstAttemptAt: new Date().toISOString(), stop: "exhausted" as const } },
+    label: { name: "pi-bots:received:seen", status: "applied" as const, accountId: account.id } };
+  const admitted = initial.messages.exhausted;
+  assert.ok(isGitHubRecord(admitted) && !isGitHubContext(admitted));
+  initial.messages.exhausted = { ...admitted, status: "delivered",
+    deliveredAt: new Date().toISOString(), feedback: exhausted };
+  const queued = { handle: "@bot", eyes: { status: "queued" as const } };
+  const pending = initial.messages["queued-A"];
+  assert.ok(isGitHubRecord(pending) && !isGitHubContext(pending));
+  initial.messages["queued-A"] = { ...pending, status: "delivered",
+    deliveredAt: new Date().toISOString(), feedback: queued };
+  await a.inbox.saveState(initial);
+  await a.start();
+  const disconnect = () => a.configureScript(async (_draft, _save, remove) => { assert.equal(await remove?.(), true); });
+  a.selections.push(botB.registration.botId);
+  await a.configureScript(async (_draft, _save, _remove, _run, switchBot) => {
+    assert.equal(await switchBot?.(), true);
+  });
+  const reconnect = async (id: string) => {
+    a.selections.push("github", id);
+    await a.command("bot");
+    assert.equal((await a.state())?.github.botId, id);
+    await waitFor(async () => Object.keys((await a.state())?.github.checkpoints ?? {}).length);
+  };
+  assert.equal((await a.state())?.github.botId, botB.registration.botId);
+  await clock.scheduled();
+  assert.deepEqual((await a.state())!.messages.exhausted.feedback, exhausted);
+  assert.deepEqual((await a.state())!.messages["queued-A"].feedback, queued);
+  assert.deepEqual(calls, [], "B cannot mutate A's queued receipt");
+  await disconnect();
+  await reconnect(botA.registration.botId);
+  await clock.scheduled();
+  const restored = (await a.state())!;
+  assert.notEqual(restored.github.assignmentId, assignmentId);
+  assert.deepEqual(restored.messages.exhausted.feedback, exhausted);
+  assert.equal(restored.messages["queued-A"].feedback?.eyes.status, "applied");
+  assert.deepEqual(calls, ["queued-A"], "returning A processes only its queued work, never its exhausted/applied actions");
+});
+
+test("GitHub registry release preserves a persisted adoption intent and exact owner-only registration", async t => {
+  const h = await harness(t);
+  const s = h.session("adoption-lock");
+  const legacy = state("adoption-lock", s.file, false);
+  const intent = { botId: randomUUID(), assignmentId: randomUUID(), policyRevision: randomUUID(), bindingDigest: fingerprint(legacy.github) };
+  await s.inbox.saveState({ ...legacy, githubAdoption: intent });
+  const store = new BotRegistry(h.dir, "github", isGitHubUuid);
+  store.ensure();
+  const owner = { sessionId: legacy.sessionId, sessionFile: s.file, assignmentId: intent.assignmentId };
+  store.mutate(() => store.prepareClaim(intent.botId, owner, {})());
+  store.write("registry.lock", { pid: 0x7ffffffe, nonce: randomUUID() });
+  await s.start();
+  await s.reportStatus();
+  assert.match(s.notifications.at(-1) ?? "", /Release registry lock/);
+  assert.deepEqual((await s.observeState())?.githubAdoption, intent);
+  s.selections.push("github", "release-registry");
+  await s.command("bot");
+  assert.equal(store.lockInfo("registry.lock"), undefined);
+  assert.deepEqual((await s.observeState())?.githubAdoption, intent);
+  assert.equal(store.read("config-" + intent.botId), undefined);
+  await s.start();
+  assert.equal((await s.observeState())?.githubAdoption, undefined);
+  assert.equal((await s.state())?.github.botId, intent.botId);
+  assert.equal((await s.state())?.github.active, false);
+  assert.deepEqual(store.reservations(), [{ botId: intent.botId, reservation: owner }]);
+});
+
+for (const reclaimed of [false, true]) test("GitHub stranded registry lock holds persisted " +
+  (reclaimed ? "reclaimed ownership" : "destination ownership before reclaim"), async t => {
+  const h = await harness(t);
+  const src = h.session("registry-reclaim-source");
+  const dest = h.session("registry-reclaim-destination");
+  const initial = state("registry-reclaim-source", src.file, false);
+  const { config, account, active, accountLogin } = initial.github;
+  const registry = new GitHubAccounts(h.dir);
+  const store = new BotRegistry(h.dir, "github", isGitHubUuid);
+  const saved = await registry.createVerified({ displayName: "Reclaim fixture", account, accountLogin, policy: githubPolicy(config) });
+  const ownership = { botId: saved.registration.botId, policyRevision: saved.registration.revision,
+    sourceAssignmentId: randomUUID(), targetAssignmentId: randomUUID() };
+  const old = { sessionId: initial.sessionId, sessionFile: src.file, assignmentId: ownership.sourceAssignmentId };
+  const target = { sessionId: "registry-reclaim-destination", sessionFile: dest.file, assignmentId: ownership.targetAssignmentId };
+  await registry.claimBinding(saved, reclaimed ? old : target, () => {});
+  const common = {
+    moveId: randomUUID(), sourceSessionId: old.sessionId, sourceSessionFile: old.sessionFile,
+    targetSessionId: target.sessionId, targetSessionFile: target.sessionFile, sourceCwd: h.dir, ownership,
+    fingerprint: fingerprint({ accountId: account.id, handle: config.handle, repositories: config.repositories.map(repo => repo.id) }),
+    scopeDigest: fingerprint({ account, accountLogin, config }),
+  };
+  await src.inbox.saveState({ ...initial, github: undefined, githubMove: { ...common, direction: "outgoing", reclaim: true } });
+  await dest.inbox.saveState({ ...state(target.sessionId, dest.file, false), github: undefined,
+    githubMove: { ...common, direction: "incoming", binding: { config, account, active, accountLogin } } });
+  const pid = 0x7ffffffe;
+  store.write("registry.lock", { pid, nonce: randomUUID() });
+  const observed = registry.registryLock();
+  await dest.start();
+  assert.equal((await dest.observeState())?.github, undefined);
+  await dest.reportStatus();
+  assert.match(dest.notifications.join(" "), /registry locked/);
+  await dest.shutdown();
+  await src.start();
+  assert.equal((await src.observeState())?.github, undefined);
+  assert.deepEqual(registry.bindingSnapshot(ownership.botId).reservation, reclaimed ? old : target);
+  src.selections.push("github", "release-registry");
+  src.confirmations.push(false);
+  await src.command("bot");
+  assert.deepEqual(registry.registryLock(), observed);
+  const confirmed = gate<boolean>();
+  src.selections.push("github", "release-registry");
+  src.confirmations.push(confirmed.promise);
+  const release = src.command("bot");
+  await waitFor(() => src.confirmationTitles.filter(title => title.includes("Release GitHub registry lock")).length === 2);
+  store.write("registry.lock", { pid, nonce: randomUUID() }, true);
+  const replacement = registry.registryLock();
+  confirmed.release(true);
+  await release;
+  assert.deepEqual(registry.registryLock(), replacement);
+  src.selections.push("github", "release-registry");
+  await src.command("bot");
+  assert.equal(registry.registryLock(), undefined);
+  assert.equal((await src.observeState())?.github, undefined, "unlock does not repair inline");
+  assert.equal((await src.observeState())?.githubMove?.reclaim, true);
+  await dest.start();
+  await dest.reportStatus();
+  assert.match(dest.notifications.at(-1) ?? "", /being reclaimed/);
+  assert.equal((await dest.observeState())?.github, undefined);
+  await src.start();
+  assert.equal((await src.state())?.github.assignmentId, old.assignmentId);
+  assert.deepEqual(store.reservations(), [{ botId: ownership.botId, reservation: old }]);
+  await dest.start();
+  assert.equal((await dest.observeState())?.github, undefined);
+  assert.deepEqual(store.reservations(), [{ botId: ownership.botId, reservation: old }]);
 });
 
 test("session switch: missing Discord registration skips only Discord, GitHub still moves", async t => {

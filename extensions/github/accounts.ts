@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
-import { BotRegistry, type BotLockInfo, type BotOwner, ownerOf, sameAssignment, storageError } from "../core/bot-ownership.ts";
+import { BotRegistry, type BotLockInfo, type BotOwner, matchesBotOwner, ownerOf, sameAssignment, storageError } from "../core/bot-ownership.ts";
 import { ConfigError, onlyKeys, samePersistedValue } from "../core/model.ts";
 import { type GitHubRegistration, isGitHubRegistration, isGitHubUuid } from "./model.ts";
 
@@ -34,6 +34,29 @@ export class GitHubAccounts {
     if (!value) return undefined;
     if (!onlyKeys(value, "sessionId", "sessionFile", "assignmentId") || !isGitHubUuid(value.assignmentId)) throw storageError();
     return ownerOf(value);
+  }
+
+  registryLock() {
+    try { this.#store.ensure(true); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+    return this.#store.lockInfo("registry.lock");
+  }
+
+  staleLocks() {
+    return this.#store.staleLocks(true).filter(lock => lock.name === "registry.lock");
+  }
+
+  // This is a refusal check, not proof that all profile writers are stopped.
+  canRecoverRegistryLock(observed: BotLockInfo) {
+    if (observed.name !== "registry.lock" || observed.pid === process.pid || observed.pid > 0x7fffffff) return false;
+    try { process.kill(observed.pid, 0); return false; }
+    catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  }
+
+  recoverLock(observed: BotLockInfo) {
+    const current = this.staleLocks()[0];
+    if (!current || !samePersistedValue(current, observed) || !this.canRecoverRegistryLock(current)) throw changed();
+    this.#store.recoverLock(current);
   }
 
   list() {
@@ -96,6 +119,19 @@ export class GitHubAccounts {
         previous.reservation.sessionFile !== next.sessionFile || previous.registration.botId === current.registration.botId)) throw changed();
       this.#store.prepareClaim(current.registration.botId, next, current, previous?.registration.botId)();
       return this.bindingSnapshot(current.registration.botId);
+    }, signal);
+  }
+
+  moveOwnership(botId: string, revision: string, from: BotOwner, to: BotOwner, fence: () => void, signal?: AbortSignal) {
+    return this.#store.mutateRuntime(() => {
+      fence();
+      const current = this.bindingSnapshot(botId);
+      if (current.registration.revision !== revision || current.lock ||
+        !isGitHubUuid(from.assignmentId) || !isGitHubUuid(to.assignmentId)) throw changed();
+      if (sameAssignment(current.reservation, to)) return current;
+      if (!matchesBotOwner(current.reservation, from)) throw changed();
+      this.#store.prepareClaim(botId, ownerOf(to), current)();
+      return this.bindingSnapshot(botId);
     }, signal);
   }
 

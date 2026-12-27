@@ -200,7 +200,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     if (prior) {
       // GitHub recognizes historical calls across deliberate account switches
       // only after verifying the destination under current write authority.
-      const request = prior.provider === "github" && intent.provider === "github" ? { ...intent, accountId: prior.accountId } : intent;
+      const request = prior.provider === "github" && intent.provider === "github" ? { ...intent, accountId: prior.accountId, githubProvenance: prior.githubProvenance } : intent;
       if (!sameReplyRequest(prior, request)) return withoutFingerprint("call_id_conflict");
       if (prior.status === "published") return published(prior.provider === "github" ? prior.url :
         prior.provider === "slack" ? slackResultReference(prior.result) :
