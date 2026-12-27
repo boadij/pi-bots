@@ -697,7 +697,7 @@ export function startPoll(b: SessionRuntime) {
     return next;
   }
 
-  async function pollFeedback(operation: Github, quotaDeadline: (error: unknown) => number) {
+  async function pollFeedback(operation: Github, failureDeadline: (error: unknown) => number) {
     const authority = captureWrite(b.coordinator, b.ctx);
     if (!authority) return;
     const { config, account, signal } = authority;
@@ -726,13 +726,14 @@ export function startPoll(b: SessionRuntime) {
       const expired = () => firstAttemptAt !== undefined && Date.now() >= Date.parse(firstAttemptAt) + githubFeedbackWindow;
       const exhausted = (): FeedbackAction => ({ ...action, recovery: { ...budget(), stop: "exhausted" } });
       const recovery = (error?: unknown): FeedbackRecovery => {
-        const provider = isQuotaError(error) ? quotaDeadline(error) : 0;
         const base = budget();
-        if (provider) return { ...base, retryAt: feedbackTime(Math.max(provider, Date.now() + feedbackBackoff(attempts))) };
-        if (error instanceof GithubFeedbackRejected) return { ...base, stop: "rejected" };
-        if (error instanceof GithubDestinationRejected || error instanceof WritePreparationError) return { ...base, stop: "unverified" };
-        if (attempts === githubFeedbackLimit) return { ...base, stop: "exhausted" };
-        return { ...base, retryAt: feedbackTime(Date.now() + feedbackBackoff(attempts)) };
+        if (!isQuotaError(error)) {
+          if (error instanceof GithubFeedbackRejected) return { ...base, stop: "rejected" };
+          if (error instanceof GithubDestinationRejected || error instanceof WritePreparationError) return { ...base, stop: "unverified" };
+          if (attempts === githubFeedbackLimit) return { ...base, stop: "exhausted" };
+        }
+        const deadline = error === undefined ? 0 : failureDeadline(error);
+        return { ...base, retryAt: feedbackTime(Math.max(deadline, Date.now() + feedbackBackoff(attempts))) };
       };
       const update = (expected: FeedbackAction, next: FeedbackAction, mode: "reserve" | "outcome") => b.coordinator.serialized(async () => {
         if (!authority.sameSession() || (mode === "reserve" && !authority.live())) return;
@@ -863,10 +864,10 @@ export function startPoll(b: SessionRuntime) {
       const provider = Math.max(
         (error instanceof GithubError ? error.retryAt : undefined) ?? 0, context.retryAt ?? 0);
       return {
-        discovery: Math.max(now + primary, backoff, provider),
-        // A quota response without a deadline uses the failure backoff, not the discovery cadence.
-        quota: context.retryAt !== undefined || isQuotaError(error)
-          ? Math.max(feedbackCooldownUntil, provider || backoff) : undefined,
+        // A feedback-only turn does not start a new discovery interval.
+        discovery: Math.max(discoveryReady ? now + primary : cooldownUntil, backoff, provider),
+        feedback: Math.max(feedbackCooldownUntil, provider || backoff),
+        quota: context.retryAt !== undefined || isQuotaError(error),
       };
     };
     let feedbackFailure: ReturnType<typeof failureDeadlines> | undefined;
@@ -919,8 +920,9 @@ export function startPoll(b: SessionRuntime) {
       const maintain = async () => {
         feedbackRequested = false;
         await pollFeedback(operation, error => {
-          feedbackFailure = failureDeadlines(error);
-          return feedbackFailure.quota ?? 0;
+          const deadlines = failureDeadlines(error);
+          if (isQuotaError(error)) feedbackFailure = deadlines;
+          return deadlines.feedback;
         });
         if (checkTurn() && discoveryReady) maintenanceDue = Date.now() + primary;
       };
@@ -1043,11 +1045,11 @@ export function startPoll(b: SessionRuntime) {
         await pauseAuth(b);
         return;
       }
-      b.github.problem = deadlines.quota !== undefined
+      b.github.problem = deadlines.quota
         ? { kind: "retrying", label: "waiting to retry", detail: "GitHub rate limit; waiting to retry." }
         : { kind: "retrying", detail: "GitHub polling failed; incomplete scans will retry from their checkpoint." };
       cooldownUntil = Math.max(cooldownUntil, deadlines.discovery);
-      feedbackCooldownUntil = deadlines.quota ?? cooldownUntil;
+      feedbackCooldownUntil = deadlines.feedback;
       failures++;
     }
     if (!live()) return;

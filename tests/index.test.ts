@@ -1093,6 +1093,81 @@ for (const [reopen, withDeadline] of [[false, true], [true, true], [false, false
   });
 }
 
+for (const reopen of [true, false]) {
+  test("GitHub feedback recovers after transient account failure: " + (reopen ? "reopened" : "uninterrupted"), async t => {
+    const clock = pollClock(t);
+    const started = Date.now();
+    const scans: number[] = [];
+    const accounts: number[] = [];
+    const targets: number[] = [];
+    const writes: number[] = [];
+    const h = await harness(t, async () => { scans.push(Date.now()); return noMessages; }, async () => {
+      accounts.push(Date.now());
+      if (accounts.length === 2) throw new GithubError("identity unavailable", 503);
+      return account;
+    }, undefined, undefined, {
+      ...feedbackTransport,
+      async verifyTarget(...args) {
+        targets.push(Date.now());
+        if (targets.length === 1) throw new GithubError("limited", 429, started + 30_000);
+        return feedbackTransport.verifyTarget(...args);
+      },
+      async ensureEyes() { writes.push(Date.now()); },
+    });
+    const id = "feedback-account-retry";
+    const s = h.session(id);
+    const saved = state(id, s.file, true);
+    saved.github.config.pollIntervalSeconds = 1200;
+    await confirmOnDisk(s, saved, original("confirmed"));
+    await s.inbox.saveState(saved);
+    const eyes = async () => (await s.state())!.messages.confirmed.feedback!.eyes;
+    await s.start();
+    await clock.scheduled();
+    const queued = { status: "queued", recovery: {
+      attempts: 1, firstAttemptAt: new Date(started).toISOString(), retryAt: new Date(started + 60_000).toISOString(),
+    } };
+    assert.deepEqual(await eyes(), queued);
+    await clock.tick(-1);
+    await clock.scheduled();
+    assert.deepEqual(accounts, [started]);
+    await clock.tick();
+    await clock.scheduled();
+    const failedAt = started + 60_999;
+    assert.deepEqual(accounts, [started, failedAt]);
+    assert.deepEqual(targets, [started]);
+    assert.deepEqual(writes, []);
+    assert.deepEqual(scans, []);
+    assert.deepEqual(await eyes(), queued);
+
+    const recoverAt = failedAt + 30_000;
+    if (reopen) {
+      // Reopen after the transient backoff with the original durable round still pending.
+      await s.shutdown();
+      await clock.tickAt(recoverAt); // Retire the stopped generation's timer.
+      await s.start();
+    } else {
+      await clock.tick(-1);
+      await clock.scheduled();
+      assert.deepEqual(accounts, [started, failedAt]);
+      assert.deepEqual(targets, [started]);
+      assert.deepEqual(writes, []);
+      await clock.tick();
+    }
+    await clock.scheduled();
+    const recoveredAt = recoverAt + (reopen ? 0 : 999);
+    assert.deepEqual(accounts, [started, failedAt, recoveredAt]);
+    assert.deepEqual(targets, [started, recoveredAt]);
+    assert.deepEqual(writes, [recoveredAt]);
+    assert.deepEqual(await eyes(), { status: "applied", accountId: account.id });
+    if (!reopen) {
+      assert.deepEqual(scans, []);
+      await clock.tick();
+      await clock.scheduled();
+      assert.equal(scans[0], started + 1_200_000);
+    }
+  });
+}
+
 test("GitHub feedback preserves a crash reservation and a provider cooldown beyond the recovery window", async t => {
   const clock = pollClock(t);
   const started = Date.now();
@@ -1786,17 +1861,18 @@ function page(target: ReactionTarget, ids: string[], next?: string): Extract<Rea
 
 function pollClock(t: TestContext) {
   let now = Date.now();
-  const pending: ((lateBy: number) => void)[] = [];
+  const pending: ((lateBy: number, at?: number) => void)[] = [];
   const set = globalThis.setTimeout;
   t.mock.method(Date, "now", () => now);
   t.mock.method(globalThis, "setTimeout", (fn: () => void, ms: number) => {
     if (ms < 1000) return set(fn, ms);
-    pending.push(lateBy => { now += ms + lateBy; fn(); });
+    pending.push((lateBy, at) => { now = at ?? now + ms + lateBy; fn(); });
     return { unref() {} };
   });
   return {
     async scheduled() { await waitFor(() => pending.length); },
     async tick(lateBy = 0) { await waitFor(() => pending.length); pending.shift()!(lateBy); },
+    async tickAt(at: number) { await waitFor(() => pending.length); pending.shift()!(0, at); },
   };
 }
 
