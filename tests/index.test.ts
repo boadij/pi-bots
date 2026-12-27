@@ -195,7 +195,6 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
       bind: () => { sessionFile = file; },
       agentStart: () => handlers.get("agent_start")!({}, ctx),
       agentEnd: () => handlers.get("agent_end")?.({}, ctx),
-      messageStarted: (message: unknown) => handlers.get("message_start")!({ message }, ctx),
       shutdown: (event: unknown = {}) => handlers.get("session_shutdown")!(event, ctx),
       settled: async () => { await handlers.get("agent_settled")!({}, ctx); },
       messageEnded: async (role: "user" | "custom") => { await handlers.get("message_end")!({ message: { role } }, ctx); },
@@ -258,13 +257,13 @@ function state(id: string, file: string, active: boolean): GitHubTestState {
 const customEntry = (content: string, customType = "pi-bots-github") => ({ type: "custom_message", customType, content, display: true });
 const userEntry = (text: string) => ({ type: "message", message: { role: "user", content: [{ type: "text", text }] } });
 
-test("Slack resumes without GitHub, tracks executed durable requests and publishes in the original thread", async t => {
+test("Slack resumes without GitHub, ignores legacy thread status permission and publishes in the original thread", async t => {
   const h = await harness(t);
   const sessionId = "slack-lifecycle";
   const s = h.session(sessionId);
   const accounts = new SlackAccounts(h.dir);
   const ts = "1780000000.000001", replyTs = "1780000000.000002";
-  const statuses: unknown[] = [];
+  const statusCalls: unknown[] = [];
   const sockets: Parameters<SlackClient["socket"]>[0][] = [];
   t.mock.method(SlackClient.prototype, "socket", async (options: Parameters<SlackClient["socket"]>[0]) => {
     sockets.push(options);
@@ -278,7 +277,7 @@ test("Slack resumes without GitHub, tracks executed durable requests and publish
       case "users.info": return { user: { id: "U2", team_id: "T1", deleted: false, is_bot: false, is_app_user: false } };
       case "conversations.info": return { channel: { id: "D1", is_im: true, is_archived: false, user: "U2" } };
       case "reactions.add": return {};
-      case "assistant.threads.setStatus": statuses.push(options.body?.status); return {};
+      case "assistant.threads.setStatus": statusCalls.push(options.body); return {};
       case "chat.postMessage": return { channel: options.body?.channel, ts: replyTs,
         message: { ts: replyTs, bot_id: "B1", thread_ts: options.body?.thread_ts } };
       default: throw new Error(method);
@@ -311,19 +310,18 @@ test("Slack resumes without GitHub, tracks executed durable requests and publish
   await s.command("bot-status");
   assert.ok(s.edited[0]?.body.includes(destination));
   s.agentStart();
-  s.messageStarted({ ...sent.message, role: "custom" });
   const entry = customEntry(sent.text, "pi-bots-slack");
   s.entries.push(entry);
   await s.messageEnded("custom");
-  assert.deepEqual(statuses, []);
+  assert.equal(Object.values((await s.observeState())!.messages)[0].status, "dispatching");
   await appendFile(s.file, JSON.stringify(entry) + "\n");
   await s.messageEnded("custom");
-  await waitFor(() => statuses[0]);
+  await waitFor(async () => Object.values((await s.observeState())!.messages)[0].status === "delivered");
   const result = await s.execute({ destination, body: "Choose", buttons: [["Yes", "No"]] });
   assert.deepEqual(result.structuredContent, { status: "published", registered: true, reference: destination + ":" + replyTs });
   await s.settled();
-  await waitFor(() => statuses[1] === "");
   await s.command("bot-stop");
+  assert.deepEqual(statusCalls, []);
   assert.ok(socket.signal.aborted);
   assert.equal((await s.inbox.peekState())?.slack?.active, false);
   await s.command("bot-config");
@@ -335,7 +333,7 @@ test("Slack resumes without GitHub, tracks executed durable requests and publish
   assert.equal(history?.replies.validation?.status, "published");
 });
 
-test("Discord reopens under the first transcript owner and couples typing to executed durable input", async t => {
+test("Discord reopens under the first transcript owner and confirms durable input without channel typing", async t => {
   const h = await harness(t);
   const sessionId = "discord-lifecycle";
   const s = h.session(sessionId, false);
@@ -379,19 +377,19 @@ test("Discord reopens under the first transcript owner and couples typing to exe
   assert.equal(sent.message?.customType, "pi-bots-discord");
   s.setIdle(false);
   s.agentStart();
-  s.messageStarted({ ...sent.message, role: "custom" });
   const entry = customEntry(sent.text, "pi-bots-discord");
   s.entries.push(entry);
   await s.messageEnded("custom");
   assert.equal(writes.length, 0);
   await appendFile(s.file, JSON.stringify(entry) + "\n");
   await s.messageEnded("custom");
-  await waitFor(() => writes.includes("POST /channels/201/typing") && writes.some(w => w.includes("/reactions/")));
+  await waitFor(() => writes.some(w => w.includes("/reactions/")));
   for (let i = 0; i < 2; i++) {
     const result = await s.reply("one", "response", undefined, "discord:101:201:301");
     assert.deepEqual(result.structuredContent, { status: "uncertain" });
   }
   assert.equal(writes.filter(w => w === "POST /channels/201/messages").length, 1);
+  assert.ok(!writes.some(w => w.endsWith("/typing")));
   await s.settled();
   await s.command("bot-stop");
   assert.ok(gateway.signal.aborted);
@@ -4577,7 +4575,7 @@ async function standaloneSession(t: TestContext, fakeFetch: typeof fetch, writes
   return { h, s, readyAgain: () => waitFor(() => polls > 1) };
 }
 
-async function activitySession(t: TestContext, action: (chat: number, signal: AbortSignal) => Response | Promise<Response>, requests = false) {
+async function activitySession(t: TestContext, action: (chat: number, signal: AbortSignal) => Response | Promise<Response>, { selected = true, writes = true, topics = false } = {}) {
   const calls: [unknown, unknown][] = [];
   const polls: AbortSignal[] = [];
   const fakeFetch = telegramFixture(async (method, body, signal) => {
@@ -4592,39 +4590,17 @@ async function activitySession(t: TestContext, action: (chat: number, signal: Ab
     assert.equal(method, "sendRichMessage");
     return telegramOk({ chat: privateChat, date: 1_800_000_000, from: telegramBot, message_id: 90, rich_message: { blocks: [] } });
   });
-  const h = await telegramHarness(t, fakeFetch);
+  const fetchWithTopics: typeof fetch = (input, init) => topics && String(input).endsWith("/getMe")
+    ? Promise.resolve(telegramOk({ ...telegramBot, has_topics_enabled: true })) : fakeFetch(input, init);
+  const h = await telegramHarness(t, fetchWithTopics);
   const id = "telegram-activity";
   const s = h.session(id);
-  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fakeFetch));
-  const at = saved.telegram.activatedAt!;
-  const config = saved.telegram.config;
-  config.activityChatId = "42";
-  config.senders["43"] = at;
-  config.chats["43"] = config.chats["-1001"] = at;
-  config.conversationReception = { "-1001": { allSince: at, topics: {}, senders: { "42": at } } };
-  config.metadata = { senders: {}, chats: { "-1001": { type: "supergroup", isForum: true, observedAt: at,
-    topics: Object.fromEntries([13, 14, 15, 16].map(messageId => [messageId, { messageId }])) } } };
+  const saved = await seedTelegram(s.inbox, id, s.file, new TelegramAccounts(h.dir, fetchWithTopics));
+  if (selected) saved.telegram.config.activityChatId = "42";
+  saved.telegram.config.writesEnabled = writes;
   await s.inbox.saveState(saved);
-  if (requests) {
-    for (const [i, topicId] of [undefined, undefined, 13, 14, 15, 16].entries()) {
-      const chatId = topicId ? "-1001" : String(42 + i);
-      const target = { botId: "710", chatId, messageId: 100 + i, topicId };
-      assert.equal(await s.inbox.acceptTelegram(saved, { provider: "telegram", id: telegramEventId(target), target,
-        senderId: topicId === 15 ? "99" : topicId ? "42" : chatId, senderBot: topicId === 15 ? true : undefined,
-        triggeredAt: "2026-01-02T00:00:00.000Z", format: "text", body: "request " + i,
-        addressing: !topicId ? { kind: "private" } : topicId === 14 ? { kind: "unaddressed" } : { kind: "reply" },
-        conversationTopic: topicId?.toString(), context: topicId ? { chat: { type: "supergroup", isForum: true } } : undefined,
-      }, ["review_bot"]), "accepted");
-    }
-  }
   await s.start();
   await waitFor(() => polls.length);
-  if (requests) {
-    const first = await waitFor(() => h.sent[0]);
-    s.setIdle(false);
-    await s.promptContext("user", first);
-    assert.equal(h.sent.length, 6);
-  }
   return { h, s, calls, polls, ...activityClock(t) };
 }
 
@@ -4651,64 +4627,69 @@ function activityClock(t: TestContext) {
   return { scheduled, advance, waits };
 }
 
-test("Telegram activity follows native execution and exact fan-in, not pending or passive context", async t => {
-  let timedOut = false;
-  const { h, s, calls, scheduled, advance } = await activitySession(t, (chat, signal) => {
-    if (chat === 43) return Response.json({ ok: false, error_code: 400 }, { status: 400 });
-    if (chat === -1001 && !timedOut) return untilAborted(signal).finally(() => { timedOut = signal.reason.name === "TimeoutError"; });
-    return telegramOk(true);
-  }, true);
-  const before = await s.observeState();
-
+test("Telegram activity follows session execution without records, through publication and intermediate end", async t => {
+  const { h, s, calls, scheduled, advance } = await activitySession(t, () => telegramOk(true));
+  s.setIdle(false);
   await s.agentStart();
-  await s.messageStarted(userEntry(h.sent[0].text).message);
-  const messages = h.sent.slice(1).map(item => ({ ...item.message, role: "custom" }));
-  const [other, addressed, ordinary, peer, wrong] = messages;
-  await s.messageStarted(ordinary);
-  await s.messageStarted(peer);
-  await s.messageStarted({ ...wrong, content: wrong.content + "!" });
-  await s.messageStarted({ ...wrong, role: "assistant" });
-  await s.messageStarted({ role: "user", content: [{ type: "text", text: wrong.content }, { type: "image" }] });
-  await s.messageStarted({ ...wrong, customType: "pi-bots-github" });
-  await s.messageStarted(userEntry("no envelope").message);
   await scheduled(1000);
   advance(999);
-  assert.equal(calls.length, 0);
+  assert.deepEqual(calls, []);
   advance(1);
   await scheduled(4000);
   assert.deepEqual(calls, [[42, undefined]]);
+  assert.deepEqual((await s.reply("progress", "Progress", undefined, "telegram:710:42:0")).structuredContent,
+    { status: "published", registered: true, reference: "telegram:710:42:0:90" });
   await s.agentEnd();
   await s.agentStart();
-  await s.messageStarted(other);
-  await s.messageStarted(addressed);
-  await s.messageStarted(addressed);
   advance(3999);
   assert.equal(calls.length, 1);
-  const deadline = new AbortController();
-  const timeout = AbortSignal.timeout.bind(AbortSignal);
-  const deadlines = t.mock.method(AbortSignal, "timeout", (ms: number) => ms === 3000 ? deadline.signal : timeout(ms));
   advance(1);
-  await waitFor(() => calls.length >= 4);
-  assert.ok(deadlines.mock.calls.some(call => call.arguments[0] === 3000));
-  deadlines.mock.restore();
-  assert.deepEqual(calls, [[42, undefined], [42, undefined], [43, undefined], [-1001, 13]]);
-  advance(4000); // Late timeout delivery still leaves a minimum gap after the round.
-  deadline.abort(new DOMException("Deadline elapsed", "TimeoutError"));
-  await scheduled(500);
-  assert.ok(timedOut);
-  advance(500);
   await scheduled(4000);
-  assert.deepEqual(calls.slice(4), [[42, undefined], [-1001, 13]], "only the rejected route is suppressed");
-  assert.deepEqual(await s.observeState(), before);
-  s.setIdle(true);
+  assert.deepEqual(calls, [[42, undefined], [42, undefined]]);
+  assert.deepEqual((await s.observeState())?.messages, {});
+  assert.equal(h.sent.length, 0);
   await s.settled();
+  advance(4000);
+  await nextTurn();
+  assert.equal(calls.length, 2);
+});
+
+test("Telegram cancels a pending wait on pause and restores activity on ready without another start", async t => {
+  const { s, polls, calls, scheduled, advance, waits } = await activitySession(t, () => telegramOk(true));
+  s.setIdle(false);
+  await s.agentStart();
+  await scheduled(1000);
+  await s.command("bot-stop");
+  assert.ok(polls[0].aborted);
+  assert.ok(waits.mock.calls[0].arguments[2]?.signal?.aborted);
+  advance(1000);
+  assert.deepEqual(calls, []);
+  await s.command("bot");
+  await waitFor(() => polls[1]);
+  await scheduled(1000);
+  advance(1000);
+  await scheduled(4000);
+  assert.deepEqual(calls, [[42, undefined]]);
+});
+
+for (const [label, options] of [
+  ["legacy request-only grants", { selected: false }],
+  ["blocked writes", { writes: false }],
+  ["private topic mode", { topics: true }],
+] as const) test("Telegram session activity stays off with " + label, async t => {
+  const { s, calls, advance, waits } = await activitySession(t, () => telegramOk(true), options);
+  s.setIdle(false);
+  await s.agentStart();
+  advance(5000);
+  await nextTurn();
+  assert.equal(waits.mock.callCount(), 0);
+  assert.deepEqual(calls, []);
 });
 
 test("Telegram activity stops a rate-limited round across settlement without delaying publication", async t => {
-  const { h, s, calls, scheduled, advance } = await activitySession(t, () => Response.json({ ok: false, error_code: 429,
-    parameters: { retry_after: 30 } }, { status: 429 }), true);
+  const { s, calls, scheduled, advance } = await activitySession(t, () => Response.json({ ok: false, error_code: 429,
+    parameters: { retry_after: 30 } }, { status: 429 }));
   await s.agentStart();
-  await s.messageStarted({ role: "custom", ...h.sent[1].message });
   await scheduled(1000);
   advance(1000);
   await scheduled(30_000);
@@ -4736,9 +4717,6 @@ test("Telegram activity settlement cancels synchronously and a late credential f
     return Response.json({ ok: false, error_code: 401 }, { status: 401 });
   });
   try {
-    await s.agentStart(); // idle
-    advance(1100);
-    assert.equal(actions.length, 0);
     s.setIdle(false);
     await s.agentStart();
     await scheduled(1000);
@@ -4758,7 +4736,7 @@ test("Telegram activity settlement cancels synchronously and a late credential f
 for (const fence of ["permission revocation", "session replacement"]) {
   test("Telegram activity cancels in-flight on " + fence, async t => {
     const actions: AbortSignal[] = [];
-    const { h, s, polls, waits, scheduled, advance } = await activitySession(t, (_, signal) => {
+    const { h, s, polls, scheduled, advance } = await activitySession(t, (_, signal) => {
       actions.push(signal);
       return untilAborted(signal);
     });
@@ -4782,16 +4760,6 @@ for (const fence of ["permission revocation", "session replacement"]) {
       assert.equal((await s.observeState())?.telegram?.config.writesEnabled, true);
       assert.equal(polls.length, 1);
       assert.equal(polls[0].aborted, false);
-      const scheduledBefore = waits.mock.callCount();
-      await s.agentStart(); // continuation must not acquire the new grant
-      assert.equal(waits.mock.callCount(), scheduledBefore);
-      advance(1100);
-      await nextTurn();
-      assert.equal(actions.length, 1);
-      s.setIdle(true);
-      await s.settled();
-      s.setIdle(false);
-      await s.agentStart();
       await scheduled(1000);
       advance(1000);
       await waitFor(() => actions[1]);
@@ -5329,7 +5297,6 @@ async function buttonSession(t: TestContext, answer: (id: string) => Response, h
   const registration = gate<boolean>();
   const offsets: unknown[] = [];
   const answers: string[] = [];
-  const typing: unknown[][] = [];
   const edits: unknown[] = [];
   let sends = 0;
   let press: ((id: number, actor?: number) => unknown) | undefined;
@@ -5343,10 +5310,6 @@ async function buttonSession(t: TestContext, answer: (id: string) => Response, h
       const id = String(body.callback_query_id);
       answers.push(id);
       return answer(id);
-    }
-    if (method === "sendChatAction") {
-      typing.push([body.chat_id, body.message_thread_id]);
-      return telegramOk(true);
     }
     if (method === "getChat") return telegramOk(forum);
     if (method === "editMessageReplyMarkup") {
@@ -5364,12 +5327,12 @@ async function buttonSession(t: TestContext, answer: (id: string) => Response, h
       from: { ...telegramHuman, id: actor }, message, data } });
     return telegramOk(holdSend && !await registration.promise ? { ...message, reply_markup: undefined } : message);
   }));
-  return { h, s, updates, registration, offsets, answers, typing, edits, sends: () => sends, press: () => waitFor(() => press) };
+  return { h, s, updates, registration, offsets, answers, edits, sends: () => sends, press: () => waitFor(() => press) };
 }
 
 for (const verified of [true, false]) test("Telegram acknowledges before keyboard registration and waits for " +
   (verified ? "verified publication" : "an uncertain outcome"), async t => {
-  const { h, s, updates, registration, offsets, answers, typing, sends, press } = await buttonSession(t, () => telegramOk(true), true);
+  const { h, s, updates, registration, offsets, answers, sends, press } = await buttonSession(t, () => telegramOk(true), true);
   assert.deepEqual((await s.execute({ ...choiceRequest, buttons: [["One", "One"]] })).structuredContent,
     { status: "failed", reason: "invalid_request" });
   const publication = s.execute(choiceRequest);
@@ -5400,15 +5363,6 @@ for (const verified of [true, false]) test("Telegram acknowledges before keyboar
   const request = await waitFor(() => h.sent[0]);
   s.setIdle(false);
   await s.promptContext("user", request);
-  const clock = activityClock(t);
-  await s.agentStart();
-  assert.deepEqual(typing, []);
-  await s.messageStarted(userEntry(request.text).message);
-  await clock.scheduled(1000);
-  clock.advance(1000);
-  await clock.scheduled(4000);
-  assert.deepEqual(typing, [[-1001, 13]]);
-  await s.agentEnd();
 });
 
 test("Telegram highlights a button only after its durable Pi receipt", async t => {
@@ -6519,11 +6473,10 @@ for (const pause of [false, true]) {
     if (!pause) {
       const clock = activityClock(t);
       await s.agentStart();
-      await s.messageStarted({ role: "custom", ...first.message });
       await clock.scheduled(1000);
       clock.advance(1000);
       await clock.scheduled(4000);
-      assert.deepEqual(actions, [43], "Telegram fan-in has not entered execution yet");
+      assert.deepEqual(actions, [43], "only the confirmed private recipient sees the cross-provider activity");
     }
     if (!pause) assert.match(h.sent[1].text, /Reply reference: telegram:710:42:0:7/);
   });
@@ -6688,6 +6641,8 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     }
     if (method === "sendChatAction") {
       typing.push(signal);
+      if (typing.length === 3) return Response.json({ ok: false, error_code: 429,
+        parameters: { retry_after: 30 } }, { status: 429 });
       return untilAborted(signal);
     }
     if (method === "setMessageReaction") {
@@ -6741,12 +6696,18 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     await waitFor(async () => (await s.observeState())?.messages["telegram:710:42:8"]);
     assert.ok((await s.observeState())?.telegram?.config.chats["-1001"]);
     assert.equal((await s.observeState())?.replies["contextual-reply"].status, "publishing");
-    if (standalone) assert.deepEqual((await send()).structuredContent, { status: "uncertain" });
+    if (standalone) {
+      assert.deepEqual((await send()).structuredContent, { status: "uncertain" });
+      assert.ok(typing[0].aborted, "a policy revision cancels the old indicator");
+      await clock.scheduled(1000);
+      clock.advance(1000);
+      await waitFor(() => typing[1]);
+    }
     await nextTurn();
     finish.release();
     assert.deepEqual((await pending).structuredContent, { status: "published", reference: "telegram:710:42:0:90", registered: true });
-    await waitFor(() => Promise.race([ack.promise.then(() => true), delay(10, false)]));
-    if (standalone) assert.equal(typing[0].aborted, false, "admission must not wait for typing alongside publication");
+    await ack.promise;
+    if (standalone) assert.equal(typing[1].aborted, false, "admission must not wait for typing alongside publication");
     const current = await s.inbox.peekState();
     assert.ok(current);
     assert.equal(await s.inbox.readArtifact(current.messages["telegram:710:42:8"]), "Proceed");
@@ -6769,11 +6730,11 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     assert.match(second.text, /Reply reference: telegram:710:42:0:90/);
     assert.ok(second.text.endsWith("Exact outgoing Markdown"));
     if (standalone) {
-      assert.ok(typing[0].aborted);
+      assert.ok(typing[1].aborted);
       await s.agentStart();
       await clock.scheduled(1000);
       clock.advance(1000);
-      await waitFor(() => typing[1]);
+      await clock.scheduled(30_000);
     }
     const receipts = [first, second].map(value => customEntry(value.text, "pi-bots-telegram"));
     s.setIdle(false);
@@ -6796,7 +6757,7 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
       return record && isTelegramRecord(record) && record.feedback?.status === "applied";
     });
     assert.deepEqual(eyes, [8, 90]);
-    if (standalone) assert.equal(typing[1].aborted, false, "receipt feedback must not wait for typing");
+    if (standalone) assert.equal(typing.length, 3, "receipt reconciliation and feedback did not wait for the typing cooldown");
     await s.messageEnded("custom");
     await s.settled();
     clock.advance(0);
@@ -6806,12 +6767,6 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
     assert.equal(record.status, "delivered");
     assert.deepEqual(record.feedback, { status: "applied" });
     assert.deepEqual(eyes, [8, 90], "a confirmed receipt does not generate repeated writes");
-    if (!standalone) {
-      await s.agentStart();
-      await s.messageStarted({ role: "custom", ...second.message });
-      assert.equal(clock.waits.mock.callCount(), 0);
-      assert.deepEqual(typing, [], "an exact historical envelope is not a current attempt");
-    }
   } finally { publishing.release(); finish.release(); }
 });
 

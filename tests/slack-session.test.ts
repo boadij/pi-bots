@@ -45,8 +45,6 @@ async function fixture(t: TestContext, realReceiver = false) {
     live() { return !this.closing; }
     status() { return { ready: this.live(), problem: undefined, coverage: "" }; }
     async deliveryAccess() { return false; }
-    executing() {}
-    activity() {}
     wakeFeedback() {}
     publish(): never { throw new Error("Unexpected publication"); }
     async start() { starts.push(snapshot().reservation?.sessionFile); }
@@ -222,7 +220,7 @@ test("Slack attaches the first transcript and drains before restarting a revised
   const revised = await accounts.savePolicy(snapshot(), { ...snapshot().configuration.policy!, writesEnabled: false });
   const release = delayStop();
   const receiver = b.slack!;
-  b.slackExecution = new Set(["old"]);
+  b.working = true;
   const applied = controls.apply(revised, true);
   assert.equal(b.slack, receiver);
   assert.equal(receiver.live(), false);
@@ -232,7 +230,7 @@ test("Slack attaches the first transcript and drains before restarting a revised
   await b.slackOpening;
   assert.notEqual(b.slack, receiver);
   assert.deepEqual(starts, [file, file]);
-  assert.equal(b.slackExecution.size, 0);
+  assert.equal(b.working, true);
 });
 
 test("Slack shutdown preserves the writer for final receipts until the retiring operation settles", async t => {

@@ -351,12 +351,12 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     const { activityChatId } = config;
     const chats = Object.keys(config.chats).filter(id => eligibleActivityChat(config, id));
     const selected = await choose("Typing indicator scope", [
-      { id: "off", label: "Request chats only", description: chats.length ? "Show typing in the chat or topic whose direct request Pi is processing." : "Connect an allowed private chat to show activity for the entire session." },
-      ...chats.map(id => ({ id, label: "Entire session: " + telegramChatLabel(config, id), description: "Also show typing in " + telegramChatLabel(config, id) + " for work started in GitHub or the Pi terminal." })),
+      { id: "off", label: "Off", description: "Do not share session activity." },
+      ...chats.map(id => ({ id, label: "Entire session: " + telegramChatLabel(config, id), description: "Show typing in " + telegramChatLabel(config, id) + " for all session work, including work started elsewhere." })),
     ], activityChatId ?? "off");
     if (!selected || selected === (activityChatId ?? "off")) return;
     if (selected !== "off" && !await confirm("Show typing for the entire session in " + telegramChatLabel(config, selected) + "?", telegramChatLabel(config, selected) +
-      " will see typing whenever the connected Pi session is working, including work started elsewhere. This setting follows the bot to other sessions. Request chats still show typing for their own direct requests.")) return;
+      " will see typing whenever the connected Pi session is working, including work started elsewhere. This setting follows the bot to other sessions.")) return;
     await saveAccess(latest => {
       if (latest.activityChatId !== activityChatId ||
           (selected !== "off" && !eligibleActivityChat(latest, selected))) throw new ConfigError("Telegram binding changed; reopen settings.");
@@ -503,7 +503,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           { id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(config.writesEnabled),
             description: "Choose whether to allow messages, replies, 👀 delivery reactions and typing. Blocking retains typing and file settings." },
           { id: "activity", label: "Typing indicator scope", value: typingScopeLabel(config),
-            description: "Show typing for direct requests, optionally also for the entire session in one private chat. Requires outgoing messages & feedback." },
+            description: "Share activity for the entire session in one confirmed private chat, or turn it off. Requires outgoing messages & feedback." },
           { id: "uploads", label: "Send local files", value: files(config, snapshot.configuration.policy),
             description: "Choose whether to allow readable local files, including outside the workspace. Requires outgoing messages & feedback." },
         );

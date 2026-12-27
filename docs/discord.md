@@ -102,7 +102,7 @@ The operator-controlled Pi profile stores the token, plaintext at rest, separate
 
 Discord can deliver events beyond your local selection to the connected bot. Restrict its native visibility too. Accepted content, identities, references, files and interaction history can persist and reach model providers. Review [deployment responsibilities](behavior.md#deployment-responsibilities) before connecting shared conversations.
 
-Discord can show the bot online. With outgoing messages enabled, the bot can show typing in the conversation of a delivered human request during execution. **Share session activity** is off by default; enabling it can show **Working in Pi** even for unrelated local or other-provider work. Presence is not proof of readiness or task completion.
+Pi Bots no longer sends channel or thread typing. **Share session activity** is off by default. When enabled, the bot can show **Working in Pi** to people who can see its Discord presence, including during unrelated local or other-provider work. This is independent of outgoing message permission. Presence returns to normal when Pi settles and is reconciled on Gateway reconnect, subject to Discord rate limits. Presence is not proof of readiness or task completion.
 
 ## Status and troubleshooting
 

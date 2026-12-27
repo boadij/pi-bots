@@ -23,7 +23,7 @@ import { canonicalRepositoryIds, receptionWindow, type GitHubMoveMarker } from "
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
 import { renderStatus } from "../presentation.ts";
 
-type SlackReceiver = Pick<SlackRuntime, "deliveryAccess" | "status" | "live" | "start" | "stop" | "executing" | "activity" | "wakeFeedback" | "publish">;
+type SlackReceiver = Pick<SlackRuntime, "deliveryAccess" | "status" | "live" | "start" | "stop" | "wakeFeedback" | "publish">;
 type SlackConstructor = new (b: SessionRuntime, options: { accounts: SlackAccounts; wakeDelivery(): void; changed(): void }) => SlackReceiver;
 
 export type BotOperation = "activate" | "config" | "status" | "stop";
@@ -36,12 +36,11 @@ export type SessionRuntime = {
   github: GitHubRuntime;
   telegram: TelegramRuntime;
   slack?: SlackReceiver;
-  slackExecution?: Set<string>;
   slackDeliveryDenied?: Set<string>;
   slackOpening?: Promise<void>;
   slackStopping?: Promise<void>;
   discord?: DiscordRuntime;
-  discordExecution?: Set<string>;
+  working: boolean;
   discordOpening?: Promise<void>;
   state?: ProviderState;
   writer?: SessionWriter;
@@ -137,9 +136,8 @@ export class SessionCoordinator {
   private stopSlack(b: SessionRuntime) {
     if (b.slackStopping) return b.slackStopping;
     const runtime = b.slack;
-    b.slackExecution?.clear();
     // stop() fences new work synchronously. Keep the retiring operation attached
-    // for status cleanup and confirmed receipts until both startup and stop settle.
+    // for confirmed receipts until both startup and stop settle.
     return b.slackStopping = Promise.allSettled([runtime?.stop(), b.slackOpening]).then(results => {
       if (b.slack === runtime) b.slack = undefined;
       for (const result of results) if (result.status === "rejected") throw result.reason;
@@ -286,7 +284,6 @@ export class SessionCoordinator {
         if (runtime.status().ready) this.schedulePump(b);
       },
     });
-    b.discordExecution?.clear();
     b.discord = runtime;
     b.discordOpening = this.openReceiver(b, "discord", runtime, stopped,
       config => accounts.bindingSnapshot(config.botId), discordConfig, accounts);
@@ -296,7 +293,6 @@ export class SessionCoordinator {
     if (!this.bound(b) || b.blocked || !b.state?.slack?.active || b.slack) return;
     b.slackStopping = undefined;
     if (!b.file) return;
-    b.slackExecution?.clear();
     const accounts = new SlackAccounts(this.agentDir());
     const runtime = new this.Slack(b, {
       accounts,
@@ -342,7 +338,6 @@ export class SessionCoordinator {
         }
       });
       if (!current()) return;
-      runtime.executing(!!b[`${provider}Execution`]);
       await runtime.start();
     } catch {
       const name = provider === "discord" ? "Discord" : "Slack";
@@ -1189,7 +1184,7 @@ export class SessionCoordinator {
     const b: SessionRuntime = {
       coordinator: this, ctx, id, file, inbox: new Inbox(this.agentDir(), id, file), life: new AbortController(),
       blocked: false, holds: new Map(),
-      github: githubRuntime(this.createGithub(ctx.cwd)), telegram: {},
+      github: githubRuntime(this.createGithub(ctx.cwd)), telegram: {}, working: false,
     };
     this.current = b;
     await this.serialized(() => this.restore(b, switchTicket));

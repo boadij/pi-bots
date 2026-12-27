@@ -158,14 +158,11 @@ Text-only publication requires nonblank valid Unicode, up to 256 KiB UTF-8. At u
 
 ### Activity indicators
 
-Typing reveals **when** Pi is working, not content, progress or a promise to reply. In **Outgoing messages & feedback → Typing indicator scope**, choose:
+Typing reveals **when** the Pi session is working, not content, progress or a promise to reply. In **Outgoing messages & feedback → Typing indicator scope**, choose **Off** or confirm one authorized private chat for **Entire session**. That chat sees activity for local prompts and requests from any provider. Initial disclosed self-pairing or managed setup can select the verified operator; changing the recipient requires confirmation. Removing the chat or sender clears selection. The setting follows the bot to its new session on a move, but execution in the former session does not.
 
-| Scope | What is disclosed |
-| --- | --- |
-| Entire session | Activity from all work, including local, GitHub and Herdsman, to one confirmed authorized private chat. |
-| Request chats only | The human's own private request, or an explicitly addressed group/forum request/reaction/button entering execution. |
+**Upgrading:** Request-chat typing, including group and topic typing, is no longer sent. Older settings with no explicit recipient are **Off**; existing confirmed recipients are retained. Typing requires outgoing messages & feedback and a bot without private topic mode; file permission does not matter.
 
-Initial disclosed self-pairing/managed setup selects the verified operator for Entire session; older bindings default to Request chats only. Changing recipient requires confirmation. Removing the chat or sender clears selection. The setting follows the bot: moving it can disclose activity in the new session. Queued work, unaddressed group messages and passive peers do not cause request-chat typing. Private topics need exact evidence. Sending permission is required, not file permission. Typing begins after roughly one second and refreshes about every four seconds until settlement/abort, pause, disconnect, replacement or loss of authority; rate limits and large batches can leave gaps and Telegram can show it for up to five seconds after the last accepted action. No history or fallback publication.
+Typing starts after roughly one second and refreshes about every four seconds, subject to readiness and rate limits. Publishing a reply does not end the session's activity; Telegram may clear typing on a new message or let it expire within five seconds of the last accepted action. Pi stops refreshing when execution settles (including aborts or errors), the bot pauses or disconnects, or authority is lost. A ready connection can resume sharing during the same execution. No activity is saved or replayed.
 
 ## Files
 
@@ -218,7 +215,7 @@ When replacing A with B, Pi verifies B's identity/webhook and rechecks both clai
 
 ### Changing settings while connected
 
-Settings apply immediately; Pi can reuse a verified listener for access, reception, write/file and activity changes. Otherwise changes require exclusive access and may restart reception. Paused bots stay paused. Pairing, credentials, assignment and pause/resume changes need exclusive access. Editing settings stops typing for the rest of the turn; revocation can block pending writes/feedback even if immediately restored. Already submitted mutations may finish; new work uses current permissions.
+Settings apply immediately; Pi can reuse a verified listener for access, reception, write/file and activity changes. Otherwise changes require exclusive access and may restart reception. Paused bots stay paused. Pairing, credentials, assignment and pause/resume changes need exclusive access. Typing uses the new policy even when the listener is reused; revocation can block pending writes/feedback even if immediately restored. Already submitted mutations may finish; new work uses current permissions.
 
 ## Telegram data protection and retention
 
