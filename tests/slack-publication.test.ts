@@ -23,7 +23,7 @@ async function fixture(t: TestContext) {
   const coordinator = new SessionCoordinator({} as never, () => dir, () => { throw new Error(); });
   t.mock.method(coordinator, "status", () => {});
   const b: SessionRuntime = { id, file, ctx, inbox, coordinator, life: new AbortController(), holds: new Map(),
-    blocked: false, telegram: {}, github: {} as never };
+    blocked: false, telegram: {}, working: false, github: {} as never };
   t.after(async () => { await b.writer?.close(); await rm(dir, { recursive: true, force: true }); });
   coordinator.current = b;
   const config: SlackConfig = { teamId: "T1", appId: "A1", userId: "U1", botId: "B1", operatorId: "U2", senderIds: [],

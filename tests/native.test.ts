@@ -253,7 +253,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   await accounts.importToken(token);
   accounts.reserve(botId, { sessionId, sessionFile, assignmentId });
   const state: TelegramState = { version: 6, sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
-    telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true,
+    telegram: { active: true, activatedAt: cutoff, config: { botId, assignmentId, writesEnabled: true, activityChatId: "42",
       senders: { [chatId]: cutoff }, chats: { [chatId]: cutoff, [groupId]: cutoff },
       conversationReception: { [groupId]: { allSince: cutoff, topics: {}, senders: { [chatId]: new Date((b.message.date - 1) * 1000).toISOString() } } } } } };
   const lock = await accounts.lockBinding(botId, { sessionId, sessionFile, assignmentId });
@@ -331,7 +331,7 @@ test("native Pi fans in passive peers, runs button selections and deduplicates a
   assert.ok(modelInputs[1].includes(textC), "passive context reaches the existing continuation");
   const continued = [...initial, "end", ["start", false], "Continue"];
   assert.deepEqual(lifecycle, continued);
-  await until(() => actions.length, "private request typing during continuation");
+  await until(() => actions.length, "session typing during continuation");
   assert.equal(typingSignal?.aborted, false);
   finish();
   await session.waitForIdle();

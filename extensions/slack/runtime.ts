@@ -7,7 +7,7 @@ import type { SessionRuntime } from "../core/session.ts";
 import { slackConfig, verifyPublicInvitation, verifySlackAccess, verifySlackSender, type SlackAccounts, type SlackOperation } from "./accounts.ts";
 import { prepareSlackMessage, uploadSlackFile } from "./content.ts";
 import { authorizedSlackIntent, isSlackChannelId, isSlackEventId, isSlackFileId, isSlackTs, isSlackUserId, matchesSlackDelivery,
-  resolveSlackDestination, slackAccountKey, slackButtonId, slackEventId, slackPublication, slackReference, slackReplyTarget,
+  resolveSlackDestination, slackAccountKey, slackButtonId, slackEventId, slackPublication,
   validSlackMessageTarget, type SlackAttachment, type SlackConfig, type SlackMessageTarget, type SlackRecord,
   type SlackReply, type SlackSource } from "./model.ts";
 import { SlackError, type SlackAuthority, type SlackEnvelope, type SlackSocket } from "./slack.ts";
@@ -105,15 +105,12 @@ export class SlackRuntime {
   readonly #opening = new AbortController();
   readonly #tasks = new Set<Promise<unknown>>();
   readonly #pending = new Set<string>();
-  readonly #threads = new Map<string, SlackMessageTarget>();
-  #statuses = Promise.resolve();
   #started?: Promise<void>;
   #stopped?: Promise<void>;
   #socket?: SlackSocket;
   #operation?: SlackOperation;
   #config!: SlackConfig;
   #verified = false;
-  #working = false;
   #feedback = false;
   #draining = false;
   #problem?: string;
@@ -208,14 +205,13 @@ export class SlackRuntime {
   stop() {
     this.#controller.abort();
     if (!this.#operation) this.#opening.abort();
-    this.executing(false);
     return this.#stopped ??= this.#settle();
   }
 
   async #settle() {
     try {
       await this.#started;
-      await Promise.allSettled([...this.#tasks, this.#statuses, this.#socket?.stop()]);
+      await Promise.allSettled([...this.#tasks, this.#socket?.stop()]);
     } finally { this.#opening.abort(); await this.#operation?.close(); }
   }
 
@@ -393,48 +389,6 @@ export class SlackRuntime {
       outcomes.push({ ...item, status: "available", artifact });
     }
     return outcomes;
-  }
-
-  executing(active: boolean) {
-    this.#working = active;
-    if (!active) {
-      for (const target of this.#threads.values()) this.#status(target, false);
-      this.#threads.clear();
-    }
-  }
-
-  activity(record: SlackRecord) {
-    const { source } = record;
-    const current = this.b.state?.messages[record.messageId];
-    if (!this.#working || !this.live() || !this.#config.activityEnabled || !this.#config.writesEnabled || source.senderBot ||
-      current?.status !== "delivered" || current.deliveryId !== record.deliveryId || current.source !== source ||
-      !matchesSlackDelivery(source, this.#config)) return;
-    const key = slackReference(slackReplyTarget(source.target));
-    if (this.#threads.has(key)) return;
-    this.#threads.set(key, source.target);
-    this.#status(source.target, true);
-  }
-
-  // Order set/clear across consecutive runs. Shutdown revokes normal work immediately;
-  // a bounded clear still needs the same live writer, policy, credential and operation lock.
-  #status(target: SlackMessageTarget, active: boolean) {
-    const thread = slackReplyTarget(target);
-    const { channelId, threadTs } = thread;
-    const key = slackReference(thread);
-    const timeout = AbortSignal.timeout(5000);
-    const signal = active ? AbortSignal.any([timeout, this.#controller.signal]) : timeout;
-    const fence = () => {
-      if (signal.aborted || !this.#owns() || (active && this.#threads.get(key) !== target)) throw new SlackError();
-    };
-    this.#statuses = this.#statuses.then(async () => {
-      fence();
-      const { bot } = this.#operation!;
-      if (!await verifySlackAccess(bot, this.#config, channelId, { signal, fence })) return;
-      await bot.request("assistant.threads.setStatus", { signal, fence,
-        body: { channel_id: channelId, thread_ts: threadTs, status: active ? "is processing…" : "" } });
-    }).catch(() => {
-      if (this.live() && (!active || this.#threads.get(key) === target)) this.#warn("Slack processing status unavailable.");
-    });
   }
 
   wakeFeedback() {

@@ -25,7 +25,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, { writesEnabled = true, activityEnabled = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "discord-runtime-"));
   const file = join(dir, "session.jsonl");
   const id = "a";
@@ -33,15 +33,15 @@ async function fixture(t: TestContext) {
   const verify = async () => ({ user: bot, application });
   await accounts.importToken("fixture", verify);
   const snapshot = await accounts.claimBinding(accounts.bindingSnapshot(bot.id), { sessionId: id, sessionFile: file }, {
-    operatorId: author.id, senderIds: [], channels: [{ channelId: "20", mode: "all" }], writesEnabled: true,
-    uploadsEnabled: false, activityEnabled: true,
+    operatorId: author.id, senderIds: [], channels: [{ channelId: "20", mode: "all" }], writesEnabled,
+    uploadsEnabled: false, activityEnabled,
   });
   const inbox = new Inbox(dir, id, file);
   const ctx = { cwd: dir, sessionManager: { getSessionId: () => id, getSessionFile: () => file } } as ExtensionContext;
   const coordinator = new SessionCoordinator({} as never, () => dir, () => { throw new Error(); });
   t.mock.method(coordinator, "status", () => {});
   const b: SessionRuntime = { id, file, ctx, inbox, coordinator, life: new AbortController(), holds: new Map(),
-    blocked: false, telegram: {}, github: {} as never };
+    blocked: false, telegram: {}, working: false, github: {} as never };
   coordinator.current = b;
   const config = discordConfig(snapshot);
   assert.ok(await coordinator.commit(b, { ...coordinator.sessionHistory(b), discord: { active: true, config } }));
@@ -54,7 +54,7 @@ async function fixture(t: TestContext) {
   const presence: string[] = [];
   const calls: string[] = [];
   const bodies: unknown[] = [];
-  const events = { wake: deferred<void>(), callback: deferred<void>(), typing: deferred<void>(),
+  const events = { wake: deferred<void>(), callback: deferred<void>(),
     beforeSubmit: async () => {}, request: async (_path: string): Promise<unknown> => channel };
   const runtime = new DiscordRuntime(b, { accounts, changed() {}, wakeDelivery() { events.wake.resolve(); }, client: () => ({
     async gateway(options) {
@@ -66,7 +66,6 @@ async function fixture(t: TestContext) {
       calls.push(method + " " + path);
       if (path.startsWith("/interactions/")) { bodies.push(options.body); events.callback.resolve(); return; }
       if (path.startsWith("/webhooks/")) bodies.push(options.body);
-      if (path.endsWith("/typing")) { events.typing.resolve(); return; }
       if (path.endsWith("/messages")) {
         assert.equal((await inbox.peekState())?.replies.call?.status, "publishing");
         await events.beforeSubmit();
@@ -139,21 +138,19 @@ test("durable publication, independent button acknowledgement during acquisition
   assert.equal(await inbox.readReference(selection), "Choose");
 });
 
-test("reactions retain transition and session; confirmed receipt alone permits eyes and contextual typing", async t => {
+test("reactions retain transition and session; confirmed receipt permits eyes, not contextual typing", async t => {
   const { runtime, b, events, calls, dispatch, gateway, presence } = await fixture(t);
-  runtime.executing(true);
+  b.working = true;
+  runtime.reconcileActivity();
+  runtime.reconcileActivity();
+  assert.deepEqual(presence, ["online", "working"]);
   assert.equal(presence.at(-1), "working");
   dispatch("MESSAGE_CREATE", message);
   await events.wake.promise;
   const original = Object.values(b.state!.messages)[0] as DiscordRecord;
-  runtime.activity(original);
   assert.ok(!calls.some(path => path.includes("typing") || path.includes("reactions")));
   const record: DiscordRecord = { ...original, status: "delivered", deliveredAt: new Date().toISOString(), feedback: { status: "pending" } };
   await b.coordinator.patchRecord(b, record);
-  runtime.activity(record);
-  await events.typing.promise;
-  runtime.executing(false);
-  assert.equal(presence.at(-1), "online");
   const committed = deferred<void>();
   const patch = b.coordinator.patchRecord.bind(b.coordinator);
   t.mock.method(b.coordinator, "patchRecord", async (_: unknown, r: DiscordRecord) => {
@@ -175,8 +172,31 @@ test("reactions retain transition and session; confirmed receipt alone permits e
   events.wake = deferred<void>();
   dispatch("MESSAGE_REACTION_ADD", reaction, 6, "other");
   await events.wake.promise;
+  assert.deepEqual(presence, ["online", "working", "working"]);
+  b.working = false;
+  runtime.reconcileActivity();
+  assert.equal(presence.at(-1), "online");
+  assert.ok(!calls.some(path => path.endsWith("/typing")));
   assert.match(runtime.status().coverage, /could not resume/);
   assert.equal(Object.keys(b.state!.messages).length, 5);
+});
+
+for (const activityEnabled of [true, false]) test("Discord reconnect uses the current session bit with writes off (activity " + activityEnabled + ")", async t => {
+  const { runtime, b, dispatch, gateway, presence, calls } = await fixture(t, { writesEnabled: false, activityEnabled });
+  gateway.closed(1006);
+  b.working = true;
+  runtime.reconcileActivity();
+  assert.deepEqual(presence, ["online"]);
+  dispatch("RESUMED", {}, 2);
+  assert.equal(presence.at(-1), activityEnabled ? "working" : "online");
+  b.working = false;
+  runtime.reconcileActivity();
+  assert.equal(presence.at(-1), "online");
+  await runtime.stop();
+  b.working = true;
+  runtime.reconcileActivity();
+  assert.equal(presence.at(-1), "online");
+  assert.deepEqual(calls, []);
 });
 
 test("stale captured policy cannot admit after native access resolves; shutdown releases the account lock", async t => {

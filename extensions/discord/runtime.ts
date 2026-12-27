@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sameAssignment } from "../core/bot-ownership.ts";
 import { prepareLocalFile, published, type ReplyTransaction, type AttachmentInput } from "../core/publication.ts";
@@ -90,7 +89,6 @@ export class DiscordRuntime {
   readonly #controller = new AbortController();
   readonly #pending = new Set<string>();
   readonly #tasks = new Set<Promise<unknown>>();
-  readonly #typing = new Map<string, AbortController>();
   #started?: Promise<void>;
   #stopped?: Promise<void>;
   #tail = Promise.resolve();
@@ -102,7 +100,7 @@ export class DiscordRuntime {
   #session?: string;
   #ready = false;
   #halted = false;
-  #working = false;
+  #presence?: "working" | "online";
   #coverage = "Offline Discord coverage unknown. Resend missed requests.";
   #problem?: string;
   #feedback = false;
@@ -179,18 +177,17 @@ export class DiscordRuntime {
       failed: () => this.#fail("Discord Gateway stopped. Check credentials and reconnect."),
       closed: code => {
         this.#ready = false;
-        this.#cancelTyping();
         if ([4004, 4010, 4011, 4012, 4013, 4014].includes(code)) {
           this.#fail("Discord Gateway rejected the connection. Check token, intents and application settings.");
         } else options.changed();
       },
     });
+    this.reconcileActivity();
   }
 
   stop() {
     this.#controller.abort();
     this.#ready = false;
-    this.#cancelTyping();
     return this.#stopped ??= this.#settle();
   }
 
@@ -215,7 +212,8 @@ export class DiscordRuntime {
         this.#session = sessionId;
       } else if (sessionId !== this.#session) return this.#fail("Discord resumed a different Gateway session.");
       this.#ready = true;
-      this.executing(this.#working);
+      this.#presence = undefined;
+      this.reconcileActivity();
       this.wakeFeedback();
       this.options.changed();
       return;
@@ -382,40 +380,12 @@ export class DiscordRuntime {
     return outcomes;
   }
 
-  executing(active: boolean) {
-    this.#working = active;
-    if (!active) this.#cancelTyping();
-    if (this.#ready && this.live()) this.#gateway?.presence(active && this.#config.activityEnabled ? "working" : "online");
-  }
-
-  #cancelTyping() {
-    for (const controller of this.#typing.values()) controller.abort();
-    this.#typing.clear();
-  }
-
-  activity(record: DiscordRecord) {
-    const { source } = record;
-    const channel = source.target.channelId;
-    const current = this.b.state?.messages[record.messageId];
-    if (!this.#working || !this.#ready || !this.live() || !this.#config.writesEnabled || source.senderBot ||
-      current?.status !== "delivered" || current.deliveryId !== record.deliveryId || current.source !== source ||
-      !matchesDiscordDelivery(source, this.#config) || this.#typing.has(channel) || this.#typing.size >= 8) return;
-    const controller = new AbortController();
-    this.#typing.set(channel, controller);
-    const { signal } = controller;
-    const renew = async () => {
-      while (!signal.aborted && this.live()) {
-        const access = await this.#access(channel, signal);
-        if (!access?.canSend || access.guildId !== source.guildId) break;
-        await this.#request("POST", "/channels/" + channel + "/typing", this.#authority(signal));
-        await delay(8000, undefined, { signal });
-      }
-    };
-    this.#track(renew().catch(() => {
-      if (!signal.aborted) this.#warn("Discord typing unavailable.");
-    }).finally(() => {
-      if (this.#typing.get(channel) === controller) this.#typing.delete(channel);
-    }));
+  reconcileActivity() {
+    if (!this.#ready || !this.#gateway || !this.live()) return;
+    const presence = this.b.working && this.#config.activityEnabled ? "working" : "online";
+    if (this.#presence === presence) return;
+    this.#gateway.presence(presence);
+    this.#presence = presence;
   }
 
   wakeFeedback() {

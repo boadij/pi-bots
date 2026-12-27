@@ -48,7 +48,7 @@ Use an app dedicated to this session. Match the managed bot configuration:
 - Subscribe to bot events `message.im`, `message.channels`, `message.groups`, `reaction_added` and `reaction_removed`. For automatic public-channel enrollment, also subscribe to `member_joined_channel`. No separate `app_mention` subscription is needed.
 - Use bot scopes `chat:write`, `assistant:write`, `users:read`, `im:read`, `im:write`, `im:history`, `channels:read`, `channels:history`, `groups:read`, `groups:history`, `files:read`, `files:write`, `reactions:read` and `reactions:write`. Add `channels:join` only if you want Pi to join public channels. Reinstall after scope changes.
 
-Choose **Import bot** and enter the installed bot token (`xoxb-`) and an app-level token (`xapp-`, `connections:write`) from the **same app** in `/bot`. When pairing, send the exact challenge alone in a DM to that bot from your own account. If the two-minute prompt expires, select the registered bot to try again. Verify the workspace, bot, operator and DM in Pi before granting access. Pairing starts with the operator DM only, writes on, uploads and activity off.
+Choose **Import bot** and enter the installed bot token (`xoxb-`) and an app-level token (`xapp-`, `connections:write`) from the **same app** in `/bot`. When pairing, send the exact challenge alone in a DM to that bot from your own account. If the two-minute prompt expires, select the registered bot to try again. Verify the workspace, bot, operator and DM in Pi before granting access. Pairing starts with the operator DM only, writes on and uploads off.
 
 ## Who can reach Pi
 
@@ -95,7 +95,7 @@ With **Outgoing messages & feedback** enabled, use [`bot_send`](behavior.md#publ
 
 - **Files:** Incoming files share a 50,000,000-byte budget per message. Check individual outcomes: inaccessible, invalid or over-budget files may be unavailable. A verified local snapshot is not proof Pi inspected it. Enable **Send local files** separately for uploads up to 50,000,000 bytes. A `published` file result appends the confirmed file ID to the destination (e.g. `slack:T123:A456:C789:F123`). This is a receipt, not a message timestamp or a new reply destination. Even if `registered: false`, do not resend.
 - **Choices:** Send text with up to five rows, 16 buttons per row and 25 total. Use distinct plain-text labels of 1–75 Unicode code points each. An authorized click supplies the original registered choice and message context, not arbitrary instructions from the action payload. Human reaction additions and removals on known messages can also reach Pi with context.
-- **Feedback:** With writes enabled, 👀 indicates confirmed Pi delivery of a message, not completion. **Share activity** allows a best-effort processing status on the relevant thread during execution. Neither a status nor its disappearance proves success. Pi Bots does not use Slack Tasks or provide a remote stop button. Pi controls execution.
+- **Feedback:** With writes enabled, 👀 indicates confirmed Pi delivery of a message, not completion. Pi Bots no longer shows a processing status on Slack threads. An earlier status can remain visible until Slack clears it (for example after a reply or the native two-minute timeout). Existing registrations do not need to be changed or reinstalled. Pi Bots does not use Slack Tasks or provide a remote stop button. Pi controls execution.
 
 ## Reception and recovery
 

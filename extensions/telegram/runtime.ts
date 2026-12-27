@@ -7,7 +7,7 @@ import {
 } from "../core/model.ts";
 import {
   projectTelegramConfig, validTelegramBotConfiguration, validateTelegramBinding, pruneTelegramMetadata, type TelegramBotPolicy, type TelegramBotConfiguration,
-  eligibleActivityChat, telegramTypingRoute, applyTelegramMembership, migrateTelegramChat, updateConversationSenders,
+  eligibleActivityChat, applyTelegramMembership, migrateTelegramChat, updateConversationSenders,
   telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, telegramFeedbackRecords, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
@@ -23,7 +23,7 @@ import {
 import {
   TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource,
   documentLimit, photoLimit, validateTelegramUpload, type TelegramUpload, type TelegramAcquisition,
-  type TelegramTypingRoute, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
+  pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
 import { generateAvatar } from "./avatar.ts";
@@ -35,7 +35,7 @@ import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.
 export type TelegramRuntime = {
   run?: TelegramRun;
   policyApplying?: boolean;
-  activity?: Activity | null;
+  activity?: Activity;
   typingCooldown?: { botId: string; assignmentId: string; until: number };
   contact?: string;
   feedbackProblems?: Map<string, string>;
@@ -80,116 +80,61 @@ const telegramOwns = (b: SessionRuntime, run: TelegramRun | undefined) => Boolea
   !b.blocked && !run.controller.signal.aborted && run.operation?.fence());
 export const telegramLive = (b: SessionRuntime, run: TelegramRun | undefined) => !!run?.ready && !b.telegram.policyApplying && !!b.state?.telegram?.policyRevision && telegramOwns(b, run);
 
-type TypingCandidate = {
-  route: TelegramTypingRoute;
-  senderSince: string;
-  chatSince: string;
-  request?: { id: string; fingerprint: string };
-  revoked?: boolean;
-};
-
 type Activity = {
-  ctx: ExtensionContext;
   run: TelegramRun;
+  operation: TelegramOperation;
   controller: AbortController;
-  started: number;
   botId: string;
   assignmentId: string;
   activatedAt: string;
   policyRevision: string;
-  candidates: TypingCandidate[];
-  suppressed: Set<string>;
+  chatId: string;
+  senderSince: string;
+  chatSince: string;
 };
 
-function sameSession(b: SessionRuntime, ctx: ExtensionContext) {
-  return b.id === ctx.sessionManager.getSessionId() && (!b.file || b.file === ctx.sessionManager.getSessionFile());
-}
-
-function activityState(b: SessionRuntime, a: Activity) {
-  const state = b.state;
-  if (b.telegram.activity !== a || a.controller.signal.aborted || a.ctx.isIdle() || !sameSession(b, a.ctx) ||
-      !hasTelegram(state) || !state.telegram.active || state.telegram.activatedAt !== a.activatedAt || state.telegram.policyRevision !== a.policyRevision) return;
-  const { config } = state.telegram;
-  if (config.writesEnabled && config.botId === a.botId && config.assignmentId === a.assignmentId &&
-      telegramLive(b, a.run)) return state;
-}
-
-export function beginTelegramActivity(b: SessionRuntime, ctx: ExtensionContext) {
-  if (b.telegram.activity !== undefined || !sameSession(b, ctx) || ctx.isIdle() || !b.coordinator.bound(b) || b.blocked) return;
-  // Even an ineligible execution must not attach to a new binding on a continuation.
-  b.telegram.activity = null;
-  const run = b.telegram.run;
+function activityBinding(b: SessionRuntime, run: TelegramRun | undefined) {
   const binding = b.state?.telegram;
-  if (!run || run.controller.signal.aborted || !binding?.active || !binding.policyRevision || b.telegram.policyApplying || !binding.config.writesEnabled) return;
-  const { botId, assignmentId, activityChatId: chatId, chats, senders } = binding.config;
-  const candidates: TypingCandidate[] = [];
-  if (chatId && eligibleActivityChat(binding.config, chatId)) {
-    candidates.push({ route: { botId, chatId }, senderSince: senders[chatId], chatSince: chats[chatId] });
-  }
-  b.telegram.activity = { run, ctx, controller: new AbortController(), started: performance.now(), botId, assignmentId,
-    activatedAt: binding.activatedAt, policyRevision: binding.policyRevision, candidates, suppressed: new Set() };
-  maybeStartTyping(b);
+  if (!b.working || !binding?.active || !binding.policyRevision || !binding.config.writesEnabled ||
+      !run?.operation || run.operation.identity.hasTopicsEnabled || !telegramLive(b, run)) return;
+  const { config } = binding;
+  const chatId = config.activityChatId;
+  if (!chatId || !eligibleActivityChat(config, chatId)) return;
+  const chat = config.metadata?.chats[chatId];
+  if (chat?.isForum || Object.keys(chat?.topics ?? {}).length) return;
+  return { ...binding, policyRevision: binding.policyRevision, chatId };
 }
 
-export function endTelegramActivity(b: SessionRuntime, ctx: ExtensionContext) {
-  if (!sameSession(b, ctx)) return;
+function activityCurrent(b: SessionRuntime, a: Activity) {
+  if (b.telegram.activity !== a || a.controller.signal.aborted || a.run.operation !== a.operation) return false;
+  const binding = activityBinding(b, a.run);
+  return !!binding && binding.activatedAt === a.activatedAt && binding.policyRevision === a.policyRevision &&
+    binding.config.botId === a.botId && binding.config.assignmentId === a.assignmentId && binding.chatId === a.chatId &&
+    binding.config.senders[a.chatId] === a.senderSince && binding.config.chats[a.chatId] === a.chatSince;
+}
+
+function stopTyping(b: SessionRuntime) {
   b.telegram.activity?.controller.abort();
   b.telegram.activity = undefined;
 }
 
-// Only receipt status, deliveredAt and feedback can advance during this execution.
-function attemptFingerprint(r: TelegramRecord) {
-  return digest(JSON.stringify([r.messageId, r.deliveryId, r.dispatchedAt, r.envelopeDigest, r.receivedAt,
-    r.artifactPath, r.fileName, r.contentDigest, r.source]));
-}
-
-export function observeTelegramActivity(b: SessionRuntime, ctx: ExtensionContext, text: string) {
-  const a = b.telegram.activity;
-  if (!a || !sameSession(b, ctx) || ctx.isIdle()) return;
-  const state = activityState(b, a);
-  // One fan-in worth of distinct requests per execution, including revoked evidence, plus the operator.
-  if (!state || a.candidates.filter(c => c.request).length >= 32) return;
-  const envelopeDigest = digest(text);
-  const matches = Object.values(state.messages).filter(r => r.status === "dispatching" && isTelegramRecord(r) && r.envelopeDigest === envelopeDigest);
-  const r = matches[0];
-  const { identity } = a.run.operation!;
-  if (matches.length !== 1 || !isTelegramRecord(r) || a.candidates.some(c => c.request?.id === r.messageId) ||
-      !matchesTelegramDelivery(r, state.telegram, identity.usernames)) return;
-  const route = telegramTypingRoute(state, r.source, identity.hasTopicsEnabled);
-  if (!route) return;
-  const { chats, senders } = state.telegram.config;
-  a.candidates.push({ route, senderSince: senders[r.source.senderId], chatSince: chats[route.chatId],
-    request: { id: r.messageId, fingerprint: attemptFingerprint(r) } });
-  maybeStartTyping(b);
-}
-
-function eligibleTyping(state: TelegramState, { identity }: TelegramOperation, c: TypingCandidate) {
-  const { config } = state.telegram;
-  const { chatId } = c.route;
-  if (config.chats[chatId] !== c.chatSince) return false;
-  if (!c.request) return !identity.hasTopicsEnabled && config.activityChatId === chatId &&
-    eligibleActivityChat(config, chatId) && config.senders[chatId] === c.senderSince;
-  const r = state.messages[c.request.id];
-  if (!r || !isTelegramRecord(r) || r.status === "discarded" || r.status === "pending" ||
-      config.senders[r.source.senderId] !== c.senderSince || attemptFingerprint(r) !== c.request.fingerprint ||
-      !matchesTelegramDelivery(r, state.telegram, identity.usernames)) return false;
-  const route = telegramTypingRoute(state, r.source, identity.hasTopicsEnabled);
-  return route?.chatId === chatId && route.messageThreadId === c.route.messageThreadId;
-}
-
-const routeKey = ({ chatId, messageThreadId }: TelegramTypingRoute) => chatId + ":" + (messageThreadId ?? "");
-const hasCandidate = (a: Activity) => a.candidates.some(c => !c.revoked && !a.suppressed.has(routeKey(c.route)));
-
-function maybeStartTyping(b: SessionRuntime) {
-  const a = b.telegram.activity;
-  if (!a || a.run.typingTask || !hasCandidate(a) || !activityState(b, a)) return;
-  const task = Promise.resolve().then(() => refreshTyping(b, a)).catch(() => a.controller.abort()).finally(() => {
-    if (a.run.typingTask !== task) return;
-    a.run.typingTask = undefined;
-    // Settlement or a new candidate can race the previous task unwinding.
-    if (!a.run.controller.signal.aborted) maybeStartTyping(b);
+export function reconcileTelegramActivity(b: SessionRuntime) {
+  if (b.telegram.activity && activityCurrent(b, b.telegram.activity)) return;
+  stopTyping(b);
+  const run = b.telegram.run;
+  const binding = activityBinding(b, run);
+  if (!binding || !run?.operation) return;
+  const { activatedAt, policyRevision, config, chatId } = binding;
+  const a: Activity = { run, operation: run.operation, controller: new AbortController(), activatedAt, policyRevision, chatId,
+    botId: config.botId, assignmentId: config.assignmentId, senderSince: config.senders[chatId], chatSince: config.chats[chatId] };
+  b.telegram.activity = a;
+  const first = performance.now() + 1_000;
+  // Cancel the previous generation immediately, but don't overlap its request.
+  const task = (run.typingTask ?? Promise.resolve()).then(() => refreshTyping(b, a, first)).catch(() => {}).finally(() => {
+    if (run.typingTask === task) run.typingTask = undefined;
+    if (b.telegram.activity === a) stopTyping(b);
   });
-  a.run.typingTask = task;
+  run.typingTask = task;
 }
 
 function deferTyping(b: SessionRuntime, run: TelegramRun, error: TelegramError) {
@@ -203,49 +148,29 @@ function deferTyping(b: SessionRuntime, run: TelegramRun, error: TelegramError) 
   }
 }
 
-async function refreshTyping(b: SessionRuntime, a: Activity) {
-  const { run } = a;
-  const operation = run.operation!;
+async function refreshTyping(b: SessionRuntime, a: Activity, next: number) {
+  const { run, operation, botId, assignmentId, chatId } = a;
   const signal = AbortSignal.any([a.controller.signal, run.controller.signal]);
-  const cooldown = () => {
+  while (activityCurrent(b, a)) {
     const limit = b.telegram.typingCooldown;
-    const until = limit?.botId === a.botId && limit.assignmentId === a.assignmentId ? limit.until : 0;
-    return Math.max(until - performance.now(), (run.metadataCooldown ?? 0) - Date.now());
-  };
-  let next = a.started + 1_000;
-  while (activityState(b, a) && hasCandidate(a)) {
-    const wait = Math.max(next - performance.now(), cooldown());
+    const until = limit?.botId === botId && limit.assignmentId === assignmentId ? limit.until : 0;
+    const wait = Math.max(next - performance.now(), until - performance.now(), (run.metadataCooldown ?? 0) - Date.now());
     if (wait > 0) {
       await timers.setTimeout(Math.min(Math.ceil(wait), 2_000_000_000), undefined, { signal, ref: false });
       continue;
     }
     next = performance.now() + 4_000;
-    const sent = new Set<string>();
-    for (const c of a.candidates) {
-      const key = routeKey(c.route);
-      if (c.revoked || a.suppressed.has(key)) continue;
-      const state = activityState(b, a);
-      if (!state) return;
-      if (!eligibleTyping(state, operation, c)) { c.revoked = true; continue; }
-      if (sent.has(key)) continue;
-      if (cooldown() > 0) break;
-      sent.add(key);
-      try {
-        await operation.client.typing(c.route, signal);
-      } catch (error) {
-        if (!(error instanceof TelegramError)) throw error;
-        if (error.kind === "rate_limited") {
-          deferTyping(b, run, error);
-          break;
-        }
-        if (!activityState(b, a)) return;
-        if (error.kind === "credential" || error.kind === "conflict") {
-          telegramError(b, error);
-          run.controller.abort();
-          return;
-        }
-        if (error.kind === "rejected" || error.kind === "invalid_request") a.suppressed.add(key);
+    try {
+      await operation.client.typing({ botId, chatId }, signal);
+    } catch (error) {
+      if (!activityCurrent(b, a) || !(error instanceof TelegramError)) return;
+      if (error.kind === "rate_limited") deferTyping(b, run, error);
+      if (error.kind === "credential" || error.kind === "conflict") {
+        telegramError(b, error);
+        run.controller.abort();
+        return;
       }
+      if (error.kind === "rejected" || error.kind === "invalid_request") return;
     }
     next = Math.max(next, performance.now() + 500);
   }
@@ -355,7 +280,7 @@ export async function setTelegramAvatar(b: SessionRuntime, expected: BindingSnap
 
 export function stopTelegram(b: SessionRuntime) {
   b.telegram.epoch = (b.telegram.epoch ?? 0) + 1;
-  b.telegram.activity?.controller.abort();
+  stopTyping(b);
   b.telegram.run?.controller.abort();
 }
 
@@ -792,7 +717,7 @@ export function startTelegram(b: SessionRuntime) {
       b.telegram.problem = undefined;
       b.coordinator.status(b);
       b.coordinator.schedulePump(b);
-      maybeStartTyping(b);
+      reconcileTelegramActivity(b);
       initialAvatar(b, accounts, run, operation, fence);
       await pollTelegram(operation.client, {
         signal, fence, retryInitialConflict: moving, allowedUpdates: ["message", "message_reaction", "my_chat_member", "callback_query"], handle: update => admitTelegram(b, operation, update, fence, signal),
@@ -1085,10 +1010,10 @@ async function commitTelegramPolicy(b: SessionRuntime, authority: PolicyAuthorit
     }
     const saved = samePersistedValue(record.policy, proposed) ? record : authority.save(record.revision, proposed);
     if (next.telegram) next.telegram.policyRevision = saved.revision;
-    // Explicit edits also cancel outstanding typing; every revision fences future refreshes.
-    if (transform && saved.revision !== record.revision) b.telegram.activity?.controller.abort();
+    if (saved.revision !== record.revision) stopTyping(b);
     if (!await b.coordinator.commit(b, next) || !b.coordinator.bound(b)) return false;
     b.telegram.policyApplying = false;
+    reconcileTelegramActivity(b);
     return true;
   } finally {
     if (b.telegram.policyApplying) {
