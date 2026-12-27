@@ -29,6 +29,23 @@ export type BotConfig = {
   contextSince?: string;
   receiptLabelSuffix?: string;
 };
+export type GitHubPolicy = Omit<BotConfig, "contextSince"> & { contextEnabled: boolean };
+export type GitHubRegistration = {
+  botId: string;
+  revision: string;
+  displayName: string;
+  account: GitHubIdentity;
+  accountLogin?: string;
+  policy: GitHubPolicy;
+};
+
+export const isGitHubUuid = (id: unknown): id is string =>
+  typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(id);
+
+export function githubPolicy({ contextSince, ...config }: BotConfig): GitHubPolicy {
+  return { ...config, contextEnabled: contextSince !== undefined };
+}
+
 export type ReceptionScope = Pick<BotConfig, "handle" | "repositories" | "authors" | "sources" | "threads">;
 export const DEFAULT_WRITES_ENABLED = true;
 export const RECEIPT_PREFIX = "pi-bots:received:";
@@ -430,6 +447,20 @@ function validConfig(v: unknown): boolean {
   if (typeof v.receiptLabelSuffix !== "string") return false;
   try { return receiptLabelName(v.receiptLabelSuffix) !== undefined; }
   catch { return false; }
+}
+
+export function isGitHubRegistration(value: unknown): value is GitHubRegistration {
+  if (!object(value) || !onlyKeys(value, "botId", "revision", "displayName", "account", "accountLogin", "policy") ||
+    !isGitHubUuid(value.botId) || !isGitHubUuid(value.revision) || !nonempty(value.displayName) ||
+    value.displayName !== value.displayName.trim() || /[\p{Cc}\p{Cf}]/u.test(value.displayName) ||
+    !object(value.account) || !onlyKeys(value.account, "id", "login") || !identity(value.account) ||
+    (value.accountLogin !== undefined && !validAccountLogin(value.accountLogin)) || !object(value.policy)) return false;
+  const { contextEnabled, ...config } = value.policy;
+  return typeof contextEnabled === "boolean" && !Object.hasOwn(config, "contextSince") && validConfig(config) &&
+    Array.isArray(config.repositories) && config.repositories.every(repo => object(repo) && onlyKeys(repo, "id", "nameWithOwner")) &&
+    Array.isArray(config.authors) && config.authors.every(author => object(author) && onlyKeys(author, "id", "login")) &&
+    (config.threads === undefined || (Array.isArray(config.threads) &&
+      config.threads.every(filter => object(filter) && onlyKeys(filter, "repositoryId", "kind", "number"))));
 }
 
 function validLocator(v: Record<string, unknown>): boolean {
