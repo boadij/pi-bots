@@ -7,7 +7,7 @@ import { sameAssignment, type BotOwner } from "./bot-ownership.ts";
 import {
   type RecordBase, type ProviderRecord, type ProviderReply, type ProviderState, type GitHubState, type TelegramState,
   type FileArtifact, fileArtifact, validFileArtifact, safeFileName,
-  type SlackState, type SlackStage, hasSlack, isSlackRecord,
+  type SlackState, type SlackStage, hasGitHub, isGitHubRecord, hasSlack, isSlackRecord,
   type DiscordState, hasDiscord, isDiscordRecord, isTelegramRecord, digest, hash, object, nonempty, timestamp, onlyKeys, sha256, samePersistedValue,
 } from "./model.ts";
 import { validFileName, semanticStem, errorCode, readRegular, sameFile, atomicWrite, directoriesReady, publishImmutable, readVerified, allocateName, readArtifact } from "./artifacts.ts";
@@ -31,7 +31,7 @@ import {
 import type { TelegramRequest, TelegramAcquisition } from "../telegram/telegram.ts";
 import {
   githubEnvelope, type GlobalSettings, type IncomingMessage, type GitHubRecord, type GitHubReply, sameThread, reactionReply,
-  matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubMoveMarker, validateGitHubReply,
+  githubEligibleReplies, githubProvenance, matchesReception, validAccountLogin, validateHandle, validTarget, validSource, validateGitHubBinding, validateGitHubAdoption, validateGitHubMoveMarker, validateGitHubReply,
   validateGitHubRecord, githubAttachmentReferences, githubAttachmentBytes, type GitHubAttachment,
 } from "../github/model.ts";
 import { githubContextHistory, GitHubContextIndex, type GitHubContextGroup } from "../github/context.ts";
@@ -104,6 +104,7 @@ export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
   if (a.provider === "telegram") return b.provider === "telegram" && telegramReference(a.target) === telegramReference(b.target) &&
     isDeepStrictEqual(a.attachment, b.attachment) && isDeepStrictEqual(a.keyboard, b.keyboard);
   return b.provider === "github" && a.accountId === b.accountId && a.handle === b.handle &&
+    isDeepStrictEqual(a.githubProvenance, b.githubProvenance) &&
     a.repository.id === b.repository.id && sameThread(a.thread, b.thread) && a.destinationId === b.destinationId;
 }
 
@@ -149,7 +150,7 @@ export async function saveGlobalSettings(agentDir: string, settings: GlobalSetti
 // Mutations are serialized by the session coordinator.
 export type SessionWriterInfo = { nonce: string; pid: number };
 export class UnsupportedInboxVersion extends Error {
-  constructor() { super("Unsupported inbox version. Use /bot-config to start fresh in this session; existing data was not modified."); }
+  constructor() { super("Unsupported inbox version. Use /bot to start fresh in this session; existing data was not modified."); }
 }
 export class SessionWriterBusy extends Error {
   readonly observed: SessionWriterInfo;
@@ -394,10 +395,17 @@ export class Inbox {
     if (!object(state)) throw new Error("Invalid inbox state");
     if (state.version !== 6) throw new UnsupportedInboxVersion();
     if (!object(state.messages)) throw new Error("Invalid inbox state");
-    if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "discord", "slack", "slackStages", "githubMove", "messages", "replies", "reactionTargets")) {
+    if (!onlyKeys(state, "version", "sessionId", "sessionFile", "github", "telegram", "discord", "slack", "slackStages", "githubMove", "githubAdoption", "githubSetup", "messages", "replies", "reactionTargets")) {
       throw new Error("Invalid inbox state");
     }
     validateGitHubBinding(state.github);
+    validateGitHubAdoption(state.githubAdoption);
+    if (state.githubAdoption !== undefined && (!object(state.github) || state.github.botId !== undefined || state.githubMove !== undefined)) {
+      throw new Error("Invalid GitHub adoption state");
+    }
+    validateGitHubBinding(state.githubSetup);
+    if (state.githubSetup !== undefined && (!object(state.githubSetup) || !state.githubSetup.botId ||
+        state.githubMove !== undefined || state.githubAdoption !== undefined)) throw new Error("Invalid GitHub setup state");
     validateGitHubMoveMarker(state.githubMove);
     // A move marker is completion/incoming evidence, never a second runnable
     // binding: incoming precedes installation and outgoing follows removal.
@@ -565,6 +573,7 @@ export class Inbox {
       const next = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
       if (!next || next.artifactPath !== prior.artifactPath ||
         next.fileName !== prior.fileName || next.contentDigest !== prior.contentDigest || next.receivedAt !== prior.receivedAt ||
+        (isGitHubRecord(prior) && (!isGitHubRecord(next) || !isDeepStrictEqual(next.githubProvenance, prior.githubProvenance))) ||
         !samePersistedValue(next.source, prior.source)) throw new Error("Cannot replace accepted inbox history");
     }
     for (const [id, reply] of Object.entries(state.replies)) {
@@ -619,7 +628,7 @@ export class Inbox {
   canAcceptGitHub(state: GitHubState, message: IncomingMessage): boolean {
     const { body, ...source } = message;
     return state.github.active && typeof body === "string" && nonempty(message.id) && !Object.hasOwn(state.messages, message.id) &&
-      source.contextCoverage === undefined && validSource(source, message.id) && matchesReception(message, state.github, state.replies);
+      source.contextCoverage === undefined && validSource(source, message.id) && matchesReception(message, state.github, githubEligibleReplies(state));
   }
 
   private async githubAttachments(message: IncomingMessage, accountId: string, acquisition?: GitHubAcquisition, fence?: () => void) {
@@ -947,7 +956,8 @@ export class Inbox {
         status: "pending", receivedAt: new Date().toISOString(),
       };
       // All provider variants start with the same base and no feedback.
-      staged.set(source.id, { ...base, source } as ProviderRecord);
+      const provenance = source.provider === "github" && hasGitHub(state) ? githubProvenance(state) : undefined;
+      staged.set(source.id, { ...base, source, ...(provenance && { githubProvenance: provenance }) } as ProviderRecord);
     }
     const next = { ...state, messages: { ...state.messages, ...Object.fromEntries(staged) } };
     this.checkHistory(next, stored);

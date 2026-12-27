@@ -29,7 +29,9 @@ A deliberate in-process /new, /resume to a different saved session, or persisted
 
 Per provider, a valid destination assignment wins — including a paused one — and the losing source assignment is left in place, not running. The registry decides validity: a destination projection whose assignment the registry still holds for this session (paused included) wins, while a stale projection left behind by an earlier move (registry assigns the bot elsewhere, so A → B → A returns correctly with a fresh assignment) is provably displaced and replaced; unverifiable authority holds that provider only. Moving never copies inbox history: accepted messages, pending/uncertain deliveries, replies, artifacts and receipts remain in the source session, and the destination keeps its own history. Old inline buttons expire; new authorized typed replies go through normal provider handling with any supplied quote as untrusted context.
 
-Native Telegram, Discord and Slack moves use the existing profile registries as the commit point, with a fresh assignment prepared in the destination before the registry owner switches. Enabled/paused state, verified identity, authorization and restrictions are preserved and never widened; setup drafts never carry. Telegram starts with a fresh reception cutoff and does not repoint assignment-scoped uploads. Discord reconnects its Gateway with no replay promise. Slack stays behind with an explained notice when unresolved staged events would be orphaned. GitHub moves under both inbox writers with a two-marker protocol: a non-runnable incoming preparation on the destination, atomic source detach with a matching outgoing marker, completion carrying the move ID, then source cleanup. Startup repair runs from either side only under both writers — incoming-only with an unchanged source is discarded, a paired detached source is finished only after revalidation (including directory-change discovery) with a fresh reception cutoff, and a completed destination cleans up only its matching source marker (an already-clean source is success, and the completion receipt is then retired; returning directly to that earlier source reuses its already-held writer instead of reacquiring it). Disconnecting or identity-changing a receipt-carrying binding first settles that cleanup under both writers and defers only that operation, with an explanation, when cleanup is busy or mismatched — a deferred disconnect leaves the active listener polling; polling stops only once settlement succeeds. If the destination transcript was never saved, its session ID can never be resumed, so reopening the source instead restores the original scope there and invalidates the preparation — a delayed destination start then discards rather than activating a second copy; a saved destination transcript holds for normal destination repair instead. If the process died leaving the destination's writer lock stale, source-side restore may recover that exact lock only for the validated peer of this move after you explicitly confirm for that specific peer that its runtime has stopped, when the lock owner verifiably is not running and the observed lock is unchanged; declining, or a live/changed peer, leaves the lock intact and holds GitHub only. Busy, missing or changed evidence holds GitHub alone with a /bot-status explanation and is never replayed blindly; an unresolved marker is not a vacant slot for another switch or configuration. Session-independent reusable GitHub configuration remains the separate [#147](https://github.com/boadij/pi-bots/issues/147) decision. See [GitHub](github.md).
+Profile registries are the ownership commit point. A fresh destination assignment is prepared before the owner switches; history and existing write outcomes do not move. Telegram starts with a fresh reception cutoff and does not repoint assignment-scoped uploads. Discord reconnects its Gateway with no replay promise. Slack stays behind when unresolved staged events would be orphaned.
+
+GitHub retains both inbox writers and the two-marker protocol: non-runnable destination preparation, source detach, exact registry transfer, destination completion and source cleanup. Legacy markers are repaired before adoption. A registered move may finish only from the original owner or the exact prepared destination owner; conflicting evidence holds GitHub alone. If the destination transcript never materializes, the source durably records reclaim before restoring ownership and its runnable projection. Held locks and evidence are separate: an explicitly released stranded registry lock leaves the recovery markers and owners unchanged. See [GitHub recovery](github.md#saved-bots-assignments-and-recovery).
 
 After a switch, one local terminal notice summarizes moved bots, skipped bots with reasons, and source pending/uncertain counts with the source session ID for /resume + /bot-status inspection. It never promises /resume for a transcript that was never saved, adds no model-history notice, starts no inference turn, and announces nothing externally. Same-directory moves are quiet only when nothing was skipped, held or detached and no pending or unreviewed-uncertain work remains in the source (counts are computed before that decision; reviewed sends do not count). The switch ticket is process-local correlation only, never authority; both inbox writers and provider checks revalidate before anything moves. Upgrading keeps the strict v6 inbox shape (the GitHub move marker including its scope digest, and the binding moveId/moveSource additions are optional); downgrading to a build without them will reject inboxes that carry a marker as invalid.
 
@@ -123,7 +125,7 @@ Because the design is publicly visible, this characteristic is disclosed coarsel
 
 ## Inbox and recovery
 
-Settings (`/bot-config`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.
+Settings (`/bot`) and `/bot-status` show the Pi Bots package version. In a source checkout, they also show the short Git commit at extension load when available. It does not reflect uncommitted changes or the session repository.
 
 Run `/bot-status`. Select a pending, held or uncertain item to inspect it, or **Details** for diagnostics. With no inspectable work, no interactive UI or another active command, status reports diagnostics without opening a menu. Viewing a message/context is read-only. Work being delivered is not editable. Recovery actions require the session writer and functioning storage.
 
@@ -134,7 +136,7 @@ Run `/bot-status`. Select a pending, held or uncertain item to inspect it, or **
 | Delivery unconfirmed | Check Pi history. **Retry delivery** only if duplicate execution is acceptable. |
 | Send unconfirmed | Inspect the external destination. GitHub's outgoing text is not stored in the publication record; do not repost to repair registration. |
 | Storage failure | Check saved state and reload; never reset to bypass an error. |
-| Session writer locked | Stop the actual owner, then open `/bot-config` and confirm recovery if the lock remains. |
+| Session writer locked | Stop the actual owner, then open `/bot` and confirm recovery if the lock remains. |
 
 **Mark as reviewed** removes an uncertain send from the review list, not history. It neither confirms nor registers nor resends it, even after disconnect or reassignment.
 
@@ -142,7 +144,7 @@ PID and lock age alone do not prove abandonment. Inspect invalid/empty locks onl
 
 ### Status and troubleshooting
 
-The provider list in `/bot-config` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for live readiness, full identity, scope, coverage, feedback and publication diagnostics (including detached history).
+The provider list in `/bot` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for live readiness, full identity, scope, coverage, feedback and publication diagnostics (including detached history).
 
 | Status | Meaning |
 | --- | --- |
@@ -179,7 +181,7 @@ If upgrading from `bot_reply`, change callers and tool allowlists (including Cod
 
 To start fresh in an incompatible saved session:
 
-1. Stop other runtimes and open `/bot-config`.
+1. Stop other runtimes and open `/bot`.
 2. Confirm **Start fresh in this Pi session?**. Under exclusive ownership Pi Bots archives incompatible state and canonical artifacts in `archive-<id>/`. Existing public links, transcript, credentials, profile preferences and other sessions remain untouched.
 3. Reconfigure connections. No old receipts, deduplication or publication intents are imported. Inspect old uncertain publications before retrying.
 

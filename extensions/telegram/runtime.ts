@@ -622,7 +622,7 @@ export function startTelegram(b: SessionRuntime) {
     try {
       const accounts = b.coordinator.registry();
       const reservation = accounts.reservation(botId);
-      if (!matchesTelegramOwner(reservation, telegramOwner(b))) throw new TelegramOwnershipError("Telegram bot was moved or disconnected. Choose a bot in /bot-config.");
+      if (!matchesTelegramOwner(reservation, telegramOwner(b))) throw new TelegramOwnershipError("Telegram bot was moved or disconnected. Choose a bot in /bot.");
       if (b.file && reservation && !reservation.sessionFile) {
         const lock = await accounts.lockBinding(botId, telegramOwner(b), signal);
         try {
@@ -1151,8 +1151,8 @@ export function freshTelegramScope(config: TelegramConfig, at: string): Telegram
 export function interruptedTelegramSetup(b: SessionRuntime, accounts: TelegramAccounts) {
   const pending = accounts.reservations().find(r => r.reservation.sessionId === b.id);
   return pending && (!pending.reservation.sessionFile || pending.reservation.sessionFile === b.file) ?
-    "Telegram assignment incomplete. Select bot " + pending.botId + " in /bot-config and choose Finish setup." :
-    "Telegram connection unavailable. Check ownership and reconnect in /bot-config.";
+    "Telegram assignment incomplete. Select bot " + pending.botId + " in /bot and choose Finish setup." :
+    "Telegram connection unavailable. Check ownership and reconnect in /bot.";
 }
 
 export async function linkTelegram(b: SessionRuntime, account: TelegramAccount, signal: AbortSignal,

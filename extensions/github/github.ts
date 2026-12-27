@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { debuglog } from "node:util";
-import { githubAttachmentBytes, githubAttachmentReference, contextPreview, sameConversation, snapshotMaterial, addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./model.ts";
+import { githubHistoryEligible, githubAttachmentBytes, githubAttachmentReference, contextPreview, sameConversation, snapshotMaterial, addressesTarget, canonicalId, containsHandle, isReceiptLabel, matchesReplyPermalink, RECEIPT_PREFIX, receiptLabelName, validAccountLogin, validReactionContent } from "./model.ts";
 import { isGitHubRecord, safeFileName } from "../core/model.ts";
 import type { GitHubState } from "../core/model.ts";
 import type { GitHubSnapshot, GitHubSnapshotEvidence, GitHubContextCoverage, GitHubIdentity, IncomingMessage, Repository, SourceKind, ReactionContent, ReactionTarget, ThreadFilter } from "./model.ts";
@@ -526,9 +526,9 @@ export type PublishedReply = { contentId: string; url: string; source: SourceKin
 /** Locators are hints only; resolveReply still verifies destination and scope. */
 export function knownReplyTargets(state: GitHubState, thread: string) {
   return [
-    ...Object.values(state.messages).filter(isGitHubRecord).map(record => record.source).filter(source => source.url === thread),
+    ...Object.values(state.messages).filter(isGitHubRecord).filter(record => githubHistoryEligible(state, record.githubProvenance, record.receivedAt)).map(record => record.source).filter(source => source.url === thread),
     ...Object.values(state.replies).flatMap(reply => {
-      if (reply.provider !== "github" || reply.status !== "published" || reply.url !== thread) return [];
+      if (reply.provider !== "github" || reply.status !== "published" || reply.url !== thread || !githubHistoryEligible(state, reply.githubProvenance, reply.startedAt)) return [];
       const target = state.reactionTargets[reply.contentId];
       return target ? [{ ...target, url: reply.url }] : [];
     }),

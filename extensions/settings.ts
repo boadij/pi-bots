@@ -9,6 +9,8 @@ import { sourceLabels, outgoingPermissionLabel, deliveryLabel } from "./presenta
 type Account = { kind: "cli" } | { kind: "named"; login: string } | { kind: "global" };
 
 export type SettingsDraft = {
+  botId?: string;
+  displayName?: string;
   botDirty: boolean;
   globalDirty: boolean;
   defaults: GlobalSettings;
@@ -32,13 +34,16 @@ type Options = {
   signal: AbortSignal;
   lifecycle?: { label(): string; saveStarts(): boolean; run(draft: SettingsDraft): Promise<string | undefined> };
   remove?: () => Promise<boolean>;
+  switchBot?: () => Promise<boolean>;
+  removeSaved?: () => Promise<boolean>;
+  namedBot?: boolean;
   listAccounts: () => Promise<readonly string[]>;
   // Rebase successfully applied portions in place and clear just their dirty flags.
   save: (draft: SettingsDraft) => Promise<string | undefined>;
 };
-type Field = "writes" | "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "context" | "interval" | "label" | "defaultAccount" | "defaultHandle";
+type Field = "displayName" | "writes" | "handle" | "account" | "repositories" | "authors" | "sources" | "threads" | "context" | "interval" | "label" | "defaultAccount" | "defaultHandle";
 type Category = "incoming" | "outgoing" | "defaults";
-type ActionKind = "close" | "discard" | Category | "lifecycle" | "remove";
+type ActionKind = "close" | "discard" | Category | "lifecycle" | "remove" | "switchBot" | "removeSaved";
 type Action = { kind: ActionKind } | { kind: "edit"; field: Field };
 const csv = (raw: string) => [...new Set(raw.split(",").map(item => item.trim()).filter(Boolean))];
 const display = (raw: string) => stripVTControlCharacters(raw).replace(/\p{Cc}/gu, " ");
@@ -230,7 +235,7 @@ export async function promptSecret(ctx: ExtensionContext, signal: AbortSignal, t
   }
 }
 
-export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, lifecycle, remove }: Options): Promise<void> {
+export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, { signal, listAccounts, save, lifecycle, remove, switchBot, removeSaved, namedBot }: Options): Promise<void> {
   let baseline = botValues(draft);
   let defaultBaseline = { ...draft.defaults };
   let diagnostic: string | undefined;
@@ -285,6 +290,11 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
   }
   async function edit(field: Field) {
     switch (field) {
+      case "displayName": {
+        const name = await input("Display name (optional)", draft.displayName ?? "");
+        if (name !== undefined) draft.displayName = name.trim() || undefined;
+        break;
+      }
       case "writes": draft.writesEnabled = !draft.writesEnabled; break;
       case "account": return accountField(false);
       case "defaultAccount": return accountField(true);
@@ -396,6 +406,7 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
       const items: SettingItem[] = [
         ...(dirty ? [actionRow("close", starts ? "Save & connect" : "Save changes")]
           : lifecycle ? [actionRow("lifecycle", lifecycle.label(), "", "Control receiving and sending through this bot; keep configuration and history.")] : []),
+        ...(namedBot ? [field("displayName", "Display name", draft.displayName ?? draft.handle ?? "Bot handle", "Local name; does not change how GitHub addresses this bot.")] : []),
         field("handle", "Bot handle", draft.handle ?? (draft.defaults.defaultHandle === undefined ? "Automatic (GitHub login)" : "Default: " + draft.defaults.defaultHandle), "Address the bot in GitHub content or with its matching label, e.g. @reviewer."),
         field("account", "GitHub account", accountLabel(draft.account, draft.defaults.defaultAccount), "Account used to read GitHub and publish comments and feedback."),
         field("repositories", "Allowed repositories", summary(csv(repoNames()), draft.repositoryNames === undefined && !draft.repositories.length ? "Current repository" : "None"), "Repositories where this bot can receive requests and send messages."),
@@ -408,6 +419,8 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
         actionRow("outgoing", "Outgoing messages & feedback", "›", "Control GitHub comments and 👀 delivery feedback."),
         actionRow("defaults", "Defaults for new bots", "›", "Used for new GitHub bots; existing bots are unchanged."),
         ...(dirty ? [actionRow("discard", "Discard changes")] : []),
+        ...(switchBot ? [actionRow("switchBot", "Switch bot", "›")] : []),
+        ...(removeSaved ? [actionRow("removeSaved", "Remove saved bot", "", "Remove its local registration, not CLI credentials or history.")] : []),
         ...(remove ? [actionRow("remove", "Disconnect bot", "", "Discard unapplied changes and remove GitHub session settings; keep history and CLI credentials.")] : []),
       ];
       const header = new Text(theme.fg("accent", theme.bold("Pi Bots settings › GitHub")) +
@@ -466,6 +479,13 @@ export async function editSettings(ctx: ExtensionContext, draft: SettingsDraft, 
           await edit(field.id);
           updateDirty();
         }
+      } else if (action.kind === "switchBot" && switchBot) {
+        if ((draft.botDirty || draft.globalDirty) &&
+          !await ctx.ui.confirm("Discard unapplied changes?", "Switching uses the saved bot policy, not this draft.", { signal })) continue;
+        signal.throwIfAborted();
+        if (await switchBot()) return;
+      } else if (action.kind === "removeSaved" && removeSaved) {
+        if (await removeSaved()) return;
       } else if (action.kind === "remove" && remove) {
         if (await remove()) return;
       } else if (action.kind === "lifecycle" && lifecycle) {

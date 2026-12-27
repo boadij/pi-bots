@@ -461,15 +461,22 @@ export function statusDetails(b: SessionRuntime): string {
       "\nOutgoing messages & feedback: " + outgoingPermissionLabel(config.writesEnabled) +
       "\nSend local files: " + outgoingPermissionLabel(config.uploadsEnabled));
   }
+  try {
+    if (b.coordinator.githubAccounts().registryLock()) parts.unshift(
+      "GitHub registry locked. If verified stopped, use /bot → GitHub → Release registry lock, then reopen the session.");
+  } catch {
+    parts.unshift("GitHub registry evidence cannot be verified. No lock can be released from /bot while that evidence is damaged.");
+  }
+  if (!b.state?.github && b.state?.githubSetup && b.github.problem) parts.unshift(b.github.problem.detail);
   if (b.switchNotice) parts.unshift(b.switchNotice);
   if (b.switchHold) parts.unshift(b.switchHold);
   if (b.problem) parts.unshift(b.problem);
   else if (!parts.length) parts.push(operational.github.readiness === "connecting…" ?
-    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to activate or /bot-config to configure.");
+    "Runtime status: connecting…; checking GitHub credentials." : "Inactive. Use /bot to configure or resume bots.");
   if (b.state) parts.push(historyDetails(operational).trimStart());
   if (b.holds.size) parts.push([...new Set(b.holds.values())].join("\n"));
   if (!b.blocked) {
-    if (operational.tgMoved || operational.telegram.readiness === "finish setup") parts.unshift("Use /bot-config to connect Telegram.");
+    if (operational.tgMoved || operational.telegram.readiness === "finish setup") parts.unshift("Use /bot to connect Telegram.");
     if (operational.github.readiness === "paused" || operational.telegram.readiness === "paused" || operational.discord.readiness === "paused" ||
         operational.slack.readiness === "paused") parts.unshift("Use /bot to resume paused listeners.");
   }

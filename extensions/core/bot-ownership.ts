@@ -119,12 +119,12 @@ export class BotRegistry {
   readonly #validId: (id: unknown) => boolean;
   readonly #pathId: (id: string) => boolean;
 
-  constructor(agentDir: string, provider: 'telegram' | 'discord' | 'slack', validId: (id: unknown) => boolean) {
+  constructor(agentDir: string, provider: 'telegram' | 'discord' | 'slack' | 'github', validId: (id: unknown) => boolean) {
     this.#base = join(agentDir, 'pi-bots');
     this.root = join(this.#base, provider);
     this.#validId = validId;
     // Numeric registries discover even out-of-range IDs so damaged assignments fail closed.
-    this.#pathId = provider === 'slack' ? validId : id => /^[1-9]\d*$/.test(id);
+    this.#pathId = provider === 'slack' || provider === 'github' ? validId : id => /^[1-9]\d*$/.test(id);
   }
 
   read(name: string, configuration = false) {
@@ -241,9 +241,10 @@ export class BotRegistry {
   }
 
   /** Verify the old operation stopped, or hold the matching session writer for reconnect. Registry recovery requires all profile writers stopped. */
-  recoverLock(observed: BotLockInfo, owner?: BotOwner): void {
+  recoverLock(observed: BotLockInfo, owner?: BotOwner, fence?: () => void): void {
     const { name, nonce: key } = observed;
     const recover = () => {
+      fence?.();
       if (owner && (!name.startsWith('runtime-') || !matchesBotOwner(this.reservation(name.slice(8)), owner))) {
         throw new BotOwnershipError('Bot assignment changed. Select the bot again.');
       }

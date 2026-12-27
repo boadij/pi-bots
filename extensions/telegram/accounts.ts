@@ -383,7 +383,7 @@ export class TelegramAccounts {
   #bindingLock(botId: string, owner: TelegramOwner) {
     const expected = ownerOf(owner);
     const stillOwned = () => matchesTelegramOwner(this.reservation(botId), expected);
-    if (!stillOwned()) throw new TelegramOwnershipError('Telegram bot was moved or disconnected. Choose a bot in /bot-config.');
+    if (!stillOwned()) throw new TelegramOwnershipError('Telegram bot was moved or disconnected. Choose a bot in /bot.');
     const lock = this.#store.operationLock('runtime-' + botId, stillOwned);
     TelegramAccounts.#agents.set(lock, { root: this.#store.root, botId, fence: lock.fence });
     return lock;

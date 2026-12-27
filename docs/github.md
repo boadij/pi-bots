@@ -8,15 +8,13 @@ Use GitHub issues, pull requests and Discussions to talk to a Pi session. No Git
 
 Authenticate [GitHub CLI](https://cli.github.com/) and open a saved Pi session in your repository.
 
-```text
-/bot @reviewer
-```
+Open `/bot` → **GitHub**, set the handle to `@reviewer`, and choose **Save & connect**.
 
 From your authorized GitHub account, post a **new** comment: `@reviewer Review this change and reply here.`
 
 First setup verifies the selected account, resolves the handle (explicit value, profile default or verified bot login), discovers the repository and authorizes the verified normal CLI identity. If the normal identity cannot be verified, select senders explicitly.
 
-Bare `/bot` resumes configured eligible listeners independently; with neither configured it initializes GitHub. `/bot <handle>` affects only GitHub; repeating the unchanged active handle is a no-op. Discovery continues after activation, starting at the next whole second rather than reading historical messages. Polling defaults to 30 seconds; nested reviews and Discussions target five-minute scans. Neither is a delivery deadline.
+Open `/bot` → **GitHub** and choose **Connect bot** or **Resume bot**. Set the handle in settings, not as a command argument. Discovery continues after activation, starting at the next whole second rather than reading historical messages. Polling defaults to 30 seconds; nested reviews and Discussions target five-minute scans. Neither is a delivery deadline.
 
 ## Addressing rules
 
@@ -43,9 +41,9 @@ The verified original target Markdown and event actor form the provenance. React
 
 ## Configuration and reception windows
 
-Open `/bot-config` → **GitHub**. The first action is **Connect bot**, **Pause bot** or **Resume bot**. With no edits, Escape goes back without starting the bot.
+Open `/bot` → **GitHub**. The first action is **Connect bot**, **Pause bot** or **Resume bot**. With no edits, Escape goes back without starting the bot.
 
-After editing, choose **Save & connect** to apply the first bot configuration or **Save changes** to update an existing bot or just the defaults. Saving only defaults never connects a bot. A paused bot stays paused. At the top level, selecting the save action or pressing Escape validates the edits and returns to the provider list on success. Within a field, Escape cancels that edit; within a category, it goes back.
+After editing, choose **Save & connect** to apply the first bot configuration or **Save changes** to update an existing bot or just the defaults. Saving only defaults never connects a bot. A paused bot stays paused. Only the save action applies edits. Escape exits without applying the draft. Within a field, Escape cancels that edit; within a category, it goes back.
 
 If saving fails, the editor shows the error and keeps unapplied edits. If the bot settings were applied but the defaults failed to save, **Save changes** retries only the defaults. **Discard changes** abandons unsaved edits.
 
@@ -67,9 +65,21 @@ For selected **Allowed conversations**, paste one or more root URLs separated by
 
 Omit comment links and fragments. URLs must belong to allowed repositories and do not authorize a repository. Scope matches verified repository ID, thread type and number. If you remove a referenced repository, replace the selection or explicitly allow all conversations in the remaining repositories. Blank or invalid input never clears it.
 
-A new handle starts a new discovery window; newly added/re-added scope begins fresh, continuously eligible scope preserves its cutoff. Accepted pending work follows current eligibility. **Disconnect bot** discards unsaved edits and removes this session’s GitHub settings. It keeps CLI credentials, saved defaults and history.
+## Saved bots, assignments and recovery
 
-On a deliberate in-process session switch ([rules](behavior.md#session-switches)), the configured GitHub binding follows once under both inbox writers: the destination first saves a non-runnable incoming move marker, the source atomically detaches with a matching outgoing marker, and the destination completes with a fresh reception window — no checkpoints, reaction tracking or history transfer, and no scope widening. A directory change additionally requires the destination checkout's verified repository to be among the configured repositories and the account identity to still match; otherwise GitHub stays behind with a local explanation. If the switch is interrupted, startup repair from either session resolves the markers only under both writers (discard an uncommitted preparation, finish a paired detached move after revalidation, or clean up a completed move's source marker — already-clean is success, and the destination then retires its completion receipt). Completion receipts fingerprint identity only (account, handle, repositories), so pause/reconfigure touches cannot destroy proof, and an onward move first cleans up the earlier source still holding its marker. If the destination transcript was never saved, reopening the source restores the original scope with a fresh cutoff and invalidates the preparation under both writers, so a delayed destination cannot activate the same binding afterward; a saved destination transcript instead holds for normal destination repair. Returning directly to the earlier source reuses its held writer to settle the receipt. Disconnecting GitHub, or changing its account/handle/repositories while it still carries a completion receipt, first settles the earlier source cleanup under both writers and defers only that operation with an explanation when cleanup is busy or mismatched, so the receipt is never destroyed by a settings change. Crash recovery of a stale destination writer lock is bounded the same way: only the exact validated peer of an unfinished move, only after explicit confirmation for that specific peer, when the observed lock owner verifiably is not running and the lock is unchanged — declining leaves the lock intact, and live or changed peers are never recovered. Busy or changed evidence holds GitHub with a /bot-status explanation instead of replaying. Session-independent reusable GitHub configuration remains [#147](https://github.com/boadij/pi-bots/issues/147) itself, not part of this change.
+A saved bot has a profile-local ID, a display name (defaulting to its handle), a verified CLI account selector and policy. Two saved bots can share the same name, handle, account and scope without sharing identity. Choose a saved registration or **Create bot** in /bot → GitHub. Defaults seed creation only. Opening or escaping settings never connects, resumes or saves a draft.
+
+One GitHub assignment per session and one session owner per saved bot are enforced within the profile. **Pause bot** keeps ownership; **Disconnect bot** releases ownership but keeps the saved bot and session history. To reuse a bot assigned elsewhere, disconnect it in that session first. **Remove saved bot** is a separate confirmed action; it does not delete CLI credentials, defaults or history. Pause survives ordinary policy edits. A fresh assignment grants fresh reception and context, not another bot’s pending requests, context, replies, or delivery feedback. Returning to the same bot in the same session does not reset feedback attempts or replay completed actions.
+
+Legacy session bindings are adopted on reopen after old moves are repaired. Adoption preserves the existing pause state, policy and grants without retagging history. Legacy evidence is eligible only with continuity in its adopting session under the existing checks. Ambiguous history is retained but held. New registry projections and recovery fields are not readable by versions that only support legacy bindings; back up your profile and session inbox before upgrading. An absent or damaged registered bot is held, not recreated.
+
+A deliberate [session switch](behavior.md#session-switches) moves an eligible owner under both session writers, with a non-runnable preparation before detach and a fresh destination assignment. History does not move. A qualified registered destination wins, even paused. Reopening with unfinished ownership evidence repairs only exact pairs; if the destination transcript never existed, the source must record its reclaim decision and regain its exact owner before it can run again. A delayed destination cannot finish a reclaimed transfer.
+
+### Stranded registry lock
+
+Use /bot-status to inspect a GitHub-only hold. A busy registry is not necessarily stranded. Only if you independently verified the old operation has stopped, quiesced **all** profile writers and excluded competing recovery, use /bot → GitHub → **Release registry lock**. Check the displayed PID; PID, age, timeout or possession of a session writer alone is not proof. Declining, cancellation, a live or unverifiable PID, or damaged or changed lock evidence leaves the lock untouched. This does not release a session writer or GitHub runtime operation lock.
+
+After release, reopen the affected session. Unlock does not change any bot owner, adoption intent, or move/reclaim marker, does not pick a winner, and starts no bot. Normal recovery reacquires the lock, rechecks exact evidence and, for moves, takes both session writers. A missing, conflicting or damaged registration may still require intervention. Do not retry externally submitted work just to repair local evidence.
 
 ### Settings saves and account identity
 
@@ -80,6 +90,12 @@ Pi Bots does not store GitHub tokens, switch the normal CLI account or change or
 Resume verifies the saved identity without silent fallback. Missing/changed identity can pause reception. Intentionally replace it through settings (confirm a changed identity under the same selector). Invalid replacement candidates leave healthy listeners alone. Switching retains pending history, authorization and reply ownership; verified account changes reset discovery/reaction checkpoints within existing eligibility windows.
 
 **Defaults for new bots** stores concrete profile preferences in `<agent-dir>/pi-bots/settings.json`. Clear the handle to derive it from verified login. **Use default on save** copies the draft's proposed default, not a live link. Saving preferences does not change existing bots. Named defaults are independently verified; binding and preference saves are not atomic and concurrent preference saves may race. Retry an unapplied preference separately.
+
+A stranded **bot operation** lock is separate. With the matching session writer and assignment, /bot → GitHub can offer **Release stopped GitHub operation** for that bot. Independently verify the operation stopped before confirming. Pi refuses live, unverifiable or changed evidence, and rechecks the owner and lock together. Reopen to retry; this does not release the registry lock or change ownership.
+
+If a switch was interrupted before the target took ownership, Pi discards its preparation only when the old owner or the empty slot can be verified. If ownership already transferred, use **Finish setup**; the former owner cannot resume. After a release-before-claim interruption, clear the disconnected projection and connect explicitly. Conflicting evidence stays held.
+
+Short registry contention pauses GitHub operations while authority is unavailable. The same polling generation rechecks with bounded backoff; a stopped or replaced generation does not retry. Fresh transfers keep the context preference but issue a new grant; ordinary edits that preserve consent retain the existing grant.
 
 ## GitHub conversation context
 

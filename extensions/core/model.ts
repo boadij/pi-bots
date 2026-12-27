@@ -3,7 +3,7 @@ import type { DiscordRecord, DiscordReply, DiscordBinding } from "../discord/mod
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type { TelegramRecord, TelegramReply, TelegramBinding } from "../telegram/model.ts";
-import type { ReactionTarget, GitHubRecord, GitHubBinding, GitHubMoveMarker, GitHubReply } from "../github/model.ts";
+import type { ReactionTarget, GitHubRecord, GitHubBinding, GitHubMoveMarker, GitHubReply, GitHubAdoption } from "../github/model.ts";
 
 export class ConfigError extends Error {}
 
@@ -39,6 +39,8 @@ export type ProviderState = SessionHistory & {
   slack?: SlackBinding;
   slackStages?: Record<string, SlackStage>;
   githubMove?: GitHubMoveMarker;
+  githubAdoption?: GitHubAdoption;
+  githubSetup?: GitHubBinding;
 };
 // Normalized but not yet verified; never part of delivery or publication history.
 export type SlackStage = {

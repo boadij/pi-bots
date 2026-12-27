@@ -832,6 +832,31 @@ test("GitHub save applies writes without starting the lifecycle; only pending pr
   assert.equal(saves, 2);
 });
 
+test("saved GitHub settings keep lifecycle first and separate switch, remove and disconnect on resize", async () => {
+  const { ctx, draft, controller } = fixture([component => {
+    const screen = () => stripVTControlCharacters(component.render(33).join(" "));
+    assert.match(screen(), /Pause bot/);
+    keys(up)(component);
+    assert.match(screen(), /Disconnect bot/);
+    keys(up)(component);
+    assert.match(screen(), /Remove saved bot/);
+    keys(up)(component);
+    assert.match(screen(), /Switch bot/);
+    assert.match(stripVTControlCharacters(component.render(80).join(" ")), /Switch bot/);
+    assert.match(screen(), /Switch bot/);
+    keys(enter)(component);
+  }], [], 15);
+  let switched = false;
+  await editSettings(ctx, draft, {
+    signal: controller.signal, listAccounts: async () => assert.fail("no account lookup"), namedBot: true,
+    save: async () => assert.fail("switch cannot save a draft"),
+    lifecycle: { label: () => "Pause bot", saveStarts: () => false, run: async () => assert.fail("not selected") },
+    switchBot: async () => { switched = true; return true; },
+    removeSaved: async () => assert.fail("not selected"), remove: async () => assert.fail("not selected"),
+  });
+  assert.equal(switched, true);
+});
+
 test("GitHub removal is a direct settings action and cancellation leaves the editor open", async () => {
   const { ctx, draft, controller } = fixture([component => {
     keys(up)(component);

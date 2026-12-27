@@ -44,7 +44,7 @@ Provider-specific failures do not normally stop the other receiver, but
 shared storage failure fences both. Version 6 is an intentional hard cutover:
 older inbox formats are rejected without rewriting or deleting them, and no
 compatibility readers or migration adapters are retained. Explicitly starting
-fresh through `/bot-config` archives only the incompatible session inbox under
+fresh through the bot settings command archives only the incompatible session inbox under
 exclusive ownership and permits reconfiguration in the same Pi session; only
 current-format history is available to the extension. Assignment IDs and semantic artifact filenames
 are required, and all GitHub actions use the same continuously authorized
