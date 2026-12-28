@@ -8,7 +8,7 @@ Use GitHub issues, pull requests and Discussions to talk to a Pi session. No Git
 
 Authenticate [GitHub CLI](https://cli.github.com/) and open a saved Pi session in your repository.
 
-Open `/bot` → **GitHub**, set the handle to `@reviewer`, and choose **Save & connect**.
+Open `/bot-github` (or `/bot` → **GitHub**), set the handle to `@reviewer`, and choose **Save & connect**.
 
 From your authorized GitHub account, post a **new** comment: `@reviewer Review this change and reply here.`
 

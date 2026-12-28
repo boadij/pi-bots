@@ -6,7 +6,7 @@ Chat with your Pi agent privately or in groups, share files, choose options and 
 
 ## Setup and controls
 
-1. Open `/bot` → **Telegram**. Select a registered bot, choose **Create bot** or use **Import bot** with a BotFather token.
+1. Open `/bot-telegram` (or `/bot` → **Telegram**). Select a registered bot, choose **Create bot** or use **Import bot** with a BotFather token.
 2. For an available registered bot, choose **Connect bot**. Creation and import continue automatically. If there is no usable access, open the pairing link in Telegram, press Start and confirm the observed human and chat IDs in Pi. The link is single-use, expires in five minutes and does not deliver a request. Managed creation can confirm the bot and previously paired creator instead.
 3. Message the bot privately, or [add it to a group](#group-conversations) after reviewing the disclosure below. Initial operator confirmation includes group participation and [activity disclosure](#activity-indicators). Private communication must be initiated by the operator.
 
