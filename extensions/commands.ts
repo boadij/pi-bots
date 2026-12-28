@@ -9,7 +9,7 @@ import { discordSettings, type DiscordLifecycleFactory } from "./discord/setting
 import { discordFiles, discordReference } from "./discord/model.ts";
 import { slackFiles } from "./slack/model.ts";
 import { slackSettings } from "./slack/settings.ts";
-import { isSlackRecord, isDiscordRecord, isTelegramRecord, samePersistedValue, type GitHubState, type ProviderRecord, ConfigError } from "./core/model.ts";
+import { isSlackRecord, isDiscordRecord, isTelegramRecord, samePersistedValue, type GitHubState, type ProviderId, type ProviderRecord, ConfigError } from "./core/model.ts";
 import { telegramFiles, telegramReference } from "./telegram/model.ts";
 import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
@@ -154,7 +154,7 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
 
 export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinator, openSettings: typeof editSettings, selectAction: typeof selectSettingsAction,
   discord?: DiscordLifecycleFactory) {
-  async function execute(op: BotOperation, args: string, ctx: ExtensionContext): Promise<void> {
+  async function execute(op: BotOperation, args: string, ctx: ExtensionContext, initialProvider?: ProviderId): Promise<void> {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
     const arg = args.trim();
@@ -270,9 +270,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       // A replaced configuration may have cancelled a paused-for-edit receiver.
       if (replaced && op === "menu" && b.state?.telegram?.active) startTelegram(b);
       const profile = coordinator.agentDir();
-      let selectedProvider: string | undefined;
-      for (;;) {
-        guard();
+      const pickProvider = (selectedProvider?: string) => {
         const github = githubState(b);
         const telegram = b.state?.telegram;
         const dc = b.state?.discord;
@@ -288,12 +286,18 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
               !telegram.activatedAt ? name + " · Finish setup" : bindingLabel(name, telegram.active);
           } catch { telegramLabel = "Attention required"; }
         }
-        const provider = await selectAction(ctx, signal, "Pi Bots settings · " + botVersion, [
+        return selectAction(ctx, signal, "Pi Bots settings · " + botVersion, [
           { id: "github", label: "GitHub", value: (github ? bindingLabel(github.github.config.handle, github.github.active) : "Not connected") + " ›" },
           { id: "telegram", label: "Telegram", value: telegramLabel + " ›" },
           ...(discord ? [{ id: "discord", label: "Discord", value: (dc ? bindingLabel(discordBotLabel(b, dc.config.botId), dc.active) : "Not connected") + " ›" }] : []),
           { id: "slack", label: "Slack", value: (slack ? bindingLabel(slackBotLabel(b, slack.config), slack.active) : "Not connected") + " ›" },
         ], selectedProvider ?? (github ? "github" : telegram ? "telegram" : b.state?.discord ? "discord" : b.state?.slack ? "slack" : undefined));
+      };
+      let selectedProvider: string | undefined;
+      for (;;) {
+        guard();
+        const provider = initialProvider ?? await pickProvider(selectedProvider);
+        initialProvider = undefined;
         guard();
         selectedProvider = provider;
         if (provider === "slack") {
@@ -581,12 +585,14 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
     }
   }
 
-  const commands: [string, BotOperation, string][] = [
-    ["bot", "menu", "Manage bots"],
-    ["bot-status", "status", "Show bot status, inspect messages and review uncertain sends"],
-    ["bot-stop", "stop", "Pause all configured bots"],
-  ];
-  for (const [name, op, description] of commands) {
-    pi.registerCommand(name, { description, handler: (args, ctx) => execute(op, args, ctx) });
+  function register(name: string, op: BotOperation, description: string, provider?: ProviderId) {
+    pi.registerCommand(name, { description, handler: (args, ctx) => execute(op, args, ctx, provider) });
   }
+  register("bot", "menu", "Manage bots");
+  register("bot-status", "status", "Show bot status, inspect messages and review uncertain sends");
+  register("bot-stop", "stop", "Pause all configured bots");
+  register("bot-github", "menu", "Set up or manage GitHub bots", "github");
+  register("bot-telegram", "menu", "Set up or manage Telegram bots", "telegram");
+  if (discord) register("bot-discord", "menu", "Set up or manage Discord bots", "discord");
+  register("bot-slack", "menu", "Set up or manage Slack bots", "slack");
 }

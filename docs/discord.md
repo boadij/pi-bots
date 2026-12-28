@@ -7,7 +7,7 @@ Talk to a saved Pi session in a direct message, server channel or thread. Use on
 ## Setup
 
 1. In the [Discord Developer Portal](https://discord.com/developers/applications), create an application and open **Bot**. Enable **Message Content Intent** for full conversations (Discord approval may be required). Leave **Interactions Endpoint URL** unset so button clicks reach the Gateway.
-2. In Pi, open `/bot` → **Discord** → **Import bot**. Enter the **bot token** in the secret prompt, not a user token, application ID or client secret. Never put tokens in chat or model input. You can also select an existing registration.
+2. In Pi, open `/bot-discord` (or `/bot` → **Discord**) → **Import bot**. Enter the **bot token** in the secret prompt, not a user token, application ID or client secret. Never put tokens in chat or model input. You can also select an existing registration.
 3. If necessary, choose **Server missing?**, use the installation link and refresh the server list. Have someone authorized to install the bot complete this step. If you need a shared server to DM the bot, install it first.
 4. Check the proposed operator. Pi can suggest the individual application owner; team membership does not authorize anyone. If prompted, send the displayed one-time code to the bot **by DM** from your own account. To use a different operator, verify that account before first authorization.
 5. Choose **Direct messages** for the operator's private chat, or select a server, conversation and [reception mode](#who-can-reach-pi). Review the bot, operator, destination and permissions before confirming. Verifying a DM alone does not subscribe it.

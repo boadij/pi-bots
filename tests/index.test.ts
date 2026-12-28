@@ -197,7 +197,7 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
       }
     };
     return {
-      file, inbox, entries, projectedMessages, selections, selectionTitles, values, confirmations, confirmationTitles, confirmationMessages, telegramWaits, cancelTelegramWaits, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
+      file, inbox, entries, projectedMessages, edits, selections, selectionTitles, values, confirmations, confirmationTitles, confirmationMessages, telegramWaits, cancelTelegramWaits, edited, notifications, statuses, autocompleteProviders, setIdle: (value: boolean) => { idle = value; }, observeState, state: async () => {
         const observed = await observeState();
         return hasGitHub(observed) ? observed as GitHubTestState : undefined;
       },
@@ -513,11 +513,28 @@ test("bot commands use native autocomplete and reject menu arguments without ope
   const h = await harness(t);
   const s = h.session("autocomplete");
   await s.start();
-  assert.deepEqual(h.commands(), ["bot", "bot-status", "bot-stop"]);
+  assert.deepEqual(h.commands(), ["bot", "bot-status", "bot-stop", "bot-github", "bot-telegram", "bot-discord", "bot-slack"]);
   assert.equal(s.autocompleteProviders.length, 0);
-  await s.command("bot", "@manager");
-  assert.match(s.notifications.at(-1) ?? "", /takes no arguments/);
+  for (const command of ["bot", "bot-github"]) {
+    await s.command(command, "@manager");
+    assert.match(s.notifications.pop() ?? "", /takes no arguments/);
+  }
   assert.deepEqual(s.selectionTitles, []);
+  assert.equal(h.pinCalls(), 0);
+});
+
+test("provider shortcuts skip only the first picker before setup", async t => {
+  const h = await harness(t);
+  const s = h.session("shortcuts");
+  await s.start();
+  for (const provider of ["GitHub", "Telegram", "Discord", "Slack"]) {
+    if (provider === "GitHub") s.edits.push(async () => { s.selectionTitles.push("GitHub draft"); });
+    await s.command("bot-" + provider.toLowerCase());
+    assert.match(s.selectionTitles.shift() ?? "", new RegExp(provider));
+    assert.equal(s.selectionTitles.shift(), "Pi Bots settings · " + botVersion);
+    assert.deepEqual(s.selectionTitles, []);
+    assert.equal(await s.observeState(), undefined);
+  }
   assert.equal(h.pinCalls(), 0);
 });
 
@@ -753,7 +770,9 @@ test("opening configuration without saving never connects or changes paused stat
   await s.inbox.saveState(saved);
   await s.start();
   const adopted = await s.state();
-  await s.command("bot"); // No save is requested.
+  await s.command("bot");
+  assert.match(s.selectionTitles.shift() ?? "", /^Pi Bots settings/);
+  await s.command("bot-github"); // No save is requested.
   assert.equal(h.pinCalls(), 0);
   assert.deepEqual(await s.state(), adopted);
 });
