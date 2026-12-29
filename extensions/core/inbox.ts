@@ -760,6 +760,7 @@ export class Inbox {
 
   private async checkTelegram(state: TelegramState, message: TelegramRequest | TelegramIncoming, usernames: readonly string[]) {
     const { body, referenceBody, attachment: file, protectedContent, ...source }: TelegramRequest | (TelegramIncoming & { protectedContent?: never }) = message;
+    if ("sharedAssignmentId" in source) throw new Error("Unexpected Telegram assignment evidence");
     if ((file !== undefined && !validTelegramFile(file)) || (protectedContent !== undefined && (!file || protectedContent !== true)) ||
       (!isTelegramInteraction(source) && source.reference?.attachment !== undefined && source.reference.attachment !== "unavailable")) {
       throw new Error("Invalid Telegram attachment");
@@ -828,6 +829,7 @@ export class Inbox {
       validateTelegramIncoming(source, body, referenceBody);
     }
     const telegram = state.telegram;
+    if (telegram.config.privateTopicId !== undefined && !source.callback) source.sharedAssignmentId = telegram.config.assignmentId;
     const { target, senderId, addressing } = source;
     const next = source.context ? { ...state, telegram: { ...telegram, config: observeTelegram(telegram.config, {
       chatId: target.chatId, senderId, triggeredAt: source.triggeredAt, context: source.context,

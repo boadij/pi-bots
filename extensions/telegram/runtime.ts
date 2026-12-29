@@ -993,7 +993,8 @@ async function pauseUnverifiedTopic(b: SessionRuntime, scope: TopicScope) {
 
 export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
   if (!isTelegramRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
-      !matchesTelegramBinding(r.source, state.telegram)) return r;
+      !(state.telegram.config.privateTopicId === undefined ? matchesTelegramBinding(r.source, state.telegram) :
+        matchesTelegramDelivery(r, state.telegram, []))) return r;
   // Receipt reconciliation can precede Telegram verification at session startup.
   // Queue only the durable receipt intent; actual feedback still requires live
   // account ownership and full current addressing/username validation.

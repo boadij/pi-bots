@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { digest, type TelegramState } from "../extensions/core/model.ts";
-import { matchesTelegramReception, resolveTelegramCallback, resolveTelegramDestination,
+import { Inbox } from "../extensions/core/inbox.ts";
+import { digest, hasTelegram, isTelegramRecord, type TelegramState } from "../extensions/core/model.ts";
+import { matchesTelegramDelivery, matchesTelegramReception, resolveTelegramCallback, resolveTelegramDestination,
   telegramKeyboardMarkup, validTelegramReply, validateTelegramBinding } from "../extensions/telegram/model.ts";
 import { decodeTelegramUpdate, normalizeTelegramMessage, TelegramClient, telegramTopicColors } from "../extensions/telegram/telegram.ts";
 
@@ -135,6 +139,53 @@ test("private assignments require native thread evidence and the exact standalon
   for (const suffix of ["0", "1", "102", "101:27", "102:28", "0:28"]) assert.equal(resolve(suffix), undefined);
   assert.equal(validTelegramReply(publication, "send"), true);
   assert.equal(validTelegramReply({ ...publication, result: { ...result, topicId: 102 } }, "send"), false);
+});
+
+test("pending private messages retain their admitting assignment across pause but not reconnect", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-assignment-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inbox = new Inbox(dir, state.sessionId, undefined);
+  const a = { ...structuredClone(state), replies: {} };
+  await inbox.saveState(a);
+  const identity = await fixture({ ...bot, username: "test_bot", can_join_groups: true, can_read_all_group_messages: false,
+    has_topics_enabled: true }).getMe();
+  const request = (id: number) => {
+    const update = decodeTelegramUpdate({ update_id: id, message: { ...message, message_id: id, from: human, text: "hello" } });
+    assert.equal(update.kind, "message");
+    return normalizeTelegramMessage(identity, update.message)!;
+  };
+  const old = request(27);
+  const anchor = "telegram:710:42:101:27";
+  await assert.rejects(inbox.acceptTelegram(a, { ...old, sharedAssignmentId: assignmentId }, []), /assignment evidence/);
+  assert.equal(await inbox.acceptTelegram(a, old, []), "accepted");
+  await inbox.saveState({ ...a, telegram: { ...a.telegram, active: false } });
+  a.telegram.config.writesEnabled = false;
+  await inbox.saveState(a);
+  const pending = a.messages[old.id];
+  assert.ok(isTelegramRecord(pending));
+  assert.equal(matchesTelegramDelivery(pending, a.telegram, []), true);
+  assert.equal(matchesTelegramDelivery({ ...pending, source: { ...pending.source, sharedAssignmentId: undefined } }, a.telegram, []), false);
+  await inbox.saveState({ ...a, telegram: undefined });
+  // Telegram's native date is beyond both host cutoffs.
+  const cutoff = new Date(message.date * 1000 - 500).toISOString();
+  await inbox.saveState({ ...a, telegram: { ...a.telegram, activatedAt: cutoff, config: { ...a.telegram.config,
+    writesEnabled: true, assignmentId: "e502baf1-46cf-463e-a988-66b954807692", chats: { "42": cutoff }, senders: { "42": cutoff } } } });
+  const b = await inbox.loadState();
+  assert.ok(hasTelegram(b));
+  assert.equal(await inbox.acceptTelegram(b, old, []), "duplicate");
+  const prior = b.messages[old.id];
+  assert.ok(isTelegramRecord(prior));
+  assert.equal(prior.status, "pending");
+  assert.equal(await inbox.readArtifact(prior), "hello");
+  assert.equal(prior.source.sharedAssignmentId, assignmentId);
+  assert.equal(matchesTelegramDelivery(prior, b.telegram, []), false);
+  assert.equal(resolveTelegramDestination(b, anchor), undefined);
+  const fresh = request(29);
+  assert.equal(await inbox.acceptTelegram(b, fresh, []), "accepted");
+  const current = b.messages[fresh.id];
+  assert.ok(isTelegramRecord(current));
+  assert.equal(matchesTelegramDelivery(current, b.telegram, []), true);
+  assert.deepEqual(resolveTelegramDestination(b, "telegram:710:42:101:29"), fresh.target);
 });
 
 test("only an accessible matching standalone-origin keyboard resolves after staged callback replay", () => {

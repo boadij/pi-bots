@@ -114,6 +114,8 @@ export type TelegramReferenceContext = TelegramExternalReference | {
 export type TelegramReaction = Pick<TelegramReactionInput, "updateId" | "old" | "next"> & { contentAvailable: boolean };
 export type TelegramAddressing = { kind: "private" | "reply" | "reaction" | "callback" | "unaddressed" } | { kind: "username"; username: string };
 export type TelegramSource = {
+  /** Local admission evidence for ordinary shared messages, never native identity. */
+  sharedAssignmentId?: string;
   provider: "telegram";
   id: string;
   target: TelegramTarget;
@@ -561,10 +563,12 @@ export function isTelegramInteraction(source: TelegramSource): boolean {
 }
 
 export function validTelegramSource(v: unknown, id: string): v is TelegramSource {
-  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "senderBot", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction", "callback", "conversationTopic", "attachment", "forwardedFrom") ||
+  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "senderBot", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction", "callback", "conversationTopic", "attachment", "forwardedFrom", "sharedAssignmentId") ||
     v.provider !== "telegram" || !validTelegramTarget(v.target) || v.id !== id ||
     !telegramId(v.senderId) || v.senderId === v.target.botId || !timestamp(v.triggeredAt) ||
     (v.format !== "text" && v.format !== "rich") || !object(v.addressing)) return false;
+  if ("sharedAssignmentId" in v && (!validAssignment(v.sharedAssignmentId) || v.addressing.kind !== "private" ||
+    !v.target.topicId || v.conversationTopic !== String(v.target.topicId))) return false;
   if (v.senderBot !== undefined && (v.senderBot !== true || !v.target.chatId.startsWith("-") ||
     v.addressing.kind === "private" || v.addressing.kind === "reaction")) return false;
   if (v.context !== undefined && !validTelegramContext(v.context, v.target)) return false;
@@ -796,6 +800,8 @@ function matchesTelegramScope(source: TelegramAddressed, state: TelegramBinding,
 }
 
 export function matchesTelegramDelivery(record: TelegramRecord, state: TelegramBinding, usernames: readonly string[]): boolean {
+  if (!record.source.callback && record.source.sharedAssignmentId !==
+    (state.config.privateTopicId === undefined ? undefined : state.config.assignmentId)) return false;
   return matchesTelegramScope(record.source, state, usernames, "delivery");
 }
 function withinTelegramWindow(source: Pick<TelegramAddressed, "target" | "senderId" | "senderBot" | "triggeredAt">, state: TelegramBinding): boolean {
@@ -1076,7 +1082,7 @@ function conflictingReference(a: TelegramReferenceContext, b: TelegramReferenceC
 export function validateTelegramDuplicate(source: TelegramSource, prior: ProviderRecord, file?: TelegramFile): asserts prior is TelegramRecord {
   const { context: _context, reference, attachment, ...identity } = source;
   if (!isTelegramRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
-  const { context: _priorContext, reference: priorReference, attachment: previous, ...priorIdentity } = prior.source;
+  const { sharedAssignmentId: _assignment, context: _priorContext, reference: priorReference, attachment: previous, ...priorIdentity } = prior.source;
   if (identity.callback && priorIdentity.callback) {
     // Neither local observation time nor the transport offset identifies a selection.
     identity.triggeredAt = priorIdentity.triggeredAt;
