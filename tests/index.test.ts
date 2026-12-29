@@ -4403,6 +4403,114 @@ test("Telegram startup under another runtime owner does not recover its publishi
   } finally { await writer.close(); await lock.close(); }
 });
 
+test("shared Telegram destination survives unreadable source and does not displace dedicated on return", async t => {
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const method = url.pathname.split("/")[2];
+    if (method === "getMe") return telegramOk(url.pathname.includes("bot711:") ?
+      { ...telegramBot, id: 711, username: "Shared_bot", has_topics_enabled: true } : telegramBot);
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    if (method === "getUpdates") return untilAborted(init!.signal!);
+    return telegramOk(true);
+  };
+  const h = await harness(t, undefined, undefined, undefined, undefined, undefined, undefined, transport);
+  const accounts = new TelegramAccounts(h.dir, transport);
+  const dedicated = h.session("dedicated");
+  const shared = h.session("shared");
+  for (const [id, file] of [["dedicated", dedicated.file], ["shared", shared.file]]) {
+    await writeFile(file, JSON.stringify({ type: "session", id }) + "\n" + JSON.stringify(userEntry("saved")) + "\n");
+  }
+  await seedTelegram(dedicated.inbox, "dedicated", dedicated.file, accounts);
+  await accounts.importToken("711:synthetic_telegram_token", { mode: "shared" });
+  const { topics } = accounts;
+  await topics.pair(topics.snapshot("711"), "42", () => true);
+  const target = topics.snapshot("711");
+  const transition = { session: { sessionId: "shared", sessionFile: shared.file }, fence: () => true };
+  const link = await topics.prepare(target, transition, "Shared", {
+    verify: async () => {}, create: async () => ({ topicId: 101 }),
+  });
+  const scope = await topics.activate(target, transition, link);
+  await dedicated.start();
+  await dedicated.shutdown({ reason: "resume", targetSessionFile: shared.file });
+  const path = join(h.dir, "pi-bots", "sessions", "dedicated", "state.json");
+  const saved = await readFile(path, "utf8");
+  await writeFile(path, "{broken");
+  await shared.start({ reason: "resume", previousSessionFile: dedicated.file });
+  assert.ok(shared.notifications.some(n => n.includes("source state unavailable") && n.includes("/resume dedicated")));
+  assert.equal((await shared.observeState())?.telegram?.config.assignmentId, scope.assignmentId);
+  await writeFile(path, saved);
+  await shared.shutdown({ reason: "resume", targetSessionFile: dedicated.file });
+  await dedicated.start({ reason: "resume", previousSessionFile: shared.file });
+  assert.ok(dedicated.notifications.some(n => n.includes("destination wins")));
+  assert.equal((await dedicated.observeState())?.telegram?.config.assignmentId, accounts.reservation("710")?.assignmentId);
+  assert.equal(topics.snapshot("711").links.length, 1);
+});
+
+test("shared Telegram holds stale switch authority and repairs paused or retired projections on reopen", async t => {
+  const creations: string[] = [];
+  const transport: typeof fetch = async (input, init) => {
+    const method = new URL(String(input)).pathname.split("/")[2];
+    if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    if (method === "getUpdates") return untilAborted(init!.signal!);
+    creations.push(method);
+    return assert.fail("Unexpected Telegram mutation: " + method);
+  };
+  const h = await harness(t, undefined, undefined, undefined, undefined, undefined, undefined, transport);
+  const accounts = new TelegramAccounts(h.dir, transport);
+  const { topics } = accounts;
+  await accounts.importToken(telegramToken, { mode: "shared" });
+  await topics.pair(topics.snapshot("710"), "42", () => true);
+  const saved = (file: string, id: string) => writeFile(file, JSON.stringify({ type: "session", id }) + "\n" +
+    JSON.stringify(userEntry("local prompt")) + "\n");
+  const parent = h.session("parent");
+  await saved(parent.file, "parent");
+  const transition = { session: { sessionId: "parent", sessionFile: parent.file }, fence: () => true };
+  const snapshot = topics.snapshot("710");
+  const link = await topics.prepare(snapshot, transition, "Parent", {
+    verify: async () => {}, create: async () => ({ topicId: 101 }),
+  });
+  const original = await topics.activate(snapshot, transition, link);
+  // A held credential permits local inspection under the writer, never
+  // reconstruction of an active binding from local evidence alone.
+  const credential = join(h.dir, "pi-bots", "telegram", "account-710");
+  const raw = await readFile(credential, "utf8");
+  await writeFile(credential, JSON.stringify({ ...JSON.parse(raw), needsAttention: true }));
+  await parent.start();
+  assert.equal(await parent.observeState(), undefined);
+  await assert.rejects(parent.inbox.claimWriter(), /owns this session/);
+  await parent.shutdown();
+  await writeFile(credential, raw);
+  // Simulate exit after registry activation but before the inbox projection.
+  await parent.start();
+  assert.equal((await parent.observeState())?.telegram?.config.assignmentId, original.assignmentId);
+  const child = h.session("child");
+  await parent.shutdown({ reason: "new", targetSessionFile: child.file });
+  await child.start({ reason: "new", previousSessionFile: parent.file });
+  await saved(child.file, "wrong-id");
+  await child.messageEnded("user");
+  assert.deepEqual(creations, []);
+  const paused = await topics.update(original, { paused: true }, () => true);
+  await saved(child.file, "child");
+  await child.settled();
+  await waitFor(() => child.notifications.some(message => message.includes("Could not connect")));
+  assert.equal(await child.observeState(), undefined);
+  await child.shutdown();
+  await parent.start({ reason: "startup" });
+  assert.equal((await parent.observeState())?.telegram?.active, false);
+  const unrelated = h.session("unrelated");
+  await saved(unrelated.file, "unrelated");
+  await parent.shutdown({ reason: "resume", targetSessionFile: unrelated.file });
+  await unrelated.start({ reason: "resume", previousSessionFile: parent.file });
+  assert.equal(await unrelated.observeState(), undefined);
+  await unrelated.shutdown();
+  await topics.disconnect(paused, () => true);
+  await parent.start({ reason: "startup" });
+  assert.equal((await parent.observeState())?.telegram, undefined);
+  assert.equal(topics.snapshot("710").links.length, 1);
+  assert.deepEqual(creations, []);
+});
+
 async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string, accounts: TelegramAccounts) {
   await accounts.importToken(telegramToken);
   // Pre-upgrade registration: fixtures customize the owner inbox before first open.

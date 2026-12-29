@@ -1,6 +1,6 @@
 # 0043: Continuity across deliberate in-process session switches
 
-**Status:** Accepted. Supersedes the parts of [0033](0033-session-architecture-and-authority.md), [0038](0038-telegram-identity-policy-and-ownership.md), [0039](0039-discord-authority-and-transport.md), [0040](0040-slack-provisioning-and-reception.md) and the provider guides that said forks/new sessions always start inactive and that a bot moves only at an explicit manual step. All other decisions in those records remain in effect.
+**Status:** Accepted. Supersedes the parts of [0033](0033-session-architecture-and-authority.md), [0038](0038-telegram-identity-policy-and-ownership.md), [0039](0039-discord-authority-and-transport.md), [0040](0040-slack-provisioning-and-reception.md) and the provider guides that said forks/new sessions always start inactive and that a bot moves only at an explicit manual step. All other decisions in those records remain in effect. For shared Telegram bots, [0047](0047-shared-telegram-topics.md) takes precedence.
 
 The GitHub no-registry decision and its registered-move commit point are superseded by [0046](0046-github-registration-and-ownership.md). The legacy marker format and other providers’ decisions remain in effect.
 

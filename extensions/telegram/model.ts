@@ -17,7 +17,7 @@ export type TelegramChat = TelegramPeer & { type: "private" | "group" | "supergr
 export type TelegramContext = { botUsername?: string; sender?: TelegramPeer; chat: TelegramChat; topicName?: string };
 export type TelegramTopic = { id: number; name?: string; messageId: number; state?: "closed" | "open" | "hidden" | "visible" };
 export type TelegramGroupDetails = { description?: string | null; memberCount?: number; selfStatus?: string; administratorIds?: string[] };
-export type TelegramObservation = { chatId: string; senderId?: string; triggeredAt: string; context: TelegramContext; topic?: TelegramTopic };
+export type TelegramObservation = { chatId: string; senderId?: string; senderBot?: boolean; triggeredAt: string; context: TelegramContext; topic?: TelegramTopic };
 type Observed<T> = T & { observedAt: string };
 export type TelegramProfile = {
   name?: string;
@@ -199,6 +199,8 @@ export type TelegramMembershipEvent = {
 export type TelegramReceptionSelection = { kind: "addressed" } | { kind: "all" } | { kind: "topics"; topics: string[] };
 export type TelegramConfig = {
   botId: string;
+  /** Session-local shared assignment only; never part of a dedicated bot policy. */
+  privateTopicId?: number;
   assignmentId: string;
   writesEnabled: boolean;
   uploadsEnabled?: true;
@@ -216,7 +218,7 @@ export type TelegramConfig = {
   membershipEvents?: Record<string, TelegramMembershipDecision>;
 };
 export type TelegramUploadGrant = { scope: "assignment"; assignmentId: string } | { scope: "profile" };
-export type TelegramBotPolicy = Omit<TelegramConfig, "assignmentId" | "uploadsEnabled"> & { uploadGrant?: TelegramUploadGrant };
+export type TelegramBotPolicy = Omit<TelegramConfig, "assignmentId" | "uploadsEnabled" | "privateTopicId"> & { uploadGrant?: TelegramUploadGrant };
 export type TelegramBotConfiguration = { revision: string; policy: TelegramBotPolicy };
 
 export function projectTelegramConfig({ policy }: TelegramBotConfiguration, assignmentId: string): TelegramConfig {
@@ -250,7 +252,7 @@ export function validTelegramDestination(v: unknown): v is TelegramDestination {
   return object(v) && onlyKeys(v, "botId", "chatId", "topicId", "messageId") &&
     telegramId(v.botId) && Number(v.botId) < 2 ** 52 && telegramChatId(v.chatId) && Math.abs(Number(v.chatId)) < 2 ** 52 &&
     (v.topicId === undefined || positiveInteger(v.topicId)) &&
-    (v.messageId === undefined ? v.topicId === undefined || v.chatId.startsWith("-") : positiveInteger(v.messageId));
+    (v.messageId === undefined ? v.topicId === undefined || v.chatId.startsWith("-") || Number(v.topicId) > 1 : positiveInteger(v.messageId));
 }
 
 function validTelegramTarget(v: unknown): v is TelegramTarget {
@@ -431,7 +433,11 @@ export function validTelegramBotConfiguration(value: unknown): value is Telegram
 
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
   if (!object(v)) return false;
-  const { assignmentId, uploadsEnabled, ...policy } = v;
+  const { assignmentId, uploadsEnabled, privateTopicId, ...policy } = v;
+  if (Object.hasOwn(v, "privateTopicId") && (!positiveInteger(privateTopicId) || Number(privateTopicId) <= 1 ||
+    !telegramId(policy.operatorId) || !object(policy.chats) || !onlyKeys(policy.chats, policy.operatorId) ||
+    !Object.hasOwn(policy.chats, policy.operatorId) || !object(policy.senders) || !onlyKeys(policy.senders, policy.operatorId) ||
+    policy.conversationReception !== undefined || policy.peerReception !== undefined || policy.membershipEvents !== undefined)) return false;
   return validAssignment(assignmentId) && (!Object.hasOwn(v, "uploadsEnabled") || uploadsEnabled === true) &&
     (activatedAt === undefined ? !active : timestamp(activatedAt)) && validTelegramPolicyFields(policy);
 }
@@ -568,8 +574,12 @@ export function validTelegramSource(v: unknown, id: string): v is TelegramSource
   if (v.attachment !== undefined && (v.reaction !== undefined || v.format !== "text" || !validAttachment(v.attachment))) return false;
   if (v.forwardedFrom !== undefined && (!validOrigin(v.forwardedFrom) ||
     (v.addressing.kind !== "private" && v.addressing.kind !== "reply" && v.addressing.kind !== "unaddressed"))) return false;
-  if (v.conversationTopic !== undefined && (!v.target.chatId.startsWith("-") || v.addressing.kind === "reaction" || v.addressing.kind === "private" || !telegramId(v.conversationTopic) ||
-    (v.conversationTopic !== "1" && Number(v.conversationTopic) !== v.target.topicId))) return false;
+  if (v.conversationTopic !== undefined) {
+    if (!telegramId(v.conversationTopic) || v.addressing.kind === "reaction") return false;
+    if (v.target.chatId.startsWith("-")) {
+      if (v.conversationTopic !== "1" && Number(v.conversationTopic) !== v.target.topicId) return false;
+    } else if (v.addressing.kind !== "private" || v.conversationTopic === "1" || Number(v.conversationTopic) !== v.target.topicId) return false;
+  }
   if (v.addressing.kind === "callback") return onlyKeys(v.addressing, "kind") && validCallback(v.callback) &&
     id === telegramCallbackEventId(v.target.botId, v.callback.queryId) && v.format === "text" &&
     !("senderBot" in v || "entities" in v || "attachment" in v || "conversationTopic" in v || "reaction" in v) &&
@@ -755,6 +765,8 @@ export function telegramPeerSince(config: TelegramConfig, chatId: string): strin
 export function matchesTelegramBinding({ senderId, senderBot, target }: Pick<TelegramAddressed, "senderId" | "senderBot" | "target">,
   state: TelegramBinding): boolean {
   return state.active && state.activatedAt !== undefined && target.botId === state.config.botId &&
+    (state.config.privateTopicId === undefined || (target.topicId === state.config.privateTopicId &&
+      target.chatId === state.config.operatorId && senderId === target.chatId && !senderBot)) &&
     Object.hasOwn(state.config.chats, target.chatId) && (senderBot ?
       senderId !== target.botId && telegramPeerSince(state.config, target.chatId) !== undefined :
       Object.hasOwn(state.config.senders, senderId));
@@ -762,6 +774,9 @@ export function matchesTelegramBinding({ senderId, senderBot, target }: Pick<Tel
 function matchesTelegramScope(source: TelegramAddressed, state: TelegramBinding, usernames: readonly string[],
   phase: "admission" | "delivery"): boolean {
   if (!matchesTelegramBinding(source, state)) return false;
+  if (state.config.privateTopicId !== undefined && source.addressing.kind !== "callback" &&
+    (source.addressing.kind !== "private" || source.conversationTopic !== String(state.config.privateTopicId) ||
+      !withinTelegramWindow(source, state))) return false;
   if (source.forwardedFrom && (source.senderBot || !["private", "reply"].includes(source.addressing.kind))) return false;
   const { addressing, target: { chatId } } = source;
   if (addressing.kind === "callback") return !source.senderBot && !!source.callback &&
@@ -910,12 +925,14 @@ export function knownTelegramMessage(state: ProviderState, target: Omit<Telegram
     reply.provider === "telegram" && reply.status === "published" && telegramEventId(reply.result) === id);
 }
 
-export function parseTelegramDestination(reference: string): TelegramDestination | undefined {
+export function parseTelegramDestination(reference: string, privateTopicId?: number): TelegramDestination | undefined {
   const match = /^telegram:([0-9]+):(-?[0-9]+):([0-9]+)(?::([0-9]+))?(?![\s\S])/.exec(reference);
   if (!match) return undefined;
   const [, botId, chatId, topic, message] = match;
   const target = { botId, chatId, ...(topic === "0" ? {} : { topicId: Number(topic) }),
     ...(message === undefined ? {} : { messageId: Number(message) }) };
+  if (privateTopicId !== undefined ? privateTopicId <= 1 || target.topicId !== privateTopicId || chatId.startsWith("-") :
+    !chatId.startsWith("-") && target.topicId !== undefined && target.messageId === undefined) return;
   return validTelegramDestination(target) && telegramReference(target) === reference ? target : undefined;
 }
 
@@ -924,8 +941,9 @@ export function eligibleTelegramStandalone(config: TelegramConfig, destination: 
   const { botId, chatId, topicId } = destination;
   if (!validTelegramDestination(destination) || isMessageTarget(destination) ||
     botId !== config.botId || !Object.hasOwn(config.chats, chatId)) return false;
+  if (config.privateTopicId !== undefined) return chatId === config.operatorId && topicId === config.privateTopicId;
   const chat = config.metadata?.chats[chatId];
-  if (!chatId.startsWith("-")) return !chat?.isForum && !Object.keys(chat?.topics ?? {}).length;
+  if (!chatId.startsWith("-")) return topicId === undefined && !chat?.isForum && !Object.keys(chat?.topics ?? {}).length;
   if (chat?.type !== "group" && chat?.type !== "supergroup") return false;
   if (!chat.isForum) return topicId === undefined;
   if (chat.type !== "supergroup" || topicId === undefined) return false;
@@ -947,6 +965,8 @@ function telegramCallbackTopic(state: TelegramState, source: TelegramSource, has
     if (chatId !== source.senderId) return;
     if (!hasTopicsEnabled) return topicId === undefined && !source.context?.chat.isForum && !received?.context?.chat.isForum &&
       !current?.isForum && !Object.keys(current?.topics ?? {}).length ? "general" : undefined;
+    if (config.privateTopicId !== undefined) return topicId === config.privateTopicId &&
+      (received ? received.target.topicId : logicalTopic(root)) === topicId ? "thread" : undefined;
     if (!topicId || received?.target.topicId !== topicId || current?.isForum === false ||
       source.context?.chat.isForum === false || received.context?.chat.isForum === false) return;
     const status = current?.topics?.[topicId]?.state;
@@ -966,6 +986,7 @@ export function resolveTelegramCallback(state: TelegramState, input: TelegramCal
   const { target, senderId, context, queryId, updateId, observedAt } = input;
   const { botId, chatId, messageId } = target;
   if (!matchesTelegramBinding({ target, senderId }, state.telegram) || senderId === botId ||
+    (state.telegram.config.privateTopicId !== undefined && !input.isTopicMessage) ||
     (!chatId.startsWith("-") && senderId !== chatId)) return;
 
   function selection(reply: TelegramReply) {
@@ -986,7 +1007,8 @@ export function resolveTelegramCallback(state: TelegramState, input: TelegramCal
   if (!known) {
     // Pending intent only justifies waiting; it cannot establish native ownership.
     if (Object.values(state.replies).some(reply => reply.provider === "telegram" && reply.status === "publishing" &&
-      reply.target.botId === botId && reply.target.chatId === chatId && selection(reply))) return "pending";
+      reply.target.botId === botId && reply.target.chatId === chatId &&
+      (chatId.startsWith("-") || reply.target.topicId === target.topicId) && selection(reply))) return "pending";
     return;
   }
   if ("source" in known || !known.bodyStored || telegramReference(known.result) !== telegramReference(target)) return;
@@ -1008,11 +1030,15 @@ export function resolveTelegramCallback(state: TelegramState, input: TelegramCal
 export function resolveTelegramDestination(state: ProviderState, reference: string): TelegramDestination | undefined {
   const telegram = state.telegram;
   if (!telegram?.active) return undefined;
-  const target = parseTelegramDestination(reference);
+  const target = parseTelegramDestination(reference, telegram.config.privateTopicId);
   if (!target) return undefined;
   if (!isMessageTarget(target)) return eligibleTelegramStandalone(telegram.config, target) ? target : undefined;
   if (target.botId !== telegram.config.botId || !Object.hasOwn(telegram.config.chats, target.chatId)) return undefined;
   const known = knownTelegramMessage(state, target);
+  if (known && telegram.config.privateTopicId !== undefined) {
+    if ("source" in known ? known.status === "discarded" || !matchesTelegramDelivery(known, telegram, []) :
+      !withinTelegramWindow({ target, senderId: target.chatId, triggeredAt: known.startedAt }, telegram)) return;
+  }
   if (known && "source" in known && known.source.senderBot && !matchesTelegramDelivery(known, telegram, [])) return;
   return known && telegramReference("source" in known ? known.source.target : known.result) === reference ? target : undefined;
 }
@@ -1094,7 +1120,9 @@ export function resolveTelegramReferenceAttachment(state: TelegramState, source:
       !matchesTelegramDelivery(known, state.telegram, usernames) || ref.author.bot || ref.author.id !== known.source.senderId ||
       (ref.content && ref.content.digest !== known.contentDigest) || !known.source.attachment) return;
     source.reference = { ...ref, attachment: known.source.attachment };
-  } else if (known.attachment && ref.author.bot && ref.author.id === known.result.botId &&
+  } else if (known.attachment && (state.telegram.config.privateTopicId === undefined ||
+      withinTelegramWindow({ target, senderId: target.chatId, triggeredAt: known.startedAt }, state.telegram)) &&
+      ref.author.bot && ref.author.id === known.result.botId &&
       (!ref.content || ref.content.digest === known.bodyDigest)) {
     source.reference = { ...ref, attachment: known.attachment };
   }

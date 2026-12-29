@@ -12,7 +12,7 @@ export type BotLockInfo = { name: string; nonce: string; pid: number };
 
 export const nonce = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
-class RegistryBusy extends Error {}
+export class RegistryBusy extends Error {}
 export class BotOwnershipError extends Error {}
 export class BotLockCleanupError extends Error {
   constructor() { super('Bot runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }

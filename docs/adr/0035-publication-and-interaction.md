@@ -1,6 +1,6 @@
 # 0035: Publication and interaction
 
-**Status:** Accepted, amended for bounded GitHub receipt feedback and session-wide activity. The session activity decision below supersedes contextual activity in [0024](0024-telegram-activity-indicators.md) and later Discord/Slack behavior.
+**Status:** Accepted, amended for bounded GitHub receipt feedback and session-wide activity. The session activity decision below supersedes contextual activity in [0024](0024-telegram-activity-indicators.md) and later Discord/Slack behavior. For shared Telegram bots, [0047](0047-shared-telegram-topics.md) takes precedence.
 
 ## Context
 

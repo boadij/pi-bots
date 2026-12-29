@@ -281,8 +281,8 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           try {
             const accounts = coordinator.registry();
             const account = accounts.list().find(a => a.botId === telegram.config.botId);
-            const name = telegramBotLabel(account ?? { botId: telegram.config.botId });
-            telegramLabel = !coordinator.ownsTelegram(b, accounts, telegram.config.botId) ? name + " · Moved" :
+            const name = telegramBotLabel(account ?? { botId: telegram.config.botId }) + (telegram.config.privateTopicId ? " · Private topic" : "");
+            telegramLabel = !coordinator.ownsTelegram(b, accounts, telegram.config.botId) ? name + (telegram.config.privateTopicId ? " · Not connected" : " · Moved") :
               !telegram.activatedAt ? name + " · Finish setup" : bindingLabel(name, telegram.active);
           } catch { telegramLabel = "Attention required"; }
         }
@@ -590,7 +590,7 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
   }
   register("bot", "menu", "Manage bots");
   register("bot-status", "status", "Show bot status, inspect messages and review uncertain sends");
-  register("bot-stop", "stop", "Pause all configured bots");
+  register("bot-stop", "stop", "Pause all configured bots here; shared Telegram messages wait while paused");
   register("bot-github", "menu", "Set up or manage GitHub bots", "github");
   register("bot-telegram", "menu", "Set up or manage Telegram bots", "telegram");
   if (discord) register("bot-discord", "menu", "Set up or manage Discord bots", "discord");

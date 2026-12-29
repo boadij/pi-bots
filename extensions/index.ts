@@ -7,7 +7,7 @@ import { captureWrite, publishGitHub } from "./github/runtime.ts";
 import { validSlackButtons } from "./slack/model.ts";
 import { validDiscordButtons } from "./discord/model.ts";
 import { validTelegramButtons } from "./telegram/model.ts";
-import { observeTelegramMove, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
+import { observeTelegramMove, telegramNameChanged, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { destinationProvider, sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
 import { githubMessageType, telegramMessageType, discordMessageType, slackMessageType, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderDiscordMessage, renderSlackMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
@@ -115,6 +115,11 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
     await coordinator.start(ctx, switchTicket);
   });
   pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));
+  pi.on("session_info_changed", (_event, ctx) => {
+    const b = coordinator.current;
+    if (b?.state?.telegram?.config.privateTopicId && b.id === ctx.sessionManager.getSessionId() &&
+        b.file === ctx.sessionManager.getSessionFile() && coordinator.persisted(b)) telegramNameChanged(b);
+  });
   const activity = (ctx: ExtensionContext, working: boolean) => {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
@@ -134,8 +139,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.on("session_compact_failed", wakeDelivery);
   pi.on("message_end", (event, ctx) => {
     const b = coordinator.current;
-    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
-        !["user", "custom"].includes(event.message.role)) return;
+    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
+    if (["user", "assistant"].includes(event.message.role)) coordinator.materialized(b);
+    if (!["user", "custom"].includes(event.message.role)) return;
     if (Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" || r.status === "uncertain")) coordinator.schedulePump(b);
   });
   pi.on("agent_settled", (_event, ctx) => {

@@ -1,0 +1,181 @@
+import { watch, type FSWatcher } from 'node:fs';
+import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { RegistryBusy } from '../core/bot-ownership.ts';
+import { isTelegramPairingControl, TelegramLockCleanupError, type TelegramAccounts } from './accounts.ts';
+import type { TelegramMailbox, TelegramStage } from './mailbox.ts';
+import { authoredTelegramControl, decodeTelegramUpdate, pollTelegram, TelegramError, type TelegramUpdate, waitTelegramRetry } from './telegram.ts';
+import { mailboxScope, topicScope, type TopicLink, type TopicScope, type TopicSnapshot } from './topics.ts';
+
+type Participant = {
+  accounts: TelegramAccounts;
+  mailbox: TelegramMailbox;
+  signal: AbortSignal;
+  fence(): boolean;
+  onError?(error: unknown): void;
+};
+type Receiver = Participant & {
+  botId: string;
+  generation: string;
+  onContact?(): void;
+};
+type Worker = Participant & {
+  scope: TopicScope;
+  /** Outside the registry lock. Admission owns writer serialization and rechecks at commit. */
+  admit(stage: TelegramStage, update: TelegramUpdate): Promise<'retire' | 'hold'>;
+};
+
+// Subscribe before inspecting durable state. Coalesce hints, including events
+// during a pass. Missing, unsupported or failed watches only add latency.
+function wakeups(root: string, name: string, signal: AbortSignal) {
+  let watcher: FSWatcher | undefined;
+  let wake = new AbortController();
+  try {
+    watcher = watch(root, (_, path) => { if (path === name) wake.abort(); });
+    watcher.on('error', () => watcher?.close());
+  } catch { /* Reconcile on the timer. */ }
+  return {
+    close() { watcher?.close(); },
+    async wait() {
+      await delay(15_000, undefined, { signal: AbortSignal.any([signal, wake.signal]) }).catch(() => undefined);
+      wake = new AbortController();
+    },
+  };
+}
+
+async function route({ accounts: { topics }, mailbox, botId, generation, signal }: Receiver,
+  update: TelegramUpdate, raw: unknown, fence: () => boolean) {
+  const snapshot = topics.snapshot(botId);
+  if (!fence() || generation !== snapshot.generation || !snapshot.operator) throw new TelegramError('held');
+  const { chatId, since } = snapshot.operator;
+  if (update.kind === 'topic') {
+    const { observation } = update;
+    if (observation.chatId === chatId && observation.context.chat.type === 'private' &&
+        Date.parse(observation.triggeredAt) >= Date.parse(since)) {
+      await topics.observeTopic(snapshot, observation, fence);
+    }
+    return;
+  }
+  let topicId: number;
+  let time: string;
+  if (update.kind === 'callback') {
+    const c = update.candidate;
+    if (!c?.isTopicMessage || c.context.chat.type !== 'private' || c.senderId !== chatId ||
+        c.target.botId !== botId || c.target.chatId !== chatId || !c.target.topicId || c.target.topicId <= 1) return;
+    topicId = c.target.topicId;
+    // Publication time and registered keyboard are verified by the session,
+    // not inferred from the native callback message's second-granularity date.
+    time = update.observedAt;
+  } else if (update.kind === 'message') {
+    const m = update.message;
+    if (m.chatType !== 'private' || m.chatId !== chatId || m.senderId !== chatId || m.senderBot ||
+        !m.isTopicMessage || !m.topicId || m.topicId <= 1 || isTelegramPairingControl(update)) return;
+    topicId = m.topicId;
+    time = m.triggeredAt;
+    const recovery = /^\/recover ([A-Za-z0-9_-]{32})$/.exec(m.text ?? '');
+    if (recovery) {
+      if (authoredTelegramControl(m) && recovery[0] === m.text && Date.parse(time) >= Date.parse(since)) {
+        await topics.observeRecovery(snapshot, { chatId, senderId: m.senderId, topicId, code: recovery[1] }, fence);
+      }
+      return;
+    }
+  } else return;
+  if (Date.parse(time) < Date.parse(since)) return;
+  const link = snapshot.links.find(item => item.topicId === topicId);
+  if (!link) {
+    // Don't guess which pending creation produced a thread. Once recovery
+    // starts the original create cannot activate it; allow the challenge through.
+    if (snapshot.attempts.some(a => a.status === 'pending' && !a.challenge &&
+      a.generation === generation && (!a.result || a.result === topicId))) throw new TelegramError('held');
+    return;
+  }
+  if (!link.assignment || Date.parse(time) < Date.parse(link.assignment.since)) return;
+  // Paused and offline assignments still receive. Revalidate the exact
+  // snapshot under the registry lock before allowing the poll prefix to move.
+  await topics.withAuthority(topicScope(snapshot, link), () => {
+    mailbox.stage(mailboxScope(snapshot, link), raw, fence, update.kind === 'callback' ? time : undefined);
+  }, signal);
+}
+
+/** Run independently of the participant's worker. Only local contention is
+ * routine; an external conflict, webhook or capability failure stops polling. */
+export async function runSharedReceiver(options: Receiver): Promise<void> {
+  const { accounts, mailbox, botId, generation, signal, onContact, onError } = options;
+  const wake = wakeups(mailbox.root, 'runtime-' + botId, signal);
+  try {
+    let failures = 0;
+    while (!signal.aborted && options.fence()) {
+      let operation;
+      try {
+        operation = await accounts.openReceiver(botId, generation, signal);
+      } catch (error) {
+        if (error instanceof TelegramLockCleanupError) throw error;
+        if (signal.aborted) return;
+        if (error instanceof Error && error.message === 'Bot account or operation is already claimed.') {
+          await wake.wait();
+          continue;
+        }
+        if (!(error instanceof RegistryBusy) &&
+            (!(error instanceof TelegramError) || !['unavailable', 'rate_limited'].includes(error.kind))) throw error;
+        onError?.(error);
+        await waitTelegramRetry(signal, failures++, error instanceof TelegramError ? error : undefined);
+        continue;
+      }
+      const live = () => !signal.aborted && operation.fence() && options.fence();
+      try {
+        await pollTelegram(operation.client, {
+          signal, onContact, onError, allowedUpdates: ['message', 'callback_query'], retryInitialConflict: true,
+          fence() { if (!live()) throw new TelegramError('cancelled'); },
+          handle: (update, raw) => route(options, update, raw, live),
+        });
+      } finally {
+        // Settle even an aborted long poll before releasing the exact nonce.
+        await operation.close();
+      }
+      return;
+    }
+  } finally { wake.close(); }
+}
+
+/** Cursor distance, not session delivery state. Missing evidence is an error. */
+export async function waitingTelegramTopics(accounts: TelegramAccounts, mailbox: TelegramMailbox,
+  snapshot: TopicSnapshot, link: TopicLink, signal?: AbortSignal): Promise<number> {
+  const scope = topicScope(snapshot, link);
+  const address = mailboxScope(snapshot, link);
+  return accounts.topics.withAuthority(scope, () => mailbox.count(address), signal);
+}
+
+export async function drainTelegramMailbox(options: Worker): Promise<void> {
+  const { accounts: { topics }, scope, mailbox, signal, admit, onError } = options;
+  const live = () => !signal.aborted && options.fence();
+  const wake = wakeups(mailbox.root, 'mailbox-' + scope.botId + '-' + scope.assignmentId, signal);
+  try {
+    const snapshot = topics.snapshot(scope.botId);
+    const link = snapshot.links.find(item => item.topicId === scope.topicId);
+    if (!link) throw new TelegramError('cancelled');
+    const address = mailboxScope(snapshot, link);
+    let failures = 0;
+    while (live()) {
+      try {
+        const batch = await topics.withAuthority(scope, assignment =>
+          live() && !assignment.paused ? mailbox.pending(address) : [], signal);
+        if (!batch.length) {
+          failures = 0;
+          await wake.wait();
+          continue;
+        }
+        for (const stage of batch) {
+          if (!live() || topics.current(scope).paused) return;
+          const update = decodeTelegramUpdate(stage.update, stage.observedAt);
+          if (await admit(stage, update) !== 'retire') throw new TelegramError('held');
+          await topics.withAuthority(scope, assignment => mailbox.retire(stage, () => live() && !assignment.paused), signal);
+          failures = 0;
+        }
+        await setImmediate();
+      } catch (error) {
+        if (!live()) return;
+        onError?.(error);
+        await waitTelegramRetry(signal, failures++, error instanceof TelegramError ? error : undefined);
+      }
+    }
+  } finally { wake.close(); }
+}

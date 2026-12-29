@@ -299,9 +299,9 @@ export function operationalStatus(b: SessionRuntime) {
   const ghReadiness = b.github.activation && !b.github.activation.signal.aborted ? "connecting…" :
     !gh ? "not configured" : !gh.active ? "paused" : b.github.initialVerificationPending ? "connecting…" :
     !b.github.poll || b.github.poll.signal.aborted || b.github.verification === "unverified" ? "not verified" : "listening";
-  const tgReadiness = !tg ? "not configured" : tgMoved ? "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
+  const tgReadiness = !tg ? "not configured" : tgMoved ? tg.config.privateTopicId ? "not connected" : "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
     b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
-    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : "listening";
+    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : tg.config.privateTopicId ? "topic ready" : "listening";
   const visibility = b.telegram.visibilityWarnings;
   const limited = visibility && visibility.assignmentId === tg?.config.assignmentId && (visibility.group || visibility.peer);
   const provider = (name: ProviderId, readiness: string, problem: SessionRuntime["telegram"]["problem"], fallback?: string) => {
@@ -414,6 +414,8 @@ export function statusDetails(b: SessionRuntime): string {
       r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted");
     const retryable = unconfirmed.filter(r => telegramFeedbackRetryAt(r.feedback) !== undefined).length;
     parts.push("Telegram: " + connection + " · " + name +
+      (state.telegram.config.privateTopicId ? "\nPrivate topic: " + state.telegram.config.privateTopicId +
+        (state.telegram.active ? "" : " · Messages wait while paused.") : "") +
       "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
       "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
       Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
@@ -592,6 +594,10 @@ function telegramDestinations(config: TelegramConfig) {
     const chat = config.metadata?.chats[chatId];
     const name = chat?.name ?? chatId;
     const destination = { botId: config.botId, chatId };
+    if (config.privateTopicId) {
+      const target = { ...destination, topicId: config.privateTopicId };
+      return { name, type: "private topic", reference: eligibleTelegramStandalone(config, target) ? telegramReference(target) : undefined };
+    }
     if (chat?.type !== "supergroup" || !chat.isForum) {
       const type = chat?.type ?? (chatId.startsWith("-") ? "unknown" : "private");
       return eligibleTelegramStandalone(config, destination)
@@ -643,7 +649,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
         chatId, mode: receptionLabel(tg.config, chatId, true), followedSenders: Object.keys(tg.config.conversationReception?.[chatId]?.senders ?? {}).sort(),
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
       })),
-      receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled,
+      receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled && (!tg.config.privateTopicId || tg.active),
       uploadGrantConfigured: tg.config.uploadsEnabled === true,
     }] : []),
     ...(dc ? [{

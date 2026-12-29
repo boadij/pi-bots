@@ -1,0 +1,420 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
+import { TelegramMailbox } from '../extensions/telegram/mailbox.ts';
+import { mailboxScope, topicScope, type TopicProvisioner, type TopicTransition } from '../extensions/telegram/topics.ts';
+
+const yes = () => true;
+const session = (sessionId: string): TopicTransition => ({ session: { sessionId, sessionFile: join(tmpdir(), sessionId + '.jsonl') }, fence: yes });
+const a = session('a');
+const b = session('b');
+const provision = (topicId: number): TopicProvisioner => ({
+  async verify(fence) { assert.ok(fence()); },
+  async create(chatId, _title, fence) {
+    assert.equal(chatId, '20');
+    assert.ok(fence());
+    return { topicId };
+  },
+});
+
+async function fixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-topics-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fetcher: typeof fetch = async input => {
+    const [, credential, method] = new URL(String(input)).pathname.split('/');
+    const id = Number(credential.slice(3).split(':')[0]);
+    if (method === 'getMe') return Response.json({ ok: true, result: { id, is_bot: true, first_name: 'Test', username: 'TestBot', has_topics_enabled: true, can_manage_bots: id === 200, can_join_groups: true, can_read_all_group_messages: false } });
+    if (method === 'getManagedBotToken') return Response.json({ ok: true, result: '201:managed' });
+    if (method === 'getWebhookInfo') return Response.json({ ok: true, result: { url: '' } });
+    throw new Error('Unexpected request');
+  };
+  const accounts = new TelegramAccounts(dir, fetcher);
+  const { topics } = accounts;
+  const register = async (botId: string) => {
+    await accounts.importToken(botId + ':fixture', { mode: 'shared' });
+    await topics.pair(topics.snapshot(botId), '20', yes);
+    return topics.snapshot(botId);
+  };
+  const target = await register('100');
+  const connect = async (transition: TopicTransition, topicId: number) => {
+    const link = await topics.prepare(target, transition, 'Project', provision(topicId));
+    return topics.activate(target, transition, link);
+  };
+  return { accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect, root: join(dir, 'pi-bots', 'telegram') };
+}
+
+test('shared credentials fail closed for legacy readers, dedicated APIs, missing state and mixed modes', async t => {
+  const { accounts, topics, root, target } = await fixture(t);
+  const path = join(root, 'account-100');
+  const stored = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(stored.token, undefined);
+  assert.equal(accounts.list()[0].mode, 'shared');
+  assert.throws(() => accounts.bindingSnapshot('100'));
+  assert.throws(() => accounts.reserve('100', { ...a.session, assignmentId: randomUUID() }));
+  await assert.rejects(accounts.importToken('100:fixture', { replaceBotId: '100', mode: 'dedicated' }));
+  await assert.rejects(topics.pair(target, '21', yes));
+  writeFileSync(path, JSON.stringify({ ...stored, token: stored.sharedToken }));
+  assert.throws(() => accounts.list(), /storage/);
+  writeFileSync(path, JSON.stringify(stored));
+  await accounts.importToken('101:fixture');
+  const data = join(root, 'topics-100');
+  writeFileSync(data, JSON.stringify({ ...JSON.parse(readFileSync(data, 'utf8')), links: [{}] }));
+  assert.throws(() => topics.snapshot('100'), /storage/);
+  unlinkSync(data);
+  assert.throws(() => topics.snapshot('100'), /storage/);
+  assert.throws(() => accounts.reserve('101', { ...a.session, assignmentId: randomUUID() }), /storage/);
+  await assert.rejects(accounts.importToken('100:rotated', { replaceBotId: '100' }), /storage/);
+});
+
+test('only fresh managed registration offers creator access; replay and ownership change cannot expose a dedicated token', async t => {
+  const { accounts, topics, root } = await fixture(t);
+  await accounts.importToken('200:manager', { role: 'manager' });
+  const manager = await accounts.open('200');
+  accounts.setManagerCreator(manager, '20');
+  const event = { kind: 'managed_bot' as const, updateId: 7, creatorId: '20', botId: '201' };
+  const registration = await accounts.registerManaged(manager, event, undefined, 'shared');
+  assert.ok(registration?.managedSetup);
+  assert.equal((await accounts.registerManaged(manager, event))?.managedSetup, undefined);
+  assert.equal(topics.snapshot('201').operator, undefined);
+  await assert.rejects(accounts.pairManagedTopic({ ...registration.managedSetup, creatorId: '21' }, yes));
+  await accounts.pairManagedTopic(registration.managedSetup, yes);
+  const target = topics.snapshot('201');
+  assert.equal(target.operator?.chatId, '20');
+  const prepared = await topics.prepare(target, a, 'Work', provision(42));
+  const scope = await topics.activate(target, a, prepared);
+  const paused = await topics.update(scope, { paused: true }, yes);
+  await assert.rejects(topics.prepare(target, b, 'Other', provision(1)), /Unverified/);
+  const pendingId = topics.snapshot('201').attempts.at(-1)!.attemptId;
+  const code = await topics.recover(target, b, pendingId, 'challenge');
+  assert.ok(typeof code === 'string');
+  assert.ok(await topics.observeRecovery(target, { topicId: 99, chatId: '20', senderId: '20', code }, yes));
+  const receiver = await accounts.openReceiver('201', target.generation);
+  await accounts.registerManaged(manager, { ...event, updateId: 8, creatorId: '21' });
+  assert.equal(receiver.fence(), false);
+  assert.throws(() => topics.snapshot('201'));
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-201'), 'utf8')).token, undefined);
+  await receiver.close();
+  const rotate = () => accounts.importToken('201:rotated', { replaceBotId: '201' });
+  await assert.rejects(rotate(), /Disconnect/);
+  const local = topics.disconnectSnapshot('201');
+  assert.equal(local.generation, target.generation);
+  assert.throws(() => topics.current(paused));
+  assert.throws(() => topics.forSession(a.session));
+  assert.deepEqual(topics.forSession(a.session, { localOnly: true }), paused);
+  await assert.rejects(topics.withAuthority(paused, yes));
+  await assert.rejects(topics.update(paused, { paused: false }, yes));
+  await assert.rejects(topics.disconnect(scope, yes));
+  await assert.rejects(topics.disconnect(paused, () => false));
+  await topics.disconnect(paused, yes);
+  await assert.rejects(rotate(), /pending/);
+  const attempt = local.attempts.at(-1)!;
+  await assert.rejects(topics.abandon(local, a.session, attempt.attemptId, yes));
+  await assert.rejects(topics.abandon(local, b.session, attempt.attemptId, () => false));
+  await topics.abandon(local, b.session, attempt.attemptId, yes);
+  await rotate();
+  const verified = topics.snapshot('201');
+  assert.notEqual(verified.generation, target.generation);
+  assert.equal(verified.attempts.at(-1)?.status, 'replaced');
+  assert.equal(verified.attempts.at(-1)?.abandonedCandidate, 99);
+  assert.equal(verified.attempts.at(-1)?.challenge, undefined);
+  assert.deepEqual(verified.links[0].retired, [paused.assignmentId]);
+  await manager.close();
+});
+
+test('one receiver survives independent claims, pause, disconnect, replacement and dormant reuse', async t => {
+  const { accounts, topics, other, target, register, connect } = await fixture(t);
+  const receiver = await other.openReceiver('100', target.generation);
+  await assert.rejects(accounts.openReceiver('100', target.generation), /claimed/);
+  const first = await connect(a, 42);
+  const sibling = await connect(b, 43);
+  const changed = await topics.update(first, { paused: true, uploadsEnabled: true, writesEnabled: false }, yes);
+  assert.throws(() => topics.current(first));
+  assert.equal(topics.current(changed).paused, true);
+  assert.equal(topics.current(sibling).uploadsEnabled, false);
+  assert.throws(() => accounts.remove('100'), /holds/);
+  const second = await register('102');
+  const move = { ...a, replace: changed };
+  const newLink = await topics.prepare(second, move, 'Work', provision(42));
+  await assert.rejects(other.topics.activate(second, { ...move, fence: () => false }, newLink));
+  assert.ok(topics.current(changed));
+  const next = await other.topics.activate(second, move, newLink);
+  assert.throws(() => topics.current(changed));
+  await other.topics.disconnect(next, yes);
+  await assert.rejects(topics.activate(second, a, newLink));
+  const back = await connect(a, 99);
+  assert.equal(back.topicId, 42);
+  assert.notEqual(back.assignmentId, first.assignmentId);
+  assert.equal(topics.current(back).uploadsEnabled, false);
+  assert.equal(topics.current(back).typingEnabled, false);
+  assert.equal(topics.current(back).paused, false);
+  assert.equal(topics.current(back).writesEnabled, true);
+  assert.deepEqual(topicScope(topics.snapshot('100'), topics.snapshot('100').links[1]), sibling);
+  assert.ok(receiver.fence());
+  await receiver.close();
+  assert.throws(() => accounts.remove('100'), /history/);
+  await (await accounts.openReceiver('100', target.generation)).close();
+});
+
+test('dedicated and shared claims serialize, recheck both authorities, and never steal a sibling receiver', async t => {
+  const { accounts, topics, other, target, connect } = await fixture(t);
+  await accounts.importToken('101:fixture');
+  const dedicated = accounts.bindingSnapshot('101');
+  const prepared = await topics.prepare(target, a, 'Work', provision(45));
+  const [shared, exclusive] = await Promise.allSettled([
+    topics.activate(target, a, prepared),
+    other.claimBinding('101', a.session, dedicated),
+  ]);
+  assert.equal([shared, exclusive].filter(r => r.status === 'fulfilled').length, 1);
+  if (exclusive.status === 'fulfilled') {
+    await exclusive.value.close();
+    other.unreserve('101', exclusive.value.owner);
+  }
+  const scope = shared.status === 'fulfilled' ? shared.value : await topics.activate(target, a, prepared);
+  await connect(b, 46);
+  const receiver = await accounts.openReceiver('100', target.generation);
+  assert.throws(() => other.reserve('101', { ...a.session, assignmentId: randomUUID() }));
+  await assert.rejects(other.claimBinding('101', a.session, dedicated));
+  const claim = await other.claimBinding('101', a.session, dedicated, undefined, undefined,
+    { async validate() {}, replaceTopic: scope });
+  assert.throws(() => topics.current(scope));
+  assert.ok(receiver.fence());
+  await assert.rejects(connect(a, 47));
+  const replace = { owner: claim.owner, generation: dedicated.generation, revision: dedicated.configuration.revision, botId: '101' };
+  await assert.rejects(connect({ ...a, replace: { ...replace, revision: randomUUID() } }, 47));
+  assert.ok(claim.fence());
+  const restored = await connect({ ...a, replace }, 47);
+  assert.equal(restored.topicId, 45);
+  assert.equal(claim.fence(), false);
+  assert.ok(receiver.fence());
+  await claim.close();
+  await receiver.close();
+});
+
+test('mailbox initialization precedes release; cold lookup finds exact paused assignments and rejects ambiguity', async t => {
+  const { topics, mailbox, other, target, root, register, connect } = await fixture(t);
+  const scope = await connect(a, 61);
+  const paused = await topics.update(scope, { paused: true }, yes);
+  assert.deepEqual(other.topics.forSession(a.session), paused);
+  assert.equal(other.topics.forSession(b.session), undefined);
+  assert.throws(() => other.topics.forSession({ ...a.session, sessionFile: b.session.sessionFile }));
+  const snapshot = topics.snapshot(target.botId);
+  const address = mailboxScope(snapshot, snapshot.links[0]);
+  assert.equal(address.assignmentId, paused.assignmentId);
+  assert.equal(address.revision, paused.revision);
+  await topics.withAuthority(paused, () => assert.equal(mailbox.count(address), 0));
+  const destination = await register('102');
+  const move = { ...a, replace: paused };
+  const prepared = await topics.prepare(destination, move, 'Work', provision(62));
+  writeFileSync(join(root, 'mailbox-102-' + prepared.nextAssignmentId), '{}');
+  await assert.rejects(topics.activate(destination, move, prepared), /storage/);
+  assert.deepEqual(topics.forSession(a.session), paused);
+  const retry = await topics.prepare(destination, move, 'Work', provision(63));
+  assert.notEqual(retry.nextAssignmentId, prepared.nextAssignmentId);
+  const next = await topics.activate(destination, move, retry);
+  assert.deepEqual(other.topics.forSession(a.session), next);
+  writeFileSync(join(root, 'owner-103'), JSON.stringify({ ...a.session, assignmentId: randomUUID() }));
+  assert.throws(() => topics.forSession(a.session));
+});
+
+test('rename CAS suspends automation before submission; verified operator overrides win over success and delayed echoes', async t => {
+  const { topics, other, target, connect } = await fixture(t);
+  const scope = await connect(a, 64);
+  const sibling = await connect(b, 65);
+  const edit = (name: string, messageId: number, senderId: string, senderBot?: boolean) => ({
+    chatId: '20', context: { chat: { type: 'private' as const } }, triggeredAt: new Date().toISOString(),
+    senderId, senderBot, topic: { id: 64, messageId, name },
+  });
+  const current = () => other.topics.snapshot('100').links[0];
+  const attempt = await topics.beginRename(scope, 'Project', 'New', true, yes);
+  assert.equal(current().managed, false);
+  assert.ok(other.topics.renameCurrent(scope, attempt));
+  await assert.rejects(other.topics.beginRename(scope, 'Project', 'Again', true, yes));
+  assert.equal(await topics.finishRename(scope, randomUUID(), yes), false);
+  await topics.observeTopic(target, edit('New', 100, '100', true), yes);
+  assert.ok(await topics.finishRename(scope, attempt, yes));
+  assert.equal(current().managed, true);
+  assert.equal(current().title, 'New');
+  assert.equal(await topics.finishRename(scope, attempt, yes), false);
+  const pending = await topics.beginRename(scope, 'New', 'Next', true, yes);
+  await assert.rejects(topics.observeTopic(target, edit('Forged', 101, '20', false), () => false));
+  assert.ok(topics.renameCurrent(scope, pending));
+  await other.topics.observeTopic(target, edit('Manual', 102, '20', false), yes);
+  assert.equal(topics.renameCurrent(scope, pending), false);
+  assert.equal(await topics.finishRename(scope, pending, yes), false);
+  await topics.observeTopic(target, edit('Old', 101, '20', false), yes);
+  await topics.observeTopic(target, edit('Next', 103, '100', true), yes);
+  assert.equal(current().title, 'Manual');
+  assert.equal(current().managed, false);
+  await assert.rejects(topics.beginRename(scope, 'Manual', 'Again', true, yes));
+  const manual = await topics.beginRename(scope, 'Manual', 'Chosen', false, yes);
+  assert.ok(await topics.finishRename(scope, manual, yes));
+  assert.equal(current().managed, false);
+  assert.equal(current().title, 'Chosen');
+  assert.ok(topics.current(scope));
+  assert.ok(topics.current(sibling));
+});
+
+test('unverified service authors suspend title automation without asserting a new name or changing grants', async t => {
+  const { topics, target, connect } = await fixture(t);
+  const scope = await connect(a, 64);
+  const observation = { chatId: '20', senderId: '20', triggeredAt: new Date().toISOString(),
+    context: { chat: { type: 'private' as const } }, topic: { id: 64, messageId: 99, name: 'Unknown' } };
+  await topics.observeTopic(target, { ...observation, chatId: '21' }, yes);
+  assert.ok(topics.snapshot('100').links[0].managed);
+  await topics.observeTopic(target, observation, yes);
+  const link = topics.snapshot('100').links[0];
+  assert.equal(link.title, 'Project');
+  assert.equal(link.managed, false);
+  assert.ok(topics.current(scope));
+});
+
+test('lost creation blocks resubmission; recovery needs the operator, free topic and exact single-use confirmation', async t => {
+  const { topics, target, other, connect } = await fixture(t);
+  await connect(b, 50);
+  let submissions = 0;
+  const lost = { ...provision(51), async create() {
+    submissions++;
+    assert.equal(other.topics.snapshot('100').attempts.at(-1)?.status, 'pending');
+    throw new Error('lost');
+  } };
+  await assert.rejects(topics.prepare(target, a, 'Work', lost), /lost/);
+  await assert.rejects(other.topics.prepare(target, a, 'Work', lost), /Recover/);
+  assert.equal(submissions, 1);
+  const attempt = topics.snapshot('100').attempts.at(-1)!;
+  const code = await topics.recover(target, a, attempt.attemptId, 'challenge');
+  assert.equal(typeof code, 'string');
+  if (typeof code !== 'string') throw new Error('Expected challenge');
+  const control = { chatId: '20', senderId: '20', code, topicId: 51 };
+  for (const invalid of [{ senderId: '21' }, { chatId: '-20' }, { topicId: 1 }, { topicId: 50 }]) {
+    assert.equal(await topics.observeRecovery(target, { ...control, ...invalid }, yes), false);
+  }
+  await assert.rejects(topics.recover(target, a, attempt.attemptId, { code, topicId: 51 }));
+  assert.ok(await other.topics.observeRecovery(target, control, yes));
+  assert.equal(await topics.observeRecovery(target, control, yes), false);
+  await assert.rejects(topics.recover(target, a, attempt.attemptId, { code, topicId: 52 }));
+  const recovered = await topics.recover(target, a, attempt.attemptId, { code, topicId: 51 });
+  assert.ok(recovered && typeof recovered !== 'string' && !recovered.managed);
+  await assert.rejects(topics.recover(target, a, attempt.attemptId, 'replace'));
+  assert.equal((await connect(a, 52)).topicId, 51);
+});
+
+test('a late verified result repairs from durable evidence only for the exact owner; invalid results never allow blind retries', async t => {
+  const { topics, target, other } = await fixture(t);
+  let live = true;
+  await assert.rejects(topics.prepare(target, { ...a, fence: () => live }, 'Work', {
+    ...provision(60), async create() { live = false; return { topicId: 60 }; },
+  }), /authority/);
+  const verifyOnly = { ...provision(60), async create(): Promise<never> { throw new Error('Unexpected duplicate'); } };
+  const duplicate = { ...a, session: { ...a.session, sessionFile: b.session.sessionFile } };
+  await assert.rejects(topics.prepare(target, duplicate, 'Work', verifyOnly), /Recover/);
+  const prepared = await other.topics.prepare(target, a, 'Work', verifyOnly);
+  assert.equal(prepared.topicId, 60);
+  await assert.rejects(topics.activate(target, duplicate, prepared));
+  await topics.activate(target, a, prepared);
+  await assert.rejects(topics.prepare(target, b, 'Work', provision(1)), /Unverified/);
+  await assert.rejects(other.topics.prepare(target, b, 'Work', verifyOnly), /Recover/);
+});
+
+test('pending creation blocks rotation until deliberate recovery; no evidence or old authority is transferred', async t => {
+  const { accounts, topics, target } = await fixture(t);
+  const client = accounts.sharedClient('100', target.generation, yes);
+  const rotate = () => accounts.importToken('100:rotated', { replaceBotId: '100' });
+  let active = true;
+  await assert.rejects(topics.prepare(target, { ...a, fence: () => active }, 'Work', { ...provision(52), async create() {
+    await assert.rejects(rotate(), /pending/);
+    active = false;
+    return { topicId: 52 };
+  } }), /authority/);
+  await assert.rejects(rotate(), /pending/);
+  const pending = topics.snapshot('100');
+  assert.equal(pending.generation, target.generation);
+  assert.equal(pending.attempts[0].result, 52);
+  await topics.recover(pending, a, pending.attempts[0].attemptId, 'replace');
+  await rotate();
+  await assert.rejects(client.getMe());
+  const fresh = topics.snapshot('100');
+  assert.equal(fresh.attempts[0].result, 52);
+  await assert.rejects(topics.prepare(fresh, a, 'Work', { ...provision(53), async create() { return 'rejected'; } }), /rejected/);
+  await topics.prepare(fresh, a, 'Work', provision(54));
+  assert.deepEqual(topics.snapshot('100').attempts.map(item => item.status), ['replaced', 'rejected', 'resolved']);
+});
+
+test('rotation requires all assignments disconnected; reconnect keeps dormant links but never inherits the old mailbox', async t => {
+  const { connect, accounts, topics, mailbox, other } = await fixture(t);
+  const rotate = () => other.importToken('100:rotated', { replaceBotId: '100' });
+  const first = await connect(a, 42);
+  await assert.rejects(rotate(), /Disconnect/);
+  const sibling = await connect(b, 43);
+  const paused = await topics.update(first, { paused: true, uploadsEnabled: true }, yes);
+  await topics.disconnect(sibling, yes);
+  await assert.rejects(rotate(), /paused/);
+  const before = topics.snapshot('100');
+  const old = mailboxScope(before, before.links[0]);
+  const event = (id: number) => ({ update_id: id, message: { message_id: id, chat: { id: 20, type: 'private' },
+    from: { id: 20, is_bot: false }, is_topic_message: true, message_thread_id: 42, text: 'Work' } });
+  await topics.withAuthority(paused, () => assert.equal(mailbox.stage(old, event(1), yes), 'staged'));
+  await topics.disconnect(paused, yes);
+  await rotate();
+  const fresh = topics.snapshot('100');
+  assert.notEqual(fresh.generation, paused.generation);
+  assert.deepEqual(fresh.operator, before.operator);
+  assert.equal(fresh.links.length, 2);
+  assert.throws(() => accounts.sharedClient('100', paused.generation, yes));
+  const prepared = await topics.prepare(fresh, a, 'Work', provision(99));
+  const next = await topics.activate(fresh, a, prepared);
+  assert.equal(next.topicId, paused.topicId);
+  assert.notEqual(next.assignmentId, paused.assignmentId);
+  assert.equal(topics.current(next).uploadsEnabled, false);
+  const after = topics.snapshot('100');
+  const address = mailboxScope(after, after.links[0]);
+  await topics.withAuthority(next, () => {
+    assert.equal(mailbox.stage(address, event(1), yes), 'duplicate');
+    assert.equal(mailbox.count(address), 0);
+    assert.equal(mailbox.stage(address, event(2), yes), 'staged');
+    const [stage] = mailbox.pending(address);
+    assert.deepEqual(stage.scope, address);
+    mailbox.retire(stage, yes);
+    assert.equal(mailbox.count(address), 0);
+    assert.deepEqual(mailbox.pending(old)[0].scope, old);
+  });
+});
+
+test('interrupted shared creation and removal repair only validated empty orphans and never adopt old pairing', async t => {
+  const { accounts, topics, root, target } = await fixture(t);
+  await accounts.importToken('101:fixture', { mode: 'shared' });
+  const unpaired = topics.snapshot('101');
+  unlinkSync(join(root, 'account-101'));
+  await assert.rejects(accounts.importToken('101:fixture'), /storage/);
+  await accounts.importToken('101:fixture', { mode: 'shared' });
+  assert.notEqual(topics.snapshot('101').registrationId, unpaired.registrationId);
+  unlinkSync(join(root, 'account-100'));
+  await accounts.importToken('100:fixture', { mode: 'shared' });
+  const restored = topics.snapshot('100');
+  assert.notEqual(restored.registrationId, target.registrationId);
+  assert.equal(restored.operator, undefined);
+  unlinkSync(join(root, 'account-100'));
+  accounts.remove('100');
+  assert.throws(() => readFileSync(join(root, 'topics-100')), { code: 'ENOENT' });
+});
+
+test('orphaned dormant links, pending attempts and malformed registrations cannot be removed or overwritten', async t => {
+  const { accounts, topics, connect, register, root } = await fixture(t);
+  await topics.disconnect(await connect(a, 42), yes);
+  const pending = await register('102');
+  await assert.rejects(topics.prepare(pending, b, 'Other', provision(1)), /Unverified/);
+  await register('103');
+  const damaged = join(root, 'topics-103');
+  writeFileSync(damaged, JSON.stringify({ ...JSON.parse(readFileSync(damaged, 'utf8')), unexpected: true }));
+  for (const botId of ['100', '102', '103']) {
+    unlinkSync(join(root, 'account-' + botId));
+    const path = join(root, 'topics-' + botId);
+    const original = readFileSync(path, 'utf8');
+    assert.throws(() => accounts.remove(botId), /storage/);
+    await assert.rejects(accounts.importToken(botId + ':fixture', { mode: 'shared' }), /storage/);
+    assert.equal(readFileSync(path, 'utf8'), original);
+  }
+});

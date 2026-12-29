@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { digest, type TelegramState } from "../extensions/core/model.ts";
+import { matchesTelegramReception, resolveTelegramCallback, resolveTelegramDestination,
+  telegramKeyboardMarkup, validTelegramReply, validateTelegramBinding } from "../extensions/telegram/model.ts";
+import { decodeTelegramUpdate, normalizeTelegramMessage, TelegramClient, telegramTopicColors } from "../extensions/telegram/telegram.ts";
+
+const bot = { id: 710, first_name: "Bot", is_bot: true };
+const human = { id: 42, first_name: "Operator", is_bot: false };
+const chat = { id: 42, type: "private" };
+const target = { botId: "710", chatId: "42", topicId: 101 };
+const result = { ...target, messageId: 28 };
+const message = { chat, from: bot, message_id: 28, date: 1800000000, message_thread_id: 101, is_topic_message: true };
+const rich = { ...message, rich_message: { blocks: [] } };
+const assignmentId = "c368a8ba-0c71-42cc-97f6-282f104805ed";
+const since = new Date(1799999999000).toISOString();
+const publication = { id: "send", provider: "telegram" as const, target, status: "published" as const, result, bodyStored: true as const,
+  startedAt: since, publishedAt: since, bodyDigest: digest("choose"), keyboard: { assignmentId, rows: [["Yes", "No"]] } };
+const markup = telegramKeyboardMarkup(publication)!;
+const state: TelegramState = { version: 6, sessionId: "session", messages: {}, reactionTargets: {}, replies: { send: publication },
+  telegram: { active: true, activatedAt: since, config: { botId: "710", assignmentId, privateTopicId: 101,
+    writesEnabled: true, operatorId: "42", senders: { "42": since }, chats: { "42": since } } } };
+
+function fixture(response: unknown, calls: unknown[] = []) {
+  return new TelegramClient("710:synthetic", async (input, init) => {
+    calls.push([String(input).split("/").at(-1), typeof init?.body === "string" ? JSON.parse(init.body) as unknown : init?.body]);
+    return Response.json({ ok: true, result: response });
+  });
+}
+const ambiguous = { kind: "invalid_response", definitive: false };
+
+test("private topic edits distinguish operator, bot echo and incomplete actor evidence", () => {
+  for (const from of [human, bot, { id: human.id, first_name: human.first_name }, undefined]) {
+    const update = decodeTelegramUpdate({ update_id: 29, message: { ...message, from, forum_topic_edited: { name: "New" } } });
+    assert.equal(update.kind, "topic");
+    assert.equal(update.observation.topic?.name, "New");
+    assert.equal(update.observation.senderBot, from && "is_bot" in from ? from.is_bot : undefined);
+    assert.equal(update.observation.senderId, from && "is_bot" in from ? String(from.id) : undefined);
+  }
+});
+
+test("private topic setup changes only requested settings, validates flags, creation and scoped edit/activity", async () => {
+  const me = { ...bot, username: "test_bot", can_join_groups: true, can_read_all_group_messages: false,
+    has_topics_enabled: true, allows_users_to_create_topics: false, has_topic_sidebar: true };
+  const identity = await fixture(me).getMe();
+  assert.equal(identity.hasTopicSidebar, true);
+  assert.equal(identity.allowsUsersToCreateTopics, false);
+  await assert.rejects(fixture({ ...me, has_topic_sidebar: 1 }).getMe(), ambiguous);
+  const calls: unknown[] = [];
+  const client = fixture(true, calls);
+  await client.setPrivateTopicSettings(false);
+  await client.setPrivateTopicSettings(true);
+  const color = telegramTopicColors[0];
+  const topic = { name: "Work", icon_color: color, message_thread_id: 101 };
+  assert.equal(await fixture(topic, calls).createForumTopic("42", "Work", color), 101);
+  await client.editForumTopic("42", 101, "Next");
+  await client.typing(target, AbortSignal.timeout(1000));
+  for (const id of [0, 1, NaN]) {
+    await assert.rejects(client.typing({ ...target, topicId: id }, AbortSignal.timeout(1000)), { kind: "invalid_request" });
+    await assert.rejects(client.editForumTopic("42", id, "Next"), { kind: "invalid_request" });
+  }
+  const settings = { has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: "default" };
+  assert.deepEqual(calls, [["setMySettings", settings], ["setMySettings", { ...settings, allows_users_to_create_topics: false }],
+    ["createForumTopic", { chat_id: 42, name: "Work", icon_color: color }],
+    ["editForumTopic", { chat_id: 42, message_thread_id: 101, name: "Next" }],
+    ["sendChatAction", { chat_id: 42, message_thread_id: 101, action: "typing" }]]);
+  for (const mismatch of [{ message_thread_id: 1 }, { name: "Other" }, { icon_color: 1 }]) {
+    await assert.rejects(fixture({ ...topic, ...mismatch }).createForumTopic("42", "Work", color), ambiguous);
+  }
+});
+
+test("private sends use an explicit thread and exact anchor without supergroup root assumptions or fallback", async () => {
+  const calls: unknown[] = [];
+  const anchor = { ...message, from: human, message_id: 26 };
+  const destination = { ...target, messageId: 26 };
+  for (const route of [{ ...target, topicId: undefined }, { ...target, topicId: 102 }, { ...destination, topicId: 1 }]) {
+    await assert.rejects(fixture(rich, calls).publish(route, "Hi", "rich", undefined, false, undefined, 101),
+      { kind: "invalid_request", definitive: true });
+  }
+  assert.deepEqual(await fixture(rich, calls).publish(target, "Hi", "rich", undefined, false, undefined, 101), result);
+  assert.deepEqual(await fixture({ ...rich, reply_to_message: anchor }, calls).publish(destination, "Hi", "rich", undefined, false, undefined, 101), result);
+  const body = { chat_id: 42, message_thread_id: 101, rich_message: { markdown: "Hi" } };
+  assert.deepEqual(calls, [["sendRichMessage", body], ["sendRichMessage", { ...body,
+    reply_parameters: { message_id: 26, allow_sending_without_reply: false } }]]);
+  for (const mismatch of [{ message_thread_id: 102 }, { message_thread_id: undefined, is_topic_message: undefined },
+    { from: undefined }, { from: human }, { is_topic_message: false }, { chat: { ...chat, id: 43 } }]) {
+    const attempts: unknown[] = [];
+    await assert.rejects(fixture({ ...rich, ...mismatch }, attempts).publish(target, "Hi", "rich", undefined, false, undefined, 101), ambiguous);
+    assert.equal(attempts.length, 1);
+    await assert.rejects(fixture({ ...rich, reply_to_message: anchor, ...mismatch }).publish(destination, "Hi", "rich", undefined, false, undefined, 101), ambiguous);
+  }
+  for (const mismatch of [{ message_id: 25 }, { is_topic_message: false }, { message_thread_id: 102 }]) {
+    await assert.rejects(fixture({ ...rich, reply_to_message: { ...anchor, ...mismatch } }).publish(destination, "Hi", "rich", undefined, false, undefined, 101), ambiguous);
+  }
+});
+
+test("multipart uploads and keyboard edits verify native private scope", async () => {
+  const upload = { bytes: Buffer.from("ok"), fileName: "test.txt", presentation: "document" as const };
+  const sent = { ...message, document: { file_id: "native", file_unique_id: "unique", file_size: 2 }, reply_markup: markup };
+  const calls: unknown[][] = [];
+  assert.deepEqual(await fixture(sent, calls).publish(target, "", upload, undefined, false, markup, 101), result);
+  const [method, form] = calls[0];
+  assert.equal(method, "sendDocument");
+  assert.ok(form instanceof FormData);
+  assert.equal(form.get("message_thread_id"), "101");
+  assert.equal(form.get("reply_markup"), JSON.stringify(markup));
+  assert.equal(form.has("reply_parameters"), false);
+  await fixture(sent).editKeyboard(result, markup);
+  for (const mismatch of [{ message_thread_id: 102 }, { is_topic_message: undefined }, { reply_markup: undefined }]) {
+    const client = fixture({ ...sent, ...mismatch });
+    await assert.rejects(client.publish(target, "", upload, undefined, false, markup, 101), ambiguous);
+    await assert.rejects(client.editKeyboard(result, markup), ambiguous);
+  }
+});
+
+test("private assignments require native thread evidence and the exact standalone or known reply route", async () => {
+  validateTelegramBinding(state.telegram);
+  for (const patch of [{ privateTopicId: 1 }, { chats: { "42": since, "-100": since } }, { operatorId: "43" }]) {
+    assert.throws(() => validateTelegramBinding({ ...state.telegram, config: { ...state.telegram.config, ...patch } }));
+  }
+  const identity = await fixture({ ...bot, username: "test_bot", can_join_groups: true, can_read_all_group_messages: false,
+    has_topics_enabled: true }).getMe();
+  for (const [thread, flag, eligible] of [[101, true, true], [101, false, false], [1, true, false], [102, true, false]] as const) {
+    const update = decodeTelegramUpdate({ update_id: 30, message: { ...message, from: human, text: "hello",
+      message_thread_id: thread, is_topic_message: flag } });
+    assert.equal(update.kind, "message");
+    const request = normalizeTelegramMessage(identity, update.message)!;
+    assert.equal(matchesTelegramReception(request, state.telegram, []), eligible);
+  }
+  const resolve = (suffix: string) => resolveTelegramDestination(state, "telegram:710:42:" + suffix);
+  assert.deepEqual(resolve("101"), target);
+  assert.deepEqual(resolve("101:28"), result);
+  const reopened = { ...state, telegram: { ...state.telegram, active: true as const, activatedAt: new Date(1800000000000).toISOString() } };
+  assert.equal(resolveTelegramDestination(reopened, "telegram:710:42:101:28"), undefined);
+  for (const suffix of ["0", "1", "102", "101:27", "102:28", "0:28"]) assert.equal(resolve(suffix), undefined);
+  assert.equal(validTelegramReply(publication, "send"), true);
+  assert.equal(validTelegramReply({ ...publication, result: { ...result, topicId: 102 } }, "send"), false);
+});
+
+test("only an accessible matching standalone-origin keyboard resolves after staged callback replay", () => {
+  const raw = { update_id: 29, callback_query: { id: "opaque", from: human, chat_instance: "chat",
+    data: markup.inline_keyboard[0][0].callback_data, message: { ...rich, reply_markup: markup } } };
+  const update = decodeTelegramUpdate(raw, since);
+  assert.equal(update.kind, "callback");
+  assert.ok(update.candidate);
+  const input = { ...update.candidate, queryId: update.queryId, updateId: update.updateId, observedAt: update.observedAt };
+  const selected = resolveTelegramCallback(state, input);
+  assert.ok(selected && selected !== "pending");
+  assert.equal(selected.body, "Yes");
+  assert.equal(selected.source.triggeredAt, since);
+  assert.equal(resolveTelegramCallback(state, { ...input, isTopicMessage: false }), undefined);
+  assert.equal(resolveTelegramCallback(state, { ...input, target: { ...result, topicId: 102 } }), undefined);
+  const inaccessible = decodeTelegramUpdate({ ...raw, callback_query: { ...raw.callback_query, message: { ...message, date: 0 } } });
+  assert.equal(inaccessible.kind, "callback");
+  assert.equal(inaccessible.candidate, undefined);
+  update.candidate.markup.inline_keyboard[0][0].text = "Changed";
+  assert.equal(raw.callback_query.message.reply_markup.inline_keyboard[0][0].text, "Yes");
+});

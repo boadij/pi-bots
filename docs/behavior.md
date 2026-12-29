@@ -12,20 +12,24 @@ One Pi session can have independent GitHub, Telegram, Discord and Slack connecti
 | --- | --- |
 | Install Pi Bots | No listeners start. Activate explicitly. |
 | Resume the exact saved active session | Its eligible listeners resume. |
-| Switch session in-process (/new, /resume another session, /fork) | Eligible connections follow once to the destination before receivers start; history stays in the source session. See [session switches](#session-switches). |
-| Pause with `/bot-stop` | Receiving and sending stop; accepted history and backlog remain. |
+| Switch session in-process (/new, /resume another session, /fork) | Eligible connections follow once; shared Telegram topics stay with their own sessions; history stays in the source session. See [session switches](#session-switches). |
+| Pause with `/bot-stop` | Processing and sending stop; backlog remains. Shared Telegram messages can still queue locally. |
 | Disconnect a provider | Its binding is removed; other providers are unaffected. |
-| Close or terminate Pi | Communication stops. Pi Bots cannot restart the process or recover unsaved sessions. |
+| Close or terminate Pi | This session stops processing. Pi Bots cannot restart the process or recover unsaved sessions. |
 
 Independent sessions may use the same working directory. Opening the same transcript in multiple processes is unsupported. An exclusive, profile-local session writer protects inbox operations. A competing runtime cannot recover, admit, deliver or publish. Shared storage failure fences all providers; individual provider failures need not.
 
-In the Telegram, Discord and Slack bot selectors, **Available** can include a bot assigned to a stopped session. The assignment remains until explicitly moved or disconnected. Availability is a local advisory observation, not a transfer or recovery check. A running session can show **In use** even when its bot is paused or offline.
+A [shared Telegram bot](telegram.md#shared-private-topics) can accept additional session connections while another session polls. One receiver stages updates outside the session inboxes. Only the owning session can admit them, acquire files and deliver to Pi. Staging neither starts Pi nor proves delivery. [Replacing a shared Telegram token](telegram.md#replace-a-shared-bot-token) requires disconnecting every assignment, including paused ones, and resolving or explicitly abandoning pending creation attempts. Reconnecting preserves verified topic links but does not replay the former assignment’s waiting messages.
+
+In the dedicated Telegram, Discord and Slack bot selectors, **Available** can include a bot assigned to a stopped session. The assignment remains until explicitly moved or disconnected. Availability is a local advisory observation, not a transfer or recovery check. A running session can show **In use** even when its bot is paused or offline.
 
 Connected providers share model context, **not separate confidentiality compartments**. Requests on one can influence later responses. Nothing is automatically forwarded; only an intentional [publication](#publishing-messages) sends a reply.
 
 ## Session switches
 
-A deliberate in-process /new, /resume to a different saved session, or persisted /fork moves each eligible provider connection once, before any receiver starts in the destination. There is no transfer on cold open, reload, exit, a cancelled switch, resuming the same session, or genuinely fileless/in-memory sessions (no saved transcript paths to correlate); those stay behind and must be resumed or reconnected explicitly. A brief disconnect gap is possible: events missed during the switch are not promised or replayed blindly.
+**Shared Telegram topics never move.** Resume, reload and cold open restore the destination’s own assignment (including pause), if any. From an active shared connection, a verified in-process /new or persisted /fork can connect a new session automatically to its own topic once its transcript exists. A prospective filename alone is insufficient. Neither a paused source nor an unrelated /resume creates a connection. No grants, buttons or inbox history transfer.
+
+**Other connections.** A deliberate in-process /new, /resume to a different saved session, or persisted /fork moves each eligible provider connection once, before any receiver starts in the destination. There is no transfer on cold open, reload, exit, a cancelled switch, resuming the same session, or genuinely fileless/in-memory sessions (no saved transcript paths to correlate); those stay behind and must be resumed or reconnected explicitly. A brief disconnect gap is possible: events missed during the switch are not promised or replayed blindly.
 
 Per provider, a valid destination assignment wins — including a paused one — and the losing source assignment is left in place, not running. The registry decides validity: a destination projection whose assignment the registry still holds for this session (paused included) wins, while a stale projection left behind by an earlier move (registry assigns the bot elsewhere, so A → B → A returns correctly with a fresh assignment) is provably displaced and replaced; unverifiable authority holds that provider only. Moving never copies inbox history: accepted messages, pending/uncertain deliveries, replies, artifacts and receipts remain in the source session, and the destination keeps its own history. Old inline buttons expire; new authorized typed replies go through normal provider handling with any supplied quote as untrusted context.
 
@@ -115,7 +119,7 @@ The agent should use supplied context before asking someone to repeat a request 
 
 Native tool declarations and a stable system-prompt section explain these mechanics. A persistent native configuration notice is appended only when applied settings change or need restoring in active, compaction-aware history. It contains identities, scope and supplied destinations, not credentials, live readiness or pending counts. Configuration does not start inference. Historical notices never grant authority.
 
-Telegram notices include observed bot profile, verified operator, known authorized senders, recent conversations and up to 64 named topics per chat plus General, with partial group/participant observations. Names and descriptions are data, not instructions; there is no complete membership, presence or topic inventory. Eligible destinations need not all be listed. Ordinary operations do not rewrite earlier model context, but cache hits and recall still depend on Pi and model providers.
+Shared Telegram configuration notices describe only the current topic, not sibling sessions or their destinations. Dedicated Telegram notices include observed bot profile, verified operator, known authorized senders, recent conversations and up to 64 named topics per chat plus General, with partial group/participant observations. Names and descriptions are data, not instructions; there is no complete membership, presence or topic inventory. Eligible destinations need not all be listed. Ordinary operations do not rewrite earlier model context, but cache hits and recall still depend on Pi and model providers.
 
 ## Bot profile pictures
 
@@ -153,7 +157,7 @@ The provider list in `/bot` shows configured identities and setup or assignment 
 | Pending | Work queued or dispatching. |
 | Sends to review | Unreviewed uncertain publications, not a listener failure. |
 | Degraded / feedback issue / attention required | Incomplete coverage, rejected/uncertain operations or held work. |
-| Paused | Receiving and sending paused. |
+| Paused | Processing and sending paused; shared Telegram messages may wait locally. |
 
 See [GitHub troubleshooting](github.md#status-and-troubleshooting), [Telegram troubleshooting](telegram.md#status-and-troubleshooting), [Discord troubleshooting](discord.md#status-and-troubleshooting) or [Slack troubleshooting](slack.md#status-and-troubleshooting). Scheduled retries are not latency guarantees. [CI](https://github.com/boadij/pi-bots/actions) includes native Pi acceptance with simulated inference and transport, not proof of all live platform behavior.
 
@@ -171,11 +175,11 @@ Incoming messages, ordinary conversation and passive context can enter Pi, remai
 
 Pi Bots does not encrypt its file-backed data, including bot credentials, inboxes and artifacts. Private permissions are not encryption. The [Slack manager user token](slack.md#manager-credential-storage) is also stored in the profile, separately from bot credentials. [Slack requires encryption at rest and proper access controls](https://docs.slack.dev/app-management/add-to-slack/security/). Operators must provide these protections for the profile and all copies, including backups. Pi Bots provides no automatic data expiry or compliance assessment. Arrange appropriate host and storage protection, key management and third-party agreements as required.
 
-When retiring data, stop affected writers. Plan deletion across inboxes, archives, canonical artifacts **and their public hard links**, attachments, submission snapshots (including failed/uncertain sends), Pi transcripts and compaction summaries, provider/account settings, external services and backups. Disconnecting, discarding or archiving does not erase content. Removing one hard link does not erase the other; removing active-history artifacts breaks receipt and integrity checks. Preserve unrelated sessions and credentials. Retiring history loses deduplication evidence; never resume partially deleted state.
+When retiring data, stop affected writers. Plan deletion across inboxes, archives, canonical artifacts **and their public hard links**, attachments, submission snapshots (including failed/uncertain sends), Pi transcripts and compaction summaries, provider/account settings, [Telegram topic links, staged updates and replay evidence](telegram.md#telegram-data-protection-and-retention), external services and backups. Disconnecting, discarding or archiving does not erase content. Removing one hard link does not erase the other; removing active-history artifacts breaks receipt and integrity checks. Preserve unrelated sessions and credentials. Retiring history loses deduplication evidence; never resume partially deleted state.
 
 ## Upgrades and incompatible state
 
-Stop all older runtimes before upgrading; do not mix versions in one profile. Only inbox v6 is accepted. Older/unknown formats fail closed without modifying saved data. Existing v6 uncertain sends lacking review timestamps start unreviewed. **Do not downgrade**, even within v6 (older readers may reject reviewed sends or records from Discord or Slack). Check [release notes](https://github.com/boadij/pi-bots/releases) and [Telegram settings migration](telegram.md#settings-upgrade-and-recovery).
+Stop all older runtimes before upgrading; do not mix versions in one profile. Only inbox v6 is accepted. Shared Telegram registrations require topic-aware runtimes throughout the profile; older dedicated readers cannot use them. Older/unknown formats fail closed without modifying saved data. Existing v6 uncertain sends lacking review timestamps start unreviewed. **Do not downgrade**, even within v6 (older readers may reject reviewed sends or records from Discord or Slack). Check [release notes](https://github.com/boadij/pi-bots/releases) and [Telegram settings migration](telegram.md#settings-upgrade-and-recovery).
 
 If upgrading from `bot_reply`, change callers and tool allowlists (including Code Mode/Herdsman) to `bot_send`: `thread` becomes `destination`, `reference` replaces `url`/`contentId`. There is no alias.
 

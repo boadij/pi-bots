@@ -1,0 +1,236 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Inbox } from "../extensions/core/inbox.ts";
+import { replyTransaction } from "../extensions/core/publication.ts";
+import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
+import {
+  abandonTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+} from "../extensions/telegram/runtime.ts";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+test("initial setup enables imported private topics without changing user creation and pairs only the confirmed account", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-pair-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let challenge = "";
+  let settings: unknown;
+  let confirmations = 0;
+  let polls = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const ok = (result: unknown) => Response.json({ ok: true, result });
+    switch (String(input).split("/").at(-1)) {
+      case "getMe": return ok({ id: 710, first_name: "Bot", is_bot: true, username: "test_bot", has_topics_enabled: !!settings,
+        can_join_groups: true, can_read_all_group_messages: false });
+      case "getWebhookInfo": return ok({ url: "" });
+      case "setMySettings":
+        settings = JSON.parse(String(init?.body));
+        return ok(true);
+      case "getUpdates": {
+        if (++polls > 1) return ok([]);
+        const message = { chat: { id: 42, type: "private" }, from: { id: 42, first_name: "Operator", is_bot: false },
+          message_id: 1, date: Math.floor(Date.now() / 1000), text: "/start " + challenge,
+          entities: [{ type: "bot_command", offset: 0, length: 6 }] };
+        return ok([{ update_id: 1, message: { ...message, chat: { id: 43, type: "private" } } }, { update_id: 2, message }]);
+      }
+      default: throw new Error("Unexpected Telegram method");
+    }
+  };
+  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, fetcher);
+  const b = { id: "pair", coordinator, life: new AbortController(), ctx: { sessionManager: { getSessionId: () => "pair" },
+    ui: {
+      select(title: string, _rows: string[], { signal }: { signal: AbortSignal }) {
+        challenge = /start=([A-Za-z0-9_-]{32})/.exec(title)![1];
+        return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
+      },
+      async confirm() { confirmations++; return true; },
+    },
+  } } as unknown as SessionRuntime;
+  coordinator.current = b;
+  const account = await coordinator.registry().importToken("710:fixture", { mode: "shared" });
+  const result = await setupTelegramTopic(b, account, AbortSignal.timeout(5000));
+  assert.equal(result?.operator?.chatId, "42");
+  assert.deepEqual(settings, { has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: "default" });
+  assert.equal(confirmations, 1);
+  assert.equal(polls, 2);
+});
+
+test("shared runtime drains a private file and a racing button through the session writer; pause and disconnect revoke output", { timeout: 15000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-runtime-"));
+  const id = "topic-session";
+  const file = join(dir, "session.jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
+  const bot = { id: 710, first_name: "Bot", is_bot: true, username: "test_bot", has_topics_enabled: true,
+    can_join_groups: true, can_read_all_group_messages: false };
+  const human = { id: 42, first_name: "Operator", is_bot: false };
+  const chat = { id: 42, type: "private" };
+  const message = { chat, from: human, message_id: 27, date: Math.ceil(Date.now() / 1000) + 10, message_thread_id: 101, is_topic_message: true };
+  const button = deferred<unknown>();
+  const acknowledged = deferred<void>();
+  const received = deferred<void>();
+  const pressed = deferred<void>();
+  const sent: unknown[] = [];
+  let page = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const method = String(input).split("/").at(-1);
+    const args = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+    const ok = (result: unknown) => Response.json({ ok: true, result });
+    switch (method) {
+      case "getMe": return ok(bot);
+      case "getWebhookInfo": return ok({ url: "" });
+      case "createForumTopic": return ok({ ...args, message_thread_id: 101 });
+      case "getUpdates": {
+        if (++page === 1) return ok([{ update_id: 1, message: { ...message, message_thread_id: 102, text: "not ours" } },
+          { update_id: 2, message: { ...message, caption: "read", document: { file_id: "file", file_unique_id: "unique",
+            file_name: "note.txt", file_size: 2 } } }]);
+        if (page === 2) return ok([await button.promise]);
+        acknowledged.resolve();
+        return new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
+      }
+      case "getFile": return ok({ file_id: "file", file_unique_id: "unique", file_size: 2, file_path: "documents/note.txt" });
+      case "note.txt": return new Response("ok");
+      case "answerCallbackQuery": return ok(true);
+      case "sendRichMessage": {
+        sent.push(args);
+        const result = { ...message, from: bot, message_id: 28, rich_message: { blocks: [] }, reply_markup: args.reply_markup };
+        if (sent.length === 2) return ok({ ...result, message_thread_id: 102 });
+        button.resolve({ update_id: 3, callback_query: { id: "opaque", from: human, chat_instance: "chat",
+          data: args.reply_markup.inline_keyboard[0][0].callback_data, message: result } });
+        await acknowledged.promise;
+        return ok(result);
+      }
+      default: throw new Error("Unexpected Telegram method");
+    }
+  };
+  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, fetcher);
+  const b = { id, file, coordinator, ctx: { cwd: dir, ui: { notify() {} }, sessionManager: {
+    getSessionId: () => id, getSessionFile: () => file, getSessionName: () => "Work",
+  } }, life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map(), blocked: false } as unknown as SessionRuntime;
+  coordinator.current = b;
+  coordinator.status = () => {
+    if (b.telegram.problem) {
+      const error = new Error(b.telegram.problem.detail);
+      received.reject(error);
+      acknowledged.resolve();
+    }
+  };
+  coordinator.reconcile = async () => {};
+  coordinator.schedulePump = () => {
+    const messages = Object.keys(b.state!.messages).length;
+    if (messages === 1) received.resolve();
+    if (messages === 2) pressed.resolve();
+  };
+  t.after(async () => {
+    button.resolve({});
+    acknowledged.resolve();
+    await settleTelegram(b);
+    await b.writer?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const accounts = coordinator.registry();
+  await accounts.importToken("710:fixture", { mode: "shared" });
+  await accounts.topics.pair(accounts.topics.snapshot("710"), "42", () => true);
+  await connectTelegramTopic(b, accounts.topics.snapshot("710"), b.life.signal);
+  await received.promise;
+  const scope = coordinator.topicScope(b);
+  const first = Object.values(b.state!.messages)[0];
+  assert.equal(first.source.provider, "telegram");
+  assert.equal(first.source.target.topicId, 101);
+  assert.equal(first.source.attachment?.status, "available");
+  const write = telegramWrite(coordinator, b.ctx)!;
+  assert.ok(write);
+  const result = await publishTelegram(write, "send", { destination: "telegram:710:42:101", body: "Choose", buttons: [["Yes"]] },
+    replyTransaction(coordinator, b.ctx, "send", "telegram"));
+  assert.deepEqual(result.structuredContent, { status: "published", reference: "telegram:710:42:101:28", registered: true });
+  await pressed.promise;
+  assert.equal(sent.length, 1);
+  assert.equal((sent[0] as { message_thread_id: number }).message_thread_id, 101);
+  const selection = Object.values((await b.inbox.peekState())!.messages)[1];
+  assert.equal(selection.source.provider, "telegram");
+  assert.equal(selection.source.callback?.replyId, "send");
+  assert.equal(await b.inbox.readArtifact(selection), "Yes");
+  const mismatch = await publishTelegram(write, "wrong", { destination: "telegram:710:42:101", body: "Check" },
+    replyTransaction(coordinator, b.ctx, "wrong", "telegram"));
+  assert.equal(mismatch.structuredContent.status, "uncertain");
+  assert.equal((await b.inbox.peekState())!.replies.wrong.status, "uncertain");
+  assert.equal(sent.length, 2);
+  await assert.rejects(editTelegramTopic(b, scope, { paused: false }, b.life.signal));
+  assert.equal(telegramWrite(coordinator, b.ctx), undefined);
+  const paused = coordinator.topicScope(b);
+  assert.equal(accounts.topics.current(paused).paused, true);
+  await disconnectTelegramTopic(b, paused, b.life.signal);
+  assert.equal(b.state?.telegram, undefined);
+  assert.equal(accounts.topics.snapshot("710").links[0].assignment, undefined);
+});
+
+test("credential attention allows only exact saved-session local abandonment and disconnect", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-local-"));
+  const id = "local";
+  const file = join(dir, "session.jsonl");
+  const save = (id: string) => writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
+  save(id);
+  let requests = 0;
+  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, async input => {
+    requests++;
+    const [, credential, method] = new URL(String(input)).pathname.split("/");
+    const id = Number(credential.slice(3).split(":")[0]);
+    if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "" } });
+    if (method !== "getMe") throw new Error("Unexpected Telegram method");
+    return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username: "test_bot",
+      has_topics_enabled: true, can_join_groups: true, can_read_all_group_messages: false } });
+  });
+  const b = { id, file, coordinator, ctx: { sessionManager: { getSessionId: () => id, getSessionFile: () => file } },
+    life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map() } as unknown as SessionRuntime;
+  coordinator.current = b;
+  coordinator.status = () => {};
+  t.after(async () => {
+    await b.writer?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const accounts = coordinator.registry();
+  const { topics } = accounts;
+  const transition = { session: { sessionId: id, sessionFile: file }, fence: () => true };
+  for (const botId of ["710", "711"]) {
+    await accounts.importToken(botId + ":fixture", { mode: "shared" });
+    await topics.pair(topics.snapshot(botId), "42", transition.fence);
+  }
+  const provision = { async verify() {}, async create() { return { topicId: 101 }; } };
+  await assert.rejects(topics.prepare(topics.snapshot("711"), transition, "Lost", {
+    ...provision, async create() { throw new Error("Unknown result"); },
+  }));
+  const target = topics.snapshot("710");
+  const link = await topics.prepare(target, transition, "Work", provision);
+  const scope = await topics.activate(target, transition, link);
+  await coordinator.claimWriter(b);
+  await coordinator.projectTopic(b, scope);
+  const signal = b.life.signal;
+  await assert.rejects(disconnectLocalTelegramTopic(b, scope, signal));
+  for (const botId of ["710", "711"]) {
+    const path = join(dir, "pi-bots", "telegram", "account-" + botId);
+    writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), needsAttention: true }));
+  }
+  const before = requests;
+  assert.throws(() => coordinator.topicScope(b));
+  const pending = topics.disconnectSnapshot("711");
+  const attempt = pending.attempts[0].attemptId;
+  save("other");
+  await assert.rejects(abandonTelegramTopic(b, pending, attempt, signal));
+  await assert.rejects(disconnectLocalTelegramTopic(b, scope, signal));
+  save(id);
+  await abandonTelegramTopic(b, pending, attempt, signal);
+  assert.equal(topics.disconnectSnapshot("711").attempts[0].status, "replaced");
+  await assert.rejects(disconnectLocalTelegramTopic(b, { ...scope, revision: "stale" }, signal));
+  assert.equal((await b.inbox.peekState())?.telegram?.config.assignmentId, scope.assignmentId);
+  assert.equal(await disconnectLocalTelegramTopic(b, scope, signal), true);
+  assert.equal((await b.inbox.peekState())?.telegram, undefined);
+  assert.equal(topics.disconnectSnapshot("710").links[0].assignment, undefined);
+  assert.equal(requests, before);
+});

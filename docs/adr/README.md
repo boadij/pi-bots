@@ -22,6 +22,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0043: Session-switch continuity](0043-session-switch-continuity.md) | How do bots follow deliberate in-process /new, /resume and /fork without moving history? |
 | [0045: Operator-managed bot account storage permissions](0045-bot-account-storage-trust.md) | Who controls access to shared bot credentials at rest: the operator's profile, not registry UID/mode admission? |
 | [0046: GitHub registration and ownership](0046-github-registration-and-ownership.md) | How are saved GitHub identities assigned, switched and recovered? |
+| [0047: Shared Telegram private topics](0047-shared-telegram-topics.md) | How can independent sessions share a bot without sharing topics, grants or inbox writers? |
 
 <a name="superseded"></a>
 
@@ -75,4 +76,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0045), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0048), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
