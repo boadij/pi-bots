@@ -16,7 +16,7 @@ import { ConfigError, samePersistedValue, type ProviderId, hasSlack, hasDiscord,
 import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts";
 import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
 import {
-  type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
+  type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, telegramTopicTypingAvailable, stopTelegram, settleTelegram, telegramError,
   connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, watchTelegramBinding, detachRemovedTelegram, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
@@ -163,6 +163,10 @@ export class SessionCoordinator {
 
   telegramLive(b: SessionRuntime) {
     return telegramLive(b, b.telegram.run);
+  }
+
+  telegramTopicTypingAvailable(b: SessionRuntime, scope?: TopicScope) {
+    return telegramTopicTypingAvailable(b, scope);
   }
 
   refreshTelegramGroup(b: SessionRuntime, chatId: string) {

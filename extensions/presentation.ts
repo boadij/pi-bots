@@ -436,7 +436,8 @@ export function statusDetails(b: SessionRuntime, telegramEvidence?: { recent: bo
           (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
       }).join("") +
       "\nOutgoing messages & feedback: " + outgoingPermissionLabel(state.telegram.config.writesEnabled) +
-      "\nTyping indicator scope: " + typingScopeLabel(state.telegram.config, connection === "topic ready here" && !b.telegram.problem) +
+      "\nTyping indicator scope: " + typingScopeLabel(state.telegram.config, state.telegram.config.privateTopicId !== undefined &&
+        b.coordinator.telegramTopicTypingAvailable(b)) +
       "\nSend local files: " + fileSendingLabel(state.telegram.config) + "\nLast local poll contact: " + (telegramEvidence?.contact ?? "not observed") +
       ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
       (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +

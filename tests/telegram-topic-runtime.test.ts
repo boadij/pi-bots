@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { typingScopeLabel } from "../extensions/presentation.ts";
+import { statusDetails, typingScopeLabel } from "../extensions/presentation.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.ts";
 import { resolveTelegramDestination } from "../extensions/telegram/model.ts";
@@ -21,7 +21,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  telegramFeedback, startTelegram, reconcileTelegramActivity, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  telegramError, telegramFeedback, startTelegram, reconcileTelegramActivity, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -445,6 +445,14 @@ test("Shared activity serializes each topic independently through cancellation a
   }
   try {
     await scheduled(2);
+    b.github ??= {} as SessionRuntime["github"];
+    telegramError(b, new TelegramError("unavailable"), "retrying");
+    const verifyTypingStatus = () => {
+      const status = statusDetails(b);
+      assert.match(status, /Telegram: reconnecting/);
+      assert.match(status, /Typing indicator scope: Entire session/);
+    };
+    verifyTypingStatus();
     advance(1000);
     await scheduled(3);
     await observed(() => calls.length === 2);
@@ -453,6 +461,15 @@ test("Shared activity serializes each topic independently through cancellation a
     b.working = false;
     reconcileTelegramActivity(b);
     assert.ok(calls.find(call => call.topic === 101)?.signal.aborted);
+    verifyTypingStatus();
+    let typing: string | undefined;
+    const choices = ["710"];
+    Object.assign(b.ctx.ui ??= {} as typeof b.ctx.ui, { notify: (message: string) => assert.fail(message) });
+    await telegramSettings(async (_ctx, _signal, _title, rows) => {
+      typing ??= rows.find(row => row.id === "typing")?.value;
+      return choices.shift();
+    }, b, b.life.signal);
+    assert.equal(typing, "Entire session");
     b.working = true;
     reconcileTelegramActivity(b);
     advance(4000);

@@ -150,9 +150,10 @@ type Activity = {
   writer?: SessionRuntime["writer"];
 };
 
-function activityBinding(b: SessionRuntime, run: TelegramRun | undefined) {
+// Output permission and verified routing do not depend on reception health or current work.
+function typingBinding(b: SessionRuntime, run: TelegramRun | undefined) {
   const binding = b.state?.telegram;
-  if (!b.working || !binding?.active || !binding.policyRevision || !binding.config.writesEnabled ||
+  if (!binding?.active || !binding.policyRevision || !binding.config.writesEnabled ||
       !run?.operation || !telegramLive(b, run)) return;
   const { config } = binding;
   const chatId = config.activityChatId;
@@ -172,10 +173,15 @@ function activityBinding(b: SessionRuntime, run: TelegramRun | undefined) {
   return { ...binding, policyRevision: binding.policyRevision, chatId, topic: undefined };
 }
 
+export function telegramTopicTypingAvailable(b: SessionRuntime, scope?: TopicScope): boolean {
+  const topic = typingBinding(b, b.telegram.run)?.topic;
+  return !!topic && (!scope || samePersistedValue(scope, topic.scope));
+}
+
 function activityCurrent(b: SessionRuntime, a: Activity) {
-  if (b.telegram.activity !== a || a.controller.signal.aborted || a.run.operation !== a.operation ||
+  if (!b.working || b.telegram.activity !== a || a.controller.signal.aborted || a.run.operation !== a.operation ||
       (a.topic && a.writer !== b.writer)) return false;
-  const binding = activityBinding(b, a.run);
+  const binding = typingBinding(b, a.run);
   return !!binding && binding.topic === a.topic && binding.activatedAt === a.activatedAt && binding.policyRevision === a.policyRevision &&
     binding.config.botId === a.botId && binding.config.assignmentId === a.assignmentId && binding.chatId === a.chatId &&
     binding.config.senders[a.chatId] === a.senderSince && binding.config.chats[a.chatId] === a.chatSince;
@@ -190,7 +196,7 @@ export function reconcileTelegramActivity(b: SessionRuntime) {
   if (b.telegram.activity && activityCurrent(b, b.telegram.activity)) return;
   stopTyping(b);
   const run = b.telegram.run;
-  const binding = activityBinding(b, run);
+  const binding = b.working && typingBinding(b, run);
   if (!binding || !run?.operation) return;
   const { activatedAt, policyRevision, config, chatId, topic } = binding;
   const a: Activity = { run, operation: run.operation, controller: new AbortController(), activatedAt, policyRevision, chatId, topic,

@@ -885,7 +885,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         rows.push({ id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(assignment.writesEnabled),
             description: "This assignment only. Blocking retains saved typing and file permissions." },
           { id: "typing", label: "Typing indicator",
-            value: topicTypingLabel(assignment.typingEnabled, assignment.writesEnabled && typingReady()),
+            value: topicTypingLabel(assignment.typingEnabled, assignment.typingEnabled && b.coordinator.telegramTopicTypingAvailable(b, scope)),
             description: "Shows when this session works, including work started elsewhere. Requires outgoing messages & feedback." },
           { id: "uploads", label: "Send local files", value: assignment.uploadsEnabled ? assignment.writesEnabled ? "Allowed" : "Inactive" : "Not allowed",
             description: "This assignment only. Requires outgoing messages & feedback." },

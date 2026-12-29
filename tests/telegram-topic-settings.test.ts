@@ -90,7 +90,8 @@ test("shared typing discloses the exact topic and paired recipient, and Back or 
   const { b, here, inspect, notices } = fixture();
   const assignment = here.assignment;
   assignment.paused = false;
-  Object.assign(b.coordinator, { telegramLive: () => true, topicScope: () => assert.fail("Stale settings reached the writer") });
+  Object.assign(b.coordinator, { telegramLive: () => true, topicScope: () => assert.fail("Stale settings reached the writer"),
+    telegramTopicTypingAvailable: () => assignment.writesEnabled && !assignment.paused });
   let confirmation: readonly SettingsRow[] | undefined;
   let title = "";
   const [, details, , back] = await inspect("710", "typing");
