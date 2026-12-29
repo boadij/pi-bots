@@ -6964,7 +6964,7 @@ for (const change of ["none", "pause", "removal"]) {
   });
 }
 
-test("startup reconciles a confirmed Telegram receipt before verification and later acknowledges it", async t => {
+test("startup reconciles a confirmed Telegram receipt before verification and later acknowledges it", { timeout: 5000 }, async t => {
   let reactions = 0;
   const verification = gate<void>();
   const entered = gate<void>();
@@ -7002,11 +7002,18 @@ test("startup reconciles a confirmed Telegram receipt before verification and la
     const current = await s.inbox.peekState();
     assert.equal(current?.messages[incoming.id].status, "delivered");
     assert.equal(reactions, 0);
-    verification.release();
-    await waitFor(async () => {
-      const r = (await s.inbox.peekState())?.messages[incoming.id];
-      return r && isTelegramRecord(r) && r.feedback?.status === "applied";
+    // Wait for the durable write without opening state.json during replacement.
+    const applied = gate<void>();
+    const save = Inbox.prototype.saveState;
+    t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+      await save.call(this, next, fence);
+      const r = next.messages[incoming.id];
+      if (next.sessionId === id && r && isTelegramRecord(r) && r.feedback?.status === "applied") applied.release();
     });
+    verification.release();
+    await applied.promise;
+    const r = (await s.inbox.peekState())?.messages[incoming.id];
+    assert.ok(r && isTelegramRecord(r) && r.feedback?.status === "applied");
     assert.equal(reactions, 1);
     assert.equal(h.sent.length, 0);
   } finally { verification.release(); }
@@ -7252,11 +7259,13 @@ for (const standalone of [false, true]) test("Telegram native context and reacti
   } finally { publishing.release(); finish.release(); }
 });
 
-test("session switch moves Telegram once with a fresh assignment and cutoff; genuine A->B->A round trip receives only in A", async t => {
+test("session switch moves Telegram once with a fresh assignment and cutoff; genuine A->B->A round trip receives only in A", { timeout: 5000 }, async t => {
   let deliverMessage = false;
   let delivered = false;
-  const fakeFetch = telegramFixture(async (method, _body, signal) => {
+  const acknowledged = gate<void>();
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
     assert.equal(method, "getUpdates");
+    if (body.offset === 9002) acknowledged.release();
     if (deliverMessage && !delivered) {
       delivered = true;
       return telegramOk([{ update_id: 9001, message: { message_id: 77, from: telegramHuman, chat: privateChat,
@@ -7296,18 +7305,19 @@ test("session switch moves Telegram once with a fresh assignment and cutoff; gen
   // Genuine round trip back to A: A's stale projection is provably displaced
   // (registry assigns B), so it is replaced with a fresh assignment.
   const destAssignment = moved.telegram.config.assignmentId;
-  deliverMessage = true;
   await dest.shutdown({ reason: "resume", targetSessionFile: source.file });
+  deliverMessage = true;
+  source.setIdle(false);
   await source.start({ reason: "resume", previousSessionFile: dest.file });
+  // The next offset follows admission; don't poll the inbox during the write.
+  await acknowledged.promise;
   const backHome = await source.inbox.peekState();
   assert.ok(hasTelegram(backHome) && backHome.telegram.active);
   assert.notEqual(backHome.telegram.config.assignmentId, sourceAssignment);
   assert.notEqual(backHome.telegram.config.assignmentId, destAssignment);
   assert.deepEqual(accounts.reservation("710"), { sessionId: "switch-source", sessionFile: source.file, assignmentId: backHome.telegram.config.assignmentId });
-  const received = await waitFor(async () => {
-    const state = await source.inbox.peekState();
-    return Object.values(state?.messages ?? {}).find(record => record.source.provider === "telegram");
-  });
+  const incomingId = telegramEventId({ botId: "710", chatId: "42", messageId: 77 });
+  const received = backHome.messages[incomingId];
   assert.ok(received, "post-switch Telegram message received in A");
   const destMessages = Object.values((await dest.inbox.peekState())?.messages ?? {});
   assert.ok(!destMessages.some(record => record.messageId === received.messageId), "message did not land in B");
