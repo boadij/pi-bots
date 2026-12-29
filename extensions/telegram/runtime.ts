@@ -188,6 +188,7 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
   if (!b?.file || b.file !== ctx.sessionManager.getSessionFile() || b.id !== ctx.sessionManager.getSessionId() ||
       !b.state?.telegram?.active || !b.state.telegram.config.writesEnabled || !telegramLive(b, b.telegram.run)) return;
   const run = b.telegram.run!;
+  if (run.topic && !run.topic.output.fence("send")) return;
   const operation = run.operation!;
   const { config, policyRevision } = b.state.telegram;
   const signal = cancellation ? AbortSignal.any([run.controller.signal, cancellation]) : run.controller.signal;
@@ -653,9 +654,10 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   const { botId, generation } = scope;
   const live = () => {
     try {
-      return !signal.aborted && b.telegram.run === run && b.coordinator.persisted(b) &&
+      const assignment = accounts.topics.current(scope);
+      return !signal.aborted && b.telegram.run === run && b.coordinator.topicInput(b, assignment) &&
         !!b.state?.telegram?.active && b.state.telegram.policyRevision === scope.revision &&
-        b.state.telegram.config.assignmentId === scope.assignmentId && !accounts.topics.current(scope).paused;
+        b.state.telegram.config.assignmentId === scope.assignmentId && !assignment.paused;
     } catch { return false; }
   };
   const fence = () => { if (!live()) throw new TelegramError("conflict"); };
@@ -666,7 +668,8 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   const operation = { identity, client, fence: live, close: async () => run.controller.abort() };
   run.operation = operation;
   run.ownerFile = scope.sessionFile;
-  run.topic = { scope, output: new TopicOutput(b.coordinator.agentDir(), accounts, scope, live) };
+  run.topic = { scope, output: new TopicOutput(b.coordinator.agentDir(), accounts, scope,
+    () => live() && b.coordinator.persisted(b) && !accounts.topics.current(scope).provisional) };
   await b.coordinator.serialized(async () => {
     await readOwnedTelegram(b, botId, fence);
     run.ready = true;
@@ -686,7 +689,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
     b.telegram.contact = new Date().toISOString();
     if (b.telegram.problem?.kind === "retrying") { b.telegram.problem = undefined; b.coordinator.status(b); }
   } });
-  const worker = drainTelegramMailbox({ ...participant, scope, async admit(_stage, update) {
+  const worker = drainTelegramMailbox({ ...participant, scope, writer: b.writer, async admit(_stage, update) {
     fence();
     await admitTelegram(b, operation, update, fence, signal);
     fence();
@@ -1012,7 +1015,7 @@ export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramSt
 export function telegramFeedback(b: SessionRuntime): number | undefined {
   const run = b.telegram.run;
   const state = b.state;
-  if (!telegramLive(b, run) || run!.feedback || !hasTelegram(state) || !state.telegram.config.writesEnabled) return;
+  if (!telegramLive(b, run) || run!.feedback || (run?.topic && !run.topic.output.fence("feedback")) || !hasTelegram(state) || !state.telegram.config.writesEnabled) return;
   const operation = run!.operation!;
   const now = Date.now();
   const records = Object.values(state.messages).filter((r): r is TelegramRecord => isTelegramRecord(r) &&
@@ -1258,7 +1261,7 @@ type TopicChanges = Partial<Pick<TopicAssignment, "paused" | "writesEnabled" | "
 async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes: TopicChanges | undefined, signal: AbortSignal) {
   const { coordinator } = b;
   const { topics } = coordinator.registry();
-  const current = () => !signal.aborted && coordinator.persisted(b) && samePersistedValue(scope, coordinator.topicScope(b));
+  const current = () => !signal.aborted && samePersistedValue(scope, coordinator.topicScope(b));
   if (!current()) throw new ConfigError("Telegram topic changed. Reopen settings.");
   await settleTelegram(b);
   try {

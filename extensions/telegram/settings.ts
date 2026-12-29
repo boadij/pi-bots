@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { RegistryBusy } from "../core/bot-ownership.ts";
-import { Inbox } from "../core/inbox.ts";
+import { Inbox, sessionTranscript } from "../core/inbox.ts";
 import { hasTelegram, type BoundTelegramState, ConfigError } from "../core/model.ts";
 import {
   conversationSince, disconnectTelegramChat, eligibleActivityChat, telegramPeerSince, updateConversationSenders,
@@ -477,6 +477,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   const linkedSessions = async (snapshotAccount: TelegramAccount, snapshot: TopicSnapshot) => {
     const rows: SettingsRow[] = [];
     const box = mailbox();
+    const unfinished = new Map<string, TopicSnapshot["links"][number] | TopicSnapshot["attempts"][number]>();
     for (const link of snapshot.links) {
       guard();
       const here = sameSession(link);
@@ -487,17 +488,40 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           status += " · " + waiting + " waiting";
         } catch { status += " · Check queue"; }
       }
+      if (link.assignment?.provisional && !link.assignment.savedObserved &&
+          sessionTranscript(link.sessionFile, link.sessionId) === "missing") {
+        status = "Awaiting first message · " + status;
+        if (!here) unfinished.set(String(link.topicId), link);
+      }
       if (link.rename) status += " · Check title";
       rows.push({ id: String(link.topicId), label: oneLine(link.title), value: (here ? "Here · " : "") + status,
-        description: topicLink(snapshotAccount.username, link.topicId) + " · " + oneLine(link.sessionFile) });
+        description: (unfinished.has(String(link.topicId)) ? "Inspect unfinished session · " : "") +
+          topicLink(snapshotAccount.username, link.topicId) + " · " + oneLine(link.sessionFile) });
     }
     for (const attempt of snapshot.attempts.filter(a => a.status === "pending")) {
+      if (attempt.provisional && !sameSession(attempt) && sessionTranscript(attempt.sessionFile, attempt.sessionId) === "missing") {
+        unfinished.set(attempt.attemptId, attempt);
+      }
       rows.push({ id: attempt.attemptId, label: oneLine(attempt.title), value: "Check creation",
-        description: "Open the original session to recover: " + oneLine(attempt.sessionFile) });
+        description: (unfinished.has(attempt.attemptId) ? "Inspect unfinished session: " : "Open the original session to recover: ") + oneLine(attempt.sessionFile) });
     }
     let selected: string | undefined;
     while ((selected = await choose("Linked sessions · assignment is not proof of activity", rows, selected))) {
-      ctx.ui.notify(rows.find(row => row.id === selected)!.description!, "info");
+      const entry = unfinished.get(selected);
+      if (!entry) {
+        ctx.ui.notify(rows.find(row => row.id === selected)!.description!, "info");
+        continue;
+      }
+      const linked = "topicId" in entry;
+      const proof = linked ? entry.assignment!.provisional! : entry.provisional!;
+      if (await confirm(linked ? "Retire unfinished connection?" : "Abandon unfinished creation?",
+        "@" + snapshotAccount.username + " · " + oneLine(entry.title) + (linked ? " · Topic " + entry.topicId : "") +
+        "\nSession " + oneLine(entry.sessionId) + "\n" + oneLine(entry.sessionFile) +
+        "\nConfirm you independently verified this exact session and its original writer (PID " + proof.pid +
+        ") stopped. A missing file, absent lock or PID alone is not proof. Keep history and pending evidence. No lock removal, replay or Telegram deletion.")) {
+        await accounts.topics.retireProvisional(snapshot, entry, () => !signal.aborted && b.coordinator.bound(b));
+        return;
+      }
     }
   };
   const recover = async (account: TelegramAccount, snapshot: TopicSnapshot, attemptId: string, effects: string, check: () => void) => {
@@ -576,10 +600,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         rows.push({ id: "open", label: "Open topic", value: oneLine(link.title) + " · " + status,
           description: url + " · Paired account " + operator?.chatId + " only." },
           { id: "lifecycle", label: assignment.paused ? "Resume this session" : "Pause this session",
-            description: "Messages wait while paused. Another active session can store them locally. Processing and sending stop here." },
-          { id: "rename", label: "Rename topic", value: link.rename ? "Check Telegram" : link.managed ? "Automatic" : "Manual",
-            description: "A manual title stops automatic renaming. Check Telegram first if a previous change is uncertain." },
-          { id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(assignment.writesEnabled),
+            description: "Messages wait while paused. Another active session can store them locally. Processing and sending stop here." });
+        if (!assignment.provisional) rows.push({ id: "rename", label: "Rename topic",
+          value: link.rename ? "Check Telegram" : link.managed ? "Automatic" : "Manual",
+          description: "A manual title stops automatic renaming. Check Telegram first if a previous change is uncertain." });
+        rows.push({ id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(assignment.writesEnabled),
             description: "Applies only to this assignment. Typing is off: topic isolation is unverified." },
           { id: "uploads", label: "Send local files", value: assignment.uploadsEnabled ? assignment.writesEnabled ? "Allowed" : "Inactive" : "Not allowed",
             description: "This assignment only. Requires outgoing messages & feedback." },

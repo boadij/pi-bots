@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, openSync, readSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { BotRegistry, matchesBotOwner, sameAssignment, type BotOwner } from "./bot-ownership.ts";
 import { fingerprint, publishSwitchTicket, type SwitchTicket } from "./session-switch.ts";
 import { DiscordAccounts, discordConfig, type DiscordSnapshot } from "../discord/accounts.ts";
@@ -11,7 +11,7 @@ import { SlackAccounts, slackConfig, type SlackSnapshot } from "../slack/account
 import { isSlackAccountKey, slackAccountKey } from "../slack/model.ts";
 import type { Github } from "../github/github.ts";
 import { GitHubAccounts } from "../github/accounts.ts";
-import { Inbox, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter } from "./inbox.ts";
+import { Inbox, sessionTranscript, UnsupportedInboxVersion, SessionWriterBusy, type SessionWriter } from "./inbox.ts";
 import { ConfigError, samePersistedValue, type ProviderId, hasSlack, hasDiscord, hasGitHub, hasTelegram, type ProviderRecord, type ProviderState } from "./model.ts";
 import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts";
 import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
@@ -40,6 +40,7 @@ export type SessionRuntime = {
   topicParent?: TopicScope;
   topicConnecting?: boolean;
   topicAuthority?: TopicScope;
+  fresh?: { current(): boolean; transcript: ReturnType<typeof sessionTranscript>; writer?: SessionWriter };
   slack?: SlackReceiver;
   slackDeliveryDenied?: Set<string>;
   slackOpening?: Promise<void>;
@@ -66,17 +67,37 @@ export type SessionRuntime = {
 // Pi allocates a prospective file name on /new. Only the on-disk
 // session header establishes that the destination is actually resumable.
 function savedSession(file: string, id: string): boolean {
-  try {
-    const fd = openSync(file, "r");
-    try {
-      const bytes = Buffer.allocUnsafe(16384);
-      const data = bytes.subarray(0, readSync(fd, bytes));
-      const end = data.indexOf(10);
-      if (end < 0) return false;
-      const header = JSON.parse(data.toString("utf8", 0, end));
-      return header?.type === "session" && header.id === id;
-    } finally { closeSync(fd); }
-  } catch { return false; }
+  return sessionTranscript(file, id) === "saved";
+}
+
+// SessionManager.newSession allocates this exact path; only a native user
+// or assistant message flushes it. Setup and extension entries do not.
+function prospective(ctx: ExtensionContext, id: string, file: string) {
+  const manager = ctx.sessionManager;
+  const header = manager.getHeader?.();
+  if (header?.type !== "session" || header.id !== id || header.cwd !== manager.getCwd() ||
+      !header.timestamp || file !== join(manager.getSessionDir(), header.timestamp.replace(/[:.]/g, "-") + "_" + id + ".jsonl") ||
+      hasConversation(ctx)) return;
+  const { timestamp, cwd } = header;
+  return { transcript: "missing" as const, current() {
+    const native = manager.getHeader();
+    return ctx.sessionManager === manager && manager.getSessionId() === id && manager.getSessionFile() === file &&
+      native?.type === "session" && native.id === id && native.timestamp === timestamp && native.cwd === cwd;
+  } };
+}
+
+function hasConversation(ctx: ExtensionContext) {
+  return ctx.sessionManager.getEntries().some(e => e.type === "message" && ["user", "assistant"].includes(e.message.role));
+}
+
+function observeTranscript(b: SessionRuntime) {
+  const { fresh, file } = b;
+  if (!fresh || !file || fresh.transcript === "invalid") return "invalid";
+  const observed = sessionTranscript(file, b.id);
+  if (!fresh.current() || (observed === "missing" && (fresh.transcript === "saved" || hasConversation(b.ctx)))) {
+    fresh.transcript = "invalid";
+  } else fresh.transcript = observed;
+  return fresh.transcript;
 }
 
 function bindingAuthority(binding?: TelegramBinding) {
@@ -164,7 +185,33 @@ export class SessionCoordinator {
   }
 
   persisted(b: SessionRuntime) {
-    return !!b.writer && !b.blocked && this.bound(b) && !!b.file && savedSession(b.file, b.id);
+    return !!b.writer && !b.blocked && this.bound(b) && !!b.file &&
+      (b.fresh ? observeTranscript(b) === "saved" : savedSession(b.file, b.id));
+  }
+
+  private freshWriter(b: SessionRuntime) {
+    return !!b.file && !!b.writer && b.fresh?.writer === b.writer && b.writer.fence() &&
+      observeTranscript(b) !== "invalid";
+  }
+
+  topicInput(b: SessionRuntime, assignment: TopicAssignment) {
+    if (!assignment.provisional) return this.persisted(b);
+    return this.bound(b) && !b.blocked && this.freshWriter(b) &&
+      samePersistedValue(assignment.provisional, b.writer!.proof) && (!assignment.savedObserved || b.fresh?.transcript === "saved");
+  }
+
+  async promoteTopic(b: SessionRuntime) {
+    if (!b.fresh?.writer || !b.topicAuthority || !this.persisted(b)) return;
+    await this.serialized(async () => {
+      const scope = b.topicAuthority;
+      if (!scope || !b.state?.telegram?.config.privateTopicId || !this.persisted(b)) return;
+      const topics = this.registry().topics;
+      const assignment = topics.current(scope);
+      if (!assignment.provisional || !this.topicInput(b, assignment)) return;
+      await topics.promote(scope, b.writer!.proof, () => this.persisted(b) && this.freshWriter(b));
+      b.fresh = undefined;
+      this.schedulePump(b);
+    });
   }
 
   private projectedTopic(state: ProviderState) {
@@ -181,16 +228,22 @@ export class SessionCoordinator {
   }
 
   topicScope(b: SessionRuntime) {
-    if (!this.persisted(b) || !b.state || b.state.sessionFile !== b.file) throw new ConfigError("Save this session first.");
+    if (!b.state || b.state.sessionFile !== b.file) throw new ConfigError("Check the session file.");
     const scope = this.projectedTopic(b.state);
     if (!b.topicAuthority || !samePersistedValue(scope, b.topicAuthority)) throw new ConfigError("Reopen to verify the Telegram credential.");
+    if (!this.topicInput(b, this.registry().topics.current(scope))) throw new ConfigError("Check the session file and writer.");
     return scope;
   }
 
   private async topicTransition(b: SessionRuntime, signal: AbortSignal, prior: TelegramBinding | undefined, source?: TopicScope): Promise<TopicTransition> {
     const accounts = this.registry();
     const file = b.file;
-    if (!file || !await this.claimWriter(b) || !this.persisted(b)) throw new ConfigError("Save this session first.");
+    if (!source) b.topicParent = undefined;
+    if (!file || !await this.claimWriter(b) || b.blocked) throw new ConfigError("Use a disk-backed Pi session to connect a topic.");
+    const writer = b.writer!;
+    const provisional = !source && !this.persisted(b) && this.freshWriter(b)
+      ? writer.enableProof(() => this.bound(b) && !b.blocked && this.freshWriter(b)) : undefined;
+    if (!provisional && !this.persisted(b)) throw new ConfigError("Check the Pi transcript or start a new disk-backed session.");
     const stored = await b.inbox.peekState();
     if (!samePersistedValue({ stored }, { stored: b.state })) throw new ConfigError("Session changed. Reopen it before connecting.");
     const session = { sessionId: b.id, sessionFile: file };
@@ -209,16 +262,18 @@ export class SessionCoordinator {
       }
     }
     const fence = () => {
-      if (signal.aborted || !this.persisted(b) || b.file !== file ||
+      if (signal.aborted || !this.bound(b) || b.blocked || b.writer !== writer || b.file !== file ||
+          !(provisional ? this.freshWriter(b) : this.persisted(b)) ||
           !samePersistedValue({ prior: bindingAuthority(prior) }, { prior: bindingAuthority(b.state?.telegram) })) return false;
       if (!source) return true;
       try {
+        const parent = accounts.topics.current(source);
         return source.sessionId !== b.id && source.sessionFile !== file && savedSession(source.sessionFile, source.sessionId) &&
-          !accounts.topics.current(source).paused;
+          !parent.paused && !parent.provisional;
       } catch { return false; }
     };
     if (!fence()) throw new ConfigError("Session changed. Check Telegram settings.");
-    return { session, replace, fence };
+    return { session, replace, fence, provisional };
   }
 
   recoverTopic(b: SessionRuntime, snapshot: TopicSnapshot, attemptId: string,
@@ -247,8 +302,9 @@ export class SessionCoordinator {
     await this.serialized(async () => {
       await this.projectTopic(b, scope);
       this.clearProviderDiagnostics(b, "telegram");
-      if (this.persisted(b)) startTelegram(b);
+      startTelegram(b);
     });
+    await this.promoteTopic(b);
   }
 
   // Caller holds the session queue, not registry.lock.
@@ -260,7 +316,7 @@ export class SessionCoordinator {
       if (old?.metadata && old.assignmentId === scope.assignmentId && old.botId === scope.botId &&
           old.privateTopicId === scope.topicId && old.operatorId === scope.chatId) telegram.config.metadata = old.metadata;
       const check = () => {
-        if (!this.persisted(b) || scope.sessionId !== b.id || scope.sessionFile !== b.file) throw new ConfigError("Telegram session changed.");
+        if (!this.topicInput(b, assignment) || scope.sessionId !== b.id || scope.sessionFile !== b.file) throw new ConfigError("Telegram session changed.");
       };
       check();
       if (!b.state?.telegram || !samePersistedValue(b.state.telegram, telegram)) {
@@ -275,6 +331,7 @@ export class SessionCoordinator {
       const writer = await b.inbox.claimWriter();
       if (!this.bound(b)) { await writer.close(); return false; }
       b.writer = writer;
+      if (b.fresh) b.fresh.writer ??= writer;
     }
     return this.bound(b);
   }
@@ -785,7 +842,7 @@ export class SessionCoordinator {
     if (state.telegram?.config.privateTopicId) {
       try {
         const scope = this.projectedTopic(state);
-        if (state.telegram.active && savedSession(scope.sessionFile, scope.sessionId)) {
+        if (state.telegram.active && savedSession(scope.sessionFile, scope.sessionId) && !this.registry().topics.current(scope).provisional) {
           out.telegram = fingerprint({ binding: bindingAuthority(state.telegram), scope });
         }
       } catch { /* Stale or missing authority never seeds an automatic connection. */ }
@@ -1612,7 +1669,39 @@ export class SessionCoordinator {
     return { moved: true, label };
   }
 
-  async start(ctx: ExtensionContext, switchTicket?: SwitchTicket) {
+  private async finishFresh(b: SessionRuntime) {
+    if (!b.fresh?.writer || !b.file) return;
+    try {
+      const topics = this.registry().topics;
+      const scope = topics.forSession({ sessionId: b.id, sessionFile: b.file }, { localOnly: true });
+      if (!scope) return;
+      const assignment = topics.current(scope);
+      if (!assignment.provisional || !samePersistedValue(assignment.provisional, b.fresh.writer.proof)) return;
+      const current = () => this.freshWriter(b) && !b.stopFailures?.has("telegram");
+      if (!current()) throw new ConfigError("Session changed.");
+      if (b.fresh.transcript === "saved") {
+        await topics.promote(scope, b.fresh.writer.proof, current);
+        return;
+      }
+      const empty = () => current() && b.fresh?.transcript === "missing" && !assignment.savedObserved;
+      await topics.disconnect(scope, empty);
+      // The lifecycle is already closed, so ordinary commit() cannot run.
+      // Remove only this retired projection; keep all history and receipts.
+      if (b.state?.telegram?.config.assignmentId === scope.assignmentId && samePersistedValue({ state: b.state }, { state: await b.inbox.peekState() })) {
+        await b.inbox.saveState({ ...b.state, telegram: undefined }, () => {
+          if (!empty()) throw new ConfigError("Session changed.");
+        });
+      }
+    } catch {
+      b.ctx.ui.notify("Check the unfinished Telegram connection in Linked sessions.", "warning");
+    }
+  }
+
+  async start(ctx: ExtensionContext, switchTicket?: SwitchTicket, reason = "startup") {
+    const id = ctx.sessionManager.getSessionId();
+    const file = ctx.sessionManager.getSessionFile();
+    const fresh = file && ["startup", "new", "fork"].includes(reason) && sessionTranscript(file, id) === "missing"
+      ? prospective(ctx, id, file) : undefined;
     if (this.current) {
       const old = this.current;
       const stopped = this.stopAll(old);
@@ -1628,12 +1717,12 @@ export class SessionCoordinator {
       await this.tail;
       try { await settleGitHubReservations(old); }
       catch { old.ctx.ui.notify("GitHub feedback reservation cleanup failed; persisted recovery was retained.", "warning"); }
+      await this.finishFresh(old);
       await old.writer?.close();
       if (this.current !== old) return;
     }
-    const id = ctx.sessionManager.getSessionId();
-    const file = ctx.sessionManager.getSessionFile();
     const b: SessionRuntime = {
+      fresh,
       coordinator: this, ctx, id, file, inbox: new Inbox(this.agentDir(), id, file), life: new AbortController(),
       blocked: false, holds: new Map(),
       github: githubRuntime(this.createGithub(ctx.cwd)), telegram: {}, working: false,
@@ -1656,7 +1745,10 @@ export class SessionCoordinator {
         // A prior writer may have finished while the registry was inspected.
         b.state = await b.inbox.loadState();
       }
-      accounts.topics.current(scope);
+      if (accounts.topics.current(scope).provisional) {
+        if (!this.persisted(b)) throw new ConfigError("Check this unfinished connection in Linked sessions.");
+        await accounts.topics.promote(scope, b.writer!.proof, () => this.persisted(b));
+      }
       await this.projectTopic(b, scope);
       return;
     }
@@ -1687,6 +1779,7 @@ export class SessionCoordinator {
       const snapshot = await b.inbox.peekState();
       if (!this.bound(b)) return;
       if (snapshot) {
+        b.fresh = undefined;
         b.state = snapshot; // read-only until session ownership is established
         if (!await this.claimWriter(b)) return;
       } else if (switchTicket) {
@@ -1786,6 +1879,7 @@ export class SessionCoordinator {
       (b.stopFailures ??= new Set()).add("github");
       b.ctx.ui.notify("GitHub feedback reservation cleanup failed; persisted recovery was retained.", "warning");
     }
+    if (telegramSettled) await this.finishFresh(b);
     // Publish correlation only after retirement settled, while the source
     // writer is still ours, and never for a provider whose stop failed.
     const reason = event?.reason;
@@ -1815,6 +1909,9 @@ export class SessionCoordinator {
   }
 
   materialized(b: SessionRuntime) {
+    if (b.fresh && observeTranscript(b) === "saved") {
+      void this.promoteTopic(b).catch(error => { if (this.bound(b)) telegramError(b, error); });
+    }
     const source = b.topicParent;
     if (!source || b.topicConnecting || !this.persisted(b)) return;
     if (b.state?.telegram) {

@@ -41,6 +41,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const transaction = replyTransaction(coordinator, ctx, toolCallId, provider);
       const { reject } = transaction;
       if (!provider) return reject("invalid_request", "Use an exact supplied conversation destination.");
+      const current = coordinator.current;
+      if (provider === "telegram" && current?.fresh && current.ctx.sessionManager === ctx.sessionManager) {
+        try { await coordinator.promoteTopic(current); } catch { return reject("not_authorized"); }
+      }
       const telegram = provider === "telegram" ? telegramWrite(coordinator, ctx, cancellation) : undefined;
       const authority = provider === "github" ? captureWrite(coordinator, ctx, cancellation) : undefined;
       const discord = provider === "discord" ? coordinator.current?.discord : undefined;
@@ -112,7 +116,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       reason: event.reason, previousSessionFile: event.previousSessionFile,
       id: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile(),
     });
-    await coordinator.start(ctx, switchTicket);
+    await coordinator.start(ctx, switchTicket, event.reason);
   });
   pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));
   pi.on("session_info_changed", (_event, ctx) => {

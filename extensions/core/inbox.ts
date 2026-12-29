@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { isAbsolute, join, resolve } from "node:path";
 import { link, lstat, mkdir, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { lstatSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, renameSync, watch, type FSWatcher } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { sameAssignment, type BotOwner } from "./bot-ownership.ts";
 import {
@@ -159,7 +160,30 @@ export class SessionWriterBusy extends Error {
     this.observed = observed;
   }
 }
-export type SessionWriter = { fence(): boolean; close(): Promise<void> };
+export type SessionWriter = {
+  readonly proof: SessionWriterInfo;
+  enableProof(live?: () => boolean): SessionWriterInfo;
+  fence(): boolean;
+  close(): Promise<void>;
+};
+
+/** ENOENT on the initial lookup only. An existing damaged or dangling entry isn't a fresh path. */
+export function sessionTranscript(file: string, id: string): "saved" | "missing" | "invalid" {
+  try {
+    if (!lstatSync(file).isFile()) return "invalid";
+  } catch (error) { return errorCode(error, "ENOENT") ? "missing" : "invalid"; }
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const bytes = Buffer.allocUnsafe(16384);
+      const data = bytes.subarray(0, readSync(fd, bytes));
+      const end = data.indexOf(10);
+      if (end < 0) return "invalid";
+      const header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, end)));
+      return header?.type === "session" && header.id === id ? "saved" : "invalid";
+    } finally { closeSync(fd); }
+  } catch { return "invalid"; }
+}
 
 export class Inbox {
   private readonly directories: string[];
@@ -191,7 +215,42 @@ export class Inbox {
 
   private get writerPath(): string { return join(this.directories.at(-1)!, "writer.lock"); }
 
-  private async writerInfo(): Promise<SessionWriterInfo | undefined> {
+  /** Bind a short operation to the exact observed marker, not to its PID. */
+  async writerFence(proof: SessionWriterInfo): Promise<() => boolean> {
+    if (!isDeepStrictEqual(await this.writerInfo(), proof)) throw new Error("Session writer changed");
+    const marker = join(this.writerPath, proof.nonce);
+    const stat = await lstat(marker, { bigint: true });
+    return () => {
+      try { return lstatSync(this.writerPath).isDirectory() && sameFile(stat, lstatSync(marker, { bigint: true })); }
+      catch { return false; }
+    };
+  }
+
+  /** A stopped owner's lock can survive PID reuse. Never grant activity from the marker alone. */
+  async challengeWriter(proof: SessionWriterInfo, signal: AbortSignal): Promise<() => boolean> {
+    const current = await this.writerFence(proof);
+    const request = join(this.directories.at(-1)!, "probe-" + proof.nonce + "-" + randomUUID());
+    const answer = request + ".answered";
+    signal.throwIfAborted();
+    await writeFile(request, "", { flag: "wx", mode: 0o600 });
+    try {
+      const deadline = performance.now() + 3000;
+      while (!signal.aborted && performance.now() < deadline) {
+        try {
+          if ((await lstat(answer)).isFile()) {
+            return () => !signal.aborted && performance.now() < deadline && current();
+          }
+        } catch (error) { if (!errorCode(error, "ENOENT")) throw error; }
+        await delay(25, undefined, { signal });
+      }
+      throw new Error("Session writer did not answer");
+    } finally {
+      await rm(request, { force: true });
+      await rm(answer, { force: true });
+    }
+  }
+
+  async writerInfo(): Promise<SessionWriterInfo | undefined> {
     if (!await this.directoriesReady(false)) return undefined;
     try {
       if (!(await lstat(this.writerPath)).isDirectory()) throw new Error("Invalid session writer lock");
@@ -291,7 +350,25 @@ export class Inbox {
       try { return !closed && lstatSync(this.writerPath).isDirectory() && sameFile(stat, lstatSync(marker, { bigint: true })); }
       catch { return false; }
     };
-    return { fence, close: async () => {
+    const proof = { nonce, pid: process.pid };
+    let responder: FSWatcher | undefined;
+    const enableProof = (live = () => true) => {
+      if (!fence()) throw new Error("Session writer changed");
+      if (!responder) {
+        const root = this.directories.at(-1)!;
+        const prefix = "probe-" + nonce + "-";
+        responder = watch(root, { persistent: false }, (_, name) => {
+          if (!name?.startsWith(prefix) || !/^[0-9a-f-]{36}$/.test(name.slice(prefix.length)) || !fence()) return;
+          const request = join(root, name);
+          try { if (live()) renameSync(request, request + ".answered"); }
+          catch { /* Duplicate notification or withdrawn challenge. No answer grants no authority. */ }
+        });
+        responder.on("error", () => { responder?.close(); responder = undefined; });
+      }
+      return proof;
+    };
+    return { proof, enableProof, fence, close: async () => {
+      responder?.close();
       const owned = fence();
       closed = true;
       if (owned) await this.releaseWriter(nonce);

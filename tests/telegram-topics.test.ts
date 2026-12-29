@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { Inbox, sessionTranscript } from '../extensions/core/inbox.ts';
 import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { TelegramMailbox } from '../extensions/telegram/mailbox.ts';
 import { mailboxScope, topicScope, type TopicProvisioner, type TopicTransition } from '../extensions/telegram/topics.ts';
@@ -44,8 +45,76 @@ async function fixture(t: TestContext) {
     const link = await topics.prepare(target, transition, 'Project', provision(topicId));
     return topics.activate(target, transition, link);
   };
-  return { accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect, root: join(dir, 'pi-bots', 'telegram') };
+  return { dir, accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect, root: join(dir, 'pi-bots', 'telegram') };
 }
+
+test('prospective promotion preserves assignment, cutoff and mailbox; invalid or lost evidence fails closed', async t => {
+  const { dir, topics, target, connect, mailbox } = await fixture(t);
+  const session = { sessionId: 'new', sessionFile: join(dir, 'new.jsonl') };
+  const inbox = new Inbox(dir, session.sessionId, session.sessionFile);
+  const writer = await inbox.claimWriter();
+  t.after(() => writer.close());
+  const provisional = writer.enableProof();
+  const transition = { session, provisional, fence: writer.fence };
+  const transcript = () => sessionTranscript(session.sessionFile, session.sessionId);
+  assert.equal(transcript(), 'missing');
+  assert.equal(sessionTranscript(dir, 'new'), 'invalid');
+  await assert.rejects(connect({ ...transition, provisional: { ...provisional, nonce: randomUUID() } }, 11));
+  assert.equal(topics.snapshot('100').attempts.length, 0);
+  const scope = await connect(transition, 11);
+  const before = topics.snapshot('100');
+  const address = mailboxScope(before, before.links[0]);
+  const receive = () => topics.withReception(scope, new AbortController().signal, current => assert.ok(current()));
+  assert.deepEqual(topics.current(scope).provisional, provisional);
+  await assert.rejects(topics.beginRename(scope, 'Project', 'Unexpected', false, yes));
+  await assert.rejects(topics.promote(scope, provisional, yes));
+  writeFileSync(session.sessionFile, '{"type":"session","id":"other"}\n');
+  assert.equal(transcript(), 'invalid');
+  await assert.rejects(receive());
+  await assert.rejects(topics.promote(scope, provisional, yes));
+  const saved = '{"type":"session","id":"new"}\n';
+  writeFileSync(session.sessionFile, saved);
+  assert.equal(transcript(), 'saved');
+  await receive();
+  unlinkSync(session.sessionFile);
+  await assert.rejects(receive());
+  await writer.close();
+  await assert.rejects(topics.retireProvisional(topics.snapshot('100'), topics.snapshot('100').links[0], yes));
+  const next = await inbox.claimWriter();
+  t.after(() => next.close());
+  await assert.rejects(topics.promote(scope, next.proof, yes));
+  writeFileSync(session.sessionFile, saved);
+  await assert.rejects(topics.promote(scope, provisional, yes));
+  await assert.rejects(topics.promote(scope, next.proof, () => false));
+  await topics.promote(scope, next.proof, next.fence);
+  assert.equal(topics.current(scope).provisional, undefined);
+  const after = topics.snapshot(target.botId);
+  assert.deepEqual(mailboxScope(after, after.links[0]), address);
+  assert.equal(mailbox.count(address), 0);
+  await receive();
+});
+
+test('stopped prospective creation can only be abandoned against its exact evidence', async t => {
+  const { dir, topics, target } = await fixture(t);
+  const session = { sessionId: 'new', sessionFile: join(dir, 'new.jsonl') };
+  const inbox = new Inbox(dir, session.sessionId, session.sessionFile);
+  const writer = await inbox.claimWriter();
+  const transition = { session, provisional: writer.enableProof(), fence: writer.fence };
+  await assert.rejects(topics.prepare(target, transition, 'Project', {
+    async verify() {}, async create() { throw new Error('unknown'); },
+  }), /unknown/);
+  const snapshot = topics.snapshot('100');
+  const attempt = snapshot.attempts[0];
+  await assert.rejects(topics.retireProvisional(snapshot, attempt, yes));
+  await writer.close();
+  const other = await inbox.claimWriter();
+  await assert.rejects(topics.retireProvisional(snapshot, attempt, yes));
+  await other.close();
+  await assert.rejects(topics.retireProvisional(snapshot, attempt, () => false));
+  await topics.retireProvisional(snapshot, attempt, yes);
+  assert.deepEqual(topics.snapshot('100').attempts, [{ ...attempt, status: 'replaced' }]);
+  await assert.rejects(topics.retireProvisional(snapshot, attempt, yes));
+});
 
 test('shared credentials fail closed for legacy readers, dedicated APIs, missing state and mixed modes', async t => {
   const { accounts, topics, root, target } = await fixture(t);

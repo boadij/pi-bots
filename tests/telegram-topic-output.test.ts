@@ -39,14 +39,20 @@ async function fixture(t: TestContext) {
 }
 
 test('topic titles use only project and native name; preserve graphemes, collision suffix and verified route', () => {
+  assert.equal(topicTitle('/private/project'), 'project');
   assert.equal(topicTitle('/private/project', 'Project'), 'project');
-  assert.equal(topicTitle('C:\\private\\Project', '  New\nname '), 'Project · New name');
+  assert.equal(topicTitle('/private/project', undefined, ['PROJECT']), 'project · 2');
+  assert.equal(topicTitle('C:\\private\\Project', '  New\nname '), 'New name · Project');
   assert.equal(topicTitle('/', '/private/path'), 'Pi');
   assert.equal(topicTitle('/work', 'f92ab41e-0ca5-4486-a129-0b7ae08cfbba'), 'work');
   const long = '👨‍👧'.repeat(60);
   const first = topicTitle('/work', long);
   const second = topicTitle('/work', long, [first]);
-  assert.match(second, /^work · (👨‍👧)+ · 2$/u);
+  assert.equal(first, '👨‍👧'.repeat(25));
+  assert.equal(second, '👨‍👧'.repeat(24) + ' · 2');
+  assert.equal(topicTitle('/work', long, [first, second]), '👨‍👧'.repeat(24) + ' · 3');
+  assert.equal(topicTitle('/work', 'a'.repeat(125)), 'a'.repeat(125));
+  assert.equal(topicTitle('/work', 'a'.repeat(124)), 'a'.repeat(124) + ' · w');
   assert.ok(second.length <= 128);
   assert.ok(telegramTopicColors.includes(topicColor('a')));
   assert.equal(topicLink('ExampleBot', 42), 'https://t.me/ExampleBot/42');

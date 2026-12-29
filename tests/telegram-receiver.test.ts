@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -9,7 +9,7 @@ import { RegistryBusy } from '../extensions/core/bot-ownership.ts';
 import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { TelegramMailbox } from '../extensions/telegram/mailbox.ts';
 import { drainTelegramMailbox, runSharedReceiver, waitingTelegramTopics } from '../extensions/telegram/receiver.ts';
-import { mailboxScope } from '../extensions/telegram/topics.ts';
+import { mailboxScope, topicScope } from '../extensions/telegram/topics.ts';
 
 const yes = () => true;
 function barrier() {
@@ -72,6 +72,71 @@ async function fixture(t: TestContext, poll: (offset?: number) => unknown) {
   }
   return { dir, topics, mailbox, controller, options, snapshot, count, connect, methods };
 }
+
+test('a sibling receiver requires a fresh answer from the original prospective writer for every stage', async t => {
+  const offsets: (number | undefined)[] = [];
+  const f = await fixture(t, offset => {
+    offsets.push(offset);
+    if (offset) { f.controller.abort(); return []; }
+    return [event(1, 11)];
+  });
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { Inbox } from './extensions/core/inbox.ts';
+    import { TelegramAccounts } from './extensions/telegram/accounts.ts';
+    import { join } from 'node:path';
+    const dir = process.argv[1];
+    const session = { sessionId: 'prospective', sessionFile: join(dir, 'new.jsonl') };
+    const writer = await new Inbox(dir, session.sessionId, session.sessionFile).claimWriter();
+    const transition = { session, provisional: writer.enableProof(), fence: writer.fence };
+    const { topics } = new TelegramAccounts(dir);
+    const target = topics.snapshot('100');
+    const link = await topics.prepare(target, transition, 'Work', {
+      async verify() {}, async create() { return { topicId: 11 }; },
+    });
+    await topics.activate(target, transition, link);
+    process.once('message', () => process.exit(0));
+    process.send('ready');
+  `, f.dir], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+  const exited = once(child, 'exit');
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  assert.equal((await Promise.race([once(child, 'message'), exited]))[0], 'ready');
+  const snapshot = f.snapshot();
+  const link = snapshot.links[0];
+  const scope = topicScope(snapshot, link);
+  const address = mailboxScope(snapshot, link);
+  await assert.rejects(f.topics.retireProvisional(snapshot, link, yes));
+  await runSharedReceiver({ ...f.options, onError(error) { throw error; } });
+  assert.deepEqual(offsets, [undefined, 2]);
+  assert.equal(f.mailbox.count(address), 1);
+  await assert.rejects(drainTelegramMailbox({ ...f.options, signal: new AbortController().signal, scope,
+    async admit() { assert.fail('sibling must not drain'); },
+  }));
+  child.send('crash');
+  assert.deepEqual(await exited, [0, null]);
+  const root = join(f.dir, 'pi-bots', 'sessions', scope.sessionId);
+  const proof = link.assignment!.provisional!;
+  const marker = join(root, 'writer.lock', proof.nonce);
+  // Even a stranded nonce with a reused live PID cannot answer a fresh challenge.
+  const reused = { ...proof, pid: process.pid };
+  writeFileSync(marker, JSON.stringify(reused));
+  const path = join(f.mailbox.root, 'topics-100');
+  const { generation: _generation, ...state } = structuredClone(snapshot);
+  state.links[0].assignment!.provisional = reused;
+  state.attempts[0].provisional = reused;
+  writeFileSync(path, JSON.stringify(state));
+  await assert.rejects(f.topics.withReception(scope, new AbortController().signal, () => assert.fail()), /did not answer/);
+  assert.ok(!readdirSync(root).some(name => name.startsWith('probe-')));
+  await assert.rejects(f.topics.retireProvisional(snapshot, link, yes));
+  state.links[0].assignment!.provisional = proof;
+  state.attempts[0].provisional = proof;
+  writeFileSync(path, JSON.stringify(state));
+  await assert.rejects(f.topics.retireProvisional(snapshot, link, yes));
+  writeFileSync(marker, JSON.stringify(proof));
+  await f.topics.retireProvisional(snapshot, link, yes);
+  assert.deepEqual(f.snapshot().links[0].retired, [scope.assignmentId]);
+  assert.equal(f.mailbox.count(address), 1);
+  assert.deepEqual(readdirSync(join(root, 'writer.lock')), [proof.nonce]);
+});
 
 test('poll stages paused and offline topics before ACK; cold drain preserves callback evidence and assignment order', async t => {
   const data = 'pb1:' + 'a'.repeat(43);

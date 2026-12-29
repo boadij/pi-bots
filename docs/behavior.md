@@ -19,6 +19,8 @@ One Pi session can have independent GitHub, Telegram, Discord and Slack connecti
 
 Independent sessions may use the same working directory. Opening the same transcript in multiple processes is unsupported. An exclusive, profile-local session writer protects inbox operations. A competing runtime cannot recover, admit, deliver or publish. Shared storage failure fences all providers; individual provider failures need not.
 
+**Before the first prompt**, you can explicitly [connect a shared Telegram topic](telegram.md#before-the-first-message) in a fresh native disk-backed session. Only the original live writer can receive for that provisional connection. When Pi saves the matching transcript after local or Telegram input, the same assignment, cutoff and queue continue. Publication and feedback wait for that verification. This exception does not enable automatic connections or fileless sessions.
+
 A [shared Telegram bot](telegram.md#shared-private-topics) can accept additional session connections while another session polls. One receiver stages updates outside the session inboxes. Only the owning session can admit them, acquire files and deliver to Pi. Staging neither starts Pi nor proves delivery. [Replacing a shared Telegram token](telegram.md#replace-a-shared-bot-token) requires disconnecting every assignment, including paused ones, and resolving or explicitly abandoning pending creation attempts. Reconnecting preserves verified topic links but does not replay the former assignment’s waiting messages.
 
 In the dedicated Telegram, Discord and Slack bot selectors, **Available** can include a bot assigned to a stopped session. The assignment remains until explicitly moved or disconnected. Availability is a local advisory observation, not a transfer or recovery check. A running session can show **In use** even when its bot is paused or offline.
@@ -27,7 +29,7 @@ Connected providers share model context, **not separate confidentiality compartm
 
 ## Session switches
 
-**Shared Telegram topics never move.** Resume, reload and cold open restore the destination’s own assignment (including pause), if any. From an active shared connection, a verified in-process /new or persisted /fork can connect a new session automatically to its own topic once its transcript exists. A prospective filename alone is insufficient. Neither a paused source nor an unrelated /resume creates a connection. No grants, buttons or inbox history transfer.
+**Shared Telegram topics never move.** Resume, reload and cold open restore the destination’s own assignment (including pause), if any. From an active, saved shared connection, a verified in-process /new or persisted /fork can connect a new session automatically to its own topic once its transcript exists. A prospective filename alone is insufficient. Neither a paused source nor an unrelated /resume creates a connection. No grants, buttons or inbox history transfer.
 
 **Other connections.** A deliberate in-process /new, /resume to a different saved session, or persisted /fork moves each eligible provider connection once, before any receiver starts in the destination. There is no transfer on cold open, reload, exit, a cancelled switch, resuming the same session, or genuinely fileless/in-memory sessions (no saved transcript paths to correlate); those stay behind and must be resumed or reconnected explicitly. A brief disconnect gap is possible: events missed during the switch are not promised or replayed blindly.
 

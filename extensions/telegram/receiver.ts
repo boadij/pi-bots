@@ -1,10 +1,11 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { sessionTranscript, type SessionWriter } from '../core/inbox.ts';
 import { RegistryBusy } from '../core/bot-ownership.ts';
 import { isTelegramPairingControl, TelegramLockCleanupError, type TelegramAccounts } from './accounts.ts';
 import type { TelegramMailbox, TelegramStage } from './mailbox.ts';
 import { authoredTelegramControl, decodeTelegramUpdate, pollTelegram, TelegramError, type TelegramUpdate, waitTelegramRetry } from './telegram.ts';
-import { mailboxScope, topicScope, type TopicLink, type TopicScope, type TopicSnapshot } from './topics.ts';
+import { mailboxScope, topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot } from './topics.ts';
 
 type Participant = {
   accounts: TelegramAccounts;
@@ -19,6 +20,7 @@ type Receiver = Participant & {
   onContact?(): void;
 };
 type Worker = Participant & {
+  writer?: SessionWriter;
   scope: TopicScope;
   /** Outside the registry lock. Admission owns writer serialization and rechecks at commit. */
   admit(stage: TelegramStage, update: TelegramUpdate): Promise<'retire' | 'hold'>;
@@ -91,9 +93,9 @@ async function route({ accounts: { topics }, mailbox, botId, generation, signal 
   if (!link.assignment || Date.parse(time) < Date.parse(link.assignment.since)) return;
   // Paused and offline assignments still receive. Revalidate the exact
   // snapshot under the registry lock before allowing the poll prefix to move.
-  await topics.withAuthority(topicScope(snapshot, link), () => {
-    mailbox.stage(mailboxScope(snapshot, link), raw, fence, update.kind === 'callback' ? time : undefined);
-  }, signal);
+  await topics.withReception(topicScope(snapshot, link), signal, current => {
+    mailbox.stage(mailboxScope(snapshot, link), raw, () => fence() && current(), update.kind === 'callback' ? time : undefined);
+  });
 }
 
 /** Run independently of the participant's worker. Only local contention is
@@ -147,27 +149,35 @@ export async function waitingTelegramTopics(accounts: TelegramAccounts, mailbox:
 export async function drainTelegramMailbox(options: Worker): Promise<void> {
   const { accounts: { topics }, scope, mailbox, signal, admit, onError } = options;
   const live = () => !signal.aborted && options.fence();
+  const owns = ({ provisional, savedObserved, paused }: TopicAssignment) => {
+    if (!live() || paused) return false;
+    if (!provisional) return true;
+    const { writer } = options;
+    if (!writer?.fence() || writer.proof.nonce !== provisional.nonce || provisional.pid !== process.pid) return false;
+    const transcript = sessionTranscript(scope.sessionFile, scope.sessionId);
+    return transcript === 'saved' || (transcript === 'missing' && !savedObserved);
+  };
   const wake = wakeups(mailbox.root, 'mailbox-' + scope.botId + '-' + scope.assignmentId, signal);
   try {
     const snapshot = topics.snapshot(scope.botId);
     const link = snapshot.links.find(item => item.topicId === scope.topicId);
-    if (!link) throw new TelegramError('cancelled');
+    if (!link || (link.assignment?.provisional && !owns(topics.current(scope)))) throw new TelegramError('cancelled');
     const address = mailboxScope(snapshot, link);
     let failures = 0;
     while (live()) {
       try {
         const batch = await topics.withAuthority(scope, assignment =>
-          live() && !assignment.paused ? mailbox.pending(address) : [], signal);
+          owns(assignment) ? mailbox.pending(address) : [], signal);
         if (!batch.length) {
           failures = 0;
           await wake.wait();
           continue;
         }
         for (const stage of batch) {
-          if (!live() || topics.current(scope).paused) return;
+          if (!owns(topics.current(scope))) return;
           const update = decodeTelegramUpdate(stage.update, stage.observedAt);
           if (await admit(stage, update) !== 'retire') throw new TelegramError('held');
-          await topics.withAuthority(scope, assignment => mailbox.retire(stage, () => live() && !assignment.paused), signal);
+          await topics.withAuthority(scope, assignment => mailbox.retire(stage, () => owns(assignment)), signal);
           failures = 0;
         }
         await setImmediate();

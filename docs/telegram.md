@@ -6,16 +6,16 @@ Chat with your Pi agent privately or in groups, share files, choose options and 
 
 ## Shared private topics
 
-One trusted local Pi profile, one bot, one verified Telegram account and private chat. Each saved Pi session gets its own topic. This does not share sessions across hosts or enable groups, peer bots or additional operators.
+One trusted local Pi profile, one bot, one verified Telegram account and private chat. Each connected Pi session gets its own topic. This does not share sessions across hosts or enable groups, peer bots or additional operators.
 
 > [!IMPORTANT]
 > Enabling private topics changes the bot for everyone. Under [Telegram Bot Developer Terms §6.2.6](https://telegram.org/tos/bot-developers#6-2-6-enabling-topics-in-private-chats), Telegram withholds a non-refundable **15%** from subsequent Telegram Stars purchases in that bot while topics are enabled. This is not a per-message fee. Disconnecting Pi does not disable topics.
 
-1. [Stop older runtimes](behavior.md#upgrades-and-incompatible-state) throughout the profile. In a saved session, open `/bot-telegram`, then choose **Create bot** or **Import bot**, then **Shared**. Review the settings change before enabling it on an imported bot. If automatic setup is unavailable, check **Threads → Threaded Mode**, sidebar and message-based callbacks in BotFather. To continue incomplete setup, choose **Enable private topics & pair**. Pi needs verified topic support and access to the originating message for buttons.
+1. [Stop older runtimes](behavior.md#upgrades-and-incompatible-state) throughout the profile. In a saved or [fresh disk-backed session](#before-the-first-message), open `/bot-telegram`, then choose **Create bot** or **Import bot**, then **Shared**. Review the settings change before enabling it on an imported bot. If automatic setup is unavailable, check **Threads → Threaded Mode**, sidebar and message-based callbacks in BotFather. To continue incomplete setup, choose **Enable private topics & pair**. Pi needs verified topic support and access to the originating message for buttons.
 2. Confirm the verified creator or follow the one-use private pairing prompt. Start the chat if necessary. Pair once for the bot, not once per session.
-3. Select the shared bot, check the operator and proposed topic, then **Connect this session**. Choose **Open topic** to display the link. Open it with the paired account and send a message inside that topic. General, unknown topics and messages without verified topic identity do not route to a session. Repeat this step in other saved sessions.
+3. Select the shared bot, check the operator and proposed topic, then **Connect this session**. Choose **Open topic** to display the link. Open it with the paired account and send a message inside that topic. General, unknown topics and messages without verified topic identity do not route to a session. Repeat this step in other eligible sessions.
 
-The topic title can disclose the project directory name and Pi session name to Telegram. Use a suitable name before connecting. Pi-managed titles can follow session name changes; manual names and observed Telegram overrides take precedence. Use **Rename topic** while connected with writes allowed to set a manual title. If a change is uncertain, check Telegram before editing again. Titles are not identities. Renaming a topic does not rename the bot or transfer access.
+Generated topic titles show the Pi session name first, then the project directory name (for example, **Performance review · pi-bots**). If the session name is missing, unusable or repeats the project name, only the project name is used. Both names can be disclosed to Telegram. Use a suitable name before connecting. Previews and new topics, including automatic ones, use this order and favor the session name when space is short. Existing titles are not rewritten on resume or reconnect. Pi-managed titles can follow meaningful session name changes; manual names and observed Telegram overrides take precedence. Use **Rename topic** while connected with writes allowed to set a manual title. If a change is uncertain, check Telegram before editing again. Titles are not identities. Renaming a topic does not rename the bot or transfer access.
 
 ### Pause, disconnect or switch
 
@@ -25,6 +25,12 @@ The topic title can disclose the project directory name and Pi session name to T
 - **Switch sessions**: [new sessions and forks](behavior.md#session-switches) from an active shared connection can get independent topics automatically once saved. Resuming another session never takes the source topic.
 
 **Send messages & feedback** starts on and **Send local files** starts off. Both settings apply only to this assignment. **Typing is unavailable for shared bots** until isolated testing confirms that activity stays in the intended topic. Another session receiving updates grants it no permission to publish here.
+
+### Before the first message
+
+In a fresh native Pi session with a transcript path, choose **Connect this session** explicitly. You don’t need a local warm-up prompt. Keep Pi open and send your first prompt locally or in the paired Telegram topic. Until Pi saves the matching transcript, reception requires a fresh response from the original session writer. If it cannot respond, later updates across the bot can wait. Replies, feedback and title edits wait until Pi verifies the saved session. The topic, assignment and waiting messages stay together; no reconnect is needed.
+
+Fileless or in-memory sessions cannot connect this way. Automatic connections require a saved destination and an active, saved source. A clean exit, switch or reload while still empty retires the unfinished connection, not the Telegram topic. You cannot resume an unsaved session.
 
 Use **Linked sessions** to check assignments and waiting counts. A link does not prove a session is running; a waiting update is not a delivery receipt.
 
@@ -36,6 +42,8 @@ Once no assignment, pending creation or receiver lock remains, choose **Replace 
 
 ### Topic recovery and limits
 
+**Interrupted before the first save?** If Pi saved the transcript, reopen that exact session to finish connecting. Otherwise, from another session open **Linked sessions** and inspect the unfinished entry. Choose **Retire unfinished connection** or **Abandon unfinished creation** only after independently verifying that the exact session and its original writer have stopped. A missing transcript, absent writer lock or PID alone is not proof. If unsure, leave ownership in place. Pi rechecks the entry and writer evidence. Retirement keeps the topic linked to its original session; neither action clears locks, replays waiting work or deletes history. See [lock recovery](#credentials-ownership-and-recovery).
+
 If Pi reports a private chat access problem during creation, open the bot link with the paired account and press **Start** or unblock the bot if needed, then retry. For a rate limit, wait the indicated interval before retrying. Pi does not retry creation automatically.
 
 If creation is unresolved, inspect Telegram before trying again. An unmapped message during creation can hold up later updates across the bot. In the original session, when offered:
@@ -43,7 +51,7 @@ If creation is unresolved, inspect Telegram before trying again. An unmapped mes
 - **Connect an existing topic**: send the displayed `/recover` command once from the paired account inside the intended unassigned topic within five minutes. Check the link and confirm in Pi. A title or pasted ID cannot prove ownership.
 - **Create a replacement**: confirm only if willing to leave a possible duplicate in Telegram.
 
-These options resolve pending creation attempts, not deletion of an already linked topic. The Bot API has no topic inventory or reliable deletion notification. A missing topic, lost capability or uncertain result is not permission to recreate, resend or fall back to General.
+These options resolve pending creation attempts, not deletion of an already linked topic. Replacing a linked topic and converting a dedicated registration to shared mode are not supported yet. The Bot API has no topic inventory or reliable deletion notification. A missing topic, lost capability or uncertain result is not permission to recreate, resend or fall back to General.
 
 [Bot API support](https://core.telegram.org/bots/api-changelog) varies by deployment: private messages in topics require 9.3, creation 9.4, direct links 10.4 and automatic settings/sidebar support 10.5. Client navigation and sidebar visibility vary. A successful create does not prove that messages will arrive in the right place. Check actual inbound and outbound behavior before relying on a deployment. Pi treats bot and chat rate limits as shared across topics; do not assume independent quotas or unlimited renames.
 
@@ -268,7 +276,7 @@ Settings apply immediately; Pi can reuse a verified listener for access, recepti
 
 Read [shared deployment responsibilities](behavior.md#deployment-responsibilities). Operators must assess and satisfy [Telegram Bot Developer Terms §4](https://telegram.org/tos/bot-developers#4-privacy), including privacy notices/contact details, individual explicit active revocable consent for intended processing/onward disclosure, withdrawal, deletion, breach notification and encryption with separately stored keys where required. Consent is not permission to scrape public groups or collect AI datasets. Pairing, authorization, following and file grants are not legal consent. Pi Bots supplies neither consent tracking nor encryption.
 
-The [Telegram registry](#credentials-ownership-and-recovery) also holds shared topic titles, session IDs and paths, associations, creation attempts and assignment evidence. Mailbox files (`mailbox-*`) live directly in `<agent-dir>/pi-bots/telegram/`, outside session inboxes. They include per-assignment cursors and ordered raw updates (text, IDs, callback and file metadata), plus a per-bot journal during a save or retirement. Updates can be stored before inbox admission, even for paused or stopped sessions. The owning session acquires eligible files. Retirement removes the staged update but retains replay receipts (hashes, assignment ID and sequence) indefinitely. Unresolved stages and dormant links can remain indefinitely under their original ownership; disconnect is neither deletion nor permission to replay them. Include this data in storage budgets, backups and retirement plans. Storage failures can block acknowledgement for the whole bot.
+The [Telegram registry](#credentials-ownership-and-recovery) also holds shared topic titles, session IDs and paths, associations, creation attempts and assignment evidence (including the original writer PID and nonce for unfinished connections). Mailbox files (`mailbox-*`) live directly in `<agent-dir>/pi-bots/telegram/`, outside session inboxes. They include per-assignment cursors and ordered raw updates (text, IDs, callback and file metadata), plus a per-bot journal during a save or retirement. Updates can be stored before inbox admission, even for paused or stopped sessions. The owning session acquires eligible files. Retirement removes the staged update but retains replay receipts (hashes, assignment ID and sequence) indefinitely. Unresolved stages and dormant links can remain indefinitely under their original ownership; disconnect is neither deletion nor permission to replay them. Include this data in storage budgets, backups and retirement plans. Storage failures can block acknowledgement for the whole bot.
 
 No automatic garbage collection of received files, submitted snapshots or unreferenced files from interrupted saves. Before retirement, resolve outstanding sends, release assignment, stop all profile writers and under exclusive control identify canonical files and matching public hard links and reservation links **before** removing them and session data. Preserve unrelated sessions, credentials and reservations; never resume partial state. See the [complete retention boundary](behavior.md#deployment-responsibilities).
 

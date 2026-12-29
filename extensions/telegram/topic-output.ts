@@ -27,11 +27,16 @@ function clean(value: string) {
 export function topicTitle(cwd: string, sessionName?: string, used: readonly string[] = []) {
   const project = clean(basename(cwd.replaceAll('\\', '/'))) || 'Pi';
   const name = clean(sessionName ?? '');
-  const title = !name || name.toLowerCase() === project.toLowerCase() ? project : project + ' · ' + name;
+  const distinct = name.toLowerCase() !== project.toLowerCase();
+  const separator = ' · ';
   const taken = new Set(used.map(s => s.toLowerCase()));
   for (let i = 1; ; i++) {
-    const suffix = i === 1 ? '' : ' · ' + i;
-    const candidate = (fit(title, 128 - suffix.length) || 'Pi') + suffix;
+    const suffix = i === 1 ? '' : separator + i;
+    const limit = 128 - suffix.length;
+    const session = distinct ? fit(name, limit) : '';
+    const directory = !session ? fit(project, limit)
+      : session === name ? fit(project, limit - session.length - separator.length) : '';
+    const candidate = ([session, directory].filter(Boolean).join(separator) || 'Pi') + suffix;
     if (!taken.has(candidate.toLowerCase())) return candidate;
   }
 }

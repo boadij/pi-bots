@@ -16,8 +16,9 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
-import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { setTimeout as delay } from "node:timers/promises";
+import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { createAgentSessionRuntime, createAgentSessionServices, createAgentSessionFromServices, ModelRuntime, SessionManager, SettingsManager, type AgentSessionRuntime, type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { registerBot } from "../extensions/index.ts";
 import { clearSwitchTickets, consumeSwitchTicket, publishSwitchTicket, type SwitchTicket } from "../extensions/core/session-switch.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
@@ -30,8 +31,7 @@ function makeFaux() {
 }
 
 async function productionRuntime(dir: string, agentDir: string, sessionManager: SessionManager,
-  factory: (pi: ExtensionAPI) => void) {
-  const faux = makeFaux();
+  factory: (pi: ExtensionAPI) => void, uiContext?: ExtensionUIContext, faux = makeFaux()) {
   const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null, allowModelNetwork: false, refreshOnCreate: false });
   modelRuntime.registerNativeProvider(faux.provider);
   const runtime: AgentSessionRuntime = await createAgentSessionRuntime(async options => {
@@ -45,7 +45,7 @@ async function productionRuntime(dir: string, agentDir: string, sessionManager: 
     return { ...(await createAgentSessionFromServices({ services, sessionManager: options.sessionManager, sessionStartEvent: options.sessionStartEvent, model: faux.getModel() })), services, diagnostics: services.diagnostics };
   }, { cwd: dir, agentDir, sessionManager });
   const errors: string[] = [];
-  const bind = async (session: AgentSessionRuntime["session"]) => { await session.bindExtensions({ mode: "rpc", onError: (e: { error?: unknown }) => errors.push(String(e?.error ?? e)) }); };
+  const bind = async (session: AgentSessionRuntime["session"]) => { await session.bindExtensions({ mode: "rpc", uiContext, onError: (e: { error?: unknown }) => errors.push(String(e?.error ?? e)) }); };
   runtime.setRebindSession(bind);
   await bind(runtime.session);
   assert.deepEqual(errors, []);
@@ -58,11 +58,12 @@ async function prompt(runtime: AgentSessionRuntime, text = "hi") {
 }
 
 async function waitFor<T>(check: () => Promise<T | undefined>): Promise<T> {
-  for (let attempt = 0; attempt < 500; attempt++) {
+  const deadline = performance.now() + 10_000;
+  do {
     const result = await check().catch(() => undefined);
     if (result) return result;
-    await new Promise(resolve => setImmediate(resolve));
-  }
+    await delay(10);
+  } while (performance.now() < deadline);
   throw new Error("Timed out waiting for condition");
 }
 
@@ -208,21 +209,183 @@ test("production handlers: persisted fork moves the binding to the forked sessio
   assert.equal((await new Inbox(agentDir, sourceId, sourceFile).peekState())?.github, undefined);
 });
 
+function transportEvent() {
+  let signal!: () => void;
+  const observed = new Promise<void>(resolve => { signal = resolve; });
+  return { signal, observed };
+}
+
 const telegramToken = "710:synthetic_telegram_token";
 const telegramBot = { id: 710, is_bot: true, first_name: "Fixture", username: "Review_bot", can_join_groups: true, can_read_all_group_messages: true };
 const telegramHuman = { id: 42, is_bot: false, first_name: "Human" };
 const telegramOk = (result: unknown) => Response.json({ ok: true, result });
 
+for (const scenario of ["fileless", "deleted", "invalid", "mismatch", "cold promotion"] as const) test("explicit topic identity: " + scenario, async t => {
+  const { dir, agentDir, cleanup } = await setup(t, "pi-topic-identity-");
+  const manager = scenario === "fileless" ? SessionManager.inMemory(dir) : SessionManager.create(dir, join(dir, "sessions"));
+  const file = manager.getSessionFile()!;
+  const sessionId = manager.getSessionId();
+  const calls: string[] = [];
+  const transport: typeof fetch = async input => {
+    const method = String(input).split("/").at(-1)!;
+    calls.push(method);
+    if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    throw new Error("Unexpected request");
+  };
+  const accounts = new TelegramAccounts(agentDir, transport);
+  await accounts.importToken(telegramToken, { mode: "shared" });
+  const { topics } = accounts;
+  await topics.pair(topics.snapshot("710"), "42", () => true);
+  let assignmentId: string | undefined;
+  if (scenario === "cold promotion") {
+    const writer = await new Inbox(agentDir, sessionId, file).claimWriter();
+    const target = topics.snapshot("710");
+    const transition = { session: { sessionId, sessionFile: file }, provisional: writer.enableProof(), fence: writer.fence };
+    const prepared = await topics.prepare(target, transition, "Original", {
+      verify: async () => {}, create: async () => ({ topicId: 101 }),
+    });
+    const scope = await topics.activate(target, transition, prepared);
+    assignmentId = scope.assignmentId;
+    await topics.update(scope, { paused: true }, writer.fence);
+    manager.appendMessage({ role: "user", content: "Saved before exit", timestamp: Date.now() });
+    await writer.close();
+  }
+  if (scenario === "deleted") manager.appendMessage({ role: "user", content: "Historical", timestamp: Date.now() });
+  if (scenario === "invalid") {
+    await mkdir(manager.getSessionDir(), { recursive: true });
+    await writeFile(file, "not a transcript\n");
+  }
+  calls.length = 0;
+  const choices = ["710", "connect"];
+  const notices: string[] = [];
+  const runtime = await productionRuntime(dir, agentDir, manager, pi => registerBot(pi, () => agentDir,
+    () => fakeGithub as never, undefined, transport, async () => choices.shift()),
+    { notify: (text: string) => notices.push(text), setStatus() {} } as unknown as ExtensionUIContext);
+  t.after(async () => { await runtime.dispose(); await cleanup(); });
+  if (scenario === "cold promotion") {
+    const active = topics.snapshot("710").links[0].assignment!;
+    assert.equal(active.assignmentId, assignmentId);
+    assert.equal(active.paused, true);
+    assert.equal(active.provisional, undefined);
+    assert.equal((await new Inbox(agentDir, sessionId, file).peekState())?.telegram?.config.assignmentId, assignmentId);
+  } else {
+    if (scenario === "mismatch") {
+      await mkdir(manager.getSessionDir(), { recursive: true });
+      await writeFile(file, JSON.stringify({ type: "session", id: "another" }) + "\n");
+      await runtime.session.prompt("/bot-telegram");
+      choices.push("710", "connect");
+    }
+    if (file) await rm(file);
+    await runtime.session.prompt("/bot-telegram");
+    assert.match(notices.join("; "), /disk-backed/);
+    assert.equal(topics.snapshot("710").attempts.length, 0);
+  }
+  assert.deepEqual(calls, []);
+});
+
+for (const first of ["Telegram", "local", "new", "reload", "exit"] as const) test("explicit fresh topic: " + first, { timeout: 30_000 }, async t => {
+  const { dir, agentDir, cleanup } = await setup(t, "pi-fresh-topic-");
+  const manager = SessionManager.create(dir, join(dir, "sessions"));
+  const file = manager.getSessionFile()!;
+  const inbox = new Inbox(agentDir, manager.getSessionId(), file);
+  const notices: string[] = [];
+  const sent: unknown[] = [];
+  const premature: string[] = [];
+  const release = transportEvent();
+  let received = false;
+  const message = { message_id: 27, chat: { id: 42, type: "private" }, from: telegramHuman, message_thread_id: 101,
+    is_topic_message: true, date: Math.ceil(Date.now() / 1000) + 10, text: "First request" };
+  const transport: typeof fetch = async (input, init) => {
+    const method = String(input).split("/").at(-1)!;
+    if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    if (method === "createForumTopic") return telegramOk({ ...JSON.parse(String(init?.body)), message_thread_id: 101 });
+    if (method === "getUpdates") {
+      if (first === "Telegram" && !received) {
+        received = true;
+        await release.observed;
+        return telegramOk([{ update_id: 1, message }]);
+      }
+      const signal = init!.signal!;
+      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      throw signal.reason;
+    }
+    if (!existsSync(file) || topics.snapshot("710").links[0].assignment?.provisional) premature.push(method);
+    if (method === "sendRichMessage") {
+      sent.push(JSON.parse(String(init?.body)));
+      return telegramOk({ ...message, message_id: 28, from: telegramBot, reply_to_message: message, rich_message: { blocks: [] } });
+    }
+    assert.equal(method, "setMessageReaction");
+    return telegramOk(true);
+  };
+  const accounts = new TelegramAccounts(agentDir, transport);
+  await accounts.importToken(telegramToken, { mode: "shared" });
+  const { topics } = accounts;
+  await topics.pair(topics.snapshot("710"), "42", () => true);
+  const choices = ["710", "connect"];
+  const faux = makeFaux();
+  if (first === "Telegram") faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("bot_send", { destination: "telegram:710:42:101:27", body: "Answer" }), { stopReason: "toolUse" }),
+    fauxAssistantMessage("ok"),
+  ]);
+  const runtime = await productionRuntime(dir, agentDir, manager, pi => registerBot(pi, () => agentDir,
+    () => fakeGithub as never, undefined, transport, async () => choices.shift()),
+    { notify: (text: string) => notices.push(text), setStatus() {} } as unknown as ExtensionUIContext, faux);
+  t.after(async () => { release.signal(); if (first !== "exit") await runtime.dispose(); await cleanup(); });
+  await runtime.session.prompt("/bot-telegram");
+  const assignment = topics.snapshot("710").links[0]?.assignment;
+  assert.ok(assignment?.provisional, notices.join("; "));
+  assert.equal(existsSync(file), false);
+  if (first === "local" || first === "Telegram") {
+    if (first === "local") await prompt(runtime);
+    else {
+      release.signal();
+      await waitFor(async () => sent.length);
+      await runtime.session.waitForIdle();
+      assert.deepEqual(sent, [{ chat_id: 42, message_thread_id: 101, rich_message: { markdown: "Answer" },
+        reply_parameters: { message_id: 27, allow_sending_without_reply: false } }]);
+      const state = await waitFor(async () => {
+        const saved = await inbox.peekState();
+        return saved && Object.values(saved.replies).some(reply => reply.status === "published") ? saved : undefined;
+      });
+      assert.equal(Object.values(state.messages)[0].status, "delivered");
+      assert.match(await readFile(file, "utf8"), /First request/);
+    }
+    const current = await waitFor(async () => {
+      const active = topics.snapshot("710").links[0].assignment;
+      return active?.provisional ? undefined : active;
+    });
+    assert.equal(current.assignmentId, assignment.assignmentId);
+    assert.equal(current.revision, assignment.revision);
+    assert.equal(current.since, assignment.since);
+  } else {
+    if (first === "new") {
+      await runtime.session.prompt("/bot-stop");
+      assert.equal(topics.snapshot("710").links[0].assignment?.paused, true);
+      await runtime.newSession();
+    }
+    if (first === "reload") await runtime.session.reload();
+    if (first === "exit") await runtime.dispose();
+    assert.equal(existsSync(file), false);
+    assert.deepEqual(topics.snapshot("710").links[0].retired, [assignment.assignmentId]);
+    assert.equal((await inbox.peekState())?.telegram, undefined);
+  }
+  assert.deepEqual(premature, []);
+});
+
 for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "retry"] as const) test("production handlers: shared Telegram " + reason + " connects only the saved child", { timeout: 60_000 }, async t => {
   const { dir, agentDir, cleanup } = await setup(t, "pi-switch-topic-");
   let creations = 0;
   let failVerification = false;
-  let onCreated!: () => void;
-  const created = new Promise<void>(resolve => { onCreated = resolve; });
+  const verificationFailed = transportEvent();
+  const creationStarted = transportEvent();
+  const created = transportEvent();
   const transport: typeof fetch = async (input, init) => {
     const method = new URL(String(input)).pathname.split("/")[2];
     if (method === "getMe" && failVerification) {
       failVerification = false;
+      verificationFailed.signal();
       throw new Error("offline");
     }
     if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
@@ -231,11 +394,12 @@ for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "re
       const { name, icon_color } = JSON.parse(String(init?.body));
       creations++;
       if ((reason === "in-flight" || reason === "ambiguous") && creations === 1) {
+        creationStarted.signal();
         const signal = init!.signal!;
         await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
         throw signal.reason;
       }
-      onCreated();
+      created.signal();
       return telegramOk({ name, icon_color, message_thread_id: 102 });
     }
     assert.equal(method, "getUpdates");
@@ -270,11 +434,11 @@ for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "re
     failVerification = reason === "retry";
     await prompt(runtime);
     if (reason === "retry") {
-      await waitFor(async () => !failVerification || undefined);
+      await verificationFailed.observed;
       await prompt(runtime);
     }
     if (reason === "in-flight" || reason === "ambiguous") {
-      await waitFor(async () => creations === 1 || undefined);
+      await creationStarted.observed;
       const abandoned = runtime.session.sessionManager.getSessionId();
       if (reason === "ambiguous") {
         await runtime.session.reload();
@@ -289,7 +453,7 @@ for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "re
       await prompt(runtime);
     }
   }
-  await created;
+  await created.observed;
   const child = runtime.session.sessionManager;
   const inbox = new Inbox(agentDir, child.getSessionId(), child.getSessionFile());
   const binding = await waitFor(async () => (await inbox.peekState())?.telegram);
@@ -306,6 +470,7 @@ for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "re
 test("production handlers: genuine Telegram A->B->A, post-switch message lands only in A", { timeout: 60_000 }, async t => {
   const { dir, agentDir, cleanup } = await setup(t, "pi-switch-prod-tg-");
   let deliver = false;
+  const delivery = transportEvent();
   let delivered = false;
   const fakeFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -318,6 +483,7 @@ test("production handlers: genuine Telegram A->B->A, post-switch message lands o
     assert.equal(method, "getUpdates");
     if (deliver && !delivered) {
       delivered = true;
+      delivery.signal();
       return telegramOk([{ update_id: 9101, message: { message_id: 88, from: telegramHuman, chat: { id: 42, type: "private" },
         date: Math.ceil(Date.now() / 1000) + 5, text: "native round trip" } }]);
     }
@@ -370,6 +536,7 @@ test("production handlers: genuine Telegram A->B->A, post-switch message lands o
     return current && current !== aAssignment && current !== bAssignment ? current : undefined;
   });
   assert.deepEqual(accounts.reservation("710"), { sessionId: aId, sessionFile: aFile, assignmentId: aAssignment2 });
+  await delivery.observed;
   const received = await waitFor(async () => {
     const state = await new Inbox(agentDir, aId, aFile).peekState();
     return Object.values(state?.messages ?? {}).find(record => record.source.provider === "telegram");

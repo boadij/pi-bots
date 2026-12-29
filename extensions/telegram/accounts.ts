@@ -63,7 +63,7 @@ export class TelegramAccounts {
     this.#agentDir = agentDir;
     this.#store = new BotRegistry(agentDir, 'telegram', positiveId);
     this.#fetcher = fetcher;
-    this.topics = new TelegramTopics(this.#store, new TelegramMailbox(agentDir), (botId, localOnly) => {
+    this.topics = new TelegramTopics(agentDir, this.#store, new TelegramMailbox(agentDir), (botId, localOnly) => {
       const account = this.#shared(botId, localOnly);
       return { generation: account.generation, registrationId: account.registrationId };
     }, source => sameBinding(this.bindingSnapshot(source.botId), {

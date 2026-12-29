@@ -59,6 +59,29 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   assert.doesNotMatch(notice, /Sibling|:202|:0"|b\.jsonl/);
 });
 
+test("Linked sessions requires independent stopped-writer confirmation for exact unfinished entries", async () => {
+  const { b, accounts, snapshot, inspect, prompts } = fixture();
+  const provisional = { pid: 123, nonce: "writer" };
+  const sibling = snapshot.links[1];
+  Object.assign(sibling, { assignment: { provisional }, attemptId: "linked" });
+  const attempt = { title: "Pending", sessionId: "c", sessionFile: "c.jsonl", status: "pending", attemptId: "pending", provisional };
+  Object.assign(snapshot, { attempts: [attempt] });
+  const retired: unknown[] = [];
+  Object.assign(accounts.topics, { retireProvisional(target: unknown, entry: unknown, fence: () => boolean) {
+    assert.equal(target, snapshot);
+    assert.ok(fence());
+    retired.push(entry);
+  } });
+  await inspect("710", "sessions", "202", "pending");
+  assert.deepEqual(retired, []);
+  assert.match(prompts[0], /Topic 202.*Session b.*b.jsonl.*independently verified.*PID 123.*not proof/s);
+  assert.match(prompts[1], /Pending.*Session c.*c.jsonl/s);
+  b.ctx.ui.confirm = async () => true;
+  await inspect("710", "sessions", "pending");
+  await inspect("710", "sessions", "202");
+  assert.deepEqual(retired, [attempt, sibling]);
+});
+
 test("token verification permits only exact local recovery, never a live connection or replacement topic", async () => {
   const { b, account, accounts, here, snapshot, inspect, notices, prompts } = fixture();
   Object.assign(account, { needsAttention: true });
