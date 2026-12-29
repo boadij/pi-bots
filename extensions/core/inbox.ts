@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { link, lstat, mkdir, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
-import { closeSync, lstatSync, openSync, readSync, renameSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, renameSync, statSync, watch, type FSWatcher } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { sameAssignment, type BotOwner } from "./bot-ownership.ts";
@@ -17,7 +17,7 @@ import {
   type TelegramTopic, type TelegramReactionInput, type TelegramReferenceContext, type TelegramIncoming,
   migrateLegacyTelegramReception, telegramReactionEventId, addedTelegramReactions,
   telegramEnvelope, telegramReference, validTelegramSource, validTelegramReply, validateTelegramIncoming, validateTelegramDuplicate,
-  matchesTelegramReception, observeTelegram, knownTelegramMessage, resolveTelegramDestination, validateTelegramBinding,
+  matchesTelegramReception, observeTelegram, telegramFencedAssignment, knownTelegramMessage, resolveTelegramDestination, validateTelegramBinding,
   telegramHistoryValidation, telegramFiles, validTelegramFile, resolveTelegramReferenceAttachment, type TelegramSource,
 } from "../telegram/model.ts";
 import {
@@ -102,7 +102,8 @@ export function sameReplyRequest(a: ProviderReply, b: ProviderReply): boolean {
     isDeepStrictEqual(a.attachment, b.attachment) && isDeepStrictEqual(a.buttons, b.buttons);
   if (a.provider === "discord") return b.provider === "discord" && a.assignmentId === b.assignmentId &&
     samePersistedValue(a.target, b.target) && isDeepStrictEqual(a.attachment, b.attachment) && isDeepStrictEqual(a.buttons, b.buttons);
-  if (a.provider === "telegram") return b.provider === "telegram" && telegramReference(a.target) === telegramReference(b.target) &&
+  if (a.provider === "telegram") return b.provider === "telegram" && a.assignmentId === b.assignmentId &&
+    telegramReference(a.target) === telegramReference(b.target) &&
     isDeepStrictEqual(a.attachment, b.attachment) && isDeepStrictEqual(a.keyboard, b.keyboard);
   return b.provider === "github" && a.accountId === b.accountId && a.handle === b.handle &&
     isDeepStrictEqual(a.githubProvenance, b.githubProvenance) &&
@@ -171,7 +172,20 @@ export type SessionWriter = {
 export function sessionTranscript(file: string, id: string): "saved" | "missing" | "invalid" {
   try {
     if (!lstatSync(file).isFile()) return "invalid";
-  } catch (error) { return errorCode(error, "ENOENT") ? "missing" : "invalid"; }
+  } catch (error) {
+    if (!errorCode(error, "ENOENT")) return "invalid";
+    // A dangling parent also reports ENOENT. Pi can create missing directories,
+    // but only below a real, accessible directory.
+    for (let parent = dirname(file); ; parent = dirname(parent)) {
+      try { lstatSync(parent); }
+      catch (cause) {
+        if (errorCode(cause, "ENOENT") && dirname(parent) !== parent) continue;
+        return "invalid";
+      }
+      try { return statSync(parent).isDirectory() ? "missing" : "invalid"; }
+      catch { return "invalid"; }
+    }
+  }
   try {
     const fd = openSync(file, "r");
     try {
@@ -564,6 +578,24 @@ export class Inbox {
     telegram.validateReferences();
   }
 
+  // Only for explicit unmaterialized Connect, after claiming this session's writer.
+  // Read identity without migrating or adopting another session's provider state.
+  async hasOtherSessionAtFile(): Promise<boolean> {
+    const sessions = this.directories[1];
+    for (const id of await readdir(sessions)) {
+      if (id === this.sessionId || !/^[A-Za-z0-9_-]+$/.test(id)) continue;
+      const directory = join(sessions, id);
+      if (!await directoriesReady(false, [directory])) continue;
+      try {
+        const { bytes } = await readRegular(join(directory, "state.json"));
+        if (JSON.parse(bytes.toString("utf8"))?.sessionFile === this.sessionFile) return true;
+      } catch (error) {
+        if (!errorCode(error, "ENOENT")) throw error;
+      }
+    }
+    return false;
+  }
+
   async peekState(): Promise<ProviderState | undefined> {
     return this.readState(true);
   }
@@ -663,6 +695,8 @@ export class Inbox {
       if (reply.provider !== "telegram") continue;
       if (reply.status !== "publishing" || !stored?.telegram || !state.telegram ||
         !stored.telegram.config.writesEnabled || !state.telegram.config.writesEnabled ||
+        reply.assignmentId !== telegramFencedAssignment(stored.telegram.config) ||
+        reply.assignmentId !== telegramFencedAssignment(state.telegram.config) ||
         (reply.keyboard && (reply.keyboard.assignmentId !== stored.telegram.config.assignmentId ||
           reply.keyboard.assignmentId !== state.telegram.config.assignmentId)) ||
         (reply.attachment && (stored.telegram.config.uploadsEnabled !== true || state.telegram.config.uploadsEnabled !== true ||
@@ -837,7 +871,7 @@ export class Inbox {
 
   private async checkTelegram(state: TelegramState, message: TelegramRequest | TelegramIncoming, usernames: readonly string[]) {
     const { body, referenceBody, attachment: file, protectedContent, ...source }: TelegramRequest | (TelegramIncoming & { protectedContent?: never }) = message;
-    if ("sharedAssignmentId" in source) throw new Error("Unexpected Telegram assignment evidence");
+    if ("sharedAssignmentId" in source || "dedicatedAssignmentId" in source) throw new Error("Unexpected Telegram assignment evidence");
     if ((file !== undefined && !validTelegramFile(file)) || (protectedContent !== undefined && (!file || protectedContent !== true)) ||
       (!isTelegramInteraction(source) && source.reference?.attachment !== undefined && source.reference.attachment !== "unavailable")) {
       throw new Error("Invalid Telegram attachment");
@@ -906,7 +940,10 @@ export class Inbox {
       validateTelegramIncoming(source, body, referenceBody);
     }
     const telegram = state.telegram;
-    if (telegram.config.privateTopicId !== undefined && !source.callback) source.sharedAssignmentId = telegram.config.assignmentId;
+    if (!source.callback) {
+      if (telegram.config.privateTopicId !== undefined) source.sharedAssignmentId = telegram.config.assignmentId;
+      else if (telegram.config.assignmentFenced) source.dedicatedAssignmentId = telegram.config.assignmentId;
+    }
     const { target, senderId, addressing } = source;
     const next = source.context ? { ...state, telegram: { ...telegram, config: observeTelegram(telegram.config, {
       chatId: target.chatId, senderId, triggeredAt: source.triggeredAt, context: source.context,

@@ -12,6 +12,7 @@ import {
   type TelegramMode, type TelegramAccount, type RegisteredTelegramAccount, type TelegramOwner,
 } from "./accounts.ts";
 import { TelegramError } from "./telegram.ts";
+import { executeTelegramMode, previewTelegramMode } from "./mode-runtime.ts";
 import { TelegramMailbox } from "./mailbox.ts";
 import { runSharedReceiver, waitingTelegramTopics } from "./receiver.ts";
 import { topicLink } from "./topic-output.ts";
@@ -556,13 +557,63 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     check();
     await connectTelegramTopic(b, snapshot, signal);
   };
+  const modeRow = (mode: TelegramMode): SettingsRow => ({
+    id: "mode", label: "Mode", value: (mode === "shared" ? "Shared" : "Dedicated") + " ›",
+    description: "Review a bot-wide change to " + (mode === "shared" ? "Dedicated" : "Shared") + " mode.",
+  });
+  const changeMode = async (botId: string, mode: TelegramMode, finish = false) => {
+    const preview = await previewTelegramMode(b, botId, signal);
+    const { snapshot, username, operatorId, here, paused } = preview;
+    const { pending, configuration, topics } = snapshot;
+    if (mode !== snapshot.mode || !!pending !== finish) throw new ConfigError("Bot changed. Reopen Telegram settings.");
+    const enable = mode === "dedicated";
+    const assignment = topics?.links.find(link => link.assignment)?.assignment;
+    const writes = configuration?.policy.writesEnabled !== false && assignment?.writesEnabled !== false;
+    const operator = operatorId ? "User " + operatorId + " only" : "Pair one private user";
+    const target = enable ? "Shared" : "Dedicated";
+    let recovery: "challenge" | "replace" | undefined;
+    const attempt = pending?.prepared?.attempts.find(a => a.status === "pending");
+    if (attempt && (!attempt.result || attempt.challenge || attempt.generation !== pending?.targetGeneration)) {
+      const decision = await choose("Recover · @" + username, [
+        { id: "challenge", label: "Connect an existing topic", description: operator + ". Verify the intended topic with a one-use code." },
+        { id: "replace", label: "Create a replacement", description: operator + ". Abandon this attempt and create another topic. May leave a duplicate in Telegram." },
+      ]);
+      if (decision !== "challenge" && decision !== "replace") return false;
+      recovery = decision;
+    } else if (pending) {
+      if (!await choose("@" + username, [
+        { id: "finish-mode", label: "Finish mode change", value: target,
+          description: operator + ". Verify Telegram settings and continue the interrupted change. Normal operations are suspended." },
+      ])) return false;
+    } else {
+      const label = "To " + target + " · " + (here ? paused ? "Stay paused" : "Reconnect" : "Idle");
+      const description = (enable ? "Bot-wide: private topics on. 15% Stars purchase fee." : "Bot-wide: topics off. Private chat.") +
+        " " + operator + ". No groups, files or typing. Writes " + (writes ? "on." : "off.") + " No queue moves.";
+      if (!await choose("@" + username, [{ id: "change", label, description }])) return false;
+    }
+    guard();
+    return executeTelegramMode(b, preview, signal, recovery);
+  };
+  const finishMode = async (account: TelegramAccount) => {
+    const lock = accounts.staleLocks().find(l => l.name === "runtime-" + account.botId);
+    if (!lock) {
+      await changeMode(account.botId, account.mode ?? "dedicated", true);
+      return;
+    }
+    if (await choose("@" + account.username, [
+      { id: "release", label: "Recover bot lock", description: "A mode change is pending. Only release after verifying the operation has stopped." },
+    ])) await recoverLock(lock);
+  };
   const sharedMenu = async (account: RegisteredTelegramAccount, added = false) => {
     const { botId } = account;
     const name = telegramBotLabel(account, true);
     let selected: string | undefined;
     for (;;) {
       guard();
-      const local = account.needsAttention;
+      const current = accounts.list().find(a => a.botId === botId);
+      if (current?.modePending) return finishMode(current);
+      if (current?.mode !== "shared") return;
+      const local = current.needsAttention;
       const snapshot = local ? accounts.topics.disconnectSnapshot(botId) : accounts.topics.snapshot(botId);
       const link = snapshot.links.find(sameSession);
       const pending = snapshot.attempts.find(a => sameSession(a) && a.status === "pending");
@@ -623,6 +674,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         rows.push({ id: "sessions", label: "Linked sessions", value: snapshot.links.length + " ›",
           description: "Before replacing the token, disconnect all sessions and resolve pending creations." });
       }
+      if (!local) rows.push(modeRow("shared"));
       if (lock) rows.push({ id: "release", label: "Recover receiver lock", description: "Bot-wide. Only if the receiver has stopped." });
       else if (!unresolved && !snapshot.links.some(l => l.assignment)) rows.push({ id: "replace", label: "Replace bot token", description: "Bot-wide. Reconnect sessions individually. Old waiting work won’t transfer." });
       if (!local && !snapshot.links.length && !snapshot.attempts.length && !lock) rows.push({ id: "remove", label: "Remove from Pi Bots" });
@@ -640,6 +692,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (snapshot.generation !== accounts.topics.snapshot(botId).generation) throw new ConfigError("Bot changed. Review its settings again.");
           if (!await setupTelegramTopic(b, account, signal)) return;
         }
+        if (action === "mode" && await changeMode(botId, "shared")) return;
         if (action === "sessions") await linkedSessions(account, snapshot);
         if (action === "release" && lock) await recoverLock(lock);
         if (action === "replace" && await importAccount("agent", account, undefined, "shared")) return;
@@ -707,6 +760,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       let account: TelegramAccount | undefined;
       try { account = accounts.list().find(a => a.botId === botId && a.role === "agent"); }
       catch { /* Keep assignment repair available without a readable token. */ }
+      if (account?.modePending) return finishMode(account);
+      if (account?.mode === "shared") return;
       const name = telegramBotLabel(account ?? { botId }, true);
       let snapshot: Snapshot | undefined;
       if (account && !account.needsAttention) {
@@ -775,6 +830,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       }
       if (!outgoing && snapshot && !state) rows.push({ id: "inspect", label: "View settings", description: reservation ? "Move here to edit." : "Inspect saved access and permissions." });
       if (!outgoing && reservation && !state) rows.push({ id: "assignment", label: "Show assigned session", value: oneLine(reservation.sessionId), description: "Show the full session path." });
+      if (!outgoing && account && !account.needsAttention) rows.push(modeRow("dedicated"));
       if (!outgoing && !blocked && (!state || !account || account.needsAttention)) {
         if (account && !lock) rows.push({ id: "replace", label: "Replace bot token" });
         if (!account && reservation && !state) rows.push({ id: "repair", label: "Recover incomplete connection" });
@@ -789,6 +845,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (action === "outgoing") { outgoing = true; selected = undefined; continue; }
       selected = action;
       try {
+        if (action === "mode" && await changeMode(botId, "dedicated")) return;
         if (action === "recover" && lock) await recoverLock(lock);
         if (action === "retry-held" && lock && state && account &&
             await confirm("Restore " + telegramBotLabel(account, true) + " in this session?", "Close the previous connection and retry. Already-submitted requests may still complete.")) {
@@ -887,6 +944,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         ...(hasTelegram(b.state) ? [b.state.telegram.config.botId] : [])])];
       const rows = await Promise.all(ids.map(async botId => {
         const account = registered.find(a => a.botId === botId);
+        if (account?.modePending) return { id: botId, rank: b.state?.telegram?.config.botId === botId ? 0 : 1,
+          label: telegramBotLabel(account, true), value: "Finish mode change ›" };
         if (account?.mode === "shared") {
           const here = b.state?.telegram?.config.botId === botId;
           let value = "Attention required";

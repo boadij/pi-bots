@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -220,7 +220,7 @@ const telegramBot = { id: 710, is_bot: true, first_name: "Fixture", username: "R
 const telegramHuman = { id: 42, is_bot: false, first_name: "Human" };
 const telegramOk = (result: unknown) => Response.json({ ok: true, result });
 
-for (const scenario of ["fileless", "deleted", "invalid", "mismatch", "cold promotion"] as const) test("explicit topic identity: " + scenario, async t => {
+for (const scenario of ["fileless", "deleted", "off branch", "invalid", "mismatch", "dangling", "saved", "old inbox", "old registry", "cold promotion"] as const) test("explicit topic identity: " + scenario, async t => {
   const { dir, agentDir, cleanup } = await setup(t, "pi-topic-identity-");
   const manager = scenario === "fileless" ? SessionManager.inMemory(dir) : SessionManager.create(dir, join(dir, "sessions"));
   const file = manager.getSessionFile()!;
@@ -238,20 +238,36 @@ for (const scenario of ["fileless", "deleted", "invalid", "mismatch", "cold prom
   const { topics } = accounts;
   await topics.pair(topics.snapshot("710"), "42", () => true);
   let assignmentId: string | undefined;
-  if (scenario === "cold promotion") {
-    const writer = await new Inbox(agentDir, sessionId, file).claimWriter();
+  if (scenario === "old inbox") {
+    const id = randomUUID();
+    await new Inbox(agentDir, id, file).saveState({ version: 6, sessionId: id, messages: {}, replies: {}, reactionTargets: {} });
+  }
+  if (scenario === "cold promotion" || scenario === "old registry") {
+    const owner = scenario === "old registry" ? randomUUID() : sessionId;
+    const writer = await new Inbox(agentDir, owner, file).claimWriter();
     const target = topics.snapshot("710");
-    const transition = { session: { sessionId, sessionFile: file }, provisional: writer.enableProof(), fence: writer.fence };
+    const transition = { session: { sessionId: owner, sessionFile: file }, provisional: writer.enableProof(), fence: writer.fence };
     const prepared = await topics.prepare(target, transition, "Original", {
       verify: async () => {}, create: async () => ({ topicId: 101 }),
     });
     const scope = await topics.activate(target, transition, prepared);
     assignmentId = scope.assignmentId;
     await topics.update(scope, { paused: true }, writer.fence);
-    manager.appendMessage({ role: "user", content: "Saved before exit", timestamp: Date.now() });
+    if (scenario === "cold promotion") manager.appendMessage({ role: "user", content: "Saved before exit", timestamp: Date.now() });
     await writer.close();
   }
-  if (scenario === "deleted") manager.appendMessage({ role: "user", content: "Historical", timestamp: Date.now() });
+  if (scenario === "deleted" || scenario === "off branch") {
+    manager.appendMessage({ role: "user", content: "Historical", timestamp: Date.now() });
+    if (scenario === "off branch") {
+      manager.resetLeaf();
+      await rm(file);
+    }
+  }
+  if (scenario === "saved" || scenario === "dangling") {
+    await mkdir(manager.getSessionDir(), { recursive: true });
+    if (scenario === "saved") await writeFile(file, JSON.stringify(manager.getHeader()) + "\n");
+    else await symlink(join(dir, "absent"), file, process.platform === "win32" ? "junction" : "file");
+  }
   if (scenario === "invalid") {
     await mkdir(manager.getSessionDir(), { recursive: true });
     await writeFile(file, "not a transcript\n");
@@ -276,17 +292,32 @@ for (const scenario of ["fileless", "deleted", "invalid", "mismatch", "cold prom
       await runtime.session.prompt("/bot-telegram");
       choices.push("710", "connect");
     }
-    if (file) await rm(file);
+    if (scenario === "deleted") await rm(file);
+    if (["invalid", "mismatch", "saved", "dangling"].includes(scenario)) {
+      await rm(file, { recursive: true });
+      await runtime.session.reload();
+      notices.length = 0;
+    }
     await runtime.session.prompt("/bot-telegram");
-    assert.match(notices.join("; "), /disk-backed/);
-    assert.equal(topics.snapshot("710").attempts.length, 0);
+    if (scenario === "old registry") {
+      assert.equal(topics.snapshot("710").links[0].assignment?.assignmentId, assignmentId);
+      assert.equal(topics.snapshot("710").attempts.length, 1);
+    } else {
+      assert.match(notices.join("; "), /disk-backed/);
+      assert.equal(topics.snapshot("710").attempts.length, 0);
+    }
   }
   assert.deepEqual(calls, []);
 });
 
-for (const first of ["Telegram", "local", "new", "reload", "exit"] as const) test("explicit fresh topic: " + first, { timeout: 30_000 }, async t => {
+for (const first of ["Telegram", "reload before", "first load", "explicit path", "named reconnect", "local", "new", "reload", "exit"] as const) test("explicit fresh topic: " + first, { timeout: 30_000 }, async t => {
   const { dir, agentDir, cleanup } = await setup(t, "pi-fresh-topic-");
-  const manager = SessionManager.create(dir, join(dir, "sessions"));
+  const manager = first === "explicit path" ? SessionManager.open(join(dir, "custom.jsonl"), join(dir, "sessions"), dir)
+    : SessionManager.create(dir, join(dir, "sessions"));
+  if (first === "named reconnect") manager.appendSessionInfo("Work");
+  const remote = ["Telegram", "reload before", "first load", "explicit path", "named reconnect"].includes(first);
+  let ready = first !== "named reconnect";
+  let creations = 0;
   const file = manager.getSessionFile()!;
   const inbox = new Inbox(agentDir, manager.getSessionId(), file);
   const notices: string[] = [];
@@ -300,9 +331,12 @@ for (const first of ["Telegram", "local", "new", "reload", "exit"] as const) tes
     const method = String(input).split("/").at(-1)!;
     if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
     if (method === "getWebhookInfo") return telegramOk({ url: "" });
-    if (method === "createForumTopic") return telegramOk({ ...JSON.parse(String(init?.body)), message_thread_id: 101 });
+    if (method === "createForumTopic") {
+      creations++;
+      return telegramOk({ ...JSON.parse(String(init?.body)), message_thread_id: 101 });
+    }
     if (method === "getUpdates") {
-      if (first === "Telegram" && !received) {
+      if (remote && ready && !received) {
         received = true;
         await release.observed;
         return telegramOk([{ update_id: 1, message }]);
@@ -325,19 +359,37 @@ for (const first of ["Telegram", "local", "new", "reload", "exit"] as const) tes
   await topics.pair(topics.snapshot("710"), "42", () => true);
   const choices = ["710", "connect"];
   const faux = makeFaux();
-  if (first === "Telegram") faux.setResponses([
+  if (remote) faux.setResponses([
     fauxAssistantMessage(fauxToolCall("bot_send", { destination: "telegram:710:42:101:27", body: "Answer" }), { stopReason: "toolUse" }),
     fauxAssistantMessage("ok"),
   ]);
-  const runtime = await productionRuntime(dir, agentDir, manager, pi => registerBot(pi, () => agentDir,
-    () => fakeGithub as never, undefined, transport, async () => choices.shift()),
-    { notify: (text: string) => notices.push(text), setStatus() {} } as unknown as ExtensionUIContext, faux);
+  let enabled = first !== "first load";
+  const runtime = await productionRuntime(dir, agentDir, manager, pi => {
+    if (enabled) registerBot(pi, () => agentDir, () => fakeGithub as never, undefined, transport, async () => choices.shift());
+  }, { notify: (text: string) => notices.push(text), setStatus() {} } as unknown as ExtensionUIContext, faux);
   t.after(async () => { release.signal(); if (first !== "exit") await runtime.dispose(); await cleanup(); });
+  enabled = true;
+  if (first === "reload before" || first === "first load") await runtime.session.reload();
+  assert.equal(creations, 0);
   await runtime.session.prompt("/bot-telegram");
+  if (first === "named reconnect") {
+    const old = topics.snapshot("710").links[0].assignment!;
+    await runtime.session.reload();
+    assert.deepEqual(topics.snapshot("710").links[0].retired, [old.assignmentId]);
+    assert.equal(topics.snapshot("710").links[0].assignment, undefined);
+    ready = true;
+    choices.push("710", "connect");
+    await runtime.session.prompt("/bot-telegram");
+    const next = topics.snapshot("710").links[0].assignment;
+    assert.notEqual(next?.assignmentId, old.assignmentId);
+    assert.notDeepEqual(next?.provisional, old.provisional);
+  }
+  assert.equal(manager.getEntries().some(e => e.type === "message"), false);
+  assert.equal(creations, 1, notices.join("; "));
   const assignment = topics.snapshot("710").links[0]?.assignment;
   assert.ok(assignment?.provisional, notices.join("; "));
   assert.equal(existsSync(file), false);
-  if (first === "local" || first === "Telegram") {
+  if (first === "local" || remote) {
     if (first === "local") await prompt(runtime);
     else {
       release.signal();
@@ -350,6 +402,11 @@ for (const first of ["Telegram", "local", "new", "reload", "exit"] as const) tes
         return saved && Object.values(saved.replies).some(reply => reply.status === "published") ? saved : undefined;
       });
       assert.equal(Object.values(state.messages)[0].status, "delivered");
+      const [receipt] = Object.values(state.replies);
+      assert.equal(Object.keys(state.replies).length, 1);
+      assert.ok(receipt.provider === "telegram" && receipt.status === "published");
+      assert.equal(receipt.assignmentId, assignment.assignmentId);
+      assert.deepEqual(receipt.result, { botId: "710", chatId: "42", topicId: 101, messageId: 28 });
       assert.match(await readFile(file, "utf8"), /First request/);
     }
     const current = await waitFor(async () => {

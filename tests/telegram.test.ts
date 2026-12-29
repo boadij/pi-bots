@@ -11,7 +11,7 @@ const token = "123:synthetic_test_token";
 const bot = { id: 123, is_bot: true, first_name: "Bot" };
 const human = { id: 42, is_bot: false, first_name: "Human" };
 const identity: TelegramIdentity = { botId: "123", name: "Bot", username: "Review_bot", usernames: ["review_bot", "alias"],
-  canJoinGroups: true, canReadAllGroupMessages: false, canManageBots: true, hasTopicsEnabled: false };
+  canJoinGroups: true, canReadAllGroupMessages: false, canManageBots: true };
 const chat = { id: -1001, type: "supergroup" };
 const base = { message_id: 50, date: 1_800_000_000, from: human, chat, message_thread_id: 13, is_topic_message: true };
 const target = { botId: "123", chatId: "-1001", topicId: 13, messageId: 50 };

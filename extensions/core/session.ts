@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { BotRegistry, matchesBotOwner, sameAssignment, type BotOwner } from "./bot-ownership.ts";
 import { fingerprint, publishSwitchTicket, type SwitchTicket } from "./session-switch.ts";
 import { DiscordAccounts, discordConfig, type DiscordSnapshot } from "../discord/accounts.ts";
@@ -70,24 +70,34 @@ function savedSession(file: string, id: string): boolean {
   return sessionTranscript(file, id) === "saved";
 }
 
-// SessionManager.newSession allocates this exact path; only a native user
-// or assistant message flushes it. Setup and extension entries do not.
+// Reload replaces extension modules, not the native manager. Carry only a veto,
+// never writer authority, across that boundary. Explicit --session paths are arbitrary.
+const observedSlot = Symbol.for("pi-bots.observed-transcripts.v1");
+const notFresh = (globalThis as typeof globalThis & { [observedSlot]?: WeakSet<object> })[observedSlot] ??= new WeakSet<object>();
+
 function prospective(ctx: ExtensionContext, id: string, file: string) {
   const manager = ctx.sessionManager;
+  if (sessionTranscript(file, id) !== "missing") notFresh.add(manager);
+  if (notFresh.has(manager)) return;
   const header = manager.getHeader?.();
   if (header?.type !== "session" || header.id !== id || header.cwd !== manager.getCwd() ||
-      !header.timestamp || file !== join(manager.getSessionDir(), header.timestamp.replace(/[:.]/g, "-") + "_" + id + ".jsonl") ||
-      hasConversation(ctx)) return;
+      header.cwd !== ctx.cwd || !header.timestamp || hasConversation(ctx)) {
+    notFresh.add(manager);
+    return;
+  }
   const { timestamp, cwd } = header;
   return { transcript: "missing" as const, current() {
     const native = manager.getHeader();
     return ctx.sessionManager === manager && manager.getSessionId() === id && manager.getSessionFile() === file &&
-      native?.type === "session" && native.id === id && native.timestamp === timestamp && native.cwd === cwd;
+      native?.type === "session" && native.id === id && native.timestamp === timestamp && native.cwd === cwd &&
+      manager.getCwd() === cwd && ctx.cwd === cwd;
   } };
 }
 
 function hasConversation(ctx: ExtensionContext) {
-  return ctx.sessionManager.getEntries().some(e => e.type === "message" && ["user", "assistant"].includes(e.message.role));
+  // Scan all branches, not just the current leaf. Setup metadata doesn't imply a conversation.
+  return ctx.sessionManager.getEntries().some(e => (e.type === "message" && e.message.role !== "system") || e.type === "compaction" ||
+    e.type === "branch_summary" || e.type === "usage");
 }
 
 function observeTranscript(b: SessionRuntime) {
@@ -97,6 +107,7 @@ function observeTranscript(b: SessionRuntime) {
   if (!fresh.current() || (observed === "missing" && (fresh.transcript === "saved" || hasConversation(b.ctx)))) {
     fresh.transcript = "invalid";
   } else fresh.transcript = observed;
+  if (fresh.transcript !== "missing") notFresh.add(b.ctx.sessionManager);
   return fresh.transcript;
 }
 
@@ -246,6 +257,10 @@ export class SessionCoordinator {
     if (!provisional && !this.persisted(b)) throw new ConfigError("Check the Pi transcript or start a new disk-backed session.");
     const stored = await b.inbox.peekState();
     if (!samePersistedValue({ stored }, { stored: b.state })) throw new ConfigError("Session changed. Reopen it before connecting.");
+    if (provisional && (stored && (Object.keys(stored.messages).length || Object.keys(stored.replies).length ||
+        Object.keys(stored.reactionTargets).length || Object.keys(stored.slackStages ?? {}).length) || await b.inbox.hasOtherSessionAtFile())) {
+      throw new ConfigError("Check the Pi transcript or start a new disk-backed session.");
+    }
     const session = { sessionId: b.id, sessionFile: file };
     let replace: TopicTransition["replace"];
     if (prior) {
@@ -1700,8 +1715,8 @@ export class SessionCoordinator {
   async start(ctx: ExtensionContext, switchTicket?: SwitchTicket, reason = "startup") {
     const id = ctx.sessionManager.getSessionId();
     const file = ctx.sessionManager.getSessionFile();
-    const fresh = file && ["startup", "new", "fork"].includes(reason) && sessionTranscript(file, id) === "missing"
-      ? prospective(ctx, id, file) : undefined;
+    if (!["startup", "new", "fork", "reload"].includes(reason)) notFresh.add(ctx.sessionManager);
+    const fresh = file ? prospective(ctx, id, file) : undefined;
     if (this.current) {
       const old = this.current;
       const stopped = this.stopAll(old);
@@ -1732,7 +1747,7 @@ export class SessionCoordinator {
     this.materialized(b);
   }
 
-  private async repairTopic(b: SessionRuntime) {
+  async repairTopic(b: SessionRuntime) {
     if (!b.file || (!b.state?.telegram?.config.privateTopicId && !existsSync(b.file))) return;
     const accounts = this.registry();
     const session = { sessionId: b.id, sessionFile: b.file };
@@ -1757,18 +1772,34 @@ export class SessionCoordinator {
     // Disconnect or replacement may have retired this exact assignment
     // without completing the inbox write. Never resurrect it. A committed
     // dedicated replacement follows the existing Finish setup path.
-    const retired = () => accounts.topics.snapshot(config.botId).links.some(link =>
-      link.topicId === config.privateTopicId && link.sessionId === b.id && link.sessionFile === b.file &&
-      link.retired.includes(config.assignmentId));
+    const retired = () => {
+      const current = accounts.modeSnapshot(config.botId);
+      return !current.pending && current.topics?.links.some(link =>
+        link.topicId === config.privateTopicId && link.sessionId === b.id && link.sessionFile === b.file &&
+        link.retired.includes(config.assignmentId));
+    };
     if (!retired()) throw new ConfigError("Verify the existing Telegram topic before reconnecting.");
     const pending = accounts.reservations().find(r => r.reservation.sessionId === b.id);
-    const telegram: TelegramBinding | undefined = pending && {
-      active: false, config: projectTelegramConfig(accounts.bindingSnapshot(pending.botId).configuration, pending.reservation.assignmentId),
+    const target = pending && accounts.bindingSnapshot(pending.botId);
+    // Only the exact conversion reservation can continue the prior session's
+    // activation. Ordinary replacements still require Finish setup.
+    const activation = target?.modeActivation;
+    if (activation && (pending?.botId !== config.botId || pending.reservation.sessionFile !== b.file)) {
+      throw new ConfigError("Verify the converted Telegram owner before continuing.");
+    }
+    const telegram: TelegramBinding | undefined = pending && target && {
+      config: projectTelegramConfig(target.configuration, pending.reservation.assignmentId),
+      ...(activation ? { active: !activation.paused, activatedAt: activation.since, policyRevision: target.configuration.revision }
+        : { active: false as const }),
     };
     if (!await this.commit(b, { ...b.state, telegram }, () => {
       if (!this.persisted(b) || !retired() || accounts.topics.forSession(session) ||
-          (pending && !sameAssignment(accounts.reservation(pending.botId), pending.reservation))) throw new ConfigError("Telegram changed.");
+          (pending && !sameAssignment(accounts.reservation(pending.botId), pending.reservation)) ||
+          (activation && accounts.bindingSnapshot(config.botId).configuration.revision !== target!.configuration.revision)) {
+        throw new ConfigError("Telegram changed.");
+      }
     })) throw new ConfigError("Reopen to finish Telegram setup.");
+    b.topicAuthority = undefined;
   }
 
   async restore(b: SessionRuntime, switchTicket?: SwitchTicket) {
@@ -1779,7 +1810,6 @@ export class SessionCoordinator {
       const snapshot = await b.inbox.peekState();
       if (!this.bound(b)) return;
       if (snapshot) {
-        b.fresh = undefined;
         b.state = snapshot; // read-only until session ownership is established
         if (!await this.claimWriter(b)) return;
       } else if (switchTicket) {
@@ -1879,6 +1909,7 @@ export class SessionCoordinator {
       (b.stopFailures ??= new Set()).add("github");
       b.ctx.ui.notify("GitHub feedback reservation cleanup failed; persisted recovery was retained.", "warning");
     }
+    if (b.fresh) observeTranscript(b);
     if (telegramSettled) await this.finishFresh(b);
     // Publish correlation only after retirement settled, while the source
     // writer is still ours, and never for a provider whose stop failed.

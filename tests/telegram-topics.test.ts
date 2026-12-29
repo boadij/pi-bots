@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { BotRegistry } from '../extensions/core/bot-ownership.ts';
 import { Inbox, sessionTranscript } from '../extensions/core/inbox.ts';
 import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { TelegramMailbox } from '../extensions/telegram/mailbox.ts';
@@ -486,4 +487,243 @@ test('orphaned dormant links, pending attempts and malformed registrations canno
     await assert.rejects(accounts.importToken(botId + ':fixture', { mode: 'shared' }), /storage/);
     assert.equal(readFileSync(path, 'utf8'), original);
   }
+});
+
+function saved(dir: string) {
+  const session = { sessionId: 'owner', sessionFile: join(dir, 'owner.jsonl') };
+  writeFileSync(session.sessionFile, JSON.stringify({ type: 'session', id: session.sessionId }) + '\n');
+  return { session, fence: yes, paused: true, operatorId: '20' };
+}
+
+test('mode changes freeze both authorities, restore only operator access and reuse a dormant manual topic with fresh ownership', async t => {
+  const { accounts, topics, other, connect, dir, root, mailbox } = await fixture(t);
+  const options = saved(dir);
+  const scope = await connect(options, 23);
+  const rename = await topics.beginRename(scope, 'Project', 'Manual', false, yes);
+  assert.ok(await topics.finishRename(scope, rename, yes));
+  await topics.update(scope, { paused: true, uploadsEnabled: true, writesEnabled: false }, yes);
+  const source = accounts.modeSnapshot('100');
+  const old = mailboxScope(source.topics!, source.topics!.links[0]);
+  const event = { update_id: 1, message: { message_id: 1, chat: { id: 20, type: 'private' },
+    from: { id: 20, is_bot: false }, is_topic_message: true, message_thread_id: 23, text: 'Work' } };
+  assert.equal(mailbox.stage(old, event, yes), 'staged');
+  const op = await accounts.beginMode(source, options);
+  assert.equal(other.list()[0].modePending, true);
+  await assert.rejects(other.beginMode(other.modeSnapshot('100'), options), /holds/);
+  assert.throws(() => other.topics.snapshot('100'), /Finish/);
+  assert.throws(() => other.bindingSnapshot('100'), /Finish/);
+  await assert.rejects(other.importToken('100:rotate', { replaceBotId: '100' }), /Finish/);
+  assert.throws(() => other.remove('100'), /Finish/);
+  await op.submit();
+  await op.close();
+  const interrupted = other.modeSnapshot('100');
+  assert.equal(interrupted.pending?.submitted, true);
+  const finish = await other.beginMode(interrupted, options);
+  await assert.rejects(finish.submit(), /Do not retry/);
+  await finish.confirm();
+  await assert.rejects(finish.cancel());
+  await finish.finish();
+  assert.equal(finish.fence(), false);
+  await finish.close();
+  const binding = accounts.bindingSnapshot('100');
+  assert.notEqual(binding.generation, source.generation);
+  assert.notEqual(binding.reservation!.assignmentId, scope.assignmentId);
+  assert.equal(binding.modeActivation?.paused, true);
+  const since = binding.modeActivation!.since;
+  assert.deepEqual(binding.configuration.policy, { botId: '100', operatorId: '20', writesEnabled: false, assignmentFenced: true,
+    chats: { '20': since }, senders: { '20': since } });
+  await assert.rejects(accounts.open('100', binding.reservation), /Threaded Mode/);
+  assert.throws(() => topics.snapshot('100'));
+  assert.throws(() => accounts.remove('100'), /history/);
+  await accounts.importToken('100:rotated', { replaceBotId: '100' });
+  const back = await accounts.beginMode(accounts.modeSnapshot('100'), options);
+  await back.confirm();
+  const link = await back.prepare('Do not rename', { ...provision(23), async create() { assert.fail(); } });
+  assert.equal(link.title, 'Manual');
+  assert.equal(link.managed, false);
+  await back.finish();
+  await back.close();
+  const target = topics.snapshot('100');
+  assert.notEqual(target.generation, source.generation);
+  const active = target.links[0];
+  assert.deepEqual(active.retired, [scope.assignmentId]);
+  assert.equal(active.topicId, 23);
+  assert.notEqual(active.assignment!.assignmentId, scope.assignmentId);
+  assert.equal(active.assignment!.paused, true);
+  assert.equal(active.assignment!.writesEnabled, false);
+  assert.equal(active.assignment!.uploadsEnabled, false);
+  assert.equal(active.assignment!.typingEnabled, false);
+  assert.throws(() => topics.current(scope));
+  assert.equal(mailbox.count(mailboxScope(target, active)), 0);
+  assert.equal(mailbox.count(old), 1);
+  assert.equal(mailbox.stage(mailboxScope(target, active), event, yes), 'duplicate');
+  unlinkSync(join(root, 'config-100'));
+  assert.throws(() => topics.snapshot('100'), /storage/);
+});
+
+test('idle conversion stays idle, never steals a session, and cancellation restores only the intact source', async t => {
+  const { accounts, dir, root } = await fixture(t);
+  const options = { paused: false, operatorId: '20', fence: yes };
+  const expected = accounts.modeSnapshot('100');
+  await assert.rejects(accounts.beginMode(expected, saved(dir)), /owner/);
+  await assert.rejects(accounts.beginMode(expected, { ...options, operatorId: '21' }), /conflicts/);
+  const cancel = await accounts.beginMode(expected, options);
+  await cancel.submit();
+  await cancel.cancel();
+  await cancel.close();
+  assert.deepEqual(accounts.modeSnapshot('100'), expected);
+  const op = await accounts.beginMode(expected, options);
+  await op.confirm();
+  await op.finish();
+  await op.close();
+  const dedicated = accounts.modeSnapshot('100');
+  assert.equal(dedicated.reservation, undefined);
+  const binding = accounts.bindingSnapshot('100');
+  const { assignmentFenced: _fenced, ...downgrade } = binding.configuration.policy;
+  await assert.rejects(accounts.saveUnassigned('100', binding, downgrade), /storage/);
+  const activate = await accounts.beginMode(dedicated, options);
+  await activate.confirm();
+  await activate.finish();
+  await activate.close();
+  assert.deepEqual(accounts.topics.snapshot('100').links, []);
+  accounts.remove('100');
+  assert.deepEqual(accounts.list(), []);
+  assert.throws(() => readFileSync(join(root, 'config-100')));
+});
+
+test('mode changes refuse stale previews, foreign and sibling owners and pending creations', async t => {
+  const { connect, accounts, topics, target, dir } = await fixture(t);
+  const options = { ...saved(dir), paused: false };
+  const scope = await connect(options, 32);
+  const expected = accounts.modeSnapshot('100');
+  await assert.rejects(accounts.beginMode(expected, { ...options, session: b.session }), /owner/);
+  await topics.update(scope, { writesEnabled: false }, yes);
+  await assert.rejects(accounts.beginMode(expected, options), /changed/);
+  const second = await connect(b, 33);
+  const paused = await topics.update(second, { paused: true }, yes);
+  await assert.rejects(accounts.beginMode(accounts.modeSnapshot('100'), options), /other linked/);
+  await topics.disconnect(paused, yes);
+  await assert.rejects(topics.prepare(target, a, 'Lost', { ...provision(34), async create() { throw new Error('lost'); } }));
+  await assert.rejects(accounts.beginMode(accounts.modeSnapshot('100'), options), /pending/);
+});
+
+test('uncertain mode provisioning survives restart without another creation; exact challenge recovers it', async t => {
+  const { accounts, dir, other } = await fixture(t);
+  const options = saved(dir);
+  await accounts.importToken('101:agent');
+  const owner = { ...options.session, assignmentId: randomUUID() };
+  accounts.reserve('101', owner);
+  const op = await accounts.beginMode(accounts.modeSnapshot('101'), options);
+  await op.confirm();
+  await assert.rejects(op.prepare('New', { ...provision(24), async create() { throw new Error('lost'); } }), /lost/);
+  await op.close();
+  assert.throws(() => other.unreserve('101', owner), /Finish/);
+  const snapshot = other.modeSnapshot('101');
+  const resume = await other.beginMode(snapshot, options);
+  await assert.rejects(resume.finish());
+  await resume.confirm();
+  await assert.rejects(resume.prepare('New', provision(25)), /Recover/);
+  const id = snapshot.pending!.prepared!.attempts[0].attemptId;
+  const code = await resume.recover(id, 'challenge');
+  assert.ok(typeof code === 'string');
+  assert.ok(await resume.observeRecovery({ chatId: '20', senderId: '20', topicId: 24, code }));
+  await resume.recover(id, { code, topicId: 24 });
+  await resume.finish();
+  await resume.close();
+  assert.equal(accounts.topics.forSession(options.session)?.topicId, 24);
+  assert.equal(accounts.reservation('101'), undefined);
+});
+
+test('only an exact committed prefix can resume after interruption at each registry write', async t => {
+  const { dir, root, accounts, other, connect } = await fixture(t);
+  const options = { ...saved(dir), paused: false };
+  await connect(options, 23);
+  const write = BotRegistry.prototype.write;
+  const remove = BotRegistry.prototype.delete;
+  for (const names of [['config-100', 'owner-100', 'topics-100'], ['topics-100', 'owner-100']]) {
+    const snapshot = accounts.modeSnapshot('100');
+    let op = await accounts.beginMode(snapshot, options);
+    const id = accounts.modeSnapshot('100').pending!.assignmentId;
+    for (const interrupt of names) {
+      await op.confirm();
+      const fail = (name: string) => { if (name === interrupt) throw new Error('interrupted'); };
+      const w = t.mock.method(BotRegistry.prototype, 'write', function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+        write.call(this, name, value, replace);
+        fail(name);
+      });
+      const d = t.mock.method(BotRegistry.prototype, 'delete', function (this: BotRegistry, name: string) {
+        remove.call(this, name);
+        fail(name);
+      });
+      await assert.rejects(op.finish(), /interrupted/);
+      w.mock.restore();
+      d.mock.restore();
+      await op.close();
+      assert.throws(() => other.bindingSnapshot('100'));
+      assert.throws(() => other.topics.snapshot('100'));
+      const partial = other.modeSnapshot('100');
+      assert.equal(partial.pending?.committing, true);
+      assert.equal(partial.pending?.assignmentId, id);
+      const path = join(root, 'config-100');
+      const config = readFileSync(path, 'utf8');
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(config), revision: randomUUID() }));
+      assert.throws(() => other.modeSnapshot('100'), /storage/);
+      writeFileSync(path, config);
+      op = await other.beginMode(partial, options);
+      await assert.rejects(op.finish());
+    }
+    await op.confirm();
+    await op.finish();
+    await op.close();
+    const result = accounts.modeSnapshot('100');
+    assert.equal(result.pending, undefined);
+    assert.equal(result.reservation?.assignmentId ?? result.topics?.links[0].assignment?.assignmentId, id);
+  }
+});
+
+test('conversion retains inactive dedicated policy but never restores groups, peer, typing or upload authority', async t => {
+  const { dir, root, accounts, other } = await fixture(t);
+  const options = { ...saved(dir), paused: false };
+  await accounts.importToken('101:agent');
+  const owner = { ...options.session, assignmentId: randomUUID() };
+  accounts.reserve('101', owner);
+  const initial = accounts.modeSnapshot('101');
+  assert.equal((await accounts.inspectMode(initial)).botId, '101');
+  const pairing = await accounts.openModePairing(initial);
+  await assert.rejects(other.beginMode(initial, options), /holds/);
+  await pairing.close();
+  const lock = await accounts.lockBinding('101', owner);
+  const at = new Date().toISOString();
+  const policy = { botId: '101', writesEnabled: false, activityChatId: '20', operatorId: '20',
+    chats: { '20': at, '-50': at }, senders: { '20': at, '30': at }, peerReception: { since: at },
+    uploadGrant: { scope: 'profile' as const } };
+  await accounts.withAuthority(lock, authority => authority.save(authority.read().revision, policy));
+  await lock.close();
+  const expected = accounts.modeSnapshot('101');
+  await assert.rejects(accounts.openModePairing(expected), /paired/);
+  await assert.rejects(accounts.beginMode(expected, { ...options, operatorId: '30' }), /conflicts/);
+  const enable = await accounts.beginMode(expected, options);
+  const raw = JSON.parse(readFileSync(join(root, 'account-101'), 'utf8'));
+  assert.ok(!raw.token && !raw.sharedToken && !JSON.stringify(raw.transition).includes('101:agent'));
+  await enable.confirm();
+  await enable.prepare('Project', provision(22));
+  await enable.finish();
+  await enable.close();
+  const shared = accounts.modeSnapshot('101');
+  assert.deepEqual(shared.configuration?.policy, policy);
+  assert.equal(shared.topics!.links[0].assignment!.writesEnabled, false);
+  assert.equal(shared.topics!.links[0].assignment!.uploadsEnabled, false);
+  const disable = await accounts.beginMode(shared, options);
+  await disable.confirm();
+  await disable.finish();
+  await disable.close();
+  const dedicated = accounts.bindingSnapshot('101');
+  const since = dedicated.modeActivation!.since;
+  assert.deepEqual(dedicated.configuration.policy, { botId: '101', writesEnabled: false, operatorId: '20',
+    assignmentFenced: true, chats: { '20': since }, senders: { '20': since } });
+  const path = join(root, 'topics-101');
+  const dormant = JSON.parse(readFileSync(path, 'utf8'));
+  dormant.links[0].title = 'Not the saved title';
+  writeFileSync(path, JSON.stringify(dormant));
+  assert.throws(() => accounts.bindingSnapshot('101'), /storage/);
 });

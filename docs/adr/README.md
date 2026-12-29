@@ -24,6 +24,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0046: GitHub registration and ownership](0046-github-registration-and-ownership.md) | How are saved GitHub identities assigned, switched and recovered? |
 | [0047: Shared Telegram private topics](0047-shared-telegram-topics.md) | How can independent sessions share a bot without sharing topics, grants or inbox writers? |
 | [0048: Fresh Telegram topics](0048-fresh-telegram-topics.md) | How can Telegram supply the first prompt before Pi saves a transcript? |
+| [0049: Telegram mode changes](0049-telegram-mode-changes.md) | How can the same bot change mode without reviving old access? |
 
 <a name="superseded"></a>
 

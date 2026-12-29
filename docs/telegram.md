@@ -21,16 +21,16 @@ Generated topic titles show the Pi session name first, then the project director
 
 - **Pause this session** or `/bot-stop`: messages wait while paused. Processing, new sends and feedback stop for this assignment. While another session on the bot is receiving, eligible updates for paused or stopped sessions can still be stored locally. Reopen the owning session and choose **Resume this session** if paused. If none are active there may be no receiver; Telegram keeps pending updates for **at most 24 hours**.
 - **Disconnect this session**: stop new storage and communication for this assignment. The topic and Telegram history remain. Returning to the same bot from the exact saved session can reuse its verified topic with a fresh assignment and cutoff, not old keyboards, grants or pending work. Already submitted operations can finish.
-- **Switch bots**: select another bot. For a shared target choose **Switch to this bot**. Pi checks the target before releasing the source. After revocation, interrupted switches require repair, not automatic rollback. This does **not** convert a bot between modes; same-bot conversion is unsupported. **Remove from Pi Bots** is unavailable while any topic links (including dormant ones), creation attempts or a receiver lock remain.
+- **Switch bots**: select another bot. For a shared target choose **Switch to this bot**. Pi checks the target before releasing the source. After revocation, interrupted switches require repair, not automatic rollback. This does **not** convert a bot between modes. To keep the same bot, [change its mode](#change-a-bots-mode). **Remove from Pi Bots** is unavailable while any topic links (including dormant ones), creation attempts or a receiver lock remain.
 - **Switch sessions**: [new sessions and forks](behavior.md#session-switches) from an active shared connection can get independent topics automatically once saved. Resuming another session never takes the source topic.
 
-**Send messages & feedback** starts on and **Send local files** starts off. Both settings apply only to this assignment. **Typing is unavailable for shared bots** until isolated testing confirms that activity stays in the intended topic. Another session receiving updates grants it no permission to publish here.
+For a new shared connection, **Send messages & feedback** starts on and **Send local files** starts off. Both settings apply only to this assignment. **Typing is unavailable for shared bots** until isolated testing confirms that activity stays in the intended topic. Another session receiving updates grants it no permission to publish here.
 
 ### Before the first message
 
 In a fresh native Pi session with a transcript path, choose **Connect this session** explicitly. You don’t need a local warm-up prompt. Keep Pi open and send your first prompt locally or in the paired Telegram topic. Until Pi saves the matching transcript, reception requires a fresh response from the original session writer. If it cannot respond, later updates across the bot can wait. Replies, feedback and title edits wait until Pi verifies the saved session. The topic, assignment and waiting messages stay together; no reconnect is needed.
 
-Fileless or in-memory sessions cannot connect this way. Automatic connections require a saved destination and an active, saved source. A clean exit, switch or reload while still empty retires the unfinished connection, not the Telegram topic. You cannot resume an unsaved session.
+Fileless or in-memory sessions cannot connect this way. Automatic connections require a saved destination and an active, saved source. A clean exit, switch or reload while still empty retires the unfinished connection, not the Telegram topic. After an empty reload, explicitly connect again to reuse the topic with a new assignment. An absent `--session` path can start a fresh native session if no conflicting ownership or history is found. Reusing the path with a new session ID never restores the old connection.
 
 Use **Linked sessions** to check assignments and waiting counts. A link does not prove a session is running; a waiting update is not a delivery receipt.
 
@@ -51,9 +51,22 @@ If creation is unresolved, inspect Telegram before trying again. An unmapped mes
 - **Connect an existing topic**: send the displayed `/recover` command once from the paired account inside the intended unassigned topic within five minutes. Check the link and confirm in Pi. A title or pasted ID cannot prove ownership.
 - **Create a replacement**: confirm only if willing to leave a possible duplicate in Telegram.
 
-These options resolve pending creation attempts, not deletion of an already linked topic. Replacing a linked topic and converting a dedicated registration to shared mode are not supported yet. The Bot API has no topic inventory or reliable deletion notification. A missing topic, lost capability or uncertain result is not permission to recreate, resend or fall back to General.
+These options resolve pending creation attempts, not deletion of an already linked topic. Replacing a linked topic is not supported. The Bot API has no topic inventory or reliable deletion notification. A missing topic, lost capability or uncertain result is not permission to recreate, resend or fall back to General.
 
 [Bot API support](https://core.telegram.org/bots/api-changelog) varies by deployment: private messages in topics require 9.3, creation 9.4, direct links 10.4 and automatic settings/sidebar support 10.5. Client navigation and sidebar visibility vary. A successful create does not prove that messages will arrive in the right place. Check actual inbound and outbound behavior before relying on a deployment. Pi treats bot and chat rate limits as shared across topics; do not assume independent quotas or unlimited renames.
+
+## Change a bot’s mode
+
+In `/bot-telegram`, open the registered bot → **Mode**. Review the verified handle, private user and effects. Esc backs out before changes. This changes **Threaded Mode for the entire bot**, not just Pi. Importing the same token or changing BotFather settings alone does not convert the registration. Bot creation accounts have no mode control.
+
+- If connected, use the saved owner session. Disconnect other assignments first, including paused ones; check **Linked sessions** on shared bots or **Show assigned session** on dedicated bots. Resolve pending topic creation first. Dormant links do not block a change. The sole connection switches automatically and stays paused if paused. An idle bot stays idle, without replacing another bot connected here.
+- **To Shared** enables [private topics and the 15% Stars purchase fee](#shared-private-topics). Pi reuses the authorized private operator or asks you to pair one. Group membership alone is not pairing. Pi reuses the exact session’s dormant link or creates a topic using the session and project names. Old dedicated permissions are inactive.
+- **To Dedicated** disables Threaded Mode. Pi keeps topic links and manual titles locally for a return to Shared. Telegram history and availability are not guaranteed. Only the operator’s private chat is authorized. [Connect groups](#group-conversations) and authorize other senders again if needed. Old permissions cannot prove continued access.
+- Both directions start with files and typing off and retain blocks on messages and feedback for the connection. Each activation gets a fresh assignment and cutoff. Waiting work, buttons and reply targets do not transfer. Submitted operations can finish; old records remain under their original authority.
+
+If interrupted, open the bot → **Finish mode change**. Normal use is suspended until resolved. Respect any retry delay. Pi verifies an uncertain request instead of repeating it. If prompted, check **BotFather → Threads → Threaded Mode** (on for Shared, off for Dedicated), sidebar and message-based callbacks for Shared, then finish in Pi. A missing capability flag is not proof of disablement. If Telegram rejected the change and Pi verified the original mode, use **Mode** again after correcting the problem.
+
+For uncertain creation, **Connect an existing topic** verifies a one-use code from the paired user and asks you to check the exact link. **Create a replacement** abandons the unresolved attempt and can leave a duplicate. Neither action replaces a linked topic. Recover a lock only after independently verifying the operation has stopped.
 
 ## Setup and controls
 

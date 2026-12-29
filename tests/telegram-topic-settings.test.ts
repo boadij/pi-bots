@@ -196,19 +196,82 @@ test("switch approval tolerates display updates but not changed authority", asyn
   assert.deepEqual(notices, ["Telegram changed. Review the connection again."]);
 });
 
+function modeFixture() {
+  const f = fixture();
+  const { account, accounts, snapshot, b, here } = f;
+  accounts.staleLocks = () => [];
+  b.state!.telegram!.policyRevision = here.assignment.revision;
+  Object.assign(b.coordinator, { persisted: () => true });
+  Object.assign(accounts, {
+    inspectMode: () => account,
+    modeSnapshot: () => ({ ...account, topics: snapshot }),
+  });
+  return f;
+}
+
+test("Mode previews only the opposite mode, returns to Mode on Back and reports actual blockers", async () => {
+  const { b, here, snapshot, notices, prompts, inspect } = modeFixture();
+  here.assignment.writesEnabled = b.state!.telegram!.config.writesEnabled = false;
+  const choices = ["710", "mode"];
+  let returned = false;
+  await telegramSettings(async (_ctx, _signal, title, rows, selected) => {
+    if (rows[0].id === "change") {
+      assert.equal(title, "@example_bot");
+      assert.equal(rows.length, 1);
+      assert.match(rows[0].label, /Dedicated.*paused/);
+      assert.match(rows[0].description!, /topics off.*Private chat.*User 42 only.*No groups.*Writes off.*No queue moves/);
+      assert.doesNotMatch(rows[0].description!, /Stars/);
+    } else if (selected === "mode") returned = true;
+    return choices.shift();
+  }, b, new AbortController().signal);
+  assert.ok(returned);
+  assert.deepEqual(prompts, []);
+  Object.assign(snapshot.links[1], { assignment: here.assignment });
+  await inspect("710", "mode");
+  assert.match(notices[0], /Disconnect other sessions.*Linked sessions/);
+});
+
+test("interrupted mode changes expose only verification and contextual ambiguous creation recovery", async () => {
+  const { accounts, account, inspect, snapshot, here } = modeFixture();
+  Object.assign(account, { modePending: true, mode: "dedicated" });
+  Reflect.deleteProperty(here, "assignment");
+  const attempts: { status: string }[] = [];
+  Object.assign(accounts, { modeSnapshot: () => ({ ...account, topics: snapshot,
+    pending: { operatorId: "42", prepared: { attempts } } }) });
+  const [list, details] = await inspect("710");
+  assert.match(list[0].value!, /Finish mode change/);
+  assert.deepEqual(details.map(row => row.id), ["finish-mode"]);
+  attempts.push({ status: "pending" });
+  const [, recovery] = await inspect("710");
+  assert.deepEqual(recovery.map(row => row.id), ["challenge", "replace"]);
+  assert.match(recovery[0].description!, /42.*one-use/);
+  assert.match(recovery[1].description!, /duplicate/);
+});
+
 test("shared setup, connection and paused details remain accessible after resizing a short terminal", async () => {
-  const { b, here, inspect } = fixture();
+  const { b, here, inspect, account, accounts, snapshot } = modeFixture();
   const [list, modes] = await inspect("import");
   const [, rows] = await inspect("710");
   Reflect.deleteProperty(here, "assignment");
   const [, connect] = await inspect("710");
+  account.mode = "dedicated";
+  account.username = "a".repeat(28) + "_bot";
+  const operatorId = "4000000000000000";
+  snapshot.operator.chatId = operatorId;
+  const configuration = { policy: { botId: "710", operatorId, chats: { [operatorId]: "now" }, senders: { [operatorId]: "now" }, writesEnabled: false } };
+  Object.assign(accounts, {
+    previewBinding: () => ({ configuration }), bindingSnapshot: () => ({ configuration }),
+    reservation: () => undefined, modeSnapshot: () => ({ ...account, configuration, topics: snapshot }),
+  });
+  const [, dedicated, preview] = await inspect("710", "mode");
+  assert.equal(dedicated.filter(row => row.id === "mode").length, 1);
   let expected: RegExp;
   Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: () => void) => Component) {
     const theme = { fg: (_token: string, value: string) => value } as Theme;
     const component = factory({ terminal: { rows: 15 } }, theme, {}, () => {});
     for (const width of [80, 32, 46, 80]) {
       const lines = component.render(width);
-      assert.ok(lines.length <= 15, String(lines.length));
+      assert.ok(lines.length <= 15, stripVTControlCharacters(lines.join("\n")));
       const screen = stripVTControlCharacters(lines.join("")).replace(/\s/g, "");
       assert.match(screen, expected);
     }
@@ -218,6 +281,8 @@ test("shared setup, connection and paused details remain accessible after resizi
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
+  expected = /@a{28}_bot.*ToShared.*Idle.*Bot-wide.*15%Stars.*User4000000000000000only.*Nogroups.*Writesoff.*Noqueuemoves/;
+  await selectSettingsAction(b.ctx, signal, "@" + account.username, preview);
   expected = /Nogroups.*15%Stars/;
   await selectSettingsAction(b.ctx, signal, "Telegram › Import bot", modes, "shared");
   expected = /ReuseWork.*Operator42.*typingoff/;

@@ -15,7 +15,7 @@ export type TelegramIdentity = Pick<TelegramProfile, "name" | "username" | "user
   canJoinGroups: boolean;
   canReadAllGroupMessages: boolean;
   canManageBots: boolean;
-  hasTopicsEnabled: boolean;
+  hasTopicsEnabled?: boolean;
   allowsUsersToCreateTopics?: boolean;
   hasTopicSidebar?: boolean;
 };
@@ -311,7 +311,7 @@ export class TelegramClient {
     const aliases = me.active_usernames === undefined ? [] : array(me.active_usernames).map(username);
     return { botId: actor.id, name: actor.peer.name, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
       canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
-      hasTopicsEnabled: me.has_topics_enabled === undefined ? false : boolean(me.has_topics_enabled),
+      ...(me.has_topics_enabled === undefined ? {} : { hasTopicsEnabled: boolean(me.has_topics_enabled) }),
       ...(me.allows_users_to_create_topics === undefined ? {} : { allowsUsersToCreateTopics: boolean(me.allows_users_to_create_topics) }),
       ...(me.has_topic_sidebar === undefined ? {} : { hasTopicSidebar: boolean(me.has_topic_sidebar) }),
       canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
@@ -423,6 +423,10 @@ export class TelegramClient {
   async setMySettings(settings: { can_manage_bots?: boolean; can_read_all_group_messages?: boolean; can_communicate_with_bots?: boolean }, signal?: AbortSignal): Promise<void> {
     const { can_manage_bots, can_read_all_group_messages, can_communicate_with_bots } = settings;
     if (await this.#call("setMySettings", { can_manage_bots, can_read_all_group_messages, can_communicate_with_bots }, signal) !== true) invalid();
+  }
+
+  async setThreadedMode(enabled: boolean, signal?: AbortSignal): Promise<void> {
+    if (await this.#call("setMySettings", { has_topics_enabled: enabled }, signal) !== true) invalid();
   }
 
   async setPrivateTopicSettings(fresh: boolean, signal?: AbortSignal): Promise<void> {

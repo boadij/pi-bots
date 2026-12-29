@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { digest, hasTelegram, isTelegramRecord, type TelegramState } from "../extensions/core/model.ts";
-import { matchesTelegramDelivery, matchesTelegramReception, resolveTelegramCallback, resolveTelegramDestination,
+import { matchesTelegramDelivery, matchesTelegramReception, projectTelegramConfig, resolveTelegramCallback, resolveTelegramDestination,
   telegramKeyboardMarkup, validTelegramReply, validateTelegramBinding } from "../extensions/telegram/model.ts";
 import { decodeTelegramUpdate, normalizeTelegramMessage, TelegramClient, telegramTopicColors } from "../extensions/telegram/telegram.ts";
 
@@ -48,10 +48,15 @@ test("private topic setup changes only requested settings, validates flags, crea
     has_topics_enabled: true, allows_users_to_create_topics: false, has_topic_sidebar: true };
   const identity = await fixture(me).getMe();
   assert.equal(identity.hasTopicSidebar, true);
+  assert.equal((await fixture({ ...me, has_topics_enabled: false }).getMe()).hasTopicsEnabled, false);
+  assert.equal((await fixture({ ...me, has_topics_enabled: undefined }).getMe()).hasTopicsEnabled, undefined);
+  await assert.rejects(fixture(false).setThreadedMode(false), ambiguous);
   assert.equal(identity.allowsUsersToCreateTopics, false);
   await assert.rejects(fixture({ ...me, has_topic_sidebar: 1 }).getMe(), ambiguous);
   const calls: unknown[] = [];
   const client = fixture(true, calls);
+  await client.setThreadedMode(false);
+  await client.setThreadedMode(true);
   await client.setPrivateTopicSettings(false);
   await client.setPrivateTopicSettings(true);
   const color = telegramTopicColors[0];
@@ -64,7 +69,8 @@ test("private topic setup changes only requested settings, validates flags, crea
     await assert.rejects(client.editForumTopic("42", id, "Next"), { kind: "invalid_request" });
   }
   const settings = { has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: "default" };
-  assert.deepEqual(calls, [["setMySettings", settings], ["setMySettings", { ...settings, allows_users_to_create_topics: false }],
+  assert.deepEqual(calls, [["setMySettings", { has_topics_enabled: false }], ["setMySettings", { has_topics_enabled: true }],
+    ["setMySettings", settings], ["setMySettings", { ...settings, allows_users_to_create_topics: false }],
     ["createForumTopic", { chat_id: 42, name: "Work", icon_color: color }],
     ["editForumTopic", { chat_id: 42, message_thread_id: 101, name: "Next" }],
     ["sendChatAction", { chat_id: 42, message_thread_id: 101, action: "typing" }]]);
@@ -119,7 +125,7 @@ test("multipart uploads and keyboard edits verify native private scope", async (
 
 test("private assignments require native thread evidence and the exact standalone or known reply route", async () => {
   validateTelegramBinding(state.telegram);
-  for (const patch of [{ privateTopicId: 1 }, { chats: { "42": since, "-100": since } }, { operatorId: "43" }]) {
+  for (const patch of [{ assignmentFenced: true }, { privateTopicId: 1 }, { chats: { "42": since, "-100": since } }, { operatorId: "43" }]) {
     assert.throws(() => validateTelegramBinding({ ...state.telegram, config: { ...state.telegram.config, ...patch } }));
   }
   const identity = await fixture({ ...bot, username: "test_bot", can_join_groups: true, can_read_all_group_messages: false,
@@ -134,6 +140,10 @@ test("private assignments require native thread evidence and the exact standalon
   const resolve = (suffix: string) => resolveTelegramDestination(state, "telegram:710:42:" + suffix);
   assert.deepEqual(resolve("101"), target);
   assert.deepEqual(resolve("101:28"), result);
+  const { keyboard: _keyboard, ...plain } = publication;
+  const exact = "telegram:710:42:101:28";
+  assert.equal(resolveTelegramDestination({ ...state, replies: { send: plain } }, exact), undefined);
+  assert.deepEqual(resolveTelegramDestination({ ...state, replies: { send: { ...plain, assignmentId } } }, exact), result);
   const reopened = { ...state, telegram: { ...state.telegram, active: true as const, activatedAt: new Date(1800000000000).toISOString() } };
   assert.equal(resolveTelegramDestination(reopened, "telegram:710:42:101:28"), undefined);
   for (const suffix of ["0", "1", "102", "101:27", "102:28", "0:28"]) assert.equal(resolve(suffix), undefined);
@@ -186,6 +196,78 @@ test("pending private messages retain their admitting assignment across pause bu
   assert.ok(isTelegramRecord(current));
   assert.equal(matchesTelegramDelivery(current, b.telegram, []), true);
   assert.deepEqual(resolveTelegramDestination(b, "telegram:710:42:101:29"), fresh.target);
+});
+
+test("converted dedicated admission and plain publications cannot reuse earlier assignments", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-telegram-converted-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const inbox = new Inbox(dir, state.sessionId, join(dir, "session.jsonl"));
+  const local = structuredClone(state);
+  local.replies = {};
+  const config = local.telegram.config;
+  delete config.privateTopicId;
+  await inbox.saveState(local);
+  const identity = await fixture({ ...bot, username: "test_bot", can_join_groups: true, can_read_all_group_messages: false,
+    has_topics_enabled: false }).getMe();
+  const request = (id: number) => {
+    const update = decodeTelegramUpdate({ update_id: id, message: { chat, from: human, date: message.date, message_id: id, text: "hello" } });
+    assert.equal(update.kind, "message");
+    return normalizeTelegramMessage(identity, update.message)!;
+  };
+  const route = { botId: "710", chatId: "42" };
+  const anchor = (id: number) => "telegram:710:42:0:" + id;
+  const intent = { id: "legacy", provider: "telegram" as const, target: route, status: "publishing" as const,
+    startedAt: since, bodyDigest: digest("plain") };
+  const legacy = request(27);
+  assert.equal(await inbox.acceptTelegram(local, legacy, []), "accepted");
+  local.replies.legacy = intent;
+  await inbox.saveState(local);
+  local.replies.legacy = { ...intent, status: "published", publishedAt: since, result: { ...route, messageId: 28 } };
+  await inbox.saveState(local);
+  const nextId = "e502baf1-46cf-463e-a988-66b954807692";
+  local.telegram.config.assignmentId = nextId;
+  assert.ok(resolveTelegramDestination(local, anchor(27)));
+  assert.ok(resolveTelegramDestination(local, anchor(28)));
+  await inbox.saveState({ ...local, telegram: state.telegram });
+  const { assignmentId: _assignment, ...policy } = local.telegram.config;
+  local.telegram.config = projectTelegramConfig({ revision: nextId, policy: { ...policy, assignmentFenced: true } }, nextId);
+  await inbox.saveState(local);
+  const old = local.messages[legacy.id];
+  assert.ok(isTelegramRecord(old));
+  assert.equal(matchesTelegramDelivery(old, local.telegram, []), false);
+  assert.equal(resolveTelegramDestination(local, anchor(27)), undefined);
+  assert.equal(resolveTelegramDestination(local, anchor(28)), undefined);
+  assert.equal(matchesTelegramReception({ ...legacy, target: result }, local.telegram, []), false);
+  const fresh = request(29);
+  await assert.rejects(inbox.acceptTelegram(local, { ...fresh, dedicatedAssignmentId: nextId }, []), /assignment evidence/);
+  assert.equal(await inbox.acceptTelegram(local, fresh, []), "accepted");
+  const pending = { ...intent, id: "current", assignmentId: nextId };
+  local.replies.current = { ...pending, assignmentId };
+  await assert.rejects(inbox.saveState(local), /Invalid new Telegram reply intent/);
+  local.replies.current = pending;
+  await inbox.saveState(local);
+  const published = { ...pending, status: "published" as const, publishedAt: since, result: { ...route, messageId: 30 } };
+  local.replies.current = { ...published, assignmentId };
+  await assert.rejects(inbox.saveState(local), /replace reply intent/);
+  local.replies.current = published;
+  await inbox.saveState(local);
+  const loaded = await inbox.loadState();
+  assert.ok(hasTelegram(loaded));
+  const record = loaded.messages[fresh.id];
+  assert.ok(isTelegramRecord(record));
+  assert.equal(record.source.dedicatedAssignmentId, nextId);
+  assert.equal(matchesTelegramDelivery(record, loaded.telegram, []), true);
+  assert.ok(resolveTelegramDestination(loaded, anchor(29)));
+  assert.ok(resolveTelegramDestination(loaded, anchor(30)));
+  const later = { ...loaded.telegram, activatedAt: new Date(message.date * 1000 + 1).toISOString() };
+  assert.equal(matchesTelegramDelivery(record, later, []), false);
+  assert.equal(resolveTelegramDestination({ ...loaded, telegram: later }, anchor(30)), undefined);
+  loaded.telegram.config.assignmentId = "9506aa14-2010-4731-8970-43fc962f4319";
+  await inbox.saveState(loaded);
+  assert.equal(await inbox.acceptTelegram(loaded, fresh, []), "duplicate");
+  assert.equal(matchesTelegramDelivery(record, loaded.telegram, []), false);
+  assert.equal(resolveTelegramDestination(loaded, anchor(29)), undefined);
+  assert.equal(resolveTelegramDestination(loaded, anchor(30)), undefined);
 });
 
 test("only an accessible matching standalone-origin keyboard resolves after staged callback replay", () => {

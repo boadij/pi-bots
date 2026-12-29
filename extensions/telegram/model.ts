@@ -116,6 +116,8 @@ export type TelegramAddressing = { kind: "private" | "reply" | "reaction" | "cal
 export type TelegramSource = {
   /** Local admission evidence for ordinary shared messages, never native identity. */
   sharedAssignmentId?: string;
+  /** Local admission evidence after conversion back to dedicated mode. */
+  dedicatedAssignmentId?: string;
   provider: "telegram";
   id: string;
   target: TelegramTarget;
@@ -178,6 +180,7 @@ export type TelegramReply = {
   target: TelegramDestination;
   bodyDigest: string;
   bodyStored?: true;
+  assignmentId?: string;
   keyboard?: SubmittedKeyboard;
   attachment?: SubmittedAttachment;
   startedAt: string;
@@ -203,6 +206,8 @@ export type TelegramConfig = {
   botId: string;
   /** Session-local shared assignment only; never part of a dedicated bot policy. */
   privateTopicId?: number;
+  /** Converted dedicated registrations only. Not an editable permission. */
+  assignmentFenced?: true;
   assignmentId: string;
   writesEnabled: boolean;
   uploadsEnabled?: true;
@@ -222,6 +227,10 @@ export type TelegramConfig = {
 export type TelegramUploadGrant = { scope: "assignment"; assignmentId: string } | { scope: "profile" };
 export type TelegramBotPolicy = Omit<TelegramConfig, "assignmentId" | "uploadsEnabled" | "privateTopicId"> & { uploadGrant?: TelegramUploadGrant };
 export type TelegramBotConfiguration = { revision: string; policy: TelegramBotPolicy };
+
+export function telegramFencedAssignment(config: TelegramConfig): string | undefined {
+  return config.privateTopicId !== undefined || config.assignmentFenced ? config.assignmentId : undefined;
+}
 
 export function projectTelegramConfig({ policy }: TelegramBotConfiguration, assignmentId: string): TelegramConfig {
   const { uploadGrant, ...config } = policy;
@@ -436,7 +445,7 @@ export function validTelegramBotConfiguration(value: unknown): value is Telegram
 function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown): boolean {
   if (!object(v)) return false;
   const { assignmentId, uploadsEnabled, privateTopicId, ...policy } = v;
-  if (Object.hasOwn(v, "privateTopicId") && (!positiveInteger(privateTopicId) || Number(privateTopicId) <= 1 ||
+  if (Object.hasOwn(v, "privateTopicId") && (policy.assignmentFenced !== undefined || !positiveInteger(privateTopicId) || Number(privateTopicId) <= 1 ||
     !telegramId(policy.operatorId) || !object(policy.chats) || !onlyKeys(policy.chats, policy.operatorId) ||
     !Object.hasOwn(policy.chats, policy.operatorId) || !object(policy.senders) || !onlyKeys(policy.senders, policy.operatorId) ||
     policy.conversationReception !== undefined || policy.peerReception !== undefined || policy.membershipEvents !== undefined)) return false;
@@ -445,7 +454,8 @@ function validTelegramConfig(v: unknown, active: boolean, activatedAt: unknown):
 }
 
 function validTelegramPolicyFields(v: Record<string, unknown>): boolean {
-  if (!onlyKeys(v, "botId", "writesEnabled", "activityChatId", "senders", "chats", "metadata", "conversationReception", "operatorId", "membershipEvents", "peerReception") ||
+  if (!onlyKeys(v, "botId", "writesEnabled", "activityChatId", "senders", "chats", "metadata", "conversationReception", "operatorId", "membershipEvents", "peerReception", "assignmentFenced") ||
+    ("assignmentFenced" in v && v.assignmentFenced !== true) ||
     typeof v.writesEnabled !== "boolean" || !object(v.senders) || !object(v.chats)) return false;
   return telegramId(v.botId) &&
     Object.entries(v.senders).every(([id, cutoff]) => telegramId(id) && id !== v.botId && timestamp(cutoff)) &&
@@ -563,10 +573,12 @@ export function isTelegramInteraction(source: TelegramSource): boolean {
 }
 
 export function validTelegramSource(v: unknown, id: string): v is TelegramSource {
-  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "senderBot", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction", "callback", "conversationTopic", "attachment", "forwardedFrom", "sharedAssignmentId") ||
+  if (!object(v) || !onlyKeys(v, "provider", "id", "target", "senderId", "senderBot", "triggeredAt", "format", "addressing", "entities", "context", "reference", "reaction", "callback", "conversationTopic", "attachment", "forwardedFrom", "sharedAssignmentId", "dedicatedAssignmentId") ||
     v.provider !== "telegram" || !validTelegramTarget(v.target) || v.id !== id ||
     !telegramId(v.senderId) || v.senderId === v.target.botId || !timestamp(v.triggeredAt) ||
     (v.format !== "text" && v.format !== "rich") || !object(v.addressing)) return false;
+  if ("dedicatedAssignmentId" in v && (!validAssignment(v.dedicatedAssignmentId) || "sharedAssignmentId" in v ||
+    v.callback !== undefined || (!v.target.chatId.startsWith("-") && v.target.topicId !== undefined))) return false;
   if ("sharedAssignmentId" in v && (!validAssignment(v.sharedAssignmentId) || v.addressing.kind !== "private" ||
     !v.target.topicId || v.conversationTopic !== String(v.target.topicId))) return false;
   if (v.senderBot !== undefined && (v.senderBot !== true || !v.target.chatId.startsWith("-") ||
@@ -648,8 +660,10 @@ export function validTelegramReply(v: unknown, id: string): v is TelegramReply {
   if (!object(v) || v.provider !== "telegram" || !id || v.id !== id || !validTelegramDestination(v.target) ||
     !sha256(v.bodyDigest) || !timestamp(v.startedAt) || (v.bodyStored !== undefined && v.bodyStored !== true)) return false;
   if (v.attachment !== undefined && (!v.bodyStored || !validSubmitted(v.attachment))) return false;
-  if ("keyboard" in v && (!v.bodyStored || !validKeyboard(v.keyboard))) return false;
-  const base = ["provider", "id", "target", "bodyDigest", "bodyStored", "startedAt", "status", "attachment", "keyboard"];
+  if ("assignmentId" in v && !validAssignment(v.assignmentId)) return false;
+  if ("keyboard" in v && (!v.bodyStored || !validKeyboard(v.keyboard) ||
+    (v.assignmentId !== undefined && v.keyboard.assignmentId !== v.assignmentId))) return false;
+  const base = ["provider", "id", "target", "assignmentId", "bodyDigest", "bodyStored", "startedAt", "status", "attachment", "keyboard"];
   if (v.status === "published") return onlyKeys(v, ...base, "result", "publishedAt") && timestamp(v.publishedAt) &&
     validTelegramTarget(v.result) && (isMessageTarget(v.target)
       ? v.result.botId === v.target.botId && v.result.chatId === v.target.chatId && v.result.messageId !== v.target.messageId
@@ -769,6 +783,7 @@ export function telegramPeerSince(config: TelegramConfig, chatId: string): strin
 export function matchesTelegramBinding({ senderId, senderBot, target }: Pick<TelegramAddressed, "senderId" | "senderBot" | "target">,
   state: TelegramBinding): boolean {
   return state.active && state.activatedAt !== undefined && target.botId === state.config.botId &&
+    (!state.config.assignmentFenced || target.chatId.startsWith("-") || target.topicId === undefined) &&
     (state.config.privateTopicId === undefined || (target.topicId === state.config.privateTopicId &&
       target.chatId === state.config.operatorId && senderId === target.chatId && !senderBot)) &&
     Object.hasOwn(state.config.chats, target.chatId) && (senderBot ?
@@ -800,10 +815,16 @@ function matchesTelegramScope(source: TelegramAddressed, state: TelegramBinding,
 }
 
 export function matchesTelegramDelivery(record: TelegramRecord, state: TelegramBinding, usernames: readonly string[]): boolean {
-  if (!record.source.callback && record.source.sharedAssignmentId !==
-    (state.config.privateTopicId === undefined ? undefined : state.config.assignmentId)) return false;
+  if (!record.source.callback && !currentTelegramAdmission(record.source, state)) return false;
   return matchesTelegramScope(record.source, state, usernames, "delivery");
 }
+function currentTelegramAdmission(source: TelegramSource, state: TelegramBinding): boolean {
+  const { config } = state;
+  return source.sharedAssignmentId === (config.privateTopicId === undefined ? undefined : config.assignmentId) &&
+    source.dedicatedAssignmentId === (config.assignmentFenced ? config.assignmentId : undefined) &&
+    (!config.assignmentFenced || withinTelegramWindow(source, state));
+}
+
 function withinTelegramWindow(source: Pick<TelegramAddressed, "target" | "senderId" | "senderBot" | "triggeredAt">, state: TelegramBinding): boolean {
   const senderSince = source.senderBot ? telegramPeerSince(state.config, source.target.chatId) : state.config.senders[source.senderId];
   return state.activatedAt !== undefined && senderSince !== undefined &&
@@ -926,9 +947,21 @@ export function knownTelegramMessage(state: ProviderState, target: Omit<Telegram
   TelegramRecord | Extract<TelegramReply, { status: "published" }> | undefined {
   const id = telegramEventId(target);
   const record = Object.hasOwn(state.messages, id) ? state.messages[id] : undefined;
-  if (record && isTelegramRecord(record) && !isTelegramInteraction(record.source)) return record;
-  return Object.values(state.replies).find((reply): reply is Extract<TelegramReply, { status: "published" }> =>
-    reply.provider === "telegram" && reply.status === "published" && telegramEventId(reply.result) === id);
+  const binding = state.telegram;
+  if (record && isTelegramRecord(record) && !isTelegramInteraction(record.source)) {
+    return !binding || currentTelegramAdmission(record.source, binding) ? record : undefined;
+  }
+  const reply = Object.values(state.replies).find((candidate): candidate is Extract<TelegramReply, { status: "published" }> =>
+    candidate.provider === "telegram" && candidate.status === "published" && telegramEventId(candidate.result) === id);
+  if (!reply || !binding) return reply;
+  const assignment = telegramFencedAssignment(binding.config);
+  if (!assignment) return reply.assignmentId === undefined ? reply : undefined;
+  // Pre-stamp keyboards already carry assignment evidence; plain historical replies do not.
+  if ((reply.assignmentId ?? reply.keyboard?.assignmentId) !== assignment || !binding.activatedAt) return;
+  const { chatId } = target;
+  const since = Math.max(Date.parse(binding.activatedAt), Date.parse(binding.config.chats[chatId]),
+    chatId.startsWith("-") ? 0 : Date.parse(binding.config.senders[chatId]));
+  if (Date.parse(reply.startedAt) >= since) return reply;
 }
 
 export function parseTelegramDestination(reference: string, privateTopicId?: number): TelegramDestination | undefined {
@@ -1041,10 +1074,9 @@ export function resolveTelegramDestination(state: ProviderState, reference: stri
   if (!isMessageTarget(target)) return eligibleTelegramStandalone(telegram.config, target) ? target : undefined;
   if (target.botId !== telegram.config.botId || !Object.hasOwn(telegram.config.chats, target.chatId)) return undefined;
   const known = knownTelegramMessage(state, target);
-  if (known && telegram.config.privateTopicId !== undefined) {
-    if ("source" in known ? known.status === "discarded" || !matchesTelegramDelivery(known, telegram, []) :
-      !withinTelegramWindow({ target, senderId: target.chatId, triggeredAt: known.startedAt }, telegram)) return;
-  }
+  if (known && "source" in known && telegramFencedAssignment(telegram.config) &&
+      (known.status === "discarded" || !matchesTelegramBinding(known.source, telegram) ||
+        (telegram.config.privateTopicId !== undefined && !matchesTelegramDelivery(known, telegram, [])))) return;
   if (known && "source" in known && known.source.senderBot && !matchesTelegramDelivery(known, telegram, [])) return;
   return known && telegramReference("source" in known ? known.source.target : known.result) === reference ? target : undefined;
 }
@@ -1082,7 +1114,7 @@ function conflictingReference(a: TelegramReferenceContext, b: TelegramReferenceC
 export function validateTelegramDuplicate(source: TelegramSource, prior: ProviderRecord, file?: TelegramFile): asserts prior is TelegramRecord {
   const { context: _context, reference, attachment, ...identity } = source;
   if (!isTelegramRecord(prior)) throw new Error("Telegram inbox duplicate conflict");
-  const { sharedAssignmentId: _assignment, context: _priorContext, reference: priorReference, attachment: previous, ...priorIdentity } = prior.source;
+  const { sharedAssignmentId: _assignment, dedicatedAssignmentId: _dedicated, context: _priorContext, reference: priorReference, attachment: previous, ...priorIdentity } = prior.source;
   if (identity.callback && priorIdentity.callback) {
     // Neither local observation time nor the transport offset identifies a selection.
     identity.triggeredAt = priorIdentity.triggeredAt;
@@ -1126,8 +1158,7 @@ export function resolveTelegramReferenceAttachment(state: TelegramState, source:
       !matchesTelegramDelivery(known, state.telegram, usernames) || ref.author.bot || ref.author.id !== known.source.senderId ||
       (ref.content && ref.content.digest !== known.contentDigest) || !known.source.attachment) return;
     source.reference = { ...ref, attachment: known.source.attachment };
-  } else if (known.attachment && (state.telegram.config.privateTopicId === undefined ||
-      withinTelegramWindow({ target, senderId: target.chatId, triggeredAt: known.startedAt }, state.telegram)) &&
+  } else if (known.attachment &&
       ref.author.bot && ref.author.id === known.result.botId &&
       (!ref.content || ref.content.digest === known.bodyDigest)) {
     source.reference = { ...ref, attachment: known.attachment };

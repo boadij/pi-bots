@@ -8,7 +8,7 @@ import {
 import {
   projectTelegramConfig, validTelegramBotConfiguration, validateTelegramBinding, pruneTelegramMetadata, type TelegramBotPolicy, type TelegramBotConfiguration,
   eligibleActivityChat, applyTelegramMembership, migrateTelegramChat, updateConversationSenders,
-  telegramFiles, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
+  telegramFiles, telegramFencedAssignment, telegramPeerSince, telegramReceptionExclusion, telegramConversationSnapshot, type TelegramConfig,
   telegramFeedbackWindow, telegramFeedbackRetryAt, telegramFeedbackRecords, type TelegramRecord, knownTelegramMessage,
   matchesTelegramBinding, matchesTelegramDelivery, matchesTelegramReception, observeTelegram,
   resolveTelegramCallback, telegramKeyboardMarkup, type TelegramCallbackInput,
@@ -35,11 +35,12 @@ import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.
 import { TelegramMailbox } from "./mailbox.ts";
 import { drainTelegramMailbox, runSharedReceiver } from "./receiver.ts";
 import { TopicBudget, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
-import type { TopicAssignment, TopicScope, TopicSnapshot } from "./topics.ts";
+import type { TopicAssignment, TopicProvisioner, TopicScope, TopicSnapshot } from "./topics.ts";
 
 export type TelegramRuntime = {
   run?: TelegramRun;
   policyApplying?: boolean;
+  changingMode?: boolean;
   activity?: Activity;
   typingCooldown?: { botId: string; assignmentId: string; until: number };
   contact?: string;
@@ -202,7 +203,8 @@ export function telegramWrite(coordinator: SessionCoordinator, ctx: ExtensionCon
     const resolved = resolveTelegramDestination(state, destination);
     if (!resolved || telegramReference(resolved) !== telegramReference(target)) throw new WritePreparationError("destination_rejected");
   };
-  return { b, run, operation, signal, sameSession, assertLive, ctx, assignmentId: config.assignmentId, uploadsEnabled: config.uploadsEnabled };
+  return { b, run, operation, signal, sameSession, assertLive, ctx, assignmentId: config.assignmentId,
+    fencedAssignment: telegramFencedAssignment(config), uploadsEnabled: config.uploadsEnabled };
 }
 
 function trackTelegram<T>(run: TelegramRun, work: Promise<T>, publicationId?: string): Promise<T> {
@@ -617,7 +619,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   }
 }
 
-async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => void) {
+export async function readOwnedTelegram(b: SessionRuntime, botId: string, fence: () => void) {
   fence();
   const state = b.state;
   const observed = await b.inbox.peekState();
@@ -711,7 +713,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
 export function startTelegram(b: SessionRuntime) {
   const state = b.state;
   const botId = state?.telegram?.active ? state.telegram.config.botId : undefined;
-  if (!botId || !state?.telegram?.policyRevision || b.telegram.policyApplying || b.telegram.run || !b.coordinator.bound(b) || b.blocked || observeTelegramMove(b)) return;
+  if (!botId || !state?.telegram?.policyRevision || b.telegram.policyApplying || b.telegram.changingMode || b.telegram.run || !b.coordinator.bound(b) || b.blocked || observeTelegramMove(b)) return;
   const moving = b.telegram.movingAssignment === state?.telegram?.config.assignmentId;
   const run: TelegramRun = { controller: new AbortController(), writes: new Map() };
   b.telegram.run = run;
@@ -761,7 +763,9 @@ export function startTelegram(b: SessionRuntime) {
       const warnings = b.telegram.visibilityWarnings;
       if (operation.identity.canReadAllGroupMessages) warnings.group = false;
       run.groupVisibility = operation.identity.canReadAllGroupMessages ? "account setting verified" : "not verified";
-      const groupContext = !!config?.operatorId || Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
+      // Converted private access is not permission to change bot-wide group or peer visibility.
+      const groupContext = (!!config?.operatorId && !config.assignmentFenced) ||
+        Object.keys(config?.chats ?? {}).some(id => id.startsWith("-"));
       if (operation.identity.canJoinGroups && !operation.identity.canReadAllGroupMessages && groupContext) {
         try {
           await accounts.setGroupReception(operation, signal);
@@ -917,6 +921,7 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
       }
     }
     const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
+      ...(telegram.fencedAssignment && { assignmentId: telegram.fencedAssignment }),
       ...(buttons && { keyboard: { assignmentId: telegram.assignmentId, rows: buttons } }),
       startedAt: new Date().toISOString(), status: "publishing" };
     let upload: TelegramUpload | undefined;
@@ -996,8 +1001,12 @@ async function pauseUnverifiedTopic(b: SessionRuntime, scope: TopicScope) {
 
 export async function queueTelegramFeedback(b: SessionRuntime, state: TelegramState, r: ProviderRecord): Promise<ProviderRecord> {
   if (!isTelegramRecord(r) || r.source.attachment?.status === "unavailable" || !state.telegram.config.writesEnabled || !r.dispatchedAt ||
-      !(state.telegram.config.privateTopicId === undefined ? matchesTelegramBinding(r.source, state.telegram) :
-        matchesTelegramDelivery(r, state.telegram, []))) return r;
+      !matchesTelegramBinding(r.source, state.telegram)) return r;
+  if (telegramFencedAssignment(state.telegram.config)) {
+    // Defer live username verification until submission, including for converted groups.
+    const { addressing } = r.source;
+    if (!matchesTelegramDelivery(r, state.telegram, addressing.kind === "username" ? [addressing.username] : [])) return r;
+  }
   // Receipt reconciliation can precede Telegram verification at session startup.
   // Queue only the durable receipt intent; actual feedback still requires live
   // account ownership and full current addressing/username validation.
@@ -1060,8 +1069,8 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
         return run!.topic ? run!.topic.output.run("feedback", submit, run!.controller.signal) : submit(operation.client);
       };
       if (candidate.source.callback) {
-        const reply = state.replies[candidate.source.callback.replyId];
-        if (!reply || reply.provider !== "telegram" || reply.status !== "published" ||
+        const reply = knownTelegramMessage(state, candidate.source.target);
+        if (!reply || "source" in reply || reply.id !== candidate.source.callback.replyId ||
           telegramReference(reply.result) !== telegramReference(candidate.source.target)) throw new TelegramError("invalid_request", true);
         const markup = telegramKeyboardMarkup(reply, candidate.source.callback);
         if (!markup) throw new TelegramError("invalid_request", true);
@@ -1178,12 +1187,12 @@ async function applyRegisteredPolicy(b: SessionRuntime, state: BoundTelegramStat
   return state;
 }
 
-function suggestedTitle(b: SessionRuntime, snapshot: TopicSnapshot) {
+function suggestedTitle(b: SessionRuntime, snapshot: Pick<TopicSnapshot, "links">) {
   return topicTitle(b.ctx.cwd, b.ctx.sessionManager.getSessionName(),
     snapshot.links.filter(l => l.sessionId !== b.id).map(l => l.title));
 }
 
-export function telegramTopicTitle(b: SessionRuntime, snapshot: TopicSnapshot) {
+export function telegramTopicTitle(b: SessionRuntime, snapshot: Pick<TopicSnapshot, "links">) {
   return snapshot.links.find(l => l.sessionId === b.id && l.sessionFile === b.file)?.title ?? suggestedTitle(b, snapshot);
 }
 
@@ -1206,20 +1215,26 @@ function topicCreationFailure(error: unknown, submitted: boolean, username?: str
 export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal, source?: TopicScope) {
   const accounts = b.coordinator.registry();
   const { botId, generation } = snapshot;
+  const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
+  return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), transport, signal, source);
+}
+
+export function topicProvisioner(b: SessionRuntime, botId: string, signal: AbortSignal,
+  open: (fence: () => boolean) => TelegramOperation["client"]): TopicProvisioner {
   const budget = new TopicBudget(b.coordinator.agentDir(), botId);
   let username: string | undefined;
-  return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), {
+  return {
     async verify(fence) {
       try { budget.check(); } catch (error) {
         if (error instanceof TelegramError && error.kind === "rate_limited") throw new TelegramOwnershipError(topicCreationFailure(error, false));
         throw error;
       }
-      username = (await verifyTopicClient(accounts.sharedClient(botId, generation, fence), botId, signal)).username;
+      username = (await verifyTopicClient(open(fence), botId, signal)).username;
     },
     async create(chatId, name, fence) {
       let submitted = false;
       try {
-        const client = accounts.sharedClient(botId, generation, fence);
+        const client = open(fence);
         await budget.reserve("send", fence, signal);
         submitted = true;
         return { topicId: await client.createForumTopic(chatId, name, topicColor(b.id), signal) };
@@ -1231,7 +1246,7 @@ export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot,
         throw error;
       }
     },
-  }, signal, source);
+  };
 }
 
 export async function renameTelegramTopic(b: SessionRuntime, scope: TopicScope, title: string, signal: AbortSignal) {
