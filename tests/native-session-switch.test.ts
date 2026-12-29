@@ -310,12 +310,13 @@ for (const scenario of ["fileless", "deleted", "off branch", "invalid", "mismatc
   assert.deepEqual(calls, []);
 });
 
-for (const first of ["Telegram", "reload before", "first load", "explicit path", "named reconnect", "local", "new", "reload", "exit"] as const) test("explicit fresh topic: " + first, { timeout: 30_000 }, async t => {
+for (const first of ["Telegram", "read-only", "reload before", "first load", "explicit path", "named reconnect", "local", "new", "reload", "exit"] as const) test("explicit fresh topic: " + first, { timeout: 30_000 }, async t => {
   const { dir, agentDir, cleanup } = await setup(t, "pi-fresh-topic-");
   const manager = first === "explicit path" ? SessionManager.open(join(dir, "custom.jsonl"), join(dir, "sessions"), dir)
     : SessionManager.create(dir, join(dir, "sessions"));
   if (first === "named reconnect") manager.appendSessionInfo("Work");
-  const remote = ["Telegram", "reload before", "first load", "explicit path", "named reconnect"].includes(first);
+  const readOnly = first === "read-only";
+  const remote = readOnly || ["Telegram", "reload before", "first load", "explicit path", "named reconnect"].includes(first);
   let ready = first !== "named reconnect";
   let replaced = false;
   let creations = 0;
@@ -324,6 +325,7 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
   const notices: string[] = [];
   const sent: unknown[] = [];
   const premature: string[] = [];
+  let reactions = 0;
   const release = transportEvent();
   let received = false;
   const message = { message_id: 27, chat: { id: 42, type: "private" }, from: telegramHuman, message_thread_id: 101,
@@ -356,13 +358,14 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
       return telegramOk({ ...message, message_id: replaced ? 31 : 28, from: telegramBot, reply_to_message: message, rich_message: { blocks: [] } });
     }
     assert.equal(method, "setMessageReaction");
+    reactions++;
     return telegramOk(true);
   };
   const accounts = new TelegramAccounts(agentDir, transport);
   await accounts.importToken(telegramToken, { mode: "shared" });
   const { topics } = accounts;
   await topics.pair(topics.snapshot("710"), "42", () => true);
-  const choices = ["710", "connect"];
+  const choices = ["710", readOnly ? "connect-read-only" : "connect"];
   const faux = makeFaux();
   if (remote) faux.setResponses([
     fauxAssistantMessage(fauxToolCall("bot_send", { destination: "telegram:710:42:101:27", body: "Answer" }), { stopReason: "toolUse" }),
@@ -396,7 +399,19 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
   assert.equal(existsSync(file), false);
   if (first === "local" || remote) {
     if (first === "local") await prompt(runtime);
-    else {
+    else if (readOnly) {
+      release.signal();
+      const delivered = await waitFor(async () => {
+        const saved = await inbox.peekState();
+        return saved && Object.values(saved.messages).find(r => r.status === "delivered");
+      });
+      await runtime.session.waitForIdle();
+      assert.equal(topics.snapshot("710").links[0].assignment?.writesEnabled, false);
+      assert.equal(delivered.feedback, undefined);
+      assert.deepEqual(sent, []);
+      assert.equal(reactions, 0);
+      assert.match(await readFile(file, "utf8"), /First request/);
+    } else {
       release.signal();
       await waitFor(async () => sent.length);
       await runtime.session.waitForIdle();
@@ -517,7 +532,9 @@ for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "re
   const prepared = await topics.prepare(target, transition, "Parent", {
     verify: async () => {}, create: async () => ({ topicId: 101 }),
   });
-  const parent = await topics.activate(target, transition, prepared);
+  const initialParent = await topics.activate(target, transition, prepared);
+  const parent = reason === "new" || reason === "fork"
+    ? await topics.update(initialParent, { writesEnabled: false, uploadsEnabled: true }, () => true) : initialParent;
   const runtime = await productionRuntime(dir, agentDir, manager, productionFactory(agentDir, transport));
   t.after(async () => { await runtime.dispose().catch(() => {}); await cleanup(); });
   if (reason === "fork") assert.equal((await runtime.fork(entry, { position: "at" })).cancelled, false);
@@ -556,6 +573,7 @@ for (const reason of ["new", "fork", "empty fork", "in-flight", "ambiguous", "re
   const inbox = new Inbox(agentDir, child.getSessionId(), child.getSessionFile());
   const binding = await waitFor(async () => (await inbox.peekState())?.telegram);
   assert.equal(binding.config.privateTopicId, 102);
+  assert.equal(binding.config.writesEnabled, reason !== "new" && reason !== "fork");
   assert.notEqual(binding.config.assignmentId, parent.assignmentId);
   assert.equal(binding.config.uploadsEnabled, undefined);
   assert.equal((await runtime.switchSession(session.sessionFile)).cancelled, false);

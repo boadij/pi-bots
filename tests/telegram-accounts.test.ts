@@ -477,6 +477,7 @@ test('configuration is protected, validated and retained across token replacemen
   assert.equal(projectTelegramConfig(changed, owner.assignmentId).uploadsEnabled, true);
   await assert.rejects(accounts.claimBinding('100', owner, snapshot), /settings changed/);
   await assert.rejects(accounts.saveUnassigned('100', snapshot, initial.policy), /settings changed/);
+  await assert.rejects(accounts.saveUnassigned('100', accounts.bindingSnapshot('100'), initial.policy), /before enabling/);
   await accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
   assert.deepEqual(accounts.bindingSnapshot('100').configuration, changed);
   accounts.remove('100');

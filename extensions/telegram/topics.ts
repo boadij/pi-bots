@@ -8,6 +8,7 @@ import { Inbox, sessionTranscript, type SessionWriterInfo } from '../core/inbox.
 import { timestamp } from '../core/model.ts';
 import type { TelegramMailbox, TelegramMailboxScope } from './mailbox.ts';
 import type { TelegramObservation } from './model.ts';
+import { archiveAccess, recordRevokedCreation, retiredAccessAssignment, revokedTopic } from './retirement.ts';
 import type { TelegramReplacement } from './accounts.ts';
 
 const record = <T extends TProperties>(fields: T) => Type.Object(fields, { additionalProperties: false });
@@ -27,6 +28,7 @@ const attempt = record({
   ...session, provisional, attemptId: key, generation: key, title, startedAt: Type.String(),
   status: Type.Union([Type.Literal('pending'), Type.Literal('rejected'), Type.Literal('replaced'), Type.Literal('resolved')]),
   replaceAttemptId: Type.Optional(key),
+  writesBlocked: Type.Optional(Type.Literal(true)),
   prepared: Type.Optional(record({ nextAssignmentId: key, managed: Type.Boolean() })),
   result: Type.Optional(thread), abandonedCandidate: Type.Optional(thread),
   challenge: Type.Optional(record({ code: Type.String({ pattern: '^[A-Za-z0-9_-]{32}$' }), generation: key,
@@ -43,7 +45,7 @@ const link = record({
 });
 const schema = record({
   botId: id, registrationId: key, operator: Type.Optional(operator), attempts: Type.Array(attempt), links: Type.Array(link),
-  retiredLinks: Type.Optional(Type.Array(link)),
+  retiredLinks: Type.Optional(Type.Array(link)), accessRevision: Type.Optional(key),
 });
 export type TopicState = Static<typeof schema>;
 type State = TopicState;
@@ -55,15 +57,23 @@ export type TopicScope = TopicSession & {
   botId: string; generation: string; chatId: string; operatorRevision: string; topicId: number;
   assignmentId: string; revision: string;
 };
-type Target = Pick<TopicSnapshot, 'botId' | 'generation' | 'operator'>;
+type Target = Pick<TopicSnapshot, 'botId' | 'generation' | 'operator' | 'accessRevision'>;
 type Source = TelegramReplacement | TopicScope;
-export type TopicTransition = { provisional?: SessionWriterInfo; session: TopicSession; replace?: Source; replaceLink?: TopicLink; fence(): boolean };
+export type TopicTransition = {
+  provisional?: SessionWriterInfo; session: TopicSession; replace?: Source; replaceLink?: TopicLink;
+  parent?: TopicScope; readOnly?: boolean; expectedWrites?: boolean; fence(): boolean;
+};
 export type TopicProvisioner = {
   /** Verify current bot, permissions, webhook and private topics before any mutation. */
   verify(fence: () => boolean): Promise<void>;
   /** Only report rejected for definite rejection/non-submission. Any exception is ambiguous. */
   create(chatId: string, title: string, fence: () => boolean): Promise<{ topicId: number } | { rejected: string }>;
 };
+
+/** A new assignment can inherit restrictions, never permission to override a restriction. */
+export function newTopicWrites(defaultWrites: boolean, ...blocks: (boolean | undefined)[]) {
+  return defaultWrites && !blocks.some(Boolean);
+}
 
 function requireAuthority(ok: unknown): asserts ok {
   if (!ok) throw new BotOwnershipError('Telegram topic authority changed or is unavailable. Check the connection again.');
@@ -112,7 +122,7 @@ export function validateTopics(value: unknown, botId: string): asserts value is 
   for (const a of attempts) {
     const l = resolved.get(a.attemptId);
     if ((l || a.status === 'pending') && a.replaceAttemptId !== latest.get(a.sessionId)?.attemptId) throw storageError();
-    if (a.status === 'pending' && a.replaceAttemptId && a.provisional) throw storageError();
+    if (a.replaceAttemptId && (a.writesBlocked || (a.status === 'pending' && a.provisional))) throw storageError();
     if (l) latest.set(l.sessionId, l);
     if (a.prepared && (a.status !== 'pending' || !a.replaceAttemptId || a.challenge || !a.result)) throw storageError();
     if (!timestamp(a.startedAt) || Date.parse(a.startedAt) < Date.parse(human!.since) ||
@@ -186,10 +196,26 @@ export class TelegramTopics {
     return state;
   }
 
-  connectionWrites(target: Target) {
+  connectionWrites(target: Target, link?: TopicLink, readOnly?: boolean, parent?: TopicScope) {
     const identity = this.#identity(target.botId, false);
     requireAuthority(identity.generation === target.generation && identity.connectionWrites);
-    return identity.connectionWrites();
+    let parentBlocked = false;
+    if (parent) {
+      requireAuthority(parent.botId === target.botId && parent.generation === target.generation &&
+        parent.operatorRevision === target.operator?.revision);
+      const assignment = this.current(parent);
+      requireAuthority(!assignment.paused && !assignment.provisional && sessionTranscript(parent.sessionFile, parent.sessionId) === 'saved');
+      parentBlocked = !assignment.writesEnabled;
+    }
+    return newTopicWrites(identity.connectionWrites(), link?.writesBlocked, link?.assignment?.writesEnabled === false,
+      readOnly, parentBlocked);
+  }
+
+  #connectionWrites(target: Target, transition: TopicTransition, link?: TopicLink, attempts?: State['attempts']) {
+    const pendingBlock = attempts?.some(a => a.status === 'pending' && a.writesBlocked && sameSession(a, transition.session));
+    const writes = this.connectionWrites(target, link, transition.readOnly || pendingBlock, transition.parent);
+    requireAuthority(transition.expectedWrites === undefined || transition.expectedWrites === writes);
+    return writes;
   }
 
   snapshot(botId: string) { return this.#snapshot(botId, false); }
@@ -199,9 +225,9 @@ export class TelegramTopics {
 
   retired(botId: string, assignmentId: string) {
     const state = this.#store.read('topics-' + botId, true);
-    if (!state) return false;
-    validateTopics(state, botId);
-    return [...state.links, ...(state.retiredLinks ?? [])].some(link => link.disconnected?.includes(assignmentId));
+    if (state) validateTopics(state, botId);
+    return !!state && [...state.links, ...(state.retiredLinks ?? [])].some(link => link.disconnected?.includes(assignmentId)) ||
+      retiredAccessAssignment(this.#store, botId, state?.operator, assignmentId);
   }
 
   #snapshot(botId: string, localOnly: boolean): TopicSnapshot {
@@ -212,9 +238,37 @@ export class TelegramTopics {
 
   #current(target: Target, localOnly = false) {
     const { generation, ...state } = this.#snapshot(target.botId, localOnly);
-    requireAuthority(generation === target.generation && state.operator?.revision === target.operator?.revision &&
+    requireAuthority(generation === target.generation && state.accessRevision === target.accessRevision &&
+      state.operator?.revision === target.operator?.revision &&
       state.operator?.chatId === target.operator?.chatId);
     return state;
+  }
+
+  /** Replace the entire live namespace only after its inert evidence is durable. */
+  revokeAccess(target: TopicSnapshot, fence: () => boolean, signal?: AbortSignal) {
+    return this.#store.mutateRuntime(() => {
+      const current = this.#current(target, true);
+      // Ignore title edits and observations; compare exact claims, policy,
+      // pending operations and their known outcomes from the preview.
+      const scope = (state: State) => ({
+        registrationId: state.registrationId, operator: state.operator,
+        links: state.links.map(({ title: _title, managed: _managed, unavailable: _unavailable, observedEdit: _edit, ...link }) => link),
+        attempts: state.attempts.filter(a => a.status === 'pending'),
+      });
+      if (!current.operator || !isDeepStrictEqual(scope(current), scope(target)) || !fence()) {
+        throw new BotOwnershipError('Telegram access changed. Review the affected connections again.');
+      }
+      archiveAccess(this.#store, current);
+      const reset = { botId: current.botId, registrationId: current.registrationId,
+        accessRevision: randomUUID(), links: [], attempts: [] };
+      this.#save(reset);
+      const unpaired: TopicSnapshot = { ...reset, generation: target.generation };
+      return unpaired;
+    }, signal);
+  }
+
+  wasRevokedTopic(snapshot: TopicSnapshot, topicId: number) {
+    return revokedTopic(this.#store, snapshot, topicId);
   }
 
   pair(target: Target, chatId: string, fence: () => boolean) {
@@ -347,8 +401,9 @@ export class TelegramTopics {
 
   update(scope: TopicScope, changes: Partial<Pick<TopicAssignment, 'paused' | 'writesEnabled' | 'uploadsEnabled' | 'typingEnabled'>>, fence: () => boolean) {
     return this.#store.mutateRuntime(() => {
-      const { state, assignment } = this.#scoped(scope);
+      const { state, link, assignment } = this.#scoped(scope);
       requireAuthority(fence());
+      if (changes.writesEnabled !== undefined) link.writesBlocked = changes.writesEnabled ? undefined : true;
       for (const flag of ['paused', 'writesEnabled', 'uploadsEnabled', 'typingEnabled'] as const) {
         if (changes[flag] !== undefined) assignment[flag] = changes[flag];
       }
@@ -557,6 +612,7 @@ export class TelegramTopics {
     const prepared = await this.#store.mutateRuntime(() => {
       const state = this.#available(target, transition);
       const existing = state.links.find(l => sameSession(l, session));
+      const writes = this.#conversion ? true : this.#connectionWrites(target, transition, existing, state.attempts);
       if (existing && !replaceLink) return existing;
       const pending = state.attempts.find(a => a.sessionId === session.sessionId && a.status === 'pending');
       if (pending) {
@@ -569,6 +625,7 @@ export class TelegramTopics {
       const attemptId = randomUUID();
       state.attempts.push({ sessionId: session.sessionId, sessionFile: session.sessionFile, generation: target.generation,
         replaceAttemptId: replaceLink?.attemptId,
+        writesBlocked: !replaceLink && !writes ? true : undefined,
         provisional: transition.provisional, attemptId, title: name, startedAt: new Date().toISOString(), status: 'pending' });
       this.#save(state);
       return attemptId;
@@ -581,6 +638,14 @@ export class TelegramTopics {
     return this.#store.mutateRuntime(() => {
       // Record evidence even after rotation or explicit replacement. Stale results never authorize a link.
       if (!this.#conversion) {
+        const state = this.#store.read('topics-' + target.botId, true);
+        if (state) validateTopics(state, target.botId);
+        if (state?.operator?.revision !== target.operator?.revision) {
+          if ('topicId' in result && Check(thread, result.topicId)) {
+            recordRevokedCreation(this.#store, state, target, prepared, session, target.generation, result.topicId);
+          }
+          throw new BotOwnershipError('Topic creation authority changed. The result cannot activate a connection.');
+        }
         const account = this.#store.read('account-' + target.botId, true);
         requireAuthority(account?.mode === 'shared' && !account.transition);
       }
@@ -603,7 +668,7 @@ export class TelegramTopics {
       }
       if (!Check(thread, result.topicId)) throw new BotOwnershipError('Unverified Telegram topic. Recover before retrying.');
       a.result = result.topicId;
-      if (a.challenge || occupied(state, result.topicId)) {
+      if (a.challenge || occupied(state, result.topicId) || revokedTopic(this.#store, state, result.topicId)) {
         this.#save(state);
         throw new BotOwnershipError('Topic creation needs recovery.');
       }
@@ -612,7 +677,7 @@ export class TelegramTopics {
   }
 
   #resolve(state: State, a: Static<typeof attempt>, topicId: number, managed: boolean) {
-    requireAuthority(!occupied(state, topicId));
+    requireAuthority(!occupied(state, topicId) && !revokedTopic(this.#store, state, topicId));
     if (a.replaceAttemptId) {
       const old = state.links.find(l => l.attemptId === a.replaceAttemptId);
       requireAuthority(old && old.title === a.title);
@@ -625,7 +690,7 @@ export class TelegramTopics {
     a.status = 'resolved';
     delete a.challenge;
     const link = { sessionId: a.sessionId, sessionFile: a.sessionFile, topicId, title: a.title, managed, attemptId: a.attemptId,
-      nextAssignmentId: randomUUID(), retired: [] };
+      nextAssignmentId: randomUUID(), retired: [], ...(a.writesBlocked && { writesBlocked: true as const }) };
     state.links.push(link);
     this.#save(state);
     return link;
@@ -645,7 +710,8 @@ export class TelegramTopics {
     const a = state.attempts.find(item => item.attemptId === prepared.attemptId);
     requireAuthority(old && !!old.assignment === active && a?.status === 'pending' && a.prepared &&
       a.replaceAttemptId === old.attemptId && a.generation === target.generation && a.title === old.title &&
-      isDeepStrictEqual(this.#candidate(a), prepared) && !occupied(state, prepared.topicId, a.attemptId));
+      isDeepStrictEqual(this.#candidate(a), prepared) && !occupied(state, prepared.topicId, a.attemptId) &&
+      !revokedTopic(this.#store, state, prepared.topicId));
     const link = this.#candidate(a);
     if (active) {
       // Consume the cursor ID durably before publishing an immutable mailbox.
@@ -683,7 +749,8 @@ export class TelegramTopics {
     return this.#store.mutateRuntime(() => {
       if (transition.replaceLink) {
         const { state, link } = this.#swap(target, transition, prepared, true);
-        const { paused, writesEnabled } = transition.replaceLink.assignment!;
+        const { paused } = transition.replaceLink.assignment!;
+        const writesEnabled = this.#connectionWrites(target, transition, transition.replaceLink);
         link.assignment = { assignmentId: prepared.nextAssignmentId, revision: randomUUID(), since: new Date().toISOString(),
           paused, writesEnabled, uploadsEnabled: false, typingEnabled: false };
         return this.#publish(state, link, target, transition);
@@ -695,7 +762,7 @@ export class TelegramTopics {
         target.botId !== transition.replace?.botId);
       this.#checkStart(state, transition);
       const release = this.#transition(transition);
-      const writesEnabled = !link.writesBlocked && this.connectionWrites(target);
+      const writesEnabled = this.#connectionWrites(target, transition, link);
       const assignmentId = link.nextAssignmentId;
       // Consume the prepared ID before publishing its immutable cursor. If interrupted,
       // a fresh projection can retry without reusing a cursor with a different cutoff.
@@ -776,7 +843,7 @@ export class TelegramTopics {
       const c = state.attempts.find(a => a.challenge?.code === control.code)?.challenge;
       if (!c || c.candidate || c.generation !== target.generation || Date.now() < c.expires - 300_000 || Date.now() >= c.expires ||
           control.senderId !== state.operator?.chatId || control.chatId !== control.senderId ||
-          !Check(thread, control.topicId) || occupied(state, control.topicId)) return false;
+          !Check(thread, control.topicId) || occupied(state, control.topicId) || revokedTopic(this.#store, state, control.topicId)) return false;
       requireAuthority(fence());
       c.candidate = control.topicId;
       this.#save(state);

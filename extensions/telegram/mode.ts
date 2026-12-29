@@ -3,7 +3,7 @@ import { BotOwnershipError, BotRegistry, nonce, ownerOf, storageError, type BotO
 import { sessionTranscript } from '../core/inbox.ts';
 import { digest, object, onlyKeys, samePersistedValue, timestamp } from '../core/model.ts';
 import { validTelegramBotConfiguration, type TelegramBotConfiguration } from './model.ts';
-import { validateTopics, type TopicSnapshot, type TopicState, type TopicSession } from './topics.ts';
+import { newTopicWrites, validateTopics, type TopicSnapshot, type TopicState, type TopicSession } from './topics.ts';
 import type { TelegramMode } from './accounts.ts';
 
 type Source = {
@@ -25,7 +25,7 @@ export type Conversion = { registrationId: string; dormant: string; activation?:
 // Until commit, provisioning edits only prepared; source files remain untouched.
 export type ModeJournal = {
   source: Source; pending: Pending;
-  commit?: { since: string; revision: string };
+  commit?: { since: string; revision: string; writesEnabled?: boolean };
 };
 export const fingerprint = (value: object) => digest(JSON.stringify(value));
 
@@ -91,9 +91,16 @@ export function confirmMode({ source, pending }: ModeJournal) {
 
 type Files = { configuration?: TelegramBotConfiguration; topics?: TopicState; reservation?: BotOwner };
 
-export function modeWrites({ configuration, topics }: Pick<Source, 'configuration' | 'topics'>) {
-  return configuration?.policy.writesEnabled !== false &&
-    topics?.links.find(link => link.assignment)?.assignment?.writesEnabled !== false;
+function legacyModeWrites({ configuration, topics }: Pick<Source, 'configuration' | 'topics'>) {
+  return newTopicWrites(configuration?.policy.writesEnabled !== false,
+    topics?.links.find(link => link.assignment)?.assignment?.writesEnabled === false);
+}
+
+export function modeWrites(source: Source) {
+  const { reservation, topics } = source;
+  const retained = reservation && topics?.links.find(l =>
+    l.sessionId === reservation.sessionId && l.sessionFile === reservation.sessionFile);
+  return newTopicWrites(legacyModeWrites(source), retained?.writesBlocked);
 }
 
 export function modeTarget({ source, pending, commit }: ModeJournal) {
@@ -102,7 +109,8 @@ export function modeTarget({ source, pending, commit }: ModeJournal) {
   const { operatorId, session, assignmentId, paused } = pending;
   const { since, revision } = commit;
   const activation = assignmentId && { assignmentId, paused, since };
-  const writesEnabled = modeWrites(source);
+  // Older committing journals must continue producing exactly their recorded target.
+  const writesEnabled = commit.writesEnabled ?? legacyModeWrites(source);
   if (source.mode === 'dedicated') {
     const topics = topicState(structuredClone(pending.prepared!));
     if (session && assignmentId) {
@@ -119,6 +127,7 @@ export function modeTarget({ source, pending, commit }: ModeJournal) {
   const topics = topicState(structuredClone(source.topics!));
   const link = topics.links.find(l => l.assignment);
   if (link?.assignment) {
+    if (commit.writesEnabled !== undefined) link.writesBlocked = link.assignment.writesEnabled ? undefined : true;
     link.retired.push(link.assignment.assignmentId);
     delete link.assignment;
   }
@@ -165,6 +174,7 @@ export function modeJournal(value: unknown, checksum: unknown, botId: string, ge
       (commit !== undefined && (!object(commit) || !timestamp(commit.since) || !nonce(commit.revision) || !pending.confirmed))) throw storageError();
   const journal = value as ModeJournal;
   checkSource(journal.source, journal.pending);
+  if (journal.commit?.writesEnabled !== undefined && journal.commit.writesEnabled !== modeWrites(journal.source)) throw storageError();
   const prepared = journal.pending.prepared;
   if (pending.confirmed && mode === 'dedicated') {
     if (!prepared || prepared.botId !== botId || prepared.generation !== pending.targetGeneration ||

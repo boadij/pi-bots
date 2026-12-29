@@ -1330,11 +1330,12 @@ function topicCreationFailure(error: unknown, submitted: boolean, username?: str
   return "Topic creation was not sent. Check local bot ownership and storage, then reopen settings and retry.";
 }
 
-export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal, source?: TopicScope) {
+export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal, source?: TopicScope,
+  permissions?: { readOnly?: boolean; expectedWrites?: boolean; allowHistory?: boolean }) {
   const accounts = b.coordinator.registry();
   const { botId, generation } = snapshot;
   const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
-  return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), transport, signal, source);
+  return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), transport, signal, source, undefined, permissions);
 }
 
 export function replaceTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink, signal: AbortSignal,
@@ -1844,24 +1845,38 @@ export async function pairTelegram(b: SessionRuntime, account: TelegramAccount, 
 }
 
 /** Pairing is the sole poller only before an operator (and therefore any routable topic) exists. */
-export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredTelegramAccount, signal: AbortSignal) {
+export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredTelegramAccount, signal: AbortSignal,
+  expected?: TopicSnapshot) {
   const accounts = b.coordinator.registry();
-  const { botId, managedSetup } = account;
+  const { botId } = account;
   const snapshot = accounts.topics.snapshot(botId);
+  if (expected && (expected.generation !== snapshot.generation || expected.registrationId !== snapshot.registrationId ||
+      expected.accessRevision !== snapshot.accessRevision || expected.operator?.revision !== snapshot.operator?.revision)) throw new ConfigError("Bot access changed. Reopen its settings.");
   if (snapshot.operator) return snapshot;
+  const managedSetup = snapshot.accessRevision ? undefined : account.managedSetup;
   const live = () => !signal.aborted && b.coordinator.bound(b) && !b.blocked;
-  const client = accounts.sharedClient(botId, snapshot.generation, live);
-  if ((await client.getMe(signal)).botId !== botId || (await client.getWebhookInfo(signal)).active) throw new TelegramError("conflict");
-  try { await client.setPrivateTopicSettings(!!managedSetup, signal); }
-  catch (error) {
-    if (!(error instanceof TelegramError) || !["invalid_request", "rejected"].includes(error.kind)) throw error;
-    b.ctx.ui.notify("Check Threaded Mode, sidebar and message-bearing callbacks in BotFather. Automatic settings were unavailable.", "warning");
+  if (!snapshot.accessRevision) {
+    const client = accounts.sharedClient(botId, snapshot.generation, () => {
+      const current = accounts.topics.snapshot(botId);
+      return live() && current.accessRevision === snapshot.accessRevision && !current.operator;
+    });
+    if ((await client.getMe(signal)).botId !== botId || (await client.getWebhookInfo(signal)).active) throw new TelegramError("conflict");
+    try { await client.setPrivateTopicSettings(!!managedSetup, signal); }
+    catch (error) {
+      if (!(error instanceof TelegramError) || !["invalid_request", "rejected"].includes(error.kind)) throw error;
+      b.ctx.ui.notify("Check Threaded Mode, sidebar and message-bearing callbacks in BotFather. Automatic settings were unavailable.", "warning");
+    }
+    await verifyTopicClient(client, botId, signal);
   }
-  await verifyTopicClient(client, botId, signal);
   if (managedSetup) {
     await accounts.pairManagedTopic(managedSetup, live);
   } else {
-    const operation = await accounts.openReceiver(botId, snapshot.generation, signal);
+    const operation = await accounts.openReceiver(botId, snapshot.generation, signal, snapshot).catch(error => {
+      if (error instanceof Error && error.message === "Bot account or operation is already claimed.") {
+        throw new ConfigError("Telegram receiver is still stopping or is in use. Access remains unpaired. Retry pairing after it settles.");
+      }
+      throw error;
+    });
     try {
       const pair = createTelegramPairing(operation, { kind: "private" });
       let saved = false;
@@ -1878,7 +1893,9 @@ export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredT
             }
             await accounts.topics.pair(snapshot, senderId, () => current() && fence());
             saved = true;
-          }, () => {}));
+          }, () => {}), snapshot.accessRevision
+            ? "Pairing is behind waiting Telegram updates. The bot is still unpaired. Pi did not discard updates; retry after Telegram’s pending updates expire."
+            : undefined);
       });
       if (expired && !saved) throw new ConfigError("Telegram pairing expired. Open the bot to try again.");
       if (!saved) return;
@@ -1889,7 +1906,8 @@ export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredT
 
 /** Pair without acknowledging any prefix; its current mode owns reception. */
 export async function inspectTelegramPairingPrefix(operation: TelegramOperation, waiting: AbortSignal,
-  live: () => boolean, done: () => boolean, handle: (update: TelegramUpdate) => Promise<unknown>) {
+  live: () => boolean, done: () => boolean, handle: (update: TelegramUpdate) => Promise<unknown>,
+  backlog = "Pairing is behind waiting Telegram updates. Process them with the current mode’s listener before retrying. Pi did not discard updates.") {
   while (!waiting.aborted && !done()) {
     if (!live() || !operation.fence()) throw new TelegramError("conflict");
     const batch = await operation.client.getUpdates(["message", "message_reaction", "my_chat_member", "callback_query"], undefined, waiting)
@@ -1899,8 +1917,7 @@ export async function inspectTelegramPairingPrefix(operation: TelegramOperation,
       if (!live() || !operation.fence()) throw new TelegramError("conflict");
       await handle(decodeTelegramUpdate(raw.value));
     }
-    if (!done() && batch.length === 20) throw new ConfigError(
-      "Pairing is behind waiting Telegram updates. Process them with the current mode’s listener before retrying. Pi did not discard updates.");
+    if (!done() && batch.length === 20) throw new ConfigError(backlog);
     if (!done() && batch.length) await waitTelegramRetry(waiting, 2);
   }
 }
@@ -2012,6 +2029,19 @@ export async function disconnectTelegramSession(b: SessionRuntime, botId: string
   else await accounts.disconnectDedicated(botId, expected, current, AbortSignal.any([signal, b.life.signal]));
   if (b.state?.telegram?.config.botId === botId && b.state.telegram.config.assignmentId === id &&
       !await reconcileRemovedTelegram(b)) throw new ConfigError("Disconnected. Reopen this session to clear its old connection.");
+}
+
+export async function revokeTelegramAccess(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal) {
+  const current = () => !signal.aborted && b.coordinator.bound(b) && !b.blocked;
+  const accounts = b.coordinator.registry();
+  const unpaired = await accounts.topics.revokeAccess(snapshot, current, AbortSignal.any([signal, b.life.signal])).catch(error => {
+    if (b.state?.telegram?.config.botId === snapshot.botId) observeTelegramMove(b);
+    throw error;
+  });
+  if (b.state?.telegram?.config.botId === snapshot.botId && !await reconcileRemovedTelegram(b)) {
+    throw new ConfigError("Access revoked. Reopen this session to clear its old connection.");
+  }
+  return unpaired;
 }
 
 export async function removeTelegram(b: SessionRuntime, botId: string, observed: ReturnType<TelegramAccounts["removalSnapshot"]>, signal: AbortSignal) {

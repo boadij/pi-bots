@@ -29,6 +29,69 @@ function history(state: TopicState) {
   };
 }
 
+// This archive is written before the atomic namespace reset. Until the live
+// revision changes it is only a prepared record and grants no retirement.
+function accessArchive(store: BotRegistry, botId: string, revision: string) {
+  const name = 'revoked-access-' + botId + '-' + revision;
+  const row = store.read(name, true);
+  if (!row) return;
+  const data = row.access;
+  if (!object(data) || fingerprint(data) !== row.checksum || !object(data.operator) ||
+      data.operator.revision !== revision || data.botId !== botId) throw removalStorageError();
+  return data as AccessHistory;
+}
+
+type AccessHistory = { botId: string; operator: NonNullable<TopicState['operator']>; topics: ReturnType<typeof history> };
+
+function saveAccessArchive(store: BotRegistry, access: AccessHistory) {
+  store.write('revoked-access-' + access.botId + '-' + access.operator.revision,
+    { access, checksum: fingerprint(access) }, true);
+}
+
+export function archiveAccess(store: BotRegistry, state: TopicState) {
+  if (!state.operator) throw removalStorageError();
+  saveAccessArchive(store, { botId: state.botId, operator: state.operator, topics: history(state) });
+}
+
+function revokedAccess(store: BotRegistry, botId: string, active?: TopicState['operator']) {
+  const prefix = 'revoked-access-' + botId + '-';
+  return readdirSync(store.root).filter(name => name.startsWith(prefix)).flatMap(name => {
+    const revision = name.slice(prefix.length);
+    if (!nonce(revision)) throw removalStorageError();
+    if (revision === active?.revision) return [];
+    const archive = accessArchive(store, botId, revision);
+    return archive ? [archive] : [];
+  });
+}
+
+export function revokedTopic(store: BotRegistry, state: TopicState, topicId: number) {
+  if (!state.accessRevision || !state.operator) return false;
+  return revokedAccess(store, state.botId, state.operator).some(({ operator, topics }) =>
+    topics.registrationId === state.registrationId && operator.chatId === state.operator?.chatId &&
+    (topics.links.some(l => l.topicId === topicId) ||
+      topics.attempts.some(a => a.result === topicId || a.candidate === topicId || a.abandonedCandidate === topicId)));
+}
+
+export function recordRevokedCreation(store: BotRegistry, state: TopicState | undefined, target: {
+  botId: string; operator?: TopicState['operator'];
+}, attemptId: string, session: { sessionId: string; sessionFile: string }, generation: string, topicId: number) {
+  const old = target.operator;
+  if (!old || old.revision === state?.operator?.revision) return;
+  const archive = accessArchive(store, target.botId, old.revision);
+  const attempt = archive?.topics.attempts.find(a => a.attemptId === attemptId && a.generation === generation &&
+    a.sessionId === session.sessionId && a.sessionFile === session.sessionFile);
+  if (archive && attempt && attempt.result === undefined) {
+    attempt.result = topicId;
+    saveAccessArchive(store, archive);
+  }
+}
+
+export function retiredAccessAssignment(store: BotRegistry, botId: string, active: TopicState['operator'], assignmentId: string) {
+  return revokedAccess(store, botId, active).some(({ topics }) =>
+    topics.links.some(l => l.assignmentId === assignmentId || l.nextAssignmentId === assignmentId || l.retired.includes(assignmentId)) ||
+    topics.attempts.some(a => a.nextAssignmentId === assignmentId));
+}
+
 export function previewRemoval(store: BotRegistry, botId: string, account: {
   generation: string; role: 'agent' | 'manager'; mode: TelegramMode; username: string; transition?: ModeJournal;
 } | undefined, reservation?: BotOwner, topics?: TopicState) {

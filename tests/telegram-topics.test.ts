@@ -49,6 +49,101 @@ async function fixture(t: TestContext) {
   return { dir, accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect, root: join(dir, 'pi-bots', 'telegram') };
 }
 
+test('operator revocation retires the exact namespace, survives a prepared archive and isolates chat-local thread IDs', async t => {
+  const { root, accounts, topics, other, target, connect, mailbox } = await fixture(t);
+  const scope = await connect(a, 41);
+  const old = topics.snapshot('100');
+  const paused = await topics.update(scope, { paused: true, uploadsEnabled: true }, yes);
+  const preview = topics.snapshot('100');
+  const address = mailboxScope(preview, preview.links[0]);
+  const credential = readFileSync(join(root, 'account-100'), 'utf8');
+  const operation = await accounts.openReceiver('100', target.generation);
+  try {
+    await assert.rejects(topics.revokeAccess(old, yes), /changed/);
+    await assert.rejects(topics.revokeAccess(preview, () => false), /changed/);
+    const write = BotRegistry.prototype.write;
+    const fault = t.mock.method(BotRegistry.prototype, 'write', function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+      if (name === 'topics-100') throw new Error('injected reset failure');
+      write.call(this, name, value, replace);
+    });
+    try { await assert.rejects(topics.revokeAccess(preview, yes), /reset failure/); }
+    finally { fault.mock.restore(); }
+    assert.equal(other.retired('100', paused.assignmentId), false);
+    assert.ok(operation.fence());
+    const unpaired = await other.topics.revokeAccess(preview, yes);
+    assert.deepEqual(topics.snapshot('100'), unpaired);
+    assert.equal(unpaired.operator, undefined);
+    assert.equal(unpaired.generation, preview.generation);
+    assert.equal(unpaired.registrationId, preview.registrationId);
+    assert.equal(readFileSync(join(root, 'account-100'), 'utf8'), credential);
+    assert.equal(other.retired('100', paused.assignmentId), true);
+    assert.equal(operation.fence(), false);
+    assert.equal(mailbox.count(address), 0);
+    assert.throws(() => topics.current(paused));
+    await assert.rejects(topics.pair({ ...unpaired, accessRevision: undefined }, '20', yes));
+    await assert.rejects(other.openReceiver('100', unpaired.generation, undefined, unpaired), /already claimed/);
+    await operation.close();
+
+    await topics.pair(unpaired, '20', yes);
+    const same = topics.snapshot('100');
+    assert.notEqual(same.operator?.revision, preview.operator?.revision);
+    assert.equal(topics.wasRevokedTopic(same, 41), true);
+    await assert.rejects(topics.prepare(same, a, 'Work', provision(41)), /recovery/);
+    const reset = await topics.revokeAccess(topics.snapshot('100'), yes);
+    await topics.pair(reset, '21', yes);
+    const different = topics.snapshot('100');
+    assert.equal(topics.wasRevokedTopic(different, 41), false);
+    const next = await topics.activate(different, a, await topics.prepare(different, a, 'Fresh', {
+      ...provision(41), async create(chatId) { assert.equal(chatId, '21'); return { topicId: 41 }; },
+    }));
+    assert.notEqual(next.assignmentId, paused.assignmentId);
+    assert.equal(topics.current(next).uploadsEnabled, false);
+    assert.equal(topics.current(next).paused, false);
+  } finally { await operation.close(); }
+});
+
+test('late creation evidence stays in the revoked operator archive through a mode round trip', async t => {
+  const { root, topics, accounts, target } = await fixture(t);
+  let resolve!: (value: { topicId: number }) => void;
+  let entered!: () => void;
+  const submitted = new Promise<void>(done => { entered = done; });
+  const result = new Promise<{ topicId: number }>(done => { resolve = done; });
+  const creation = topics.prepare(target, a, 'Work', {
+    async verify() {},
+    async create() { entered(); return result; },
+  });
+  const rejected = assert.rejects(creation, /authority changed/);
+  await submitted;
+  const pending = topics.snapshot('100');
+  const attempt = pending.attempts[0];
+  const code = await topics.recover(pending, a, attempt.attemptId, 'challenge');
+  assert.equal(typeof code, 'string');
+  const unpaired = await topics.revokeAccess(topics.snapshot('100'), yes);
+  resolve({ topicId: 77 });
+  await rejected;
+  const archive = readFileSync(join(root, 'revoked-access-100-' + pending.operator!.revision), 'utf8');
+  assert.equal(archive.includes(String(code)), false);
+  assert.match(archive, /"result":77/);
+  assert.deepEqual(topics.snapshot('100'), unpaired);
+  await assert.rejects(topics.observeRecovery(pending, { chatId: '20', senderId: '20', topicId: 77, code: String(code) }, yes));
+
+  await topics.pair(unpaired, '21', yes);
+  const options = { paused: false, operatorId: '21', fence: yes };
+  for (const mode of ['shared', 'dedicated']) {
+    const source = accounts.modeSnapshot('100');
+    assert.equal(source.mode, mode);
+    const change = await accounts.beginMode(source, options);
+    try { await change.confirm(); await change.finish(); }
+    finally { await change.close(); }
+  }
+  const clean = topics.snapshot('100');
+  assert.equal(clean.accessRevision, unpaired.accessRevision);
+  assert.equal(clean.operator?.chatId, '21');
+  assert.deepEqual(clean.links, []);
+  assert.deepEqual(clean.attempts, []);
+  assert.equal(topics.wasRevokedTopic(clean, 77), false);
+});
+
 for (const change of ['rotate', 'remove']) test('late shared identity cannot cross ' + change, async t => {
   const { dir, target, accounts, register } = await fixture(t);
   const delayed = new TelegramAccounts(dir, async () => {
@@ -161,6 +256,23 @@ test('shared credentials fail closed for legacy readers, dedicated APIs, missing
   await assert.rejects(accounts.importToken('100:rotated', { replaceBotId: '100' }), /storage/);
 });
 
+test('managed creator bootstrap and replay cannot pair a revoked Shared bot', async t => {
+  const { accounts, topics } = await fixture(t);
+  await accounts.importToken('200:manager', { role: 'manager' });
+  const manager = await accounts.open('200');
+  try {
+    accounts.setManagerCreator(manager, '20');
+    const event = { kind: 'managed_bot' as const, updateId: 7, creatorId: '20', botId: '201' };
+    const registration = await accounts.registerManaged(manager, event, undefined, 'shared');
+    assert.ok(registration?.managedSetup);
+    await accounts.pairManagedTopic(registration.managedSetup, yes);
+    const reset = await topics.revokeAccess(topics.snapshot('201'), yes);
+    await assert.rejects(accounts.pairManagedTopic(registration.managedSetup, yes));
+    assert.equal((await accounts.registerManaged(manager, { ...event, updateId: 8 }))?.managedSetup, undefined);
+    assert.deepEqual(topics.snapshot('201'), reset);
+  } finally { await manager.close(); }
+});
+
 test('only fresh managed registration offers creator access; replay and ownership change cannot expose a dedicated token', async t => {
   const { accounts, topics, root } = await fixture(t);
   await accounts.importToken('200:manager', { role: 'manager' });
@@ -268,6 +380,53 @@ test('profile topic disconnect leaves the receiver and sibling authority intact 
   assert.equal(topics.current(next).writesEnabled, false);
   await assert.rejects(other.topics.disconnect(exact, yes, true));
   assert.ok(topics.current(sibling));
+});
+
+test('read-only creation recovery, exact enable and fresh reassignment retain only restrictions', async t => {
+  const { topics, target, connect } = await fixture(t);
+  const intent = { ...a, readOnly: true, expectedWrites: false };
+  await assert.rejects(topics.prepare(target, intent, 'Project', {
+    ...provision(42), async create() { throw new Error('response lost'); },
+  }), /response lost/);
+  const [pending] = topics.snapshot('100').attempts;
+  assert.equal(pending.writesBlocked, true);
+  const code = await topics.recover(target, a, pending.attemptId, 'challenge');
+  assert.equal(typeof code, 'string');
+  if (typeof code !== 'string') throw new Error('Expected challenge');
+  assert.equal(await topics.observeRecovery(target, { chatId: '20', senderId: '20', topicId: 42, code }, yes), true);
+  await topics.recover(target, a, pending.attemptId, { code, topicId: 42 });
+  const first = await connect(a, 999);
+  const sibling = await connect(b, 43);
+  const before = topics.current(sibling);
+  assert.equal(topics.current(first).writesEnabled, false);
+  assert.equal(before.writesEnabled, true);
+  const paused = await topics.update(first, { paused: true }, yes);
+  assert.equal(topics.current(paused).writesEnabled, false);
+  await assert.rejects(topics.update(first, { writesEnabled: true }, yes), /authority/);
+  const enabled = await topics.update(paused, { paused: false, writesEnabled: true }, yes);
+  assert.equal(topics.current(enabled).writesEnabled, true);
+  assert.deepEqual(topics.current(sibling), before);
+  const blocked = await topics.update(enabled, { writesEnabled: false, uploadsEnabled: true }, yes);
+  await topics.disconnect(blocked, yes);
+  const reconnected = await connect(a, 999);
+  assert.equal(reconnected.topicId, 42);
+  assert.equal(topics.current(reconnected).writesEnabled, false);
+  assert.equal(topics.current(reconnected).uploadsEnabled, false);
+});
+
+test('child activation rechecks the exact parent policy after provisioning', async t => {
+  const { dir, topics, target, connect } = await fixture(t);
+  const parentSession = { sessionId: 'parent', sessionFile: join(dir, 'parent.jsonl') };
+  writeFileSync(parentSession.sessionFile, '{"type":"session","id":"parent"}\n');
+  const parent = await connect({ session: parentSession, fence: yes }, 42);
+  const child = { ...b, parent };
+  const prepared = await topics.prepare(target, child, 'Child', provision(43));
+  const blocked = await topics.update(parent, { writesEnabled: false, uploadsEnabled: true }, yes);
+  await assert.rejects(topics.activate(target, child, prepared), /authority/);
+  assert.equal(topics.forSession(b.session), undefined);
+  const next = await topics.activate(target, { ...child, parent: blocked }, prepared);
+  assert.equal(topics.current(next).writesEnabled, false);
+  assert.equal(topics.current(next).uploadsEnabled, false);
 });
 
 test('abandoning an initial attempt fences a submitted create and preserves its late result', async t => {

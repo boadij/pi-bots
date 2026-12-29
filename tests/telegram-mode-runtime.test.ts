@@ -8,10 +8,11 @@ import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-age
 import { Inbox } from "../extensions/core/inbox.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import { executeTelegramMode, previewTelegramMode } from "../extensions/telegram/mode-runtime.ts";
+import { modeWrites } from "../extensions/telegram/mode.ts";
 import { hasTelegram, isTelegramRecord } from "../extensions/core/model.ts";
 import { decodeTelegramUpdate, normalizeTelegramMessage } from "../extensions/telegram/telegram.ts";
 import { matchesTelegramDelivery, projectTelegramConfig, resolveTelegramDestination } from "../extensions/telegram/model.ts";
-import { connectTelegramTopic, settleTelegram, unbindTelegram } from "../extensions/telegram/runtime.ts";
+import { connectTelegramTopic, editTelegramPolicy, settleTelegram, unbindTelegram } from "../extensions/telegram/runtime.ts";
 
 function pollStarted() {
   let resolve!: () => void;
@@ -167,6 +168,22 @@ test("idle conversion keeps the dedicated block on first connection without revi
   assert.equal(config.writesEnabled, false);
   assert.ok(!config.uploadsEnabled && !config.activityChatId);
   assert.deepEqual(Object.keys(config.chats), ["42"]);
+});
+
+test("a retained exact topic block survives a dedicated enable and the next conversion", async t => {
+  const f = await fixture(t);
+  await f.convert();
+  const original = f.b.state!.telegram!.config.privateTopicId;
+  await f.convert();
+  assert.ok(await editTelegramPolicy(f.b, f.accounts.bindingSnapshot("710"),
+    policy => ({ ...policy, writesEnabled: true }), f.signal));
+  assert.equal(f.b.state!.telegram!.config.writesEnabled, true);
+  assert.equal(modeWrites((await f.preview()).snapshot), false);
+  await f.convert();
+  assert.equal(f.b.state!.telegram!.config.privateTopicId, original);
+  assert.equal(f.b.state!.telegram!.config.writesEnabled, false);
+  assert.equal(f.accounts.topics.connectionWrites(f.accounts.topics.snapshot("710")), true,
+    "the old topic restriction did not become the shared default");
 });
 
 test("already threaded callback setup is not repeated after response loss", async t => {

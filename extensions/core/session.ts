@@ -289,7 +289,7 @@ export class SessionCoordinator {
       } catch { return false; }
     };
     if (!fence()) throw new ConfigError("Session changed. Check Telegram settings.");
-    return { session, replace, fence, provisional };
+    return { session, replace, fence, provisional, parent: source };
   }
 
   private async replacementTransition(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink,
@@ -323,14 +323,25 @@ export class SessionCoordinator {
       : await this.topicTransition(b, signal, prior), attemptId, decision));
   }
 
+  telegramHistoryNeedsConsent(b: SessionRuntime, accessRevision?: string) {
+    return !!accessRevision && hasConversation(b.ctx);
+  }
+
   async connectTopic(b: SessionRuntime, snapshot: TopicSnapshot, title: string, transport: TopicProvisioner,
-    signal: AbortSignal, source?: TopicScope, replacement?: { old: TopicLink; resumeAttemptId?: string }) {
+    signal: AbortSignal, source?: TopicScope, replacement?: { old: TopicLink; resumeAttemptId?: string },
+    permissions?: Pick<TopicTransition, "readOnly" | "expectedWrites"> & { allowHistory?: boolean }) {
+    const checkHistory = () => {
+      if (!replacement && !permissions?.allowHistory && this.telegramHistoryNeedsConsent(b, snapshot.accessRevision)) {
+        throw new ConfigError("Connect this history-bearing session explicitly in Telegram settings before sharing it with the operator.");
+      }
+    };
+    checkHistory();
     const topics = this.registry().topics;
     if (source && source.botId !== snapshot.botId) throw new ConfigError("Telegram parent changed.");
     const prior = b.state?.telegram;
-    const transition = await this.serialized(() => replacement
+    const transition = { ...await this.serialized(() => replacement
       ? this.replacementTransition(b, snapshot, replacement.old, signal, replacement.resumeAttemptId)
-      : this.topicTransition(b, signal, prior, source));
+      : this.topicTransition(b, signal, prior, source)), ...permissions };
     const prepared = await topics.prepare(snapshot, transition, title, transport);
     if (replacement && !replacement.old.assignment) {
       return this.serialized(() => topics.activateDormant(snapshot, transition, prepared));
@@ -339,6 +350,7 @@ export class SessionCoordinator {
     // projection. Keep the existing inbox binding intact until the registry
     // commits so an interrupted preflight never erases a dedicated connection.
     const scope = await this.serialized(async () => {
+      checkHistory();
       if (!transition.fence()) throw new ConfigError("Telegram connection changed.");
       const activated = await topics.activate(snapshot, transition, prepared);
       stopTelegram(b);

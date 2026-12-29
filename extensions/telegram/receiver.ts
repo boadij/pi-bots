@@ -85,7 +85,7 @@ async function route({ accounts: { topics }, mailbox, botId, generation, signal 
   if (Date.parse(time) < Date.parse(since)) return;
   const link = snapshot.links.find(item => item.topicId === topicId);
   if (!link) {
-    if (snapshot.retiredLinks?.some(item => item.topicId === topicId)) return;
+    if (snapshot.retiredLinks?.some(item => item.topicId === topicId) || topics.wasRevokedTopic(snapshot, topicId)) return;
     // Don't guess which pending creation produced a thread. Once recovery
     // starts the original create cannot activate it; allow the challenge through.
     if (snapshot.attempts.some(a => a.status === 'pending' && !a.challenge &&

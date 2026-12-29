@@ -7,7 +7,7 @@ import {
 } from '../core/bot-ownership.ts';
 import { archives, commitRemoval, finishRemoval, previewRemoval, removalStorageError, retiredAssignment } from './retirement.ts';
 import { TelegramMailbox } from './mailbox.ts';
-import { TelegramTopics, mailboxScope, validateTopics, type TopicScope, type TopicProvisioner, type TopicState } from './topics.ts';
+import { TelegramTopics, mailboxScope, validateTopics, type TopicScope, type TopicProvisioner, type TopicSnapshot, type TopicState } from './topics.ts';
 import {
   confirmMode, fingerprint, modeJournal, modeTarget, modeWrites, remainingWrites, requireMode, savedOwner, startMode, topicState,
   type Conversion, type ModeJournal, type TelegramModeOptions, type TelegramModeSnapshot,
@@ -74,7 +74,7 @@ export class TelegramAccounts {
       const account = this.#shared(botId, localOnly);
       return { generation: account.generation, registrationId: account.registrationId,
         // The fingerprinted dormant policy supplies only a restriction, never grants.
-        connectionWrites: () => modeWrites({ configuration: this.#convertedConfiguration(account) }) };
+        connectionWrites: () => this.#convertedConfiguration(account)?.policy.writesEnabled !== false };
     }, source => sameBinding(this.bindingSnapshot(source.botId), {
       reservation: source.owner, generation: source.generation, configuration: source,
     }));
@@ -249,7 +249,7 @@ export class TelegramAccounts {
         requireMode(verified);
         const first = !journal.commit;
         journal.pending.committing = true;
-        journal.commit ??= { since: new Date().toISOString(), revision: randomUUID() };
+        journal.commit ??= { since: new Date().toISOString(), revision: randomUUID(), writesEnabled: modeWrites(journal.source) };
         const target = modeTarget(journal);
         if (first) save(journal);
         const writes = remainingWrites(this.#store, journal);
@@ -499,7 +499,9 @@ export class TelegramAccounts {
   #snapshot(account: Credential, configuration: TelegramBotConfiguration) {
     const reservation = this.reservation(account.botId);
     const activation = account.conversion?.activation;
+    const accessRevision = account.conversion && this.#store.read('topics-' + account.botId, true)?.accessRevision;
     return { generation: account.generation, role: account.role, reservation,
+      ...(nonce(accessRevision) && { accessRevision }),
       ...(activation && activation.assignmentId === reservation?.assignmentId && { modeActivation: activation }),
       lock: this.#store.lockInfo('runtime-' + account.botId), configuration };
   }
@@ -567,7 +569,13 @@ export class TelegramAccounts {
       const current = this.bindingSnapshot(botId);
       if (current.reservation || snapshot.reservation || current.lock || snapshot.lock || current.generation !== snapshot.generation ||
         current.role !== snapshot.role) throw new TelegramOwnershipError('Telegram registration or assignment changed. Select the bot again.');
+      if (current.configuration.revision !== snapshot.configuration.revision) {
+        throw new TelegramOwnershipError('Telegram settings changed. Select the bot again.');
+      }
       const previous = current.configuration.policy;
+      if (!previous.writesEnabled && next.writesEnabled) {
+        throw new TelegramOwnershipError('Connect the bot before enabling Telegram sends and feedback.');
+      }
       const events = { ...previous.membershipEvents };
       for (const [id, since] of Object.entries(previous.chats)) {
         if (!id.startsWith('-') || Object.hasOwn(next.chats, id)) continue;
@@ -847,7 +855,7 @@ export class TelegramAccounts {
     return this.topics.pair(target, setup.creatorId, () => {
       const current = this.#shared(setup.botId);
       const manager = this.#credential(setup.managerId);
-      return current.generation === setup.generation && current.managedBy === setup.managerId &&
+      return !target.accessRevision && current.generation === setup.generation && current.managedBy === setup.managerId &&
         manager?.role === 'manager' && !manager.needsAttention && manager.generation === setup.managerGeneration &&
         manager.managerCreatorId === setup.creatorId && fence();
     });
@@ -882,12 +890,17 @@ export class TelegramAccounts {
     return this.#identityClient(credential, current);
   }
 
-  async openReceiver(botId: string, generation: string, signal?: AbortSignal): Promise<TelegramOperation> {
+  async openReceiver(botId: string, generation: string, signal?: AbortSignal, pairing?: TopicSnapshot): Promise<TelegramOperation> {
     const lock = await this.#store.mutateRuntime(() => {
-      if (this.topics.snapshot(botId).generation !== generation) throw new TelegramOwnershipError('Shared Telegram registration changed.');
+      const current = this.topics.snapshot(botId);
+      if (current.generation !== generation || (pairing && (current.operator ||
+          current.accessRevision !== pairing.accessRevision || current.registrationId !== pairing.registrationId))) {
+        throw new TelegramOwnershipError('Shared Telegram registration or access changed.');
+      }
       const credential = this.#shared(botId);
       return this.#store.operationLock('runtime-' + botId, () =>
-        !signal?.aborted && sameCredential(this.#shared(botId), credential));
+        !signal?.aborted && sameCredential(this.#shared(botId), credential) &&
+        this.topics.snapshot(botId).accessRevision === current.accessRevision);
     }, signal);
     try {
       const client = this.sharedClient(botId, generation, lock.fence);
@@ -1067,6 +1080,10 @@ export class TelegramAccounts {
       }
       if (this.wasRemoved(update.botId)) return undefined;
       const current = this.#credential(update.botId);
+      const topics = current && this.#store.read('topics-' + update.botId, true);
+      // A creator event can still flag a changed owner above, but must never
+      // bootstrap the creator again after explicit operator revocation.
+      if (current && topics?.accessRevision) return publicAccount(current);
       if (current && (current.role !== 'agent' || (current.managedBy && current.managedBy !== manager.botId))) {
         throw new Error('Managed Telegram account conflicts with an existing registry owner.');
       }

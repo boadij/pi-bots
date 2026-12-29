@@ -55,6 +55,21 @@ test("Connect displays the effective converted write restriction", async () => {
   assert.match(detail.find(row => row.id === "connect")!.description!, /Messages and feedback off\. Files and typing off/);
 });
 
+test("read-only is an optional direct Connect action", async () => {
+  const { b, here, inspect, prompts } = fixture();
+  Reflect.deleteProperty(here, "assignment");
+  delete b.state!.telegram;
+  const calls: unknown[][] = [];
+  Object.assign(b.coordinator, { connectTopic: (...args: unknown[]) => calls.push(args) });
+  const [, detail] = await inspect("710");
+  assert.equal(calls.length, 0);
+  assert.match(detail.find(row => row.id === "connect")!.description!, /feedback on/);
+  assert.match(detail.find(row => row.id === "connect-read-only")!.description!, /feedback, files and typing off/);
+  await inspect("710", "connect-read-only");
+  assert.deepEqual(calls.map(args => args[7]), [{ readOnly: true, expectedWrites: false }]);
+  assert.deepEqual(prompts, []);
+});
+
 test("shared receiver contention does not hide topic controls or expose sibling routes to the model", async () => {
   const { b, notices, inspect, prompts } = fixture();
   const [list, detail] = await inspect("710", "open", "uploads");
@@ -120,6 +135,49 @@ test("one removal preview includes offline owners, handles Back and rejects a ch
   assert.equal(confirmations, 2);
   assert.deepEqual(attempts, [preview]);
   assert.match(notices[0], /Assignment changed/);
+});
+
+test("Access presents one informed revoke decision; Back leaves the namespace unchanged", async () => {
+  const { b, accounts, inspect, prompts } = fixture();
+  b.ctx.ui.confirm = async (title, message) => {
+    prompts.push(message);
+    const dialog = new ExtensionSelectorComponent(title + "\n" + message, ["Yes", "No"], () => {}, () => {});
+    for (const [width, height] of [[80, 15], [32, 18], [46, 15], [80, 15]]) {
+      const lines = dialog.render(width);
+      assert.ok(lines.length <= height, lines.join("\n"));
+      assert.match(stripVTControlCharacters(lines.join("")).replace(/\s/g, ""),
+        /@example_bot.*User42.*Disconnect1sessions.*history.*unpaired.*Yes.*No/);
+    }
+    return false;
+  };
+  let revocations = 0;
+  Object.assign(accounts.topics, { revokeAccess() { revocations++; } });
+  const [, details, access] = await inspect("710", "access", "change");
+  assert.equal(details.find(row => row.id === "access")?.value, "1 operator ›");
+  assert.deepEqual(access.map(row => row.label), ["Revoke access", "Change operator"]);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /User 42.*Disconnect 1 sessions \(1 paused\).*waiting.*history.*unpaired/);
+  assert.equal(revocations, 0);
+  assert.ok(b.state?.telegram);
+});
+
+test("connecting prior Pi history to a freshly paired operator requires informed approval", async () => {
+  const { b, snapshot, inspect, prompts } = fixture();
+  b.state = undefined;
+  snapshot.links.splice(0);
+  Object.assign(b.ctx, { cwd: "/workspace" });
+  Object.assign(b.ctx.sessionManager, { getSessionName: () => "Work" });
+  snapshot.operator.chatId = "44";
+  Object.assign(snapshot, { accessRevision: "reset" });
+  const requests: unknown[][] = [];
+  Object.assign(b.coordinator, { telegramHistoryNeedsConsent: () => true,
+    connectTopic: (...args: unknown[]) => requests.push(args) });
+  await inspect("710", "connect-read-only");
+  assert.match(prompts[0], /prior Pi conversation history.*replies to Telegram user 44/);
+  assert.equal(requests.length, 0);
+  b.ctx.ui.confirm = async () => true;
+  await inspect("710", "connect-read-only");
+  assert.deepEqual(requests[0].at(-1), { readOnly: true, expectedWrites: false, allowHistory: true });
 });
 
 test("unverifiable removal reports the registry recovery step without confirming", async () => {
@@ -225,13 +283,13 @@ test("token verification permits only exact local recovery, never a live connect
   Object.assign(b.coordinator, { claimWriter: () => true, persisted: () => true, serialized: (run: () => void) => run() });
   Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => { prompts.push(message); return true; } });
   const [, local, dormant] = await inspect("710", "disconnect");
-  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "release", "remove"]);
-  assert.deepEqual(dormant.map(r => r.id), ["sessions", "release", "remove"]);
+  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "access", "release", "remove"]);
+  assert.deepEqual(dormant.map(r => r.id), ["sessions", "access", "release", "remove"]);
   snapshot.links.shift();
   Object.assign(snapshot, { attempts: [{ ...session, sessionFile: "other.jsonl", status: "pending", attemptId: "wrong" },
     { ...session, status: "pending", attemptId: "exact" }] });
   const [, pending] = await inspect("710", "abandon");
-  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "release", "remove"]);
+  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "access", "release", "remove"]);
   assert.match(prompts[1], /already exist.*No replacement or replay.*duplicate/);
   assert.deepEqual(notices, []);
   assert.deepEqual(actions, ["disconnect", "exact"]);
@@ -526,4 +584,6 @@ test("shared setup, connection and paused details remain accessible after resizi
   await selectSettingsAction(b.ctx, signal, "Telegram › Import bot", modes, "shared");
   expected = /ReuseWork.*Operator42.*typingoff/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", connect, "connect");
+  expected = /Connectread-only.*Messages&feedback,filesandtypingoff.*ReuseWork.*Operator42/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", connect, "connect-read-only");
 });

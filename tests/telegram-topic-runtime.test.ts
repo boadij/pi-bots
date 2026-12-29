@@ -14,7 +14,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  telegramFeedback, startTelegram, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, detachRemovedTelegram, topicAvatarAction, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  telegramFeedback, startTelegram, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, topicAvatarAction, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -31,6 +31,9 @@ test("initial setup enables imported private topics without changing user creati
   let settings: unknown;
   let confirmations = 0;
   let polls = 0;
+  let nativeSettings = 0;
+  let user = 42;
+  let accept = true;
   const fetcher: typeof fetch = async (input, init) => {
     const ok = (result: unknown) => Response.json({ ok: true, result });
     switch (String(input).split("/").at(-1)) {
@@ -38,12 +41,13 @@ test("initial setup enables imported private topics without changing user creati
         can_join_groups: true, can_read_all_group_messages: false });
       case "getWebhookInfo": return ok({ url: "" });
       case "setMySettings":
+        nativeSettings++;
         settings = JSON.parse(String(init?.body));
         return ok(true);
       case "getUpdates": {
         assert.equal(JSON.parse(String(init?.body)).offset, undefined, "pairing must not acknowledge the prefix");
-        if (++polls > 1) return ok([]);
-        const message = { chat: { id: 42, type: "private" }, from: { id: 42, first_name: "Operator", is_bot: false },
+        polls++;
+        const message = { chat: { id: user, type: "private" }, from: { id: user, first_name: "Operator", is_bot: false },
           message_id: 1, date: Math.floor(Date.now() / 1000), text: "/start " + challenge,
           entities: [{ type: "bot_command", offset: 0, length: 6 }] };
         return ok([{ update_id: 1, message: { ...message, chat: { id: 43, type: "private" } } }, { update_id: 2, message }]);
@@ -58,7 +62,7 @@ test("initial setup enables imported private topics without changing user creati
         challenge = /start=([A-Za-z0-9_-]{32})/.exec(title)![1];
         return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
       },
-      async confirm() { confirmations++; return true; },
+      async confirm() { confirmations++; return accept; },
     },
   } } as unknown as SessionRuntime;
   coordinator.current = b;
@@ -68,6 +72,20 @@ test("initial setup enables imported private topics without changing user creati
   assert.deepEqual(settings, { has_topics_enabled: true, has_topic_sidebar: true, callback_query_mode: "default" });
   assert.equal(confirmations, 1);
   assert.equal(polls, 1);
+
+  const unpaired = await revokeTelegramAccess(b, result!, b.life.signal);
+  accept = false;
+  user = 44;
+  assert.equal(await setupTelegramTopic(b, account, AbortSignal.timeout(5000), unpaired), undefined);
+  assert.deepEqual(coordinator.registry().topics.snapshot("710"), unpaired);
+  accept = true;
+  const paired = await setupTelegramTopic(b, account, AbortSignal.timeout(5000), unpaired);
+  assert.equal(paired?.operator?.chatId, "44");
+  assert.notEqual(paired?.operator?.revision, result?.operator?.revision);
+  assert.deepEqual(paired?.links, []);
+  assert.equal(nativeSettings, 1);
+  assert.equal(confirmations, 3);
+  assert.equal(polls, 3);
 });
 
 test("shared runtime drains a private file and a racing button through the session writer; pause and disconnect revoke output", { timeout: 15000 }, async t => {
@@ -271,6 +289,19 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
 }
 
+test("the owning writer cannot connect a history-bearing session after revocation without explicit approval", async t => {
+  const { b, topics, requests } = await linkedSession(t, () => assert.fail("Unapproved native create"));
+  Object.assign(b.ctx.sessionManager, { getEntries: () => [{ type: "message", message: { role: "user" } }] });
+  const unpaired = await revokeTelegramAccess(b, topics.snapshot("710"), b.life.signal);
+  await topics.pair(unpaired, "44", () => true);
+  const target = topics.snapshot("710");
+  const before = requests();
+  await assert.rejects(connectTelegramTopic(b, target, b.life.signal), /history-bearing session explicitly/);
+  assert.equal(requests(), before);
+  assert.deepEqual(topics.snapshot("710").attempts, []);
+  assert.equal((await b.inbox.peekState())?.telegram, undefined);
+});
+
 async function readyOutput(t: TestContext) {
   const received = deferred<void>();
   let first = true;
@@ -409,7 +440,7 @@ test("administrative disconnect leaves a foreign paused inbox untouched until it
   } finally { await other.writer?.close(); }
 });
 
-test("removal from a paused participant fences the receiver; each writer detaches only its retired projection", { timeout: 15000 }, async t => {
+for (const action of ["removal", "access revocation"]) test(action + " from a paused participant fences the receiver; each writer detaches only its retired projection", { timeout: 15000 }, async t => {
   const polling = deferred<void>();
   const late = deferred<Response>();
   const { b, coordinator, dir, topics, requests, scope } = await linkedSession(t, () => assert.fail(),
@@ -442,7 +473,8 @@ test("removal from a paused participant fences the receiver; each writer detache
     const preview = accounts.removalSnapshot("710");
     assert.equal(preview.count, 2);
     const before = requests();
-    assert.ok(await removeTelegram(other, "710", preview, other.life.signal));
+    if (action === "removal") assert.ok(await removeTelegram(other, "710", preview, other.life.signal));
+    else assert.equal((await revokeTelegramAccess(other, topics.snapshot("710"), other.life.signal)).operator, undefined);
     assert.equal((await other.inbox.peekState())?.telegram, undefined);
     assert.equal((await b.inbox.peekState())?.telegram?.config.assignmentId, scope.assignmentId);
     assert.equal(telegramWrite(coordinator, b.ctx), undefined);
@@ -459,8 +491,10 @@ test("removal from a paused participant fences the receiver; each writer detache
     assert.deepEqual(detached?.messages, {});
     assert.equal(b.telegram.run, undefined);
     assert.equal(requests(), before);
-    assert.deepEqual(accounts.list().map(a => a.botId), ["711"]);
-    await accounts.importToken("710:fixture", { mode: "shared" });
+    if (action === "removal") {
+      assert.deepEqual(accounts.list().map(a => a.botId), ["711"]);
+      await accounts.importToken("710:fixture", { mode: "shared" });
+    } else assert.deepEqual(accounts.list().map(a => a.botId), ["710", "711"]);
     await topics.pair(topics.snapshot("710"), "42", transition.fence);
     const fresh = topics.snapshot("710");
     const local = { ...transition, session: { sessionId: b.id, sessionFile: b.file! } };
