@@ -16,6 +16,7 @@ import { BotRegistry } from "../extensions/core/bot-ownership.ts";
 import { DiscordAccounts, discordConfig } from "../extensions/discord/accounts.ts";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { SessionCoordinator } from "../extensions/core/session.ts";
 import { fingerprint } from "../extensions/core/session-switch.ts";
 import { slackEventId } from "../extensions/slack/model.ts";
 import { DiscordClient, DiscordError } from "../extensions/discord/discord.ts";
@@ -4159,13 +4160,42 @@ for (const paused of [false, true]) test("cold repeated Dedicated token replacem
     return state.telegram;
   };
   if (paused) {
-    await finish();
-    s.selections.push("Telegram", 0, "Pause bot");
-    await s.command("bot");
+    const projecting = gate<void>();
+    const resumeProjection = gate<void>();
+    const saveState = Inbox.prototype.saveState;
+    const pauseBinding = SessionCoordinator.prototype.pauseBinding;
+    const save = t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
+      if (next.sessionId === "pairing-reopen" && next.telegram?.active && fence) {
+        projecting.release();
+        await resumeProjection.promise;
+      }
+      return saveState.call(this, next, fence);
+    });
+    const pause = t.mock.method(SessionCoordinator.prototype, "pauseBinding", function (this: SessionCoordinator, ...args: Parameters<typeof pauseBinding>) {
+      const result = pauseBinding.apply(this, args);
+      // The pause has stopped the receiver and is waiting for its pending save.
+      resumeProjection.release();
+      return result;
+    });
+    try {
+      const activated = await finish();
+      await projecting.promise;
+      s.selections.push("Telegram", 0, "Pause bot");
+      await s.command("bot");
+      const persisted = await s.inbox.peekState();
+      assert.ok(hasTelegram(persisted));
+      assert.equal(persisted.telegram.active, false, "pause must persist despite revoking an in-flight receiver write");
+      assert.deepEqual(persisted.telegram.config.metadata?.self, activated.config.metadata?.self, "revoked receiver write must not publish");
+    } finally {
+      resumeProjection.release();
+      save.mock.restore();
+      pause.mock.restore();
+    }
   }
   await s.shutdown();
   const prior = await s.inbox.peekState();
-  assert.ok(hasTelegram(prior) && !prior.telegram.active);
+  assert.ok(hasTelegram(prior));
+  assert.equal(prior.telegram.active, false);
   assert.equal(!!prior.telegram.activatedAt, paused);
   requests.length = 0;
   let cutover: string | undefined;

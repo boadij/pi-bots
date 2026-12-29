@@ -844,8 +844,17 @@ async function projectTelegramIdentity(b: SessionRuntime, botId: string, identit
   const { name, username, usernames } = identity;
   const metadata = config.metadata ?? { senders: {}, chats: {} };
   const self = { ...metadata.self, name, username, usernames: [...usernames].sort() };
+  const publishFence = () => {
+    try { fence(); }
+    catch (error) {
+      // A receiver stopped between preparing and publishing this projection
+      // lost authority, but the inbox is still usable by the pause command.
+      if (error instanceof TelegramError && error.kind === "conflict") throw new ConfigError(error.message, { cause: error });
+      throw error;
+    }
+  };
   if ((b.file && !latest.sessionFile || !metadata.self || !samePersistedValue(metadata.self, self)) &&
-      !await b.coordinator.commit(b, { ...latest, telegram: { ...latest.telegram, config: { ...config, metadata: { ...metadata, self } } } }, fence)) throw new TelegramError("conflict");
+      !await b.coordinator.commit(b, { ...latest, telegram: { ...latest.telegram, config: { ...config, metadata: { ...metadata, self } } } }, publishFence)) throw new TelegramError("conflict");
   fence();
 }
 
