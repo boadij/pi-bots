@@ -19,18 +19,24 @@ Generated topic titles show the Pi session name first, then the project director
 
 ### Pause, disconnect or switch
 
-- **Pause this session** or `/bot-stop`: processing, new sends and feedback stop for this assignment. While another session on the bot is receiving, eligible updates for paused or stopped sessions can still be stored locally. Reopen the owning session and choose **Resume this session** if paused. If none are active there may be no receiver; Telegram keeps pending updates for **at most 24 hours**.
+- **Pause this session** or `/bot-stop`: processing, new sends, feedback and typing stop for this assignment. While another session on the bot is receiving, eligible updates for paused or stopped sessions can still be stored locally. Reopen the owning session and choose **Resume this session** if paused. If none are active there may be no receiver; Telegram keeps pending updates for **at most 24 hours**.
 - **Disconnect this session**: stop new storage and communication for this assignment. The topic and Telegram history remain. Returning to the same bot from the exact saved session can reuse its verified topic with a fresh assignment and cutoff, not old keyboards, grants or pending work. Already submitted operations can finish.
 - **Switch bots**: select another bot. For a shared target choose **Switch to this bot**. Pi checks the target before releasing the source. After revocation, interrupted switches require repair, not automatic rollback. This does **not** convert a bot between modes. To keep the same bot, [change its mode](#change-a-bots-mode). To stop using a bot across the profile, [remove it locally](#remove-a-bot-from-pi-bots).
 - **Switch sessions**: [new sessions and forks](behavior.md#session-switches) from an active shared connection can get independent topics automatically once saved. Resuming another session never takes the source topic.
 
 Connect previews messages and feedback, files, and typing. Shared sends normally start on; choose **Connect read-only** (or **Switch read-only**) to receive without sends, replies or delivery feedback. An applicable converted bot default, retained block on this exact topic link, or blocked parent for an automatic saved child also starts the connection read-only. Pi rechecks the parent at activation; changed authority can hold automatic connection rather than grant access.
 
-To allow outgoing messages again, open this connection’s **Send messages & feedback** and confirm. This allows sends and feedback only for the current shared assignment; it does not change the bot default, other sessions, or feedback for past deliveries. An applicable bot default is checked again for a new assignment. Files start off on every new shared assignment and require their own permission plus outgoing messages. **Typing is unavailable for shared bots.**
+To allow outgoing messages again, open this connection’s **Send messages & feedback** and confirm. This allows sends and feedback only for the current shared assignment; it does not change the bot default, other sessions, or feedback for past deliveries. An applicable bot default is checked again for a new assignment. Files start off on every new shared assignment and require their own permission plus outgoing messages. Allowing sends does not grant [typing](#shared-topic-typing), but any saved typing choice resumes when the topic is ready.
+
+### Shared topic typing
+
+In the current verified topic’s settings, choose **Typing indicator** and confirm the topic and paired account. **Entire session** shares when this Pi session is working, including work started locally or through another provider. It does not disclose content, progress or a promise to reply. Pi sends the indicator only to the assigned topic, never to General as a fallback. Telegram may also show an aggregate typing indicator in the main chat.
+
+Upgrading does not enable typing. Typing starts **Off** on every fresh assignment, even when reusing a topic or creating a topic for a new session or fork. Reopening the same saved assignment retains its choice. A saved choice is **Inactive** when paused, blocked by **Send messages & feedback**, or not ready. Resuming the same assignment can reactivate it; file permission does not matter. Select **Typing indicator** again to turn it off immediately. See [timing and expiry](#activity-indicators).
 
 ### Before the first message
 
-In a fresh native Pi session with a transcript path, choose **Connect this session** explicitly. You don’t need a local warm-up prompt. Keep Pi open and send your first prompt locally or in the paired Telegram topic. Until Pi saves the matching transcript, reception requires a fresh response from the original session writer. If it cannot respond, later updates across the bot can wait. Replies, feedback and title edits wait until Pi verifies the saved session. The topic, assignment and waiting messages stay together; no reconnect is needed.
+In a fresh native Pi session with a transcript path, choose **Connect this session** explicitly. You don’t need a local warm-up prompt. Keep Pi open and send your first prompt locally or in the paired Telegram topic. Until Pi saves the matching transcript, reception requires a fresh response from the original session writer. If it cannot respond, later updates across the bot can wait. Replies, feedback, title edits and typing wait until Pi verifies the saved session. The topic, assignment and waiting messages stay together; no reconnect is needed.
 
 Fileless or in-memory sessions cannot connect this way. Automatic connections require a saved destination and an active, saved source. A clean exit, switch or reload while still empty retires the unfinished connection, not the Telegram topic. After an empty reload, explicitly connect again to reuse the topic with a new assignment. An absent `--session` path can start a fresh native session if no conflicting ownership or history is found. Reusing the path with a new session ID never restores the old connection.
 
@@ -263,11 +269,11 @@ Text-only publication requires nonblank valid Unicode, up to 256 KiB UTF-8. At u
 
 ### Activity indicators
 
-Shared bots do not send typing indicators. On dedicated bots, typing reveals **when** the Pi session is working, not content, progress or a promise to reply. In **Outgoing messages & feedback → Typing indicator scope**, choose **Off** or confirm one authorized private chat for **Entire session**. That chat sees activity for local prompts and requests from any provider. Initial disclosed self-pairing or managed setup can select the verified operator; changing the recipient requires confirmation. Removing the chat or sender clears selection. The setting follows the bot to its new session on a move, but execution in the former session does not.
+For [shared topic typing](#shared-topic-typing), opt in separately for each assignment. On dedicated bots, typing reveals **when** the Pi session is working, not content, progress or a promise to reply. In **Outgoing messages & feedback → Typing indicator scope**, choose **Off** or confirm one authorized private chat for **Entire session**. That chat sees activity for local prompts and requests from any provider. Initial disclosed self-pairing or managed setup can select the verified operator; changing the recipient requires confirmation. Removing the chat or sender clears selection. The setting follows the bot to its new session on a move, but execution in the former session does not.
 
 **Dedicated upgrades:** Request-chat typing, including group and topic typing, is no longer sent. Older settings with no explicit recipient are **Off**; existing confirmed recipients are retained. Typing requires outgoing messages & feedback and a bot without private topic mode; file permission does not matter.
 
-Typing starts after roughly one second and refreshes about every four seconds, subject to readiness and rate limits. Publishing a reply does not end the session's activity; Telegram may clear typing on a new message or let it expire within five seconds of the last accepted action. Pi stops refreshing when execution settles (including aborts or errors), the bot pauses or disconnects, or authority is lost. A ready connection can resume sharing during the same execution. No activity is saved or replayed.
+In either mode, typing starts after roughly one second and refreshes about every four seconds, subject to readiness and rate limits. Shared topics refresh independently, but a bot-wide rate limit can leave gaps in several topics. Publishing a reply does not end the session’s activity; Telegram may clear typing on a new message or let it expire within five seconds of the last accepted action. Pi stops refreshing when execution settles (including aborts or errors), typing or writes are turned off, the connection pauses or disconnects, or authority is lost. The last indicator may remain briefly. A ready connection can resume sharing during the same execution. No activity is saved or replayed.
 
 ## Files
 
@@ -357,6 +363,7 @@ Once initialized, the registry is authoritative. Missing/invalid settings block 
 | Symptom | First action |
 | --- | --- |
 | Shared topic missing or unusable | Check the paired account, assigned topic, private topic settings and [recovery options](#topic-recovery-and-limits). |
+| Shared typing missing | Check **Typing indicator**, outgoing permission and topic readiness. **Entire session** is a permission, not proof there is a visible indicator. |
 | Private message missing | Check pairing, activation and sender/chat IDs. |
 | Group/topic reception missing | Check visibility, permissions, coverage, followed senders; mention the bot to discover a topic. |
 | Missing group enrollment | Reconnect existing group or remove/re-add after privacy changes. |

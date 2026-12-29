@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
-import { TopicBudget, TopicOutput, TopicRenamer, topicColor, topicLink, topicTitle } from '../extensions/telegram/topic-output.ts';
+import { TopicBudget, TopicDeferred, TopicOutput, TopicPreflightError, TopicRenamer, topicColor, topicLink, topicTitle } from '../extensions/telegram/topic-output.ts';
 import { TelegramError, telegramTopicColors } from '../extensions/telegram/telegram.ts';
 
 const yes = () => true;
@@ -13,29 +13,36 @@ async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'topic-output-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const requests: string[] = [];
-  const state = { enabled: true, webhook: '', writer: true, flood: false, after: (_method: string) => {} };
-  const accounts = new TelegramAccounts(dir, async url => {
+  const actions: unknown[] = [];
+  const state = { enabled: true, webhook: '', writer: true, flood: false, retryAfter: 60 as number | undefined, after: (_method: string) => {} };
+  const accounts = new TelegramAccounts(dir, async (url, init) => {
     const method = String(url).split('/').at(-1)!;
     requests.push(method);
+    if (method === 'sendChatAction') actions.push(JSON.parse(String(init?.body)));
     state.after(method);
     if (method === 'getMe') return Response.json({ ok: true, result: { id: 100, is_bot: true, first_name: 'Sample',
       username: 'SampleBot', has_topics_enabled: state.enabled, can_join_groups: true, can_read_all_group_messages: false } });
     if (method === 'getWebhookInfo') return Response.json({ ok: true, result: { url: state.webhook } });
-    if (state.flood) return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 60 } }, { status: 429 });
+    if (state.flood) return Response.json({ ok: false, error_code: 429, parameters: { retry_after: state.retryAfter } }, { status: 429 });
     return Response.json({ ok: true, result: true });
   });
   const { topics } = accounts;
   await accounts.importToken('100:fixture', { mode: 'shared' });
   await topics.pair(topics.snapshot('100'), '20', yes);
-  const target = topics.snapshot('100');
-  const transition = { session: { sessionId: 'session', sessionFile: join(dir, 'session.jsonl') }, fence: yes };
-  const prepared = await topics.prepare(target, transition, 'Work', {
-    async verify() {}, async create() { return { topicId: 42 }; },
-  });
-  const scope = await topics.activate(target, transition, prepared);
+  const connect = async (sessionId: string, topicId: number) => {
+    const target = topics.snapshot('100');
+    const transition = { session: { sessionId, sessionFile: join(dir, sessionId + '.jsonl') }, fence: yes };
+    const prepared = await topics.prepare(target, transition, 'Work', {
+      async verify() {}, async create() { return { topicId }; },
+    });
+    return topics.activate(target, transition, prepared);
+  };
+  const scope = await connect('session', 42);
+  const optedIn = async (current: typeof scope) =>
+    new TopicOutput(dir, accounts, await topics.update(current, { typingEnabled: true }, yes), () => state.writer);
   requests.length = 0;
   const output = new TopicOutput(dir, accounts, scope, () => state.writer);
-  return { dir, output, scope, state, topics, requests, accounts };
+  return { dir, output, scope, state, topics, requests, accounts, actions, connect, optedIn };
 }
 
 test('topic titles use only project and native name; preserve graphemes, collision suffix and verified route', () => {
@@ -104,12 +111,83 @@ test('native 429 is shared with another process, never retried, and shorter cool
   `, dir]);
 });
 
-test('cosmetic reservations collapse and cannot delay a send', async t => {
-  const { dir } = await fixture(t);
+test('same-bot topics type independently of each other and write slots, without cadence persistence', async t => {
+  const { dir, scope, requests, actions, connect, optedIn } = await fixture(t);
+  const first = await optedIn(scope);
+  const second = await optedIn(await connect('sibling', 43));
+  const signal = new AbortController().signal;
+  const pulse = () => Promise.all([first.typing(yes, signal), second.typing(yes, signal)]);
+  const path = join(dir, 'pi-bots', 'telegram', 'output-100');
   const budget = new TopicBudget(dir, '100');
-  await budget.reserve('typing', yes);
-  await assert.rejects(budget.reserve('rename', yes), TelegramError);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  await pulse();
+  assert.ok(!existsSync(path));
+  await budget.reserve('rename', yes);
+  await assert.rejects(budget.reserve('rename', yes), TopicDeferred);
+  await budget.reserve('send', yes); // Rename did not take the send slot.
+  t.mock.timers.tick(3999);
   await budget.reserve('send', yes);
+  await budget.reserve('feedback', yes);
+  const persisted = readFileSync(path, 'utf8');
+  t.mock.timers.tick(1);
+  await pulse(); // The recent send and feedback did not defer either topic.
+  assert.equal(readFileSync(path, 'utf8'), persisted);
+  const action = (topic: number) => ({ chat_id: 20, message_thread_id: topic, action: 'typing' });
+  assert.deepEqual(actions, [action(42), action(43), action(42), action(43)]);
+  assert.deepEqual(requests, Array(4).fill('sendChatAction'));
+});
+
+for (const retryAfter of [7, undefined]) {
+  test('typing observes sibling-wide flood cooldown even when cancelled at submission, retry_after=' + retryAfter, async t => {
+    const { scope, requests, actions, state, connect, optedIn } = await fixture(t);
+    const first = await optedIn(scope);
+    const second = await optedIn(await connect('sibling', 43));
+    const controller = new AbortController();
+    const signal = new AbortController().signal;
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    state.flood = true;
+    state.retryAfter = retryAfter;
+    state.after = () => controller.abort();
+    await assert.rejects(first.typing(yes, controller.signal), { kind: 'rate_limited', retryAfter });
+    state.flood = false;
+    t.mock.timers.tick((retryAfter ?? 60) * 1000 - 1);
+    for (const output of [first, second]) await assert.rejects(output.typing(yes, signal), TopicDeferred);
+    await assert.rejects(second.run('send', async () => assert.fail()), TopicDeferred);
+    assert.deepEqual(requests, ['sendChatAction']);
+    t.mock.timers.tick(1);
+    await Promise.all([first.typing(yes, signal), second.typing(yes, signal)]);
+    assert.deepEqual(actions, [42, 42, 43].map(topic => ({ chat_id: 20, message_thread_id: topic, action: 'typing' })));
+    assert.deepEqual(requests, Array(3).fill('sendChatAction'));
+  });
+}
+
+test('typing refuses disabled, stale, cancelled, and dispatch-time denied authority or storage', async t => {
+  const { dir, output, scope, state, requests, accounts, optedIn } = await fixture(t);
+  const signal = new AbortController().signal;
+  await assert.rejects(output.typing(yes, signal), { kind: 'conflict' });
+  const enabled = await optedIn(scope);
+  assert.throws(() => accounts.topics.current(scope));
+  await assert.rejects(output.typing(yes, signal), { kind: 'conflict' });
+  await assert.rejects(enabled.typing(yes, AbortSignal.abort()), TopicPreflightError);
+  state.writer = false;
+  await assert.rejects(enabled.typing(yes, signal), { kind: 'conflict' });
+  state.writer = true;
+
+  let change = () => {};
+  const sharedClient = accounts.sharedClient.bind(accounts);
+  t.mock.method(accounts, 'sharedClient', (botId: string, generation: string, fence: () => boolean) =>
+    sharedClient(botId, generation, () => { change(); return fence(); }));
+  let current = true;
+  change = () => { current = false; };
+  await assert.rejects(enabled.typing(() => current, signal), { kind: 'conflict', definitive: true });
+  const path = join(dir, 'pi-bots', 'telegram', 'output-100');
+  change = () => writeFileSync(path, JSON.stringify({ until: Date.now() + 10_000, nextSend: 0, nextCosmetic: 0 }));
+  await assert.rejects(enabled.typing(yes, signal), TopicDeferred);
+  rmSync(path);
+  change = () => writeFileSync(path, 'invalid');
+  await assert.rejects(enabled.typing(yes, signal), { kind: 'unavailable', definitive: true });
+  await assert.rejects(enabled.typing(yes, signal), { kind: 'unavailable', definitive: true });
+  assert.deepEqual(requests, []);
 });
 
 test('only definitive unavailable evidence from a current submission annotates the link without revoking it', async t => {

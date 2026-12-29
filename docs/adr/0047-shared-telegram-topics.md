@@ -1,6 +1,6 @@
 # 0047: Shared Telegram private topics
 
-**Status:** Accepted. [0049](0049-telegram-mode-changes.md) supersedes the deferral of conversion. [0048](0048-fresh-telegram-topics.md) supersedes the saved-session prerequisite for explicit initial connection only. For shared Telegram registrations only, supersedes conflicting ownership, publication, upload and switch rules in [0033](0033-session-architecture-and-authority.md), [0035](0035-publication-and-interaction.md), [0036](0036-content-integrity-and-file-exchange.md), [0038](0038-telegram-identity-policy-and-ownership.md) and [0043](0043-session-switch-continuity.md).
+**Status:** Accepted. [0054](0054-telegram-shared-topic-typing.md) supersedes the shared typing deferral. [0049](0049-telegram-mode-changes.md) supersedes the deferral of conversion. [0048](0048-fresh-telegram-topics.md) supersedes the saved-session prerequisite for explicit initial connection only. For shared Telegram registrations only, supersedes conflicting ownership, publication, upload and switch rules in [0033](0033-session-architecture-and-authority.md), [0035](0035-publication-and-interaction.md), [0036](0036-content-integrity-and-file-exchange.md), [0038](0038-telegram-identity-policy-and-ownership.md) and [0043](0043-session-switch-continuity.md).
 
 ## Context
 

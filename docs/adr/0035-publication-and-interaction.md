@@ -1,6 +1,6 @@
 # 0035: Publication and interaction
 
-**Status:** Accepted, amended for bounded GitHub receipt feedback and session-wide activity. The session activity decision below supersedes contextual activity in [0024](0024-telegram-activity-indicators.md) and later Discord/Slack behavior. For shared Telegram bots, [0047](0047-shared-telegram-topics.md) takes precedence.
+**Status:** Accepted, amended for bounded GitHub receipt feedback and session-wide activity. The session activity decision below supersedes contextual activity in [0024](0024-telegram-activity-indicators.md) and later Discord/Slack behavior. For shared Telegram bots, [0047](0047-shared-telegram-topics.md) and [0054](0054-telegram-shared-topic-typing.md) take precedence.
 
 ## Context
 
@@ -18,7 +18,7 @@ Receipt feedback is native, authority-fenced and independent of publication retr
 
 Session activity follows Pi's native execution: set transient working state at `agent_start` and clear it at `agent_settled`, not at intermediate `agent_end`, delivery or publication. Retry, automatic compaction and queued continuations remain part of the same execution. Reconcile from live authority when a provider becomes ready or policy changes. Pause and loss of authority stop the affected indicator; a session switch never transfers working state.
 
-- [Telegram](../telegram.md#activity-indicators) refreshes native typing only for one explicitly confirmed authorized private recipient, with writes enabled and no private topic mode. Without a recipient it is off; old request grants do not authorize session-wide disclosure.
+- [Dedicated Telegram](../telegram.md#activity-indicators) refreshes native typing only for one explicitly confirmed authorized private recipient, with writes enabled and no private topic mode. Without a recipient it is off; old request grants do not authorize session-wide disclosure.
 - [Discord](../discord.md#data-and-activity) retains opt-in Gateway presence, independent of writes, without channel typing.
 - [Slack](../slack.md#publishing-and-files) no longer sends per-thread status. Slack requires a thread for that indicator and offers no suitable dynamic bot-wide status. Keep the existing app setup and accept legacy activity flags without effect.
 

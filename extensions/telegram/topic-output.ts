@@ -52,7 +52,8 @@ export function topicLink(verifiedUsername: string, topicId: number) {
   return 'https://t.me/' + verifiedUsername + '/' + topicId;
 }
 
-type Kind = 'send' | 'upload' | 'feedback' | 'typing' | 'rename';
+type WriteKind = 'send' | 'upload' | 'feedback' | 'rename';
+type Kind = WriteKind | 'typing';
 export class TopicPreflightError extends TelegramError {}
 export class TopicDeferred extends TopicPreflightError {}
 type Budget = { until: number; nextSend: number; nextCosmetic: number };
@@ -81,19 +82,19 @@ export class TopicBudget {
     if (remaining > 0) throw new TopicDeferred('rate_limited', true, Math.ceil(remaining / 1000));
   }
 
-  async reserve(kind: Kind, fence: () => boolean, signal?: AbortSignal) {
+  async reserve(kind: WriteKind, fence: () => boolean, signal?: AbortSignal) {
     for (let attempt = 0; ; attempt++) {
       const wait = await this.#store.mutateRuntime(() => {
         if (!fence()) throw new TelegramError('conflict', true);
         const budget = this.#read();
         const now = Date.now();
-        const cosmetic = kind === 'typing' || kind === 'rename';
+        const cosmetic = kind === 'rename';
         const remaining = (cosmetic ? budget.nextCosmetic : kind === 'feedback' ? 0 : budget.nextSend) - now;
         if (budget.until > now || remaining > 0) {
           if (budget.until <= now && !cosmetic && attempt < 3 && remaining <= 1000) return remaining;
           throw new TopicDeferred('rate_limited', true, Math.ceil(Math.max(budget.until - now, remaining) / 1000));
         }
-        // Activity and metadata can never take a send slot. Feedback does not post a message.
+        // Renaming cannot take a send slot. Feedback does not post a message.
         if (kind === 'send' || kind === 'upload') budget.nextSend = now + 1000;
         budget.nextCosmetic = now + 4000;
         this.#store.write(this.#key, budget, true);
@@ -141,7 +142,7 @@ export class TopicOutput {
       if (!this.#writer()) return false;
       const a = this.#accounts.topics.current(this.#scope);
       return !a.paused && a.writesEnabled && (kind !== 'upload' || a.uploadsEnabled) &&
-        (kind !== 'typing' || a.typingEnabled);
+        (kind !== 'typing' || (a.typingEnabled && !a.provisional));
     } catch { return false; }
   }
 
@@ -160,10 +161,22 @@ export class TopicOutput {
     }, signal);
   }
 
+  /** One pulse from the verified participant. The activity task owns cadence. */
+  typing(current: () => boolean, signal: AbortSignal) {
+    const { botId, chatId, topicId } = this.#scope;
+    return this.#run('typing', client => client.typing({ botId, chatId, topicId }, signal), signal, current);
+  }
+
   /** Caller owns the durable intent, exact target and outcome. Submit one native operation, never retry it. */
-  async run<T>(kind: Kind, submit: (client: TelegramClient, fence: () => boolean) => Promise<T>, signal?: AbortSignal) {
+  run<T>(kind: WriteKind, submit: (client: TelegramClient, fence: () => boolean) => Promise<T>, signal?: AbortSignal) {
+    return this.#run(kind, submit, signal);
+  }
+
+  async #run<T>(kind: Kind, submit: (client: TelegramClient, fence: () => boolean) => Promise<T>,
+    signal?: AbortSignal, activityCurrent?: () => boolean) {
     let open = true;
-    const fence = () => open && !signal?.aborted && this.fence(kind);
+    const fence = () => open && !signal?.aborted && this.fence(kind) &&
+      (kind !== 'typing' || activityCurrent?.() === true);
     const { botId, generation } = this.#scope;
     let submitted = false;
     // sharedClient turns a denied transport fence into a generic conflict.
@@ -172,9 +185,8 @@ export class TopicOutput {
     try {
       if (!fence()) throw new TelegramError('conflict', true);
       this.#budget.check();
-      // Collapse best-effort work before even spending verification calls.
-      const cosmetic = kind === 'rename' || kind === 'typing';
-      if (cosmetic) await this.#budget.reserve(kind, fence, signal);
+      // Collapse rename work before even spending verification calls.
+      if (kind === 'rename') await this.#budget.reserve(kind, fence, signal);
       const client = this.#accounts.sharedClient(botId, generation, () => {
         try { this.#budget.check(); }
         catch (error) {
@@ -185,11 +197,15 @@ export class TopicOutput {
         denied = new TopicPreflightError('conflict', true);
         return false;
       });
-      const me = await client.getMe(signal);
-      if (!fence() || me.botId !== botId || !me.hasTopicsEnabled || (await client.getWebhookInfo(signal)).active) {
-        throw new TelegramError('conflict', true);
+      // Typing reuses the verified participant; its dispatch still checks the
+      // current activity, assignment, generation and shared cooldown.
+      if (kind !== 'typing') {
+        const me = await client.getMe(signal);
+        if (!fence() || me.botId !== botId || !me.hasTopicsEnabled || (await client.getWebhookInfo(signal)).active) {
+          throw new TelegramError('conflict', true);
+        }
+        if (kind !== 'rename') await this.#budget.reserve(kind, fence, signal);
       }
-      if (!cosmetic) await this.#budget.reserve(kind, fence, signal);
       if (!fence()) throw new TelegramError('conflict', true);
       submitted = true;
       const result = await submit(client, fence);

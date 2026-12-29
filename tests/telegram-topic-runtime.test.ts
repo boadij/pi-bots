@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { setTimeout as delay } from "node:timers/promises";
+import timers, { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -9,6 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { statusDetails, typingScopeLabel } from "../extensions/presentation.ts";
+import { telegramSettings } from "../extensions/telegram/settings.ts";
 import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.ts";
 import { resolveTelegramDestination } from "../extensions/telegram/model.ts";
 import { digest, isTelegramRecord } from "../extensions/core/model.ts";
@@ -19,7 +21,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  telegramFeedback, startTelegram, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  telegramError, telegramFeedback, startTelegram, reconcileTelegramActivity, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -247,7 +249,8 @@ test("shared runtime drains a private file and a racing button through the sessi
 });
 
 async function linkedSession(t: TestContext, create: (body: Record<string, unknown>) => Response,
-  avatar?: (method: string, init?: RequestInit) => Promise<Response>, polling?: (credential: string, signal: AbortSignal) => Promise<Response>) {
+  avatar?: (method: string, init?: RequestInit) => Promise<Response>, polling?: (credential: string, signal: AbortSignal) => Promise<Response>,
+  action?: (init: RequestInit) => Promise<Response>) {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-local-"));
   const id = "local";
   const file = join(dir, "session.jsonl");
@@ -255,12 +258,13 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   save(id);
   let requests = 0;
   let username = "test_bot";
-  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, async (input, init) => {
+  const transport: typeof fetch = async (input, init) => {
     requests++;
     const [, credential, method] = new URL(String(input)).pathname.split("/");
     const id = Number(credential.slice(3).split(":")[0]);
     if (avatar && (method === "getUserProfilePhotos" || method === "setMyProfilePhoto")) return avatar(method, init);
     if (method === "createForumTopic") return create(JSON.parse(String(init?.body)));
+    if (method === "sendChatAction" && action) return action(init!);
     if (method === "getUpdates") {
       const signal = init!.signal!;
       if (polling) return polling(credential, signal);
@@ -270,7 +274,8 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
     if (method !== "getMe") throw new Error("Unexpected Telegram method");
     return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username,
       has_topics_enabled: true, can_join_groups: true, can_read_all_group_messages: false } });
-  });
+  };
+  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, transport);
   const b = { id, file, coordinator, ctx: { cwd: dir, hasUI: true, sessionManager: { getSessionName: () => "Work", getSessionId: () => id, getSessionFile: () => file } },
     life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map() } as unknown as SessionRuntime;
   coordinator.current = b;
@@ -293,7 +298,7 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   const scope = await topics.activate(target, transition, link);
   await coordinator.claimWriter(b);
   await coordinator.projectTopic(b, scope);
-  return { b, dir, id, save, coordinator, topics, scope, requests: () => requests,
+  return { b, dir, id, save, coordinator, topics, scope, transport, requests: () => requests,
     rename: (handle: string) => { username = handle; } };
 }
 
@@ -332,6 +337,181 @@ async function readyOutput(t: TestContext) {
   await b.telegram.run!.avatarTask;
   return fixture;
 }
+
+test("shared typing settings persist only on the exact assignment and disable without confirmation", async t => {
+  const { b, coordinator, topics, scope } = await readyOutput(t);
+  const notices: string[] = [];
+  Object.assign(b.ctx.ui ??= {} as typeof b.ctx.ui, { notify: (message: string) => notices.push(message) });
+  const settings = async (...choices: string[]) =>
+    telegramSettings(async () => choices.shift(), b, b.life.signal);
+  const binding = () => b.state!.telegram!;
+  const current = () => topics.current(coordinator.topicScope(b));
+  assert.equal(typingScopeLabel(binding().config, true), "Off");
+  await settings("710", "typing", "enable");
+  assert.deepEqual(notices, []);
+  assert.equal(current().typingEnabled, true);
+  assert.equal(typingScopeLabel(binding().config, true), "Entire session");
+  assert.equal(binding().config.activityChatId, "42");
+
+  await editTelegramTopic(b, coordinator.topicScope(b), { paused: true, writesEnabled: false }, b.life.signal);
+  assert.equal(current().typingEnabled, true);
+  const reopened = b.coordinator.registry().topics.forSession({ sessionId: b.id, sessionFile: b.file! })!;
+  assert.equal(reopened.assignmentId, scope.assignmentId);
+  b.topicAuthority = undefined;
+  b.state = await b.inbox.loadState();
+  await coordinator.repairTopic(b);
+  assert.deepEqual(coordinator.topicScope(b), reopened);
+  assert.equal(typingScopeLabel(binding().config, false), "Inactive");
+  assert.equal(current().writesEnabled, false);
+  await assert.rejects(editTelegramTopic(b, scope, { typingEnabled: false }, b.life.signal));
+  await settings("710", "typing");
+  assert.deepEqual(notices, []);
+  assert.equal(current().typingEnabled, false);
+  assert.equal(binding().config.activityChatId, undefined);
+  assert.equal(current().writesEnabled, false);
+});
+
+test("Shared activity serializes each topic independently through cancellation and sibling flood cooldown", async t => {
+  const calls: { topic: number; signal: AbortSignal }[] = [];
+  const firstPulse = deferred<Response>();
+  const ok = () => Response.json({ ok: true, result: true });
+  const { b, coordinator, dir, topics, scope, transport } = await linkedSession(t, () => assert.fail(),
+    async () => Response.json({ ok: true, result: { total_count: 1, photos: [[{}]] } }), undefined, async init => {
+      const body = JSON.parse(String(init.body));
+      assert.deepEqual(body, { chat_id: 42, message_thread_id: body.message_thread_id, action: "typing" });
+      calls.push({ topic: body.message_thread_id, signal: init.signal! });
+      if (body.message_thread_id === 101 && calls.filter(call => call.topic === 101).length === 1) return firstPulse.promise;
+      if (body.message_thread_id === 102 && calls.filter(call => call.topic === 102).length === 2) {
+        return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }, { status: 429 });
+      }
+      return ok();
+    });
+  await coordinator.projectTopic(b, await topics.update(scope, { typingEnabled: true }, () => true));
+
+  const id = "sibling";
+  const file = join(dir, id + ".jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
+  const siblingCoordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => assert.fail(), transport);
+  const sibling = { ...b, id, file, coordinator: siblingCoordinator, life: new AbortController(), telegram: {}, holds: new Map(),
+    state: undefined, writer: undefined, inbox: new Inbox(dir, id, file),
+    ctx: { ...b.ctx, sessionManager: { ...b.ctx.sessionManager, getSessionId: () => id, getSessionFile: () => file } },
+  } as SessionRuntime;
+  siblingCoordinator.current = sibling;
+  t.after(async () => { await settleTelegram(sibling); await sibling.writer?.close(); });
+  const target = topics.snapshot("710");
+  const transition = { session: { sessionId: id, sessionFile: file }, fence: () => true };
+  const link = await topics.prepare(target, transition, id, { verify: async () => {}, create: async () => ({ topicId: 102 }) });
+  const siblingScope = await topics.activate(target, transition, link);
+  await siblingCoordinator.claimWriter(sibling);
+  await siblingCoordinator.projectTopic(sibling, await topics.update(siblingScope, { typingEnabled: true }, transition.fence));
+
+  let now = 0;
+  const epoch = Date.now();
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(Date, "now", () => epoch + now);
+  const timersPending: { due: number; release: () => void }[] = [];
+  const originalWait = timers.setTimeout;
+  t.mock.method(timers, "setTimeout", (ms: number, value: undefined, options?: { signal?: AbortSignal; ref?: boolean }) => {
+    if (options?.ref !== false) return originalWait(ms, value, options);
+    const signal = options.signal!;
+    return new Promise<void>((resolve, reject) => {
+      const cancel = () => reject(signal.reason);
+      if (signal.aborted) return cancel();
+      signal.addEventListener("abort", cancel, { once: true });
+      timersPending.push({ due: now + ms, release: () => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      } });
+    });
+  });
+  const observed = async (check: () => boolean) => {
+    for (let turn = 0; turn < 2_000; turn++) {
+      if (check()) return;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    assert.fail("Expected activity transition was not observed");
+  };
+  const scheduled = (count: number) => observed(() => timersPending.length >= count);
+  const advance = (ms: number) => {
+    now += ms;
+    for (const wait of timersPending) if (wait.due <= now) wait.release();
+  };
+  for (const runtime of [b, sibling]) {
+    runtime.working = true;
+    runtime.coordinator.reconcile = async () => {};
+    runtime.coordinator.status = () => {};
+    runtime.coordinator.schedulePump = () => {};
+    startTelegram(runtime);
+  }
+  try {
+    await scheduled(2);
+    b.github ??= {} as SessionRuntime["github"];
+    telegramError(b, new TelegramError("unavailable"), "retrying");
+    const verifyTypingStatus = () => {
+      const status = statusDetails(b);
+      assert.match(status, /Telegram: reconnecting/);
+      assert.match(status, /Typing indicator scope: Entire session/);
+    };
+    verifyTypingStatus();
+    advance(1000);
+    await scheduled(3);
+    await observed(() => calls.length === 2);
+    assert.deepEqual(calls.map(call => call.topic).sort(), [101, 102]);
+
+    b.working = false;
+    reconcileTelegramActivity(b);
+    assert.ok(calls.find(call => call.topic === 101)?.signal.aborted);
+    verifyTypingStatus();
+    let typing: string | undefined;
+    const choices = ["710"];
+    Object.assign(b.ctx.ui ??= {} as typeof b.ctx.ui, { notify: (message: string) => assert.fail(message) });
+    await telegramSettings(async (_ctx, _signal, _title, rows) => {
+      typing ??= rows.find(row => row.id === "typing")?.value;
+      return choices.shift();
+    }, b, b.life.signal);
+    assert.equal(typing, "Entire session");
+    b.working = true;
+    reconcileTelegramActivity(b);
+    advance(4000);
+    await scheduled(4);
+    assert.equal(calls.filter(call => call.topic === 101).length, 1, "successor waits for old transport settlement");
+    assert.equal(calls.filter(call => call.topic === 102).length, 2, "sibling kept refreshing");
+
+    firstPulse.resolve(ok());
+    await scheduled(5);
+    assert.equal(calls.length, 3, "sibling flood cooldown blocks the overdue successor before dispatch");
+    assert.deepEqual(timersPending.slice(3).map(wait => wait.due - now), [7000, 7000]);
+    advance(6999);
+    assert.equal(calls.length, 3);
+    advance(1);
+    await scheduled(7);
+    assert.deepEqual(calls.slice(3).map(call => call.topic).sort(), [101, 102]);
+
+    const edit = (changes: Parameters<typeof editTelegramTopic>[2]) =>
+      editTelegramTopic(sibling, siblingCoordinator.topicScope(sibling), changes, sibling.life.signal);
+    const paused = sibling.telegram.activity;
+    assert.ok(paused);
+    assert.ok(await edit({ paused: true }));
+    assert.ok(paused.controller.signal.aborted);
+    assert.equal(sibling.telegram.activity, undefined);
+    assert.ok(await edit({ paused: false }));
+    await scheduled(8);
+    assert.ok(sibling.telegram.activity, "ready again during the same execution");
+    assert.ok(await edit({ writesEnabled: false }));
+    await observed(() => !!sibling.telegram.run?.ready);
+    assert.equal(sibling.telegram.activity, undefined);
+    const staleTask = b.telegram.run!.typingTask;
+    await topics.update(coordinator.topicScope(b), { typingEnabled: false }, () => true);
+    advance(4000);
+    await staleTask;
+    assert.equal(b.telegram.activity, undefined);
+    assert.equal(calls.length, 5, "a stale opt-in projection cannot dispatch");
+  } finally {
+    firstPulse.resolve(ok());
+    await Promise.all([settleTelegram(b), settleTelegram(sibling)]);
+    await sibling.writer?.close();
+  }
+});
 
 test("shared publication distinguishes preflight, local cooldown and native outcomes without retry", { timeout: 15000 }, async t => {
   const { b, coordinator, dir } = await readyOutput(t);
@@ -833,6 +1013,8 @@ test("manual replacement requires UI and current authority; cold repair sees onl
     assert.equal(coordinator.topicScope(b).topicId, 101);
     return Response.json({ ok: true, result: { ...body, message_thread_id: 202 } });
   });
+  await editTelegramTopic(b, scope, { typingEnabled: true }, b.life.signal);
+  const optedIn = coordinator.topicScope(b);
   const snapshot = topics.snapshot("710");
   const replace = () => replaceTelegramTopic(b, snapshot, snapshot.links[0], b.life.signal);
   Object.assign(b.ctx, { hasUI: false });
@@ -845,13 +1027,14 @@ test("manual replacement requires UI and current authority; cold repair sees onl
   const projection = t.mock.method(coordinator, "projectTopic", async () => { throw new Error("interrupted"); });
   await assert.rejects(replace(), /interrupted/);
   projection.mock.restore();
-  assert.throws(() => topics.current(scope));
+  assert.throws(() => topics.current(optedIn));
   assert.equal((await b.inbox.peekState())!.telegram!.config.privateTopicId, 101);
   b.topicAuthority = undefined;
   await coordinator.repairTopic(b);
   assert.equal(coordinator.topicScope(b).topicId, 202);
   assert.equal(b.state?.telegram?.active, true);
   assert.notEqual(b.state?.telegram?.config.assignmentId, scope.assignmentId);
+  assert.equal(typingScopeLabel(b.state!.telegram!.config, true), "Off");
   await assert.rejects(replace());
   assert.equal(creates, 1);
 });
