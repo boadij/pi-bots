@@ -22,7 +22,7 @@ import { promptSecret, promptText, waitForTelegram, selectSettingsAction, type S
 import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramPolicy, telegramReady, assignedTelegram,
-  linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
+  linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, reconcileRemovedTelegram, removeTelegram,
   activateTelegram, setTelegramAvatar, topicAvatarAction, connectTelegramTopic, replaceTelegramTopic, telegramTopicTitle, setupTelegramTopic,
   editTelegramTopic, disconnectTelegramTopic, disconnectLocalTelegramTopic, abandonTelegramTopic, renameTelegramTopic,
 } from "./runtime.ts";
@@ -598,15 +598,29 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     guard();
     return executeTelegramMode(b, preview, signal, recovery);
   };
+  const removeRow: SettingsRow = { id: "remove", label: "Remove from Pi Bots", description: "All sessions. Local token and settings only." };
+  const removeBot = async (botId: string) => {
+    const preview = accounts.removalSnapshot(botId);
+    const name = preview.username ? "@" + preview.username : "bot " + botId;
+    if (!await confirm("Remove " + name + " from Pi Bots?",
+      "Disconnect " + preview.count + (preview.count === 1 ? " session" : " sessions") + " including paused/offline. Delete local token and settings. " +
+      "Telegram bot & settings (incl. Threaded Mode), topics, messages & Pi history stay. Waiting work won’t transfer. Submitted requests may finish." +
+      (preview.uncertain ? " Check uncertain changes in Telegram." : ""))) return false;
+    if (!await removeTelegram(b, botId, preview, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
+    ctx.ui.notify("Removed " + name + " from Pi Bots.", "info");
+    return true;
+  };
   const finishMode = async (account: TelegramAccount) => {
     const lock = accounts.staleLocks().find(l => l.name === "runtime-" + account.botId);
-    if (!lock) {
-      await changeMode(account.botId, account.mode ?? "dedicated", true);
-      return;
-    }
-    if (await choose("@" + account.username, [
-      { id: "release", label: "Recover bot lock", description: "A mode change is pending. Only release after verifying the operation has stopped." },
-    ])) await recoverLock(lock);
+    const action = await choose("@" + account.username, [
+      lock ? { id: "release", label: "Recover bot lock", description: "A mode change is pending. Only release after verifying the operation has stopped." } :
+        { id: "review-mode", label: "Review mode change", value: account.mode === "shared" ? "Dedicated" : "Shared",
+          description: "Verify Telegram settings and continue the interrupted change. Normal operations are suspended." },
+      removeRow,
+    ]);
+    if (action === "remove") await removeBot(account.botId);
+    if (action === "release" && lock) await recoverLock(lock);
+    if (action === "review-mode") await changeMode(account.botId, account.mode ?? "dedicated", true);
   };
   const sharedMenu = async (account: RegisteredTelegramAccount, added = false) => {
     const { botId } = account;
@@ -699,7 +713,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (!local) rows.push(modeRow("shared"));
       if (lock) rows.push({ id: "release", label: "Recover receiver lock", description: "Bot-wide. Only if the receiver has stopped." });
       else if (!unresolved && !snapshot.links.some(l => l.assignment)) rows.push({ id: "replace", label: "Replace bot token", description: "Bot-wide. Reconnect sessions individually. Old waiting work won’t transfer." });
-      if (!local && !snapshot.links.length && !snapshot.attempts.length && !lock) rows.push({ id: "remove", label: "Remove from Pi Bots" });
+      rows.push(removeRow);
       const action = added && !local && !operator ? "setup" : await choose("Shared · @" + account.username + (local ? " · Verify token" : ""), rows, selected);
       added = false;
       if (!action) return;
@@ -729,10 +743,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         }
         if (action === "release" && lock) await recoverLock(lock);
         if (action === "replace" && await importAccount("agent", account, undefined, "shared")) return;
-        if (action === "remove" && await confirm("Remove " + name + "?", "Remove its local registration, not the Telegram bot or history.")) {
-          accounts.remove(botId);
-          return;
-        }
+        if (action === "remove" && await removeBot(botId)) return;
         if (action === "abandon" && pending && await confirm("Abandon topic creation?",
           "The topic may already exist in Telegram. End recovery for this attempt and keep local evidence. " +
           "No replacement or replay. Connecting later may create a duplicate.")) {
@@ -827,8 +838,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       }
       guard();
       const reservation = snapshot ? snapshot.reservation : accounts.reservation(botId);
-      let removal: ReturnType<TelegramAccounts["removalSnapshot"]> | undefined;
-      try { removal = accounts.removalSnapshot(botId); } catch { /* Invalid storage remains fail-closed. */ }
+      if (!account && !reservation) return;
       const state = currentBinding(botId, reservation);
       const lock = accounts.staleLocks().find(l => l.name === "runtime-" + botId);
       const blocked = !!lock && !(state && b.telegram.run);
@@ -868,7 +878,6 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         }
         if (!lock) rows.push({ id: "replace", label: "Replace bot token", description: "Verify a new token for this same Telegram bot." });
         if (snapshot) rows.push({ id: "disconnect", label: "Disconnect bot", description: "Stop listening; keep the registered bot and history." });
-        rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Disconnect and remove the local token and settings, not the Telegram bot or history." });
       } else if (snapshot && account && !account.needsAttention) {
         rows.push({ id: "use", label: sameSession(reservation) ? "Finish setup" : reservation ? "Move to this session" : "Connect bot",
           description: reservation ? "The previous session keeps its history." : undefined });
@@ -891,7 +900,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         if (!account && reservation && !state) rows.push({ id: "repair", label: "Recover incomplete connection" });
       }
       if (!outgoing && moved && !sameSession(reservation)) rows.push({ id: "disconnect", label: "Remove old session connection", description: "Remove only this session's old connection." });
-      if (!outgoing && !blocked && (!state || !account || account.needsAttention)) rows.push({ id: "remove", label: "Remove from Pi Bots", description: "Remove the local token and settings, not the Telegram bot or history." });
+      if (!outgoing) rows.push(removeRow);
       const action = await choose(outgoing ? title + " › Outgoing messages & feedback" : title, rows, selected);
       if (!action) {
         if (outgoing) { outgoing = false; selected = "outgoing"; continue; }
@@ -963,18 +972,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (!await unbindTelegram(b, signal, snapshot)) throw new ConfigError("Could not disconnect the bot. Reopen settings and retry.");
           return;
         }
-        if (action === "remove") {
-          if (!removal) throw new ConfigError("Cannot verify the local registration. Check storage before retrying.");
-          const assignment = removal.reservation;
-          const elsewhere = assignment && !sameSession(assignment);
-          if (await confirm("Remove " + name + " from Pi Bots?", (elsewhere ?
-            "Disconnect the bot from its assigned session. " :
-            state ? "Stop listening and disconnect from this session. " : "") + "Remove the local token and bot settings; the Telegram bot and history stay intact.")) {
-            if (!await removeTelegram(b, botId, removal, signal)) throw new ConfigError("Removal was not completed. Reopen settings and retry.");
-            ctx.ui.notify("Removed " + name + " from Pi Bots.", "info");
-            return;
-          }
-        }
+        if (action === "remove" && await removeBot(botId)) return;
         if (action === "repair" && reservation) {
           if (await assignedTelegram(b, botId, reservation)) throw new ConfigError("The saved assignment still exists. Import its bot token or disconnect the original session.");
           if (await confirm("Release incomplete assignment?", "No matching saved binding was found. Confirm the original operation has stopped.")) {
@@ -989,14 +987,15 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   for (;;) {
     if (signal.aborted || !b.coordinator.bound(b) || b.blocked) return;
     try {
+      if (!await reconcileRemovedTelegram(b)) throw new ConfigError("Reopen this session to finish disconnecting the removed bot.");
+      guard();
       let all: TelegramAccount[] = [];
       try { all = accounts.list(); }
       catch (error) { report(error); }
       const registered = all.filter(account => account.role === "agent");
       const reservations = accounts.reservations();
       const locks = accounts.staleLocks();
-      const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId),
-        ...(hasTelegram(b.state) ? [b.state.telegram.config.botId] : [])])];
+      const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId)])];
       const rows = await Promise.all(ids.map(async botId => {
         const account = registered.find(a => a.botId === botId);
         if (account?.modePending) return { id: botId, rank: b.state?.telegram?.config.botId === botId ? 0 : 1,

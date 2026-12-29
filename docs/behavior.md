@@ -23,7 +23,7 @@ Independent sessions may use the same working directory. Opening the same transc
 
 A [shared Telegram bot](telegram.md#shared-private-topics) can accept additional session connections while another session polls. One receiver stages updates outside the session inboxes. Only the owning session can admit them, acquire files and deliver to Pi. Staging neither starts Pi nor proves delivery. [Replacing a shared Telegram token](telegram.md#replace-a-shared-bot-token) requires disconnecting every assignment, including paused ones, and resolving or explicitly abandoning pending creation attempts. Reconnecting preserves verified topic links but does not replay the former assignment’s waiting messages.
 
-In the dedicated Telegram, Discord and Slack bot selectors, **Available** can include a bot assigned to a stopped session. The assignment remains until explicitly moved or disconnected. Availability is a local advisory observation, not a transfer or recovery check. A running session can show **In use** even when its bot is paused or offline.
+In the dedicated Telegram, Discord and Slack bot selectors, **Available** can include a bot assigned to a stopped session. The assignment remains until explicitly moved, disconnected or [removed across Telegram sessions](telegram.md#remove-a-bot-from-pi-bots). Availability is a local advisory observation, not a transfer or recovery check. A running session can show **In use** even when its bot is paused or offline.
 
 Connected providers share model context, **not separate confidentiality compartments**. Requests on one can influence later responses. Nothing is automatically forwarded; only an intentional [publication](#publishing-messages) sends a reply.
 

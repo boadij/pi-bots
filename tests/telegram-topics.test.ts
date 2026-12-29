@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -199,6 +199,39 @@ test('only fresh managed registration offers creator access; replay and ownershi
   assert.equal(verified.attempts.at(-1)?.challenge, undefined);
   assert.deepEqual(verified.links[0].retired, [paused.assignmentId]);
   await manager.close();
+});
+
+test('removal fences a sibling receiver, counts paused but not dormant links, and isolates reimport', async t => {
+  const { accounts, topics, other, target, connect, root } = await fixture(t);
+  const receiver = await other.openReceiver('100', target.generation);
+  const first = await connect(a, 42);
+  const stale = accounts.removalSnapshot('100');
+  const sibling = await connect(b, 43);
+  const paused = await topics.update(first, { paused: true, uploadsEnabled: true }, yes);
+  await assert.rejects(accounts.retireRegistration('100', stale), /changed/);
+  const both = accounts.removalSnapshot('100');
+  assert.equal(both.count, 2);
+  await topics.disconnect(sibling, yes);
+  await assert.rejects(accounts.retireRegistration('100', both), /changed/);
+  assert.ok(receiver.fence());
+  const current = accounts.removalSnapshot('100');
+  assert.equal(current.count, 1);
+  await accounts.retireRegistration('100', current);
+  assert.equal(receiver.fence(), false);
+  assert.throws(() => topics.current(paused));
+  assert.equal(topics.forSession(a.session), undefined);
+  assert.ok(other.retired('100', paused.assignmentId));
+  assert.ok(other.retired('100', sibling.assignmentId));
+  assert.deepEqual(other.list(), []);
+  const archive = readFileSync(join(root, readdirSync(root).find(n => n.startsWith('retired-'))!), 'utf8');
+  assert.doesNotMatch(archive, /fixture|operator|Enabled|Token/);
+  assert.ok(other.staleLocks().some(l => l.name === 'runtime-100'));
+  await receiver.close();
+  await accounts.importToken('100:fixture', { mode: 'shared' });
+  assert.equal(topics.snapshot('100').operator, undefined);
+  assert.deepEqual(topics.snapshot('100').links, []);
+  assert.notEqual(topics.snapshot('100').registrationId, target.registrationId);
+  await assert.rejects(accounts.retireRegistration('100', current), /changed/);
 });
 
 test('one receiver survives independent claims, pause, disconnect, replacement and dormant reuse', async t => {
@@ -641,7 +674,7 @@ test('mode changes freeze both authorities, restore only operator access and reu
     chats: { '20': since }, senders: { '20': since } });
   await assert.rejects(accounts.open('100', binding.reservation), /Threaded Mode/);
   assert.throws(() => topics.snapshot('100'));
-  assert.throws(() => accounts.remove('100'), /history/);
+  assert.equal(accounts.removalSnapshot('100').count, 1);
   await accounts.importToken('100:rotated', { replaceBotId: '100' });
   const back = await accounts.beginMode(accounts.modeSnapshot('100'), options);
   await back.confirm();
@@ -693,9 +726,39 @@ test('idle conversion stays idle, never steals a session, and cancellation resto
   await activate.finish();
   await activate.close();
   assert.deepEqual(accounts.topics.snapshot('100').links, []);
-  accounts.remove('100');
+  const preview = accounts.removalSnapshot('100');
+  assert.equal(preview.count, 0);
+  await accounts.retireRegistration('100', preview);
   assert.deepEqual(accounts.list(), []);
   assert.throws(() => readFileSync(join(root, 'config-100')));
+});
+
+test('converted dedicated removal archives dormant history without transferring old mailbox work on reimport', async t => {
+  const { accounts, topics, connect, mailbox, register } = await fixture(t);
+  const scope = await connect(a, 42);
+  const before = topics.snapshot('100');
+  const old = mailboxScope(before, before.links[0]);
+  const event = { update_id: 1, message: { message_id: 1, chat: { id: 20, type: 'private' },
+    from: { id: 20, is_bot: false }, is_topic_message: true, message_thread_id: 42, text: 'Work' } };
+  await topics.withAuthority(scope, () => assert.equal(mailbox.stage(old, event, yes), 'staged'));
+  await topics.disconnect(scope, yes);
+  const op = await accounts.beginMode(accounts.modeSnapshot('100'), { paused: false, operatorId: '20', fence: yes });
+  await op.confirm();
+  await op.finish();
+  await op.close();
+  const preview = accounts.removalSnapshot('100');
+  assert.equal(preview.count, 0);
+  await accounts.retireRegistration('100', preview);
+  assert.ok(accounts.retired('100', scope.assignmentId));
+  const fresh = await register('100');
+  const next = await topics.activate(fresh, a, await topics.prepare(fresh, a, 'New', provision(42)));
+  const current = topics.snapshot('100');
+  const address = mailboxScope(current, current.links[0]);
+  await topics.withAuthority(next, () => {
+    assert.equal(mailbox.stage(address, event, yes), 'duplicate');
+    assert.equal(mailbox.count(address), 0);
+    assert.equal(mailbox.count(old), 1);
+  });
 });
 
 test('mode changes refuse stale previews, foreign and sibling owners and pending creations', async t => {
@@ -739,6 +802,43 @@ test('uncertain mode provisioning survives restart without another creation; exa
   await resume.close();
   assert.equal(accounts.topics.forSession(options.session)?.topicId, 24);
   assert.equal(accounts.reservation('101'), undefined);
+});
+
+test('removal retires uncertain mode work and cold cleanup verifies every remaining file', async t => {
+  const { accounts, dir, root, other } = await fixture(t);
+  const options = saved(dir);
+  await accounts.importToken('101:agent');
+  const owner = { ...options.session, assignmentId: randomUUID() };
+  accounts.reserve('101', owner);
+  const op = await accounts.beginMode(accounts.modeSnapshot('101'), options);
+  await op.confirm();
+  await assert.rejects(op.prepare('New', { ...provision(24), async create() { throw new Error('lost'); } }), /lost/);
+  const attempt = accounts.modeSnapshot('101').pending!.prepared!.attempts[0].attemptId;
+  const code = await op.recover(attempt, 'challenge');
+  const preview = accounts.removalSnapshot('101');
+  assert.equal(preview.count, 1);
+  assert.ok(preview.uncertain);
+  const remove = BotRegistry.prototype.delete;
+  const interrupted = t.mock.method(BotRegistry.prototype, 'delete', function (this: BotRegistry, name: string) {
+    remove.call(this, name);
+    if (name === 'owner-101') throw new Error('interrupted');
+  });
+  await assert.rejects(other.retireRegistration('101', preview), /interrupted/);
+  interrupted.mock.restore();
+  assert.equal(op.fence(), false);
+  await op.close();
+  const evidence = readFileSync(join(root, 'account-101'), 'utf8');
+  assert.ok(evidence.includes(attempt));
+  assert.ok(typeof code === 'string' && !evidence.includes(code));
+  assert.doesNotMatch(evidence, /101:agent|operatorId|writesEnabled/);
+  const file = join(root, 'config-101');
+  const config = readFileSync(file, 'utf8');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(config), revision: randomUUID() }));
+  assert.throws(() => other.list(), /Restore/);
+  writeFileSync(file, config);
+  assert.deepEqual(other.list().map(a => a.botId), ['100']);
+  assert.ok(other.retired('101', owner.assignmentId));
+  assert.throws(() => readFileSync(file), { code: 'ENOENT' });
 });
 
 test('only an exact committed prefix can resume after interruption at each registry write', async t => {

@@ -105,8 +105,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       await coordinator.serialized(() => deliver(b, startup));
     }
     if (!coordinator.bound(b)) return;
-    if (b.state?.telegram && b.telegram.movedAssignment !== b.state.telegram.config.assignmentId &&
-        observeTelegramMove(b, { projection: true })) coordinator.status(b);
+    if (b.state?.telegram && observeTelegramMove(b, { projection: true })) coordinator.status(b);
     return configurationNotice(b, ctx, startup && (r => matchesStartup(r, startup)));
   });
 

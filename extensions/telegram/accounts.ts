@@ -5,6 +5,7 @@ import {
   type BotLockInfo as TelegramLockInfo, type BotOwner as TelegramOwner,
   nonce, ownerOf, sameAssignment, sameBinding, sameCredential, storageError,
 } from '../core/bot-ownership.ts';
+import { archives, commitRemoval, finishRemoval, previewRemoval, removalStorageError, retiredAssignment } from './retirement.ts';
 import { TelegramMailbox } from './mailbox.ts';
 import { TelegramTopics, mailboxScope, validateTopics, type TopicScope, type TopicProvisioner, type TopicState } from './topics.ts';
 import {
@@ -84,6 +85,7 @@ export class TelegramAccounts {
     let account;
     try { account = this.#store.read('account-' + botId, true); }
     catch (error) { if (orphan) return; throw error; }
+    requireMode(account?.retirement === undefined, 'Reopen Telegram settings to finish local removal.');
     requireMode(!account?.transition && !account?.transitionToken, 'Finish the Telegram mode change first.');
   }
 
@@ -281,6 +283,7 @@ export class TelegramAccounts {
     if (!positiveId(botId)) throw new Error('Invalid Telegram bot ID.');
     const value = this.#store.read('account-' + botId, true);
     if (!value) return undefined;
+    requireMode(value.retirement === undefined, 'Reopen Telegram settings to finish local removal.');
     if (!value.transition && Buffer.byteLength(JSON.stringify(value)) > 65536) throw storageError();
     const mode = value.mode === undefined ? 'dedicated' : value.mode;
     if (mode !== 'dedicated' && mode !== 'shared') throw storageError();
@@ -302,7 +305,7 @@ export class TelegramAccounts {
     if (transition && !inspect) throw new TelegramOwnershipError('Finish the Telegram mode change first.');
     if (transition) {
       if (mode === 'shared' ? transition.source.topics?.registrationId !== registrationId :
-          !policyInitialized || !!transition.source.configuration?.policy.assignmentFenced !== !!value.conversion) throw storageError();
+          !policyInitialized || !!transition.source.configuration?.policy.assignmentFenced !== (!!value.conversion || this.wasRemoved(botId))) throw storageError();
       remainingWrites(this.#store, transition);
     }
     const marker = value.conversion;
@@ -330,7 +333,7 @@ export class TelegramAccounts {
   #configuration(account: Credential): TelegramBotConfiguration | undefined {
     const value = this.#store.read('config-' + account.botId, true);
     if (!value && !account.policyInitialized) return undefined;
-    if (!validTelegramBotConfiguration(value) || value.policy.botId !== account.botId || !!value.policy.assignmentFenced !== !!account.conversion) throw storageError();
+    if (!validTelegramBotConfiguration(value) || value.policy.botId !== account.botId || !!value.policy.assignmentFenced !== (!!account.conversion || this.wasRemoved(account.botId))) throw storageError();
     return value;
   }
 
@@ -341,7 +344,7 @@ export class TelegramAccounts {
   }
 
   #defaults(botId: string): TelegramBotConfiguration {
-    return { revision: randomUUID(), policy: { botId, writesEnabled: true, senders: {}, chats: {} } };
+    return { revision: randomUUID(), policy: { botId, ...(this.wasRemoved(botId) && { assignmentFenced: true as const }), writesEnabled: true, senders: {}, chats: {} } };
   }
 
   // A crash before publishing a shared credential or after removing it can
@@ -402,7 +405,12 @@ export class TelegramAccounts {
   list(): TelegramAccount[] {
     this.#store.ensure();
     return readdirSync(this.#store.root).filter(name => name.startsWith('account-')).sort().flatMap(name => {
-      const credential = this.#credential(name.slice(8), true);
+      const botId = name.slice(8);
+      if (this.#store.read(name, true)?.retirement !== undefined) {
+        if (!positiveId(botId)) throw storageError();
+        this.#store.mutate(() => finishRemoval(this.#store, botId));
+      }
+      const credential = this.#credential(botId, true);
       return credential ? [publicAccount(credential)] : [];
     });
   }
@@ -414,6 +422,7 @@ export class TelegramAccounts {
     token = token.trim();
     if (!validToken(token)) throw new Error('Invalid Telegram bot token format.');
     this.#store.ensure();
+    const removed = readdirSync(this.#store.root).filter(n => n.startsWith('retired-'));
     const previous = options.replaceBotId === undefined ? undefined : this.#credential(options.replaceBotId);
     if (options.replaceBotId !== undefined && !previous) throw new Error('Telegram account to replace is not registered.');
     const identity = await new TelegramClient(token, this.#fetcher).getMe(options.signal);
@@ -423,6 +432,9 @@ export class TelegramAccounts {
     return this.#store.mutate(() => {
       if (options.signal?.aborted) throw new Error('Telegram registration cancelled.');
       const current = this.#credential(identity.botId);
+      if (!previous && archives(this.#store, identity.botId).some(r => !removed.includes('retired-' + identity.botId + '-' + r.id))) {
+        throw new TelegramOwnershipError('Telegram registration changed. Import the bot again.');
+      }
       if (!previous && current?.role === 'agent' && options.role !== 'manager') {
         throw new TelegramAlreadyRegistered(publicAccount(current));
       }
@@ -449,6 +461,7 @@ export class TelegramAccounts {
     this.#store.mutate(() => {
       const account = this.#credential(botId);
       if (account?.role !== 'agent' || account.mode === 'shared') throw new Error('Telegram agent account is not registered.');
+      if (this.retired(botId, expected.assignmentId)) throw new TelegramOwnershipError('This Telegram assignment was removed.');
       this.topics.prepareSlot(this.#store, expected);
       if (this.reservations().some(r => r.botId !== botId && r.reservation.sessionId === expected.sessionId)) {
         throw new TelegramOwnershipError('This session already has another bot assignment.');
@@ -576,6 +589,7 @@ export class TelegramAccounts {
     const next = ownerOf({ ...destination, assignmentId: assignmentId ?? randomUUID() });
     return this.#store.mutateRuntime(async () => {
       const account = this.#agent(botId);
+      if (assignmentId && this.retired(botId, assignmentId)) throw new TelegramOwnershipError('This Telegram assignment was removed.');
       const verifiedSetup = () => {
         if (!setup) return true;
         const manager = this.#credential(setup.managerId);
@@ -642,30 +656,61 @@ export class TelegramAccounts {
     }, signal);
   }
 
-  removalSnapshot(botId: string) {
+  wasRemoved(botId: string) {
+    if (!positiveId(botId)) throw storageError();
     this.#store.ensure();
-    const credential = this.#credential(botId);
-    if (credential?.mode === 'shared' || this.#store.read('topics-' + botId, true)) throw new TelegramOwnershipError('Review shared topic links before removal.');
-    return { generation: credential?.generation, role: credential?.role, reservation: this.reservation(botId) };
+    return this.#store.read('account-' + botId, true)?.retirement !== undefined || archives(this.#store, botId).length > 0;
   }
 
-  /** Revoke the confirmed registration and assignment together; local detachment must precede credential deletion. */
-  async removeRegistration(botId: string, observed: ReturnType<TelegramAccounts['removalSnapshot']>,
-    detach: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
-    return this.#store.mutateRuntime(async () => {
-      const actual = this.removalSnapshot(botId);
-      if (actual.generation !== observed.generation || actual.role !== observed.role ||
-          !sameAssignment(actual.reservation, observed.reservation)) {
-        throw new TelegramOwnershipError('Telegram registration or assignment changed. Select the bot again.');
+  retired(botId: string, assignmentId: string) {
+    if (!positiveId(botId) || !nonce(assignmentId)) throw storageError();
+    this.#store.ensure();
+    return retiredAssignment(this.#store, botId, assignmentId);
+  }
+
+  #previewRemoval(botId: string) {
+    try { return this.#inspectRemoval(botId); }
+    catch (error) {
+      if (error instanceof TelegramOwnershipError) throw error;
+      throw removalStorageError();
+    }
+  }
+
+  #inspectRemoval(botId: string) {
+    this.#store.ensure();
+    const account = this.#credential(botId, true);
+    const reservation = this.reservation(botId);
+    if (account?.role === 'manager') throw new TelegramOwnershipError('Remove creation accounts in the creation account settings.');
+    if (!account && !reservation) throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
+    const source = account?.transition?.source;
+    let topics = source?.topics && topicState(source.topics);
+    if (!source) {
+      if (account?.mode === 'shared' || account?.conversion) {
+        const value = this.#store.read('topics-' + botId, true);
+        validateTopics(value, botId);
+        if (account.mode === 'shared' && (reservation || value.registrationId !== account.registrationId)) throw storageError();
+        topics = value;
+      } else if (this.#store.read('topics-' + botId, true)) throw storageError();
+      if (account?.mode === 'dedicated') this.#configuration(account);
+      if (!account) {
+        const config = this.#store.read('config-' + botId, true);
+        if (config && (!validTelegramBotConfiguration(config) || config.policy.botId !== botId)) throw storageError();
       }
-      if (actual.role === 'manager') throw new TelegramOwnershipError('Remove creation accounts in the creation account settings.');
-      this.#idle(botId, 'agent');
-      if (!await detach()) return false;
-      // Do not yield or honor cancellation between the committed detachment and registry cleanup.
-      if (actual.reservation) this.#store.delete('owner-' + botId);
-      if (actual.generation) this.#store.delete('account-' + botId);
-      this.#store.removeConfiguration(botId);
-      return true;
+    }
+    return previewRemoval(this.#store, botId, account, source ? source.reservation : reservation, topics);
+  }
+
+  removalSnapshot(botId: string) {
+    return this.#previewRemoval(botId).snapshot;
+  }
+
+  async retireRegistration(botId: string, observed: ReturnType<TelegramAccounts['removalSnapshot']>, signal?: AbortSignal) {
+    await this.#store.mutateRuntime(() => {
+      const current = this.#previewRemoval(botId);
+      if (!samePersistedValue(current.snapshot, observed)) {
+        throw new TelegramOwnershipError('Telegram registration or assignment changed. Check the removal preview again.');
+      }
+      commitRemoval(this.#store, current);
     }, signal);
   }
 
@@ -680,24 +725,15 @@ export class TelegramAccounts {
         return;
       }
       this.#idle(botId, credential.role);
-      if (credential.conversion) {
-        const { links, attempts } = this.modeSnapshot(botId).topics!;
-        if (links.length || attempts.length || this.reservation(botId)) throw new TelegramOwnershipError('Telegram assignments or topic history remain.');
-        this.#store.delete('account-' + botId);
-        this.#store.removeConfiguration(botId);
-        this.#store.delete('topics-' + botId);
-        return;
-      }
-      if (credential.mode === 'shared') {
-        const { links, attempts } = this.topics.snapshot(botId);
-        if (links.length || attempts.length) throw new TelegramOwnershipError('Shared Telegram topic history or recovery work remains.');
-        this.#store.delete('account-' + botId);
-        this.#store.delete('topics-' + botId);
-        return;
-      }
       if (this.reservation(botId)) throw new Error('Unbind this Telegram account before removing it.');
-      this.#store.delete('account-' + botId);
-      if (credential.role === 'agent') this.#store.removeConfiguration(botId);
+      if (credential.role === 'manager') {
+        this.#store.delete('account-' + botId);
+        return;
+      }
+      const preview = this.#previewRemoval(botId);
+      const topics = preview.retirement.topics;
+      if (topics && (topics.links.length || topics.attempts.length)) throw new TelegramOwnershipError('Telegram topic history remains.');
+      commitRemoval(this.#store, preview);
     });
   }
 
@@ -727,7 +763,10 @@ export class TelegramAccounts {
     const expected = ownerOf(owner);
     this.#assertNotChanging(botId);
     if (this.#store.read('topics-' + botId, true) && this.#credential(botId)?.mode !== 'dedicated') throw storageError();
-    const stillOwned = () => matchesTelegramOwner(this.reservation(botId), expected);
+    const stillOwned = () => {
+      this.#assertNotChanging(botId);
+      return matchesTelegramOwner(this.reservation(botId), expected);
+    };
     if (!stillOwned()) throw new TelegramOwnershipError('Telegram bot was moved or disconnected. Choose a bot in /bot.');
     const lock = this.#store.operationLock('runtime-' + botId, stillOwned);
     TelegramAccounts.#agents.set(lock, { root: this.#store.root, botId, fence: lock.fence });
@@ -936,7 +975,7 @@ export class TelegramAccounts {
     if (update.kind !== 'managed_bot') return undefined;
     if (mode !== 'dedicated' && mode !== 'shared') throw storageError();
     const manager = this.#manager(operation);
-    if (update.botId === manager.botId) return undefined;
+    if (update.botId === manager.botId || this.wasRemoved(update.botId)) return undefined;
     if (update.creatorId !== manager.managerCreatorId) {
       // A verified update about a previously registered bot may report an
       // ownership change. Fence it without retrieving or adopting a token.
@@ -961,6 +1000,7 @@ export class TelegramAccounts {
       if (signal?.aborted || this.#manager(operation).managerCreatorId !== update.creatorId) {
         throw new Error('Telegram managed registration lost local authority.');
       }
+      if (this.wasRemoved(update.botId)) return undefined;
       const current = this.#credential(update.botId);
       if (current && (current.role !== 'agent' || (current.managedBy && current.managedBy !== manager.botId))) {
         throw new Error('Managed Telegram account conflicts with an existing registry owner.');

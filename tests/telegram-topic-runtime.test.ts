@@ -9,7 +9,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  startTelegram, topicAvatarAction, abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  startTelegram, reconcileRemovedTelegram, removeTelegram, detachRemovedTelegram, topicAvatarAction, abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -185,7 +185,7 @@ test("shared runtime drains a private file and a racing button through the sessi
 });
 
 async function linkedSession(t: TestContext, create: (body: Record<string, unknown>) => Response,
-  avatar?: (method: string, init?: RequestInit) => Promise<Response>) {
+  avatar?: (method: string, init?: RequestInit) => Promise<Response>, polling?: () => Promise<Response>) {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-local-"));
   const id = "local";
   const file = join(dir, "session.jsonl");
@@ -198,8 +198,10 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
     const id = Number(credential.slice(3).split(":")[0]);
     if (avatar && (method === "getUserProfilePhotos" || method === "setMyProfilePhoto")) return avatar(method, init);
     if (method === "createForumTopic") return create(JSON.parse(String(init?.body)));
-    if (method === "getUpdates") return new Promise((_resolve, reject) =>
-      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
+    if (method === "getUpdates") return new Promise((resolve, reject) => {
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true });
+      if (polling) void polling().then(resolve, reject);
+    });
     if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "" } });
     if (method !== "getMe") throw new Error("Unexpected Telegram method");
     return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username: "test_bot",
@@ -229,6 +231,70 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   await coordinator.projectTopic(b, scope);
   return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
 }
+
+test("removal from a paused participant fences the receiver; each writer detaches only its retired projection", { timeout: 15000 }, async t => {
+  const polling = deferred<void>();
+  const late = deferred<Response>();
+  const { b, coordinator, dir, topics, requests, scope } = await linkedSession(t, () => assert.fail(),
+    async () => Response.json({ ok: true, result: { total_count: 1, photos: [[{}]] } }),
+    () => { polling.resolve(); return late.promise; });
+  coordinator.schedulePump = () => {};
+  startTelegram(b);
+  await polling.promise;
+  await b.telegram.run!.avatarTask;
+  const old = b.state!.telegram!.config;
+  const write = telegramWrite(coordinator, b.ctx)!;
+  assert.ok(write);
+  const accounts = coordinator.registry();
+  const id = "paused";
+  const file = join(dir, "paused.jsonl");
+  writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
+  const sibling = new SessionCoordinator({} as ExtensionAPI, () => dir, () => assert.fail(), async () => assert.fail());
+  const other = { id, file, coordinator: sibling, life: new AbortController(), telegram: {}, holds: new Map(), inbox: new Inbox(dir, id, file),
+    ctx: { sessionManager: { getSessionId: () => id, getSessionFile: () => file } } } as unknown as SessionRuntime;
+  sibling.current = other;
+  sibling.status = () => {};
+  const transition = { session: { sessionId: id, sessionFile: file }, fence: () => true };
+  const snapshot = topics.snapshot("710");
+  const link = await topics.prepare(snapshot, transition, "Other", { async verify() {}, async create() { return { topicId: 102 }; } });
+  const active = await topics.activate(snapshot, transition, link);
+  const paused = await topics.update(active, { paused: true }, transition.fence);
+  await sibling.claimWriter(other);
+  try {
+    await sibling.projectTopic(other, paused);
+    const preview = accounts.removalSnapshot("710");
+    assert.equal(preview.count, 2);
+    const before = requests();
+    assert.ok(await removeTelegram(other, "710", preview, other.life.signal));
+    assert.equal((await other.inbox.peekState())?.telegram, undefined);
+    assert.equal((await b.inbox.peekState())?.telegram?.config.assignmentId, scope.assignmentId);
+    assert.equal(telegramWrite(coordinator, b.ctx), undefined);
+    assert.throws(() => write.assertLive("telegram:710:42:101", { botId: "710", chatId: "42", topicId: 101 }));
+    const run = b.telegram.run!;
+    late.resolve(Response.json({ ok: true, result: [{ update_id: 1, message: {
+      chat: { id: 42, type: "private" }, from: { id: 42, first_name: "Operator", is_bot: false },
+      message_id: 27, date: Math.ceil(Date.now() / 1000) + 10, message_thread_id: 101, is_topic_message: true, text: "Late request",
+    } }] }));
+    await run.task;
+    assert.ok(await reconcileRemovedTelegram(b));
+    const detached = await b.inbox.peekState();
+    assert.equal(detached?.telegram, undefined);
+    assert.deepEqual(detached?.messages, {});
+    assert.equal(b.telegram.run, undefined);
+    assert.equal(requests(), before);
+    assert.deepEqual(accounts.list().map(a => a.botId), ["711"]);
+    await accounts.importToken("710:fixture", { mode: "shared" });
+    await topics.pair(topics.snapshot("710"), "42", transition.fence);
+    const fresh = topics.snapshot("710");
+    const local = { ...transition, session: { sessionId: b.id, sessionFile: b.file! } };
+    const next = await topics.prepare(fresh, local, "Fresh", { async verify() {}, async create() { return { topicId: 103 }; } });
+    const current = await topics.activate(fresh, local, next);
+    await coordinator.projectTopic(b, current);
+    await assert.rejects(removeTelegram(b, "710", preview, b.life.signal), /changed/);
+    await coordinator.serialized(() => detachRemovedTelegram(b, old));
+    assert.equal((await b.inbox.peekState())?.telegram?.config.assignmentId, current.assignmentId);
+  } finally { await other.writer?.close(); }
+});
 
 for (const present of [true, false]) test("shared avatar setup, existing photo: " + present, { timeout: 30000 }, async t => {
   const lookup = deferred<void>();

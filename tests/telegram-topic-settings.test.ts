@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import { ExtensionSelectorComponent, initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { configurationNotice } from "../extensions/presentation.ts";
 import { selectSettingsAction, type SettingsRow } from "../extensions/settings.ts";
+import { TelegramOwnershipError } from "../extensions/telegram/accounts.ts";
 import { telegramSettings } from "../extensions/telegram/settings.ts";
 
 initTheme("dark");
@@ -20,6 +21,7 @@ function fixture() {
   const prompts: string[] = [];
   const accounts = {
     list: () => [account, { ...account, botId: "711", username: "other_bot", name: "Other" }], reservations: () => [], staleLocks: () => [{ name: "runtime-710" }],
+    retired: () => false, wasRemoved: () => false,
     topics: { snapshot: () => snapshot },
   };
   const b = {
@@ -51,12 +53,73 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   assert.match(list[0].value!, /Shared.*2 topics/);
   assert.match(detail.find(row => row.id === "open")!.value!, /Work.*Paused/);
   assert.match(detail.find(row => row.id === "lifecycle")!.description!, /Messages wait while paused/);
-  assert.ok(!detail.some(row => ["chats", "group-link", "move", "remove"].includes(row.id)));
+  assert.ok(!detail.some(row => ["chats", "group-link", "move"].includes(row.id)));
   assert.deepEqual(notices, ["https://t.me/example_bot/101"]);
   assert.match(prompts[0], /only to this topic assignment/);
   const notice = configurationNotice(b, b.ctx)!.message.content;
   assert.match(notice, /telegram:710:42:101"/);
   assert.doesNotMatch(notice, /Sibling|:202|:0"|b\.jsonl/);
+});
+
+test("one removal preview includes offline owners, handles Back and rejects a changed scope", async () => {
+  const { b, account, accounts, inspect, notices } = fixture();
+  const preview = { username: account.username, count: 2, uncertain: true };
+  const attempts: unknown[] = [];
+  Object.assign(b, { life: new AbortController() });
+  Object.assign(accounts, {
+    removalSnapshot: () => preview,
+    retireRegistration: (_id: string, captured: unknown) => {
+      attempts.push(captured);
+      throw new TelegramOwnershipError("Assignment changed. Check the removal preview again.");
+    },
+  });
+  let confirmations = 0;
+  b.ctx.ui.confirm = async (title, message) => {
+    assert.equal(title, "Remove @example_bot from Pi Bots?");
+    assert.match(message, /Disconnect 2 sessions.*paused\/offline.*local token.*Threaded Mode.*history.*won’t transfer.*may finish.*uncertain/);
+    const dialog = new ExtensionSelectorComponent(title + "\n" + message, ["Yes", "No"], () => {}, () => {});
+    for (const [width, height] of [[80, 15], [32, 24], [48, 18], [80, 15]]) {
+      const lines = dialog.render(width);
+      assert.ok(lines.length <= height, lines.join("\n"));
+      assert.match(stripVTControlCharacters(lines.join("")).replace(/\s/g, ""), /@example_bot.*Disconnect2sessions.*uncertain.*Yes.*No/);
+    }
+    return ++confirmations > 1;
+  };
+  const [, details, back] = await inspect("710", "remove");
+  assert.equal(details.at(-1)?.id, "remove");
+  assert.deepEqual(back, details);
+  assert.deepEqual(attempts, []);
+  await inspect("710", "remove");
+  assert.equal(confirmations, 2);
+  assert.deepEqual(attempts, [preview]);
+  assert.match(notices[0], /Assignment changed/);
+});
+
+test("unverifiable removal reports the registry recovery step without confirming", async () => {
+  const { accounts, inspect, notices, prompts } = fixture();
+  Object.assign(accounts, { removalSnapshot: () => { throw new TelegramOwnershipError("Restore the matching protected registry files."); } });
+  await inspect("710", "remove");
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(notices, ["Restore the matching protected registry files."]);
+});
+
+test("dormant-only removal clears the list on reopen without synthesizing a stale session row", async () => {
+  const { b, account, accounts, inspect, notices, snapshot, here } = fixture();
+  Reflect.deleteProperty(here, "assignment");
+  Object.assign(account, { needsAttention: true });
+  Object.assign(accounts.topics, { disconnectSnapshot: () => snapshot });
+  Object.assign(b, { life: new AbortController() });
+  Object.assign(accounts, {
+    removalSnapshot: () => ({ username: account.username, count: 0 }),
+    retireRegistration: () => { accounts.list = () => []; },
+  });
+  let count = 0;
+  b.ctx.ui.confirm = async (_title, message) => { count++; assert.match(message, /Disconnect 0 sessions/); return true; };
+  const [, , list] = await inspect("710", "remove");
+  assert.equal(count, 1);
+  assert.match(notices[0], /Removed @example_bot/);
+  assert.ok(!list.some(row => row.id === "710"));
+  assert.deepEqual((await inspect())[0], list);
 });
 
 test("Linked sessions requires independent stopped-writer confirmation for exact unfinished entries", async () => {
@@ -114,13 +177,13 @@ test("token verification permits only exact local recovery, never a live connect
   Object.assign(b.coordinator, { claimWriter: () => true, persisted: () => true, serialized: (run: () => void) => run() });
   Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => { prompts.push(message); return true; } });
   const [, local, dormant] = await inspect("710", "disconnect");
-  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "release"]);
-  assert.deepEqual(dormant.map(r => r.id), ["sessions", "release"]);
+  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "release", "remove"]);
+  assert.deepEqual(dormant.map(r => r.id), ["sessions", "release", "remove"]);
   snapshot.links.shift();
   Object.assign(snapshot, { attempts: [{ ...session, sessionFile: "other.jsonl", status: "pending", attemptId: "wrong" },
     { ...session, status: "pending", attemptId: "exact" }] });
   const [, pending] = await inspect("710", "abandon");
-  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "release"]);
+  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "release", "remove"]);
   assert.match(prompts[1], /already exist.*No replacement or replay.*duplicate/);
   assert.deepEqual(notices, []);
   assert.deepEqual(actions, ["disconnect", "exact"]);
@@ -330,7 +393,7 @@ test("Mode previews only the opposite mode, returns to Mode on Back and reports 
   assert.match(notices[0], /Disconnect other sessions.*Linked sessions/);
 });
 
-test("interrupted mode changes expose only verification and contextual ambiguous creation recovery", async () => {
+test("interrupted mode changes allow local removal before verification or ambiguous creation recovery", async () => {
   const { accounts, account, inspect, snapshot, here } = modeFixture();
   Object.assign(account, { modePending: true, mode: "dedicated" });
   Reflect.deleteProperty(here, "assignment");
@@ -339,9 +402,9 @@ test("interrupted mode changes expose only verification and contextual ambiguous
     pending: { operatorId: "42", prepared: { attempts } } }) });
   const [list, details] = await inspect("710");
   assert.match(list[0].value!, /Finish mode change/);
-  assert.deepEqual(details.map(row => row.id), ["finish-mode"]);
+  assert.deepEqual(details.map(row => row.id), ["review-mode", "remove"]);
   attempts.push({ status: "pending" });
-  const [, recovery] = await inspect("710");
+  const [, , recovery] = await inspect("710", "review-mode");
   assert.deepEqual(recovery.map(row => row.id), ["challenge", "replace"]);
   assert.match(recovery[0].description!, /42.*one-use/);
   assert.match(recovery[1].description!, /duplicate/);
@@ -391,6 +454,9 @@ test("shared setup, connection and paused details remain accessible after resizi
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
+  expected = /RemovefromPiBots.*Allsessions.*Localtokenandsettings/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "remove");
+  await selectSettingsAction(b.ctx, signal, "Dedicated", dedicated, "remove");
   expected = /SetPiBotsavatar.*Bot-wide.*handle.*coarseenvironment/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "avatar");
   expected = /Shuffleavatar.*Bot-wide.*random.*coarseenvironment/;

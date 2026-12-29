@@ -17,7 +17,7 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
-  connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
+  connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, detachRemovedTelegram, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
 import { projectTelegramConfig, type TelegramBinding } from "../telegram/model.ts";
@@ -1779,6 +1779,7 @@ export class SessionCoordinator {
   }
 
   async repairTopic(b: SessionRuntime) {
+    if (!await detachRemovedTelegram(b)) throw new ConfigError("Reopen to finish disconnecting the removed Telegram bot.");
     if (!b.file || (!b.state?.telegram?.config.privateTopicId && !existsSync(b.file))) return;
     const accounts = this.registry();
     const session = { sessionId: b.id, sessionFile: b.file };

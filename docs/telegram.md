@@ -21,7 +21,7 @@ Generated topic titles show the Pi session name first, then the project director
 
 - **Pause this session** or `/bot-stop`: messages wait while paused. Processing, new sends and feedback stop for this assignment. While another session on the bot is receiving, eligible updates for paused or stopped sessions can still be stored locally. Reopen the owning session and choose **Resume this session** if paused. If none are active there may be no receiver; Telegram keeps pending updates for **at most 24 hours**.
 - **Disconnect this session**: stop new storage and communication for this assignment. The topic and Telegram history remain. Returning to the same bot from the exact saved session can reuse its verified topic with a fresh assignment and cutoff, not old keyboards, grants or pending work. Already submitted operations can finish.
-- **Switch bots**: select another bot. For a shared target choose **Switch to this bot**. Pi checks the target before releasing the source. After revocation, interrupted switches require repair, not automatic rollback. This does **not** convert a bot between modes. To keep the same bot, [change its mode](#change-a-bots-mode). **Remove from Pi Bots** is unavailable while any topic links (including dormant ones), creation attempts or a receiver lock remain.
+- **Switch bots**: select another bot. For a shared target choose **Switch to this bot**. Pi checks the target before releasing the source. After revocation, interrupted switches require repair, not automatic rollback. This does **not** convert a bot between modes. To keep the same bot, [change its mode](#change-a-bots-mode). To stop using a bot across the profile, [remove it locally](#remove-a-bot-from-pi-bots).
 - **Switch sessions**: [new sessions and forks](behavior.md#session-switches) from an active shared connection can get independent topics automatically once saved. Resuming another session never takes the source topic.
 
 For a new shared connection, **Send messages & feedback** starts on and **Send local files** starts off. Both settings apply only to this assignment. **Typing is unavailable for shared bots** until isolated testing confirms that activity stays in the intended topic. Another session receiving updates grants it no permission to publish here.
@@ -33,6 +33,14 @@ In a fresh native Pi session with a transcript path, choose **Connect this sessi
 Fileless or in-memory sessions cannot connect this way. Automatic connections require a saved destination and an active, saved source. A clean exit, switch or reload while still empty retires the unfinished connection, not the Telegram topic. After an empty reload, explicitly connect again to reuse the topic with a new assignment. An absent `--session` path can start a fresh native session if no conflicting ownership or history is found. Reusing the path with a new session ID never restores the old connection.
 
 Use **Linked sessions** to check assignments and waiting counts. A link does not prove a session is running; a waiting update is not a delivery receipt.
+
+### Remove a bot from Pi Bots
+
+In `/bot-telegram`, open the bot → **Remove from Pi Bots**. This removes the profile’s token and bot settings for either mode, even after conversion or if the token needs verification. No prior disconnect or pairing is needed. Check the number of assignments, including paused and offline sessions but not dormant links. Back cancels. If ownership changes, review the new scope before confirming again.
+
+Removal stops local access across sessions. Each session clears its own obsolete connection when it observes removal or reopens. Pi history stays; waiting work does not transfer. Submitted requests may still finish. Check Telegram for uncertain changes. The bot, token validity at BotFather, profile picture, native settings (including Threaded Mode), topics and messages are unchanged.
+
+This is not data erasure. Pi keeps inert assignment, topic, mailbox, replay and unresolved operation evidence under [profile storage](#telegram-data-protection-and-retention). Importing the same bot again starts fresh: verify and pair again. Old access, links, buttons and file grants do not carry over. Creation accounts have their own removal action.
 
 ### Replace a shared bot token
 
@@ -68,7 +76,7 @@ In `/bot-telegram`, open the registered bot → **Mode**. Review the verified ha
 - **To Dedicated** disables Threaded Mode. Pi keeps topic links and manual titles locally for a return to Shared. Telegram history and availability are not guaranteed. Only the operator’s private chat is authorized. [Connect groups](#group-conversations) and authorize other senders again if needed. Old permissions cannot prove continued access.
 - Both directions start with files and typing off and retain blocks on messages and feedback for the connection. Each activation gets a fresh assignment and cutoff. Waiting work, buttons and reply targets do not transfer. Submitted operations can finish; old records remain under their original authority.
 
-If interrupted, open the bot → **Finish mode change**. Normal use is suspended until resolved. Respect any retry delay. Pi verifies an uncertain request instead of repeating it. If prompted, check **BotFather → Threads → Threaded Mode** (on for Shared, off for Dedicated), sidebar and message-based callbacks for Shared, then finish in Pi. A missing capability flag is not proof of disablement. If Telegram rejected the change and Pi verified the original mode, use **Mode** again after correcting the problem.
+If interrupted, open the bot → **Review mode change** → **Finish mode change**. Normal use is suspended until resolved. Respect any retry delay. Pi verifies an uncertain request instead of repeating it. If prompted, check **BotFather → Threads → Threaded Mode** (on for Shared, off for Dedicated), sidebar and message-based callbacks for Shared, then finish in Pi. A missing capability flag is not proof of disablement. If Telegram rejected the change and Pi verified the original mode, use **Mode** again after correcting the problem.
 
 For uncertain creation, **Connect an existing topic** verifies a one-use code from the paired user and asks you to check the exact link. **Create a replacement** abandons the unresolved attempt and can leave a duplicate. Neither action replaces a linked topic. Recover a lock only after independently verifying the operation has stopped.
 
@@ -88,7 +96,7 @@ Find your bot by its last verified display name; usernames distinguish duplicate
 | Join or recover group access | **Add bot to group** / **Reconnect existing group** under **Connected chats** |
 | Stop or resume communication | **Pause bot** or **Resume bot** for this bot; `/bot-stop` to pause all configured bots |
 | Release the current assignment | **Disconnect bot**, keeping token, settings and history |
-| Remove a bot from this profile | **Remove from Pi Bots** (confirmed); not deletion on Telegram or of session history |
+| Remove a bot from this profile | [Remove from Pi Bots](#remove-a-bot-from-pi-bots) (all sessions) |
 | Replace an idle bot token | Verify the same bot ID and role |
 
 Pairing grants both numeric sender and private chat IDs. Disconnecting a chat revokes just chat access; removing a sender revokes their incoming authority and ordinary-message reception, not chat access. New/re-added scope starts fresh; continuous authorization retains its cutoff. Names are not authority.
@@ -283,7 +291,7 @@ One file per call, no extra fields, splitting, fallback or channel direct-messag
 
 ## Reuse a bot in a different session
 
-For shared bots see [pause, disconnect or switch](#pause-disconnect-or-switch). Dedicated bots retain their own chat/sender permissions, group/topic coverage, followed senders, operator, peer settings, outgoing permissions and activity recipient. Switching A → B → A restores A's policy, not B's. Idle unassigned bots can change outgoing preferences/authorized private activity recipients or narrow access; connect for pairing/enrollment. Assigned-elsewhere settings are read-only.
+For shared bots see [pause, disconnect or switch](#pause-disconnect-or-switch). Dedicated bots retain their own chat/sender permissions, group/topic coverage, followed senders, operator, peer settings, outgoing permissions and activity recipient. Switching A → B → A restores A's policy, not B's. Idle unassigned bots can change outgoing preferences/authorized private activity recipients or narrow access; connect for pairing/enrollment. Assignments elsewhere prevent policy edits, not local removal.
 
 Closing/pausing does not release an assignment. A deliberate in-process session switch (/new, /resume another session, persisted /fork) moves the bot automatically under the [shared switch rules](behavior.md#session-switches): fresh assignment and reception cutoff, pause and grants retained, assignment-scoped uploads not repointed, history left in the source session. Otherwise select **Move to this session**, even if the previous receiver is active or abandoned. Use **View settings** and **Show assigned session** to review access, file/typing permissions and previous ownership before confirming the move. Ensure the intended processing is permitted. Valid access needs no repeat pairing; stored access does not prove consent or continuous membership. Queued revocations/migrations can apply but pre-activation additions cannot grant access or admit old messages.
 
@@ -311,7 +319,7 @@ For shared bots, one local receiver polls for all assignments; each session writ
 
 For dedicated bots, a persistent reservation binds one bot to a session/assignment; an exclusive operation lock protects reception and changes. Closure releases only the runtime lock. Explicit confirmed moves fence the old receiver, which keeps its execution/history and reports the move as information. A detached session may clear its obsolete binding, not another assignment. New writes require current identity, credential generation, assignment, lock and settings revision. No automatic webhook removal. Locks are local, not distributed: do not use the same token in another receiver/profile/machine.
 
-For a blocked move or reconnect, finish setup/retry the intended connection. Registry, creation-account and damaged-registration locks require exceptional recovery only after their owner stopped; stop all profile writers before registry recovery. PID/age alone is insufficient. Never delete inbox state to solve ownership. After interrupted removal, check registration/reservation ownership before retrying; leftover policy cannot authorize a bot.
+For a blocked move or reconnect, finish setup/retry the intended connection. Registry, creation-account and damaged-registration locks require exceptional recovery only after their owner stopped; stop all profile writers before registry recovery. PID/age alone is insufficient. Never delete inbox state to solve ownership. After interrupted removal, reopen Telegram settings to resume protected cleanup. If storage cannot be verified, restore the matching protected registry files before retrying.
 
 ### Settings upgrade and recovery
 

@@ -25,7 +25,7 @@ import { TelegramAccounts } from "../extensions/telegram/accounts.ts";
 import { registerBot } from "../extensions/index.ts";
 import { Inbox, envelope, readGlobalSettings, saveGlobalSettings } from "../extensions/core/inbox.ts";
 import { digest, hasGitHub, hasTelegram, isTelegramRecord, isGitHubRecord, type GitHubState, type ProviderState, type TelegramState } from "../extensions/core/model.ts";
-import { telegramEventId, telegramReactionEventId, updateConversationReception, type TelegramReply } from "../extensions/telegram/model.ts";
+import { matchesTelegramDelivery, projectTelegramConfig, resolveTelegramDestination, telegramEventId, telegramReactionEventId, updateConversationReception, type TelegramReply } from "../extensions/telegram/model.ts";
 import { githubPolicy, isGitHubContext, isGitHubUuid, matchesContext, type GitHubRecord, type GitHubReply, type IncomingMessage, type ReactionTarget } from "../extensions/github/model.ts";
 
 const account = { id: "account", login: "sender" };
@@ -4347,7 +4347,9 @@ test("Telegram settings pair and activate, admit while busy, publish one exact t
   const unbinding = s.command("bot");
   try {
     await waitFor(() => Promise.race([mutationAborted.promise.then(() => true), delay(10, false)]));
-    assert.equal(accounts.reservation("710")?.sessionId, "telegram-native");
+    // Retirement precedes settlement; the session projection waits for the submitted outcome.
+    assert.equal(accounts.reservation("710"), undefined);
+    assert.deepEqual(accounts.list(), []);
     assert.equal((await s.inbox.peekState())?.telegram?.active, true);
   } finally { mutationSettled.release(); }
   assert.deepEqual((await pendingWrite).structuredContent, { status: "published", reference: "telegram:710:-1001:13:91", registered: true });
@@ -4529,6 +4531,50 @@ async function seedTelegram(inbox: Inbox, sessionId: string, sessionFile: string
   await inbox.saveState(state);
   return state;
 }
+
+test("cold open detaches a removed offline Telegram assignment after reimport; history grants no delivery or reply authority", async t => {
+  let calls = 0;
+  const fakeFetch: typeof fetch = async () => { calls++; return telegramOk(telegramBot); };
+  const h = await telegramHarness(t, fakeFetch);
+  const id = "offline-removed";
+  const s = h.session(id);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  const old = await seedTelegram(s.inbox, id, s.file, accounts);
+  const at = old.telegram.activatedAt!;
+  const target = { botId: "710", chatId: "42", messageId: 7 };
+  const key = telegramEventId(target);
+  assert.equal(await s.inbox.acceptTelegram(old, { provider: "telegram", id: key, target, senderId: "42",
+    format: "text", addressing: { kind: "private" }, triggeredAt: at, body: "Old request" }, ["review_bot"]), "accepted");
+  const intent: TelegramReply = { provider: "telegram", id: "sent", status: "publishing", bodyDigest: digest("reply"), target, startedAt: at };
+  old.replies.sent = intent;
+  await s.inbox.saveState(old);
+  old.replies.sent = { ...intent, status: "published", publishedAt: at, result: { ...target, messageId: 8 } };
+  await s.inbox.saveState(old);
+  const path = join(h.dir, "pi-bots", "telegram", "account-710");
+  await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), needsAttention: true }));
+  const before = calls;
+  await accounts.retireRegistration("710", accounts.removalSnapshot("710"));
+  assert.equal(calls, before);
+  assert.deepEqual(await s.inbox.peekState(), old);
+  await accounts.importToken(telegramToken);
+  const imported = calls;
+  await s.start();
+  assert.equal(calls, imported);
+  const saved = (await s.inbox.peekState())!;
+  assert.equal(saved.telegram, undefined);
+  assert.deepEqual(saved.replies, old.replies);
+  assert.equal(await s.inbox.readArtifact(saved.messages[key]), "Old request");
+  const { configuration } = accounts.bindingSnapshot("710");
+  assert.deepEqual(configuration.policy.senders, {});
+  const config = projectTelegramConfig(configuration, randomUUID());
+  // Even identical grants and overlapping timestamps cannot revive the old history.
+  saved.telegram = { active: true, activatedAt: at, config: { ...config, chats: { "42": at }, senders: { "42": at } } };
+  const record = saved.messages[key];
+  assert.ok(isTelegramRecord(record));
+  assert.equal(matchesTelegramDelivery(record, saved.telegram, []), false);
+  assert.equal(resolveTelegramDestination(saved, "telegram:710:42:0:7"), undefined);
+  assert.equal(resolveTelegramDestination(saved, "telegram:710:42:0:8"), undefined);
+});
 
 test("Telegram profile and authorized relationships enrich natural turns without gating polling or rewriting context", async t => {
   const release = gate<void>();
@@ -6824,8 +6870,9 @@ test("GitHub and Telegram independently receive, publish, pause, resume and remo
   } finally { resume.release(); }
 });
 
-for (const pause of [false, true]) {
-  test("mixed provider fan-in " + (pause ? "fences Telegram during the durable attempt" : "preserves independent destinations"), async t => {
+for (const change of ["none", "pause", "removal"]) {
+  const fenced = change !== "none";
+  test("mixed provider fan-in " + (fenced ? "fences Telegram during the durable attempt: " + change : "preserves independent destinations"), async t => {
     let polling = false;
     let stopped = false;
     const actions: unknown[] = [];
@@ -6867,17 +6914,22 @@ for (const pause of [false, true]) {
     let saving = false;
     const resume = gate<void>();
     const save = Inbox.prototype.saveState;
-    if (pause) t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState) {
+    if (fenced) t.mock.method(Inbox.prototype, "saveState", async function (this: Inbox, next: ProviderState, fence?: () => void) {
       if (!saving && next.messages[tgId]?.status === "dispatching") {
         saving = true;
         await resume.promise;
       }
-      return save.call(this, next);
+      return save.call(this, next, fence);
     });
     const startup = s.promptContext("custom", first);
     let command: Promise<void> | undefined;
     try {
-      if (pause) {
+      if (change === "removal") {
+        await waitFor(() => saving);
+        const other = new TelegramAccounts(h.dir, fakeFetch);
+        await other.retireRegistration("710", other.removalSnapshot("710"));
+        assert.equal(stopped, false);
+      } else if (change === "pause") {
         await waitFor(() => saving);
         s.selections.push("Telegram", 0, "Pause bot");
         command = s.command("bot");
@@ -6886,16 +6938,17 @@ for (const pause of [false, true]) {
     } finally { resume.release(); }
     await startup;
     await command;
-    assert.deepEqual(h.sent.map(x => x.message?.customType), pause
+    if (change === "removal") await waitFor(async () => stopped && !(await s.observeState())?.telegram);
+    assert.deepEqual(h.sent.map(x => x.message?.customType), fenced
       ? ["pi-bots-github", "pi-bots-github"]
       : ["pi-bots-github", "pi-bots-telegram", "pi-bots-github"]);
     const after = await s.observeState();
-    assert.equal(after?.messages[tgId].status, pause ? "pending" : "dispatching");
+    assert.equal(after?.messages[tgId].status, fenced ? "pending" : "dispatching");
     assert.equal(after?.messages.last.status, "dispatching");
     assert.equal(after?.messages.first.status, "dispatching");
-    assert.equal(after?.telegram?.active, !pause);
+    assert.equal(after?.telegram?.active, change === "removal" ? undefined : !fenced);
     assert.ok(after?.github?.active);
-    if (!pause) {
+    if (!fenced) {
       const clock = activityClock(t);
       await s.agentStart();
       await clock.scheduled(1000);
@@ -6903,7 +6956,7 @@ for (const pause of [false, true]) {
       await clock.scheduled(4000);
       assert.deepEqual(actions, [43], "only the confirmed private recipient sees the cross-provider activity");
     }
-    if (!pause) assert.match(h.sent[1].text, /Reply reference: telegram:710:42:0:7/);
+    if (!fenced) assert.match(h.sent[1].text, /Reply reference: telegram:710:42:0:7/);
   });
 }
 

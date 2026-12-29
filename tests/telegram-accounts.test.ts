@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createTelegramPairing, isTelegramPairingControl, TelegramAlreadyRegistered, TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { Github } from '../extensions/github/github.ts';
+import { BotRegistry } from '../extensions/core/bot-ownership.ts';
 import { Inbox } from '../extensions/core/inbox.ts';
 import { projectTelegramConfig, validTelegramBotConfiguration } from '../extensions/telegram/model.ts';
 import { SessionCoordinator, type SessionRuntime } from '../extensions/core/session.ts';
@@ -366,7 +367,19 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 7, creatorId: '22' }))?.needsAttention, true);
   assert.equal(f.calls.length, count);
   assert.equal(revalidated.fence(), false);
+  const preview = f.accounts.removalSnapshot('100');
+  assert.equal(preview.count, 1);
+  await f.accounts.retireRegistration('100', preview);
+  assert.equal(await f.accounts.registerManaged(manager, update), undefined);
+  assert.equal(f.calls.length, count);
   await revalidated.close();
+  await f.accounts.importToken(token);
+  const fresh = f.accounts.bindingSnapshot('100');
+  assert.deepEqual(fresh.configuration.policy, { botId: '100', writesEnabled: true, assignmentFenced: true, senders: {}, chats: {} });
+  assert.equal(fresh.reservation, undefined);
+  assert.throws(() => f.accounts.reserve('100', owner), /removed/);
+  await assert.rejects(f.accounts.claimBinding('100', owner, fresh, undefined, undefined, undefined, owner.assignmentId), /removed/);
+  await assert.rejects(f.accounts.retireRegistration('100', preview), /changed/);
   await manager.close();
 });
 
@@ -470,7 +483,7 @@ test('configuration is protected, validated and retained across token replacemen
   assert.throws(() => statSync(file), { code: 'ENOENT' });
   writeFileSync(file, JSON.stringify(changed), { mode: 0o600 }); // interrupted deletion
   await accounts.importToken(token);
-  assert.deepEqual(accounts.bindingSnapshot('100').configuration.policy, initial.policy);
+  assert.deepEqual(accounts.bindingSnapshot('100').configuration.policy, { ...initial.policy, assignmentFenced: true });
 });
 
 test('assigned policy writes require current scoped authority, preserving revision for metadata only', async t => {
@@ -599,34 +612,54 @@ test('replacement validates both assignments before fencing either live receiver
   await claim.close();
 });
 
-test('removal rejects credential changes, active locks and reassignment before detaching', async t => {
+test('removal rejects stale scope and cancellation, and revokes an active operation without stealing its lock', async t => {
   const f = fixture(t);
   await f.accounts.importToken(token);
   const old = f.accounts.removalSnapshot('100');
   await f.accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
-  await assert.rejects(f.accounts.removeRegistration('100', old, async () => assert.fail('must not remove a replacement token')), /changed/);
+  await assert.rejects(f.accounts.retireRegistration('100', old), /changed/);
   f.accounts.reserve('100', owner);
   const observed = f.accounts.removalSnapshot('100');
-  const lock = await f.accounts.lockBinding('100', owner);
-  try {
-    await assert.rejects(f.accounts.removeRegistration('100', observed, async () => assert.fail('must not detach a locked bot')), /holds this bot/);
-  } finally { await lock.close(); }
   f.accounts.unreserve('100', owner);
   f.accounts.reserve('100', otherOwner);
-  await assert.rejects(f.accounts.removeRegistration('100', observed, async () => assert.fail('must not detach a changed assignment')), /changed/);
+  await assert.rejects(f.accounts.retireRegistration('100', observed), /changed/);
   const current = f.accounts.removalSnapshot('100');
-  assert.equal(await f.accounts.removeRegistration('100', current, async () => false), false);
+  await assert.rejects(f.accounts.retireRegistration('100', current, AbortSignal.abort()), /abort/);
   assert.deepEqual(f.accounts.reservation('100'), otherOwner);
-  assert.equal(await f.accounts.removeRegistration('100', current, async () => true), true);
+  const lock = await f.accounts.lockBinding('100', otherOwner);
+  await f.accounts.retireRegistration('100', current);
+  assert.equal(lock.fence(), false);
+  assert.ok(f.accounts.staleLocks().some(l => l.name === 'runtime-100'));
+  await lock.close();
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
+});
+
+test('the first durable removal write alone revokes authority even with the original owner still on disk', async t => {
+  const f = await reserved(t);
+  const local = new TelegramAccounts(f.dir, async () => assert.fail('removal must stay offline'));
+  const operation = await f.accounts.lockBinding('100', owner);
+  const write = BotRegistry.prototype.write;
+  const fail = t.mock.method(BotRegistry.prototype, 'write', function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+    write.call(this, name, value, replace);
+    if (name === 'account-100') throw new Error('interrupted');
+  });
+  await assert.rejects(local.retireRegistration('100', local.removalSnapshot('100')), /interrupted/);
+  fail.mock.restore();
+  assert.deepEqual(local.reservation('100'), owner);
+  assert.equal(operation.fence(), false);
+  assert.ok(local.retired('100', owner.assignmentId));
+  assert.throws(() => local.bindingSnapshot('100'), /finish local removal/);
+  assert.deepEqual(f.accounts.list(), []);
+  assert.equal(local.reservation('100'), undefined);
+  await operation.close();
 });
 
 test('interrupted assignment removal needs no credential', async t => {
   const f = await reserved(t);
   rmSync(join(f.root, 'account-100'));
   const incomplete = f.accounts.removalSnapshot('100');
-  assert.equal(await f.accounts.removeRegistration('100', incomplete, async () => true), true);
+  await f.accounts.retireRegistration('100', incomplete);
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
 });

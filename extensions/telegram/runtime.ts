@@ -49,6 +49,7 @@ export type TelegramRuntime = {
   epoch?: number;
   verificationPending?: boolean;
   movedAssignment?: string;
+  removing?: { assignmentId: string; done: Promise<boolean> };
   movingAssignment?: string;
   problem?: { kind: "retrying" | "blocked"; detail: string; label?: string };
   visibilityWarnings?: { assignmentId: string; group?: boolean; peer?: boolean };
@@ -379,11 +380,22 @@ export async function settleTelegram(b: SessionRuntime) {
 /** An observed replacement assignment is normal detachment, not a receiver failure. */
 export function observeTelegramMove(b: SessionRuntime, { projection = false } = {}): boolean {
   const state = b.state?.telegram;
-  if (!state || state.config.privateTopicId || (b.blocked && !projection) || !b.coordinator.bound(b)) return false;
+  if (!state || (b.blocked && !projection) || !b.coordinator.bound(b)) return false;
   const { botId, assignmentId, metadata } = state.config;
-  if (b.telegram.movedAssignment === assignmentId) return true;
   try {
     const accounts = b.coordinator.registry();
+    if (removedProjection(accounts, state.config)) {
+      // Hide obsolete authority from this turn even while submitted work settles.
+      b.telegram.movedAssignment = assignmentId;
+      if (!b.blocked && b.writer && b.telegram.removing?.assignmentId !== assignmentId) {
+        void reconcileRemovedTelegram(b).catch(() => false).then(ok => {
+          if (!ok && b.coordinator.bound(b)) b.ctx.ui.notify("Reopen this session to finish disconnecting the removed Telegram bot.", "warning");
+        });
+      }
+      return true;
+    }
+    if (state.config.privateTopicId) return false;
+    if (b.telegram.movedAssignment === assignmentId) return true;
     const owner = accounts.reservation(botId, { readOnly: b.blocked });
     if (!owner || matchesTelegramOwner(owner, telegramOwner(b))) return false;
     b.telegram.movedAssignment = assignmentId;
@@ -1899,47 +1911,57 @@ export async function unbindTelegram(b: SessionRuntime, signal: AbortSignal, exp
   return saved;
 }
 
+function removedProjection(accounts: TelegramAccounts, config: TelegramConfig) {
+  // A move may have replaced the old dedicated reservation before removal.
+  // Reimports never issue an unfenced dedicated assignment.
+  return accounts.retired(config.botId, config.assignmentId) ||
+    (!telegramFencedAssignment(config) && accounts.wasRemoved(config.botId) &&
+      accounts.reservation(config.botId, { readOnly: true })?.assignmentId !== config.assignmentId);
+}
+
+/** Under session serialization, including cold restore before switch decisions. */
+export async function detachRemovedTelegram(b: SessionRuntime, expected = b.state?.telegram?.config) {
+  const state = b.state;
+  const config = state?.telegram?.config;
+  if (!state || !config || config.botId !== expected?.botId || config.assignmentId !== expected.assignmentId ||
+      !removedProjection(b.coordinator.registry(), config)) return true;
+  const { coordinator, writer } = b;
+  const current = () => writer && writer === b.writer && coordinator.bound(b) && !b.blocked && b.state === state;
+  if (!current() || !samePersistedValue(state, await b.inbox.peekState() ?? {})) return false;
+  if (!await coordinator.commit(b, { ...state, telegram: undefined }, () => {
+    if (!current() || !removedProjection(coordinator.registry(), config)) throw new ConfigError("Telegram session changed.");
+  })) return false;
+  b.topicAuthority = undefined;
+  coordinator.clearProviderDiagnostics(b, "telegram");
+  coordinator.status(b);
+  return true;
+}
+
+/** Never await receiver shutdown under session serialization or the registry lock. */
+export async function reconcileRemovedTelegram(b: SessionRuntime): Promise<boolean> {
+  const config = b.state?.telegram?.config;
+  if (!config || !removedProjection(b.coordinator.registry(), config)) return true;
+  if (b.telegram.removing?.assignmentId === config.assignmentId) return b.telegram.removing.done;
+  if (!b.writer || !b.coordinator.bound(b) || b.blocked) return false;
+  const done = settleTelegram(b).then(() => b.coordinator.serialized(() => detachRemovedTelegram(b, config)));
+  b.telegram.removing = { assignmentId: config.assignmentId, done };
+  try { return await done; }
+  finally { if (b.telegram.removing?.done === done) b.telegram.removing = undefined; }
+}
+
 export async function removeTelegram(b: SessionRuntime, botId: string, observed: ReturnType<TelegramAccounts["removalSnapshot"]>, signal: AbortSignal) {
-  const accounts = b.coordinator.registry();
-  const local = hasTelegram(b.state) && b.state.telegram.config.botId === botId ? b.state : undefined;
-  if (local) await settleTelegram(b);
-  let detached = false;
+  if (!b.coordinator.bound(b) || b.blocked || signal.aborted) return false;
   try {
-    return await b.coordinator.serialized(() => accounts.removeRegistration(botId, observed, async () => {
-      if (!b.coordinator.bound(b) || b.blocked || signal.aborted) return false;
-      if (!local) {
-        // A reservation for this session without a matching binding is interrupted setup.
-        if (observed.reservation?.sessionId === b.id && await assignedTelegram(b, botId, observed.reservation)) {
-          throw new ConfigError("Saved session changed; reopen it before removing this bot.");
-        }
-        return b.coordinator.bound(b) && !signal.aborted;
-      }
-      const snapshot = await b.inbox.peekState();
-      if (!hasTelegram(snapshot) || snapshot.telegram.config.botId !== botId ||
-          snapshot.telegram.config.assignmentId !== local.telegram.config.assignmentId || !b.coordinator.bound(b) || signal.aborted) {
-        throw new ConfigError("Saved session changed; reopen it before removing this bot.");
-      }
-      if (accounts.reservations().some(r => r.botId !== botId && r.reservation.sessionId === b.id)) {
-        throw new ConfigError("Session assignment changed. Reopen the session or repair its incomplete assignment.");
-      }
-      if (!b.state || !samePersistedValue(snapshot, b.state)) return false;
-      await b.coordinator.reconcile(b);
-      if (!b.coordinator.bound(b) || b.blocked || signal.aborted) return false;
-      detached = await b.coordinator.commit(b, { ...b.state!, telegram: undefined });
-      if (detached) {
-        b.coordinator.clearProviderDiagnostics(b, "telegram");
-        b.coordinator.status(b);
-      }
-      return detached;
-    }, signal));
+    await b.coordinator.registry().retireRegistration(botId, observed, AbortSignal.any([signal, b.life.signal]));
   } catch (error) {
-    if (detached) throw new ConfigError("Session disconnected; registry cleanup failed. Select the bot again to finish removal.");
-    if (local && b.coordinator.bound(b) && !b.blocked) {
-      b.telegram.problem = { kind: "blocked", detail: "Removal did not complete; check the assignment and retry." };
-      b.coordinator.status(b);
-    }
+    // Cleanup can fail after durable revocation. Honor that fence without claiming success.
+    if (b.state?.telegram?.config.botId === botId) observeTelegramMove(b);
     throw error;
   }
+  if (b.state?.telegram?.config.botId === botId && !await reconcileRemovedTelegram(b)) {
+    throw new ConfigError("Bot removed. Reopen this session to finish disconnecting it.");
+  }
+  return true;
 }
 
 export async function activateTelegram(b: SessionRuntime, signal: AbortSignal) {
