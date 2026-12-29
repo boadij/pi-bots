@@ -5349,6 +5349,72 @@ test("Telegram activity follows session execution without records, through publi
   assert.equal(calls.length, 2);
 });
 
+test("Shared Telegram readiness reconciles ongoing execution and publishes without ending threaded activity", async t => {
+  const actions: Record<string, unknown>[] = [];
+  let verify!: () => void;
+  const verification = new Promise<void>(resolve => { verify = resolve; });
+  let holdVerification = false;
+  const transport: typeof fetch = async (input, init) => {
+    const method = new URL(String(input)).pathname.split("/")[2];
+    if (method === "getMe") {
+      if (holdVerification) await verification;
+      return telegramOk({ ...telegramBot, has_topics_enabled: true });
+    }
+    if (method === "getWebhookInfo") return telegramOk({ url: "" });
+    if (method === "getUpdates") return untilAborted(init!.signal!);
+    if (method === "getUserProfilePhotos") return telegramOk({ total_count: 1, photos: [[{}]] });
+    if (method === "sendChatAction") {
+      actions.push(JSON.parse(String(init?.body)));
+      return telegramOk(true);
+    }
+    if (method === "sendRichMessage") return telegramOk({ message_id: 90, date: Math.floor(Date.now() / 1000),
+      chat: privateChat, from: telegramBot, message_thread_id: 101, is_topic_message: true, rich_message: { blocks: [] } });
+    return assert.fail("Unexpected method: " + method);
+  };
+  const h = await harness(t, undefined, undefined, undefined, undefined, undefined, undefined, transport);
+  const id = "shared-activity";
+  const s = h.session(id);
+  await writeFile(s.file, JSON.stringify({ type: "session", id }) + "\n" + JSON.stringify(userEntry("saved")) + "\n");
+  const accounts = new TelegramAccounts(h.dir, transport);
+  await accounts.importToken(telegramToken, { mode: "shared" });
+  const { topics } = accounts;
+  const fence = () => true;
+  await topics.pair(topics.snapshot("710"), "42", fence);
+  const snapshot = topics.snapshot("710");
+  const transition = { session: { sessionId: id, sessionFile: s.file }, fence };
+  const link = await topics.prepare(snapshot, transition, id, { verify: async () => {}, create: async () => ({ topicId: 101 }) });
+  await topics.update(await topics.activate(snapshot, transition, link), { typingEnabled: true }, fence);
+
+  const { scheduled, advance, waits } = activityClock(t);
+  holdVerification = true;
+  try {
+    await s.start();
+    s.setIdle(false);
+    await s.agentStart();
+    assert.equal(waits.mock.callCount(), 0, "unverified work schedules nothing");
+  } finally { verify(); }
+  await scheduled(1000);
+  advance(999);
+  await s.settled();
+  advance(1);
+  assert.deepEqual(actions, [], "a short turn leaves no typing request");
+
+  await s.agentStart();
+  await scheduled(1000);
+  advance(1000);
+  await scheduled(4000);
+  const action = { chat_id: 42, message_thread_id: 101, action: "typing" };
+  assert.deepEqual(actions, [action]);
+  assert.deepEqual((await s.reply("shared-progress", "Progress", undefined, "telegram:710:42:101")).structuredContent,
+    { status: "published", registered: true, reference: "telegram:710:42:101:90" });
+  await s.agentEnd();
+  advance(4000);
+  await scheduled(4000);
+  assert.deepEqual(actions, [action, action]);
+  await s.settled();
+  assert.ok(waits.mock.calls.at(-1)?.arguments[2]?.signal?.aborted);
+});
+
 test("Telegram cancels a pending wait on pause and restores activity on ready without another start", async t => {
   const { s, polls, calls, scheduled, advance, waits } = await activitySession(t, () => telegramOk(true));
   s.setIdle(false);

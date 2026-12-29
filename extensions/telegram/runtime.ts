@@ -146,24 +146,37 @@ type Activity = {
   chatId: string;
   senderSince: string;
   chatSince: string;
+  topic?: TelegramRun["topic"];
+  writer?: SessionRuntime["writer"];
 };
 
 function activityBinding(b: SessionRuntime, run: TelegramRun | undefined) {
   const binding = b.state?.telegram;
   if (!b.working || !binding?.active || !binding.policyRevision || !binding.config.writesEnabled ||
-      !run?.operation || run.operation.identity.hasTopicsEnabled || !telegramLive(b, run)) return;
+      !run?.operation || !telegramLive(b, run)) return;
   const { config } = binding;
   const chatId = config.activityChatId;
-  if (!chatId || !eligibleActivityChat(config, chatId)) return;
+  const { topic, operation } = run;
+  if (config.privateTopicId !== undefined || topic) {
+    if (!topic || !operation.identity.hasTopicsEnabled || !chatId) return;
+    const { scope } = topic;
+    if (scope.topicId !== config.privateTopicId || scope.botId !== config.botId || scope.botId !== operation.identity.botId ||
+        scope.chatId !== config.operatorId || scope.chatId !== chatId || scope.assignmentId !== config.assignmentId ||
+        scope.revision !== binding.policyRevision || !b.topicAuthority || !samePersistedValue(scope, b.topicAuthority) ||
+        !topic.output.fence("typing")) return;
+    return { ...binding, policyRevision: binding.policyRevision, chatId, topic };
+  }
+  if (operation.identity.hasTopicsEnabled || !chatId || !eligibleActivityChat(config, chatId)) return;
   const chat = config.metadata?.chats[chatId];
   if (chat?.isForum || Object.keys(chat?.topics ?? {}).length) return;
-  return { ...binding, policyRevision: binding.policyRevision, chatId };
+  return { ...binding, policyRevision: binding.policyRevision, chatId, topic: undefined };
 }
 
 function activityCurrent(b: SessionRuntime, a: Activity) {
-  if (b.telegram.activity !== a || a.controller.signal.aborted || a.run.operation !== a.operation) return false;
+  if (b.telegram.activity !== a || a.controller.signal.aborted || a.run.operation !== a.operation ||
+      (a.topic && a.writer !== b.writer)) return false;
   const binding = activityBinding(b, a.run);
-  return !!binding && binding.activatedAt === a.activatedAt && binding.policyRevision === a.policyRevision &&
+  return !!binding && binding.topic === a.topic && binding.activatedAt === a.activatedAt && binding.policyRevision === a.policyRevision &&
     binding.config.botId === a.botId && binding.config.assignmentId === a.assignmentId && binding.chatId === a.chatId &&
     binding.config.senders[a.chatId] === a.senderSince && binding.config.chats[a.chatId] === a.chatSince;
 }
@@ -179,9 +192,9 @@ export function reconcileTelegramActivity(b: SessionRuntime) {
   const run = b.telegram.run;
   const binding = activityBinding(b, run);
   if (!binding || !run?.operation) return;
-  const { activatedAt, policyRevision, config, chatId } = binding;
-  const a: Activity = { run, operation: run.operation, controller: new AbortController(), activatedAt, policyRevision, chatId,
-    botId: config.botId, assignmentId: config.assignmentId, senderSince: config.senders[chatId], chatSince: config.chats[chatId] };
+  const { activatedAt, policyRevision, config, chatId, topic } = binding;
+  const a: Activity = { run, operation: run.operation, controller: new AbortController(), activatedAt, policyRevision, chatId, topic,
+    writer: topic ? b.writer : undefined, botId: config.botId, assignmentId: config.assignmentId, senderSince: config.senders[chatId], chatSince: config.chats[chatId] };
   b.telegram.activity = a;
   const first = performance.now() + 1_000;
   // Cancel the previous generation immediately, but don't overlap its request.
@@ -204,7 +217,7 @@ function deferTyping(b: SessionRuntime, run: TelegramRun, error: TelegramError) 
 }
 
 async function refreshTyping(b: SessionRuntime, a: Activity, next: number) {
-  const { run, operation, botId, assignmentId, chatId } = a;
+  const { run, operation, botId, assignmentId, chatId, topic } = a;
   const signal = AbortSignal.any([a.controller.signal, run.controller.signal]);
   while (activityCurrent(b, a)) {
     const limit = b.telegram.typingCooldown;
@@ -216,10 +229,18 @@ async function refreshTyping(b: SessionRuntime, a: Activity, next: number) {
     }
     next = performance.now() + 4_000;
     try {
-      await operation.client.typing({ botId, chatId }, signal);
+      if (topic) await topic.output.typing(() => activityCurrent(b, a), signal);
+      else await operation.client.typing({ botId, chatId }, signal);
     } catch (error) {
       if (!activityCurrent(b, a) || !(error instanceof TelegramError)) return;
-      if (error.kind === "rate_limited") deferTyping(b, run, error);
+      if (topic) {
+        if (error.kind === "rate_limited") {
+          // Shared flood evidence is recorded at output, even for a cancelled pulse.
+          // Also defer this task if the remote deadline could not be persisted.
+          next = Math.max(next, performance.now() + (error.retryAfter ?? 60) * 1000);
+        } else if (error.kind === "cancelled" || error.kind === "topic_unavailable" || error.kind === "private_chat" ||
+            error.kind === "invalid_response" || (error instanceof TopicPreflightError && error.kind === "conflict")) return;
+      } else if (error.kind === "rate_limited") deferTyping(b, run, error);
       if (error.kind === "credential" || error.kind === "conflict") {
         telegramError(b, error);
         run.controller.abort();
@@ -227,7 +248,7 @@ async function refreshTyping(b: SessionRuntime, a: Activity, next: number) {
       }
       if (error.kind === "rejected" || error.kind === "invalid_request") return;
     }
-    next = Math.max(next, performance.now() + 500);
+    next = Math.max(next, performance.now() + (topic ? 4_000 : 500));
   }
 }
 
@@ -422,6 +443,8 @@ export function watchTelegramBinding(b: SessionRuntime) {
   if (!botId || !root) return;
 
   const unsubscribe = subscribeTelegramBinding(root, botId, () => {
+    const activity = b.telegram.activity;
+    if (activity?.topic && !activityCurrent(b, activity)) stopTyping(b);
     if (!b.blocked && b.coordinator.bound(b)) b.coordinator.status(b);
     else close();
   });
@@ -852,6 +875,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   b.telegram.problem = undefined;
   b.coordinator.status(b);
   b.coordinator.schedulePump(b);
+  reconcileTelegramActivity(b);
 
   const mailbox = new TelegramMailbox(b.coordinator.agentDir());
   const participant = { accounts, mailbox, signal, fence: live, onError(error: unknown) {
@@ -1485,7 +1509,7 @@ export function telegramNameChanged(b: SessionRuntime) {
   });
 }
 
-type TopicChanges = Partial<Pick<TopicAssignment, "paused" | "writesEnabled" | "uploadsEnabled">>;
+type TopicChanges = Partial<Pick<TopicAssignment, "paused" | "writesEnabled" | "uploadsEnabled" | "typingEnabled">>;
 
 async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes: TopicChanges | undefined, signal: AbortSignal) {
   const { coordinator } = b;
@@ -1500,8 +1524,9 @@ async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes
         if (!current()) throw new TelegramError("conflict");
       });
       if (changes) {
-        const { paused, writesEnabled, uploadsEnabled } = changes;
-        const next = await topics.update(scope, { paused, writesEnabled, uploadsEnabled }, current);
+        const { paused, writesEnabled, uploadsEnabled, typingEnabled } = changes;
+        const next = await topics.update(scope, { paused, writesEnabled, uploadsEnabled, typingEnabled }, () =>
+          current() && (typingEnabled !== true || !topics.current(scope).provisional));
         await coordinator.projectTopic(b, next);
       } else {
         await topics.disconnect(scope, current);

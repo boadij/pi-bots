@@ -13,7 +13,7 @@ initTheme("dark");
 
 function fixture() {
   const account = { botId: "710", username: "example_bot", name: "Example", role: "agent", mode: "shared" };
-  const assignment = { assignmentId: "current", revision: "revision", paused: true, writesEnabled: true, uploadsEnabled: false };
+  const assignment = { assignmentId: "current", revision: "revision", paused: true, writesEnabled: true, uploadsEnabled: false, typingEnabled: false };
   const here = { sessionId: "a", sessionFile: "a.jsonl", topicId: 101, attemptId: "old", title: "Work", assignment };
   const sibling = { sessionId: "b", sessionFile: "b.jsonl", topicId: 202, title: "Sibling" };
   const snapshot = { botId: account.botId, generation: "generation", operator: { chatId: "42" }, links: [here, sibling], attempts: [] };
@@ -84,6 +84,73 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   const notice = configurationNotice(b, b.ctx)!.message.content;
   assert.match(notice, /telegram:710:42:101"/);
   assert.doesNotMatch(notice, /Sibling|:202|:0"|b\.jsonl/);
+});
+
+test("shared typing discloses the exact topic and paired recipient, and Back or stale confirmation cannot opt in", async () => {
+  const { b, here, inspect, notices } = fixture();
+  const assignment = here.assignment;
+  assignment.paused = false;
+  Object.assign(b.coordinator, { telegramLive: () => true, topicScope: () => assert.fail("Stale settings reached the writer") });
+  let confirmation: readonly SettingsRow[] | undefined;
+  let title = "";
+  const [, details, , back] = await inspect("710", "typing");
+  assert.equal(details.find(row => row.id === "typing")?.value, "Off");
+  assert.deepEqual(back, details);
+  assert.deepEqual(notices, []);
+  const signal = new AbortController().signal;
+  await telegramSettings(async (_ctx, _signal, heading, rows) => {
+    if (heading.startsWith("Typing in topic")) {
+      title = heading;
+      confirmation = rows;
+      assignment.revision = "changed";
+      return "enable";
+    }
+    if (!confirmation) return heading.startsWith("Pi Bots settings") ? "710" : "typing";
+  }, b, signal);
+  assert.ok(confirmation);
+  let expected = /Typingintopic#101.*Enablesessiontyping.*Pairedaccount42.*working.*workstartedelsewhere.*typinginthemainchat/;
+  let rendered = 0;
+  Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: () => void) => Component) {
+    const theme = { fg: (_token: string, value: string) => value } as Theme;
+    const component = factory({ terminal: { rows: 15 } }, theme, {}, () => {});
+    for (const width of [80, 32, 46, 80]) {
+      const lines = component.render(width);
+      assert.ok(lines.length <= 15, lines.join("\n"));
+      assert.match(stripVTControlCharacters(lines.join("")).replace(/\s/g, ""), expected);
+    }
+    rendered++;
+  } });
+  await selectSettingsAction(b.ctx, signal, title, confirmation);
+  assert.equal(rendered, 1);
+  assert.equal(assignment.typingEnabled, false);
+  assert.match(notices[0], /Topic settings changed/);
+
+  assignment.typingEnabled = true;
+  const [, enabled, sessions] = await inspect("710", "sessions");
+  assert.equal(enabled.find(row => row.id === "typing")?.value, "Entire session");
+  assert.match(sessions.find(row => row.id === "101")!.description!, /Typing entire session/);
+  assignment.paused = true;
+  const [, paused] = await inspect("710");
+  assert.equal(paused.find(row => row.id === "typing")?.value, "Inactive");
+  assignment.paused = false;
+  assignment.writesEnabled = false;
+  assignment.uploadsEnabled = true;
+  const [, blocked, writes] = await inspect("710", "writes");
+  expected = /Writesintopic#101.*Allowmessages&feedback.*Filesresume.*Savedtypingresumeswhenready.*allsessionwork.*mainchat/;
+  await selectSettingsAction(b.ctx, signal, "Writes in topic #101", writes);
+  assert.equal(rendered, 2);
+  assert.equal(blocked.find(row => row.id === "typing")?.value, "Inactive");
+  assert.equal(assignment.writesEnabled, false);
+
+  assignment.typingEnabled = false;
+  Object.assign(assignment, { provisional: { nonce: "writer", pid: 123 } });
+  const [, , afterProvisional] = await inspect("710", "typing");
+  assert.ok(afterProvisional.some(row => row.id === "typing"));
+  assert.match(notices.at(-1)!, /verify this topic before enabling typing/);
+  Reflect.deleteProperty(assignment, "provisional");
+  Object.assign(b.state!.telegram!.config, { privateTopicId: 202 });
+  await inspect("710", "typing");
+  assert.match(notices.at(-1)!, /verify this topic before enabling typing/);
 });
 
 test("an open shared menu reads the latest verified handle when opening and redrawing a topic", async () => {
@@ -469,7 +536,7 @@ test("a switch discloses the old connection once, before making a claim", async 
   const [, detail] = await inspect("710", "connect");
   assert.match(detail[0].label, /Switch/);
   assert.equal(prompts.length, 1);
-  assert.match(prompts[0], /Disconnect Other.*history.*won’t transfer.*may finish.*Operator 42/);
+  assert.match(prompts[0], /Disconnect Other.*history.*won’t transfer.*may finish.*Operator 42.*Files and typing off/);
   assert.deepEqual(notices, []);
 });
 
@@ -638,6 +705,8 @@ test("shared setup, connection and paused details remain accessible after resizi
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
+  expected = /Typingindicator.*Off.*workstartedelsewhere.*Requiresoutgoingmessages&feedback/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "typing");
   expected = /Sessions.*1connected.*Inspectassignments/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "sessions");
   expected = /RemovefromPiBots.*Allsessions.*Localtokenandsettings/;

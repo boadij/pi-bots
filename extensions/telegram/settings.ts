@@ -29,7 +29,7 @@ import {
 } from "./runtime.ts";
 import {
   oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
-  telegramSenderLabel, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel, telegramBotLabel, telegramReceptionLabel,
+  telegramSenderLabel, outgoingPermissionLabel, typingScopeLabel, topicTypingLabel, fileSendingLabel, peerMessagesLabel, telegramBotLabel, telegramReceptionLabel,
 } from "../presentation.ts";
 
 const sharedDisclosure = "One private user. No groups. A topic per session/fork. Messages can queue locally. 15% Stars purchase fee.";
@@ -631,7 +631,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       rows.push({ id: String(link.topicId), label: oneLine(link.title), value: (sameSession(link) ? "Here · " : "") + status,
         description: sessionIdentity(link) + "\n" + topicLink(account.username, link.topicId) +
           (a ? "\nMessages & feedback " + outgoingPermissionLabel(a.writesEnabled) + " · Files " +
-          (a.uploadsEnabled && a.writesEnabled ? "allowed" : "not allowed") + " · Typing off" : "") });
+          (a.uploadsEnabled && a.writesEnabled ? "allowed" : "not allowed") + " · Typing " +
+          topicTypingLabel(a.typingEnabled, a.writesEnabled && !a.paused && !a.provisional && !account.needsAttention).toLowerCase() : "") });
     }
     for (const attempt of pending) rows.push({ id: attempt.attemptId, label: oneLine(attempt.title),
       value: (sameSession(attempt) ? "Here · " : "") + (attempt.replaceAttemptId ? "Pending replacement" : "Pending creation"),
@@ -836,6 +837,12 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         !assignment?.provisional && (!pending || (replacing && pending.replaceAttemptId === link.attemptId));
       const scope = assignment ? topicScope(snapshot, link) : undefined;
       const operator = snapshot.operator;
+      const typingReady = () => {
+        const config = b.state?.telegram?.config;
+        return !!scope && !assignment?.provisional && !assignment?.paused && config?.assignmentId === scope.assignmentId &&
+          config.botId === scope.botId && config.privateTopicId === scope.topicId && config.operatorId === scope.chatId &&
+          !b.telegram.problem && b.coordinator.telegramLive(b);
+      };
       const source = () => {
         const binding = b.state?.telegram;
         return binding && { ...binding, config: { ...binding.config, metadata: undefined } };
@@ -876,7 +883,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           value: link.rename ? "Check Telegram" : link.managed ? "Automatic" : "Manual",
           description: "A manual title stops automatic renaming. Check Telegram first if a previous change is uncertain." });
         rows.push({ id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(assignment.writesEnabled),
-            description: "Applies only to this assignment. Typing is off: topic isolation is unverified." },
+            description: "This assignment only. Blocking retains saved typing and file permissions." },
+          { id: "typing", label: "Typing indicator",
+            value: topicTypingLabel(assignment.typingEnabled, assignment.writesEnabled && typingReady()),
+            description: "Shows when this session works, including work started elsewhere. Requires outgoing messages & feedback." },
           { id: "uploads", label: "Send local files", value: assignment.uploadsEnabled ? assignment.writesEnabled ? "Allowed" : "Inactive" : "Not allowed",
             description: "This assignment only. Requires outgoing messages & feedback." },
           { id: "disconnect", label: "Disconnect this session", description: "Stop new storage and communication. Keep the topic and history." });
@@ -1003,11 +1013,32 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           if (!await editTelegramTopic(b, scope, changes, signal)) throw new ConfigError("Topic settings changed. Reopen this session.");
         };
         if (action === "lifecycle") await edit({ paused: !assignment.paused });
-        if (action === "writes" && (assignment.writesEnabled || await confirm("Allow messages & feedback in this topic?",
-          "Allow sends, replies and delivery feedback for topic #" + link.topicId + " in this session only. " +
-          "Receiving, other sessions and the bot’s default are unchanged. No feedback is added for past deliveries." +
-          (assignment.uploadsEnabled ? " Saved local file permission becomes active." : "")))) {
+        if (action === "writes" && (assignment.writesEnabled || await choose("Writes in topic #" + link.topicId, [{
+          id: "allow", label: "Allow messages & feedback",
+          description: "Only here. No past feedback." +
+            (assignment.uploadsEnabled ? " Files resume." : "") +
+            (assignment.typingEnabled ? " Saved typing resumes when ready for all session work. Telegram may show typing in the main chat." : ""),
+        }]))) {
           await edit({ writesEnabled: !assignment.writesEnabled });
+        }
+        if (action === "typing") {
+          if (assignment.typingEnabled) await edit({ typingEnabled: false });
+          else {
+            if (replacing || link.unavailable || !typingReady()) {
+              throw new ConfigError("Connect and verify this topic before enabling typing.");
+            }
+            if (!await choose("Typing in topic #" + link.topicId, [{
+              id: "enable", label: "Enable session typing",
+              description: "Paired account " + scope.chatId + ". Show when this Pi session is working, including work started elsewhere. " +
+                "Telegram may also show typing in the main chat.",
+            }])) continue;
+            const latest = accounts.topics.snapshot(botId);
+            const currentLink = latest.links.find(sameSession);
+            if (!latest.operator || !currentLink?.assignment || !isDeepStrictEqual(scope, topicScope(latest, currentLink)) ||
+                currentLink.assignment.provisional || currentLink.unavailable || latest.attempts.some(a => a.status === "pending" && a.replaceAttemptId === currentLink.attemptId) ||
+                !typingReady()) throw new ConfigError("Topic settings changed. Review the connection again.");
+            await edit({ typingEnabled: true });
+          }
         }
         if (action === "uploads" && (assignment.uploadsEnabled || await allowUploads(name, false, true))) {
           await edit({ uploadsEnabled: !assignment.uploadsEnabled });
