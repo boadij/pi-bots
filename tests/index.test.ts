@@ -4212,8 +4212,11 @@ for (const paused of [false, true]) test("cold repeated Dedicated token replacem
     assert.ok(Date.parse(activated.activatedAt!) >= Date.parse(cutover!));
     assert.equal(activated.config.assignmentId, cold.telegram.config.assignmentId);
   }
-  await s.command("bot-stop");
+  // Simulate a missing token while the owner is offline, not during listener startup.
+  await s.shutdown();
   await rm(join(h.dir, "pi-bots", "telegram", "account-710"));
+  s = h.session("pairing-reopen");
+  await s.start();
   s.selections.push("Telegram");
   await s.command("bot");
   assert.equal(s.values.get("710"), "Token missing ›");
