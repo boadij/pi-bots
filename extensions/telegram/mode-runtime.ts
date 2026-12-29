@@ -141,7 +141,8 @@ async function change(b: SessionRuntime, preview: TelegramModePreview, op: Opera
   };
   let identity = await verify();
   let callbacksConfirmed = false;
-  if ((enable || identity.hasTopicsEnabled !== enable) && !pending?.submitted && !pending?.confirmed) {
+  if ((enable || identity.hasTopicsEnabled !== enable) && !pending?.submitted && !pending?.confirmed &&
+      !snapshot.credentialGeneration) {
     await op.submit();
     let rejected = false;
     try {

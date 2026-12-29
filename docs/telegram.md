@@ -52,11 +52,6 @@ Removal stops local access across sessions. Each session clears its own obsolete
 
 This is not data erasure. Pi keeps inert assignment, topic, mailbox, replay and unresolved operation evidence under [profile storage](#telegram-data-protection-and-retention). Importing the same bot again starts fresh: verify and pair again. Old access, links, buttons and file grants do not carry over. Creation accounts have their own removal action.
 
-### Replace a shared bot token
-
-Check **Sessions** to disconnect exact assignments and resolve ordinary pending initial creation before replacing the token. If the bot shows **Verify token**, live access is blocked but those local controls remain available. **Abandon topic creation** ends recovery for that attempt and retains evidence. A submitted request may finish; no possible Telegram topic is deleted or replaced. Connecting later may create a duplicate. Pending replacements have separate recovery controls. If a full update prefix blocks pairing, process it with the current mode’s listener where available; Pi does not discard updates to make room for pairing.
-
-Once no assignment, pending creation or receiver lock remains, choose **Replace bot token** for the same bot. Reconnect each session separately. Dormant links remain, but the new assignment does not replay old waiting work.
 
 ### Topic recovery and limits
 
@@ -77,6 +72,16 @@ If interrupted, choose **Recover replacement**. The old link remains until Pi co
 
 [Bot API support](https://core.telegram.org/bots/api-changelog) varies by deployment: private messages in topics require 9.3, creation 9.4, direct links 10.4 and automatic settings/sidebar support 10.5. Client navigation and sidebar visibility vary. A successful create does not prove that messages will arrive in the right place. Check actual inbound and outbound behavior before relying on a deployment. Pi treats bot and chat rate limits as shared across topics; do not assume independent quotas or unlimited renames.
 
+## Replace a bot token
+
+In either mode, open the registered bot → **Replace bot token**. Review the bot-wide scope, including assigned, eligible, exceptional and paused owners and pending topic operations. Enter a new token privately for the same bot. Pi verifies the identity, checks for a webhook and checks the applicable mode before fencing old access. Cancelling or failing candidate verification before fencing leaves Pi’s saved authority unchanged; it does not undo changes made in BotFather.
+
+Saved eligible owners keep their exact links, operator, pause and outgoing restrictions. New assignments receive fresh authority. Running owners reconcile in their own process when they observe the change; closed sessions reconcile on reopen. No separate reconnect, pairing or new topics are needed. An inactive connection stays inactive. Old waiting work, buttons, reply targets and assignment-scoped grants do not transfer. Dedicated profile-scoped file permission stays within its prior scope. Pi history and operation evidence remain; submitted requests may still finish.
+
+If the preview is blocked, use **Sessions** to resolve the named exception (for example, finish saving the exact session, disconnect it, or recover or explicitly abandon a pending topic attempt). Abandonment does not delete a possible topic or repeat a request. Pending replacements have their own recovery controls. If a full update prefix blocks pairing, process it with the current mode’s listener where available; Pi does not discard updates to make room.
+
+If the replacement is interrupted after fencing, normal use stays suspended. Wait for any owning operation to release its lock, then open the bot → **Resume token replacement**. Re-enter the candidate only if it has not been installed; otherwise Pi uses the installed credential. Do not release a lock unless you have checked Telegram for possible effects and verified that the owning operation has stopped. If the original scope cannot be restored, **Remove from Pi Bots** is local retirement, not a way to restore access or erase evidence.
+
 ## Change a bot’s mode
 
 In `/bot-telegram`, open the registered bot → **Mode**. Review the verified handle, private user and effects. Esc backs out before changes. This changes **Threaded Mode for the entire bot**, not just Pi. Importing the same token or changing BotFather settings alone does not convert the registration. Bot creation accounts have no mode control.
@@ -87,6 +92,8 @@ In `/bot-telegram`, open the registered bot → **Mode**. Review the verified ha
 - Both directions start with files and typing off. Applicable outgoing blocks survive conversion, including a dedicated block converted while idle and a retained exact topic block when returning to Shared. Each activation gets a fresh assignment and cutoff. Waiting work, buttons and reply targets do not transfer. Submitted operations can finish; old records remain under their original authority.
 
 If interrupted, open the bot → **Review mode change** → **Finish mode change**. Normal use is suspended until resolved. Respect any retry delay. Pi verifies an uncertain request instead of repeating it. If prompted, check **BotFather → Threads → Threaded Mode** (on for Shared, off for Dedicated), sidebar and message-based callbacks for Shared, then finish in Pi. A missing capability flag is not proof of disablement. If Telegram rejected the change and Pi verified the original mode, use **Mode** again after correcting the problem.
+
+If the old token no longer works, open the pending bot → **Repair token for mode change**. Enter a working token for the same bot, then use **Review mode change**. Repair keeps the original mode-change evidence, including uncertain requests and partial local commits. It does not roll Telegram back or resend an uncertain request.
 
 For uncertain creation, **Connect an existing topic** verifies a one-use code from the paired user and asks you to check the exact link. **Create a replacement** abandons the unresolved attempt and can leave a duplicate. Neither action replaces a linked topic. Recover a lock only after independently verifying the operation has stopped.
 

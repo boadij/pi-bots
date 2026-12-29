@@ -1,3 +1,4 @@
+import type { FSWatcher } from "node:fs";
 import timers from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../core/inbox.ts";
@@ -33,7 +34,7 @@ import { prepareLocalFile, published, WritePreparationError, type AttachmentInpu
 import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.ts";
 
 import { TelegramMailbox } from "./mailbox.ts";
-import { drainTelegramMailbox, runSharedReceiver } from "./receiver.ts";
+import { drainTelegramMailbox, runSharedReceiver, watchTelegramRegistry } from "./receiver.ts";
 import { TopicBudget, TopicDeferred, TopicPreflightError, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicProvisioner, type TopicScope, type TopicSnapshot } from "./topics.ts";
 
@@ -50,6 +51,7 @@ export type TelegramRuntime = {
   verificationPending?: boolean;
   movedAssignment?: string;
   removing?: { assignmentId: string; done: Promise<boolean> };
+  registryWatch?: { botId: string; watcher: FSWatcher };
   movingAssignment?: string;
   problem?: { kind: "retrying" | "blocked"; detail: string; label?: string };
   visibilityWarnings?: { assignmentId: string; group?: boolean; peer?: boolean };
@@ -378,6 +380,27 @@ export async function settleTelegram(b: SessionRuntime) {
   await run?.task;
 }
 
+/** One account wake subscription per bound session, including paused owners. */
+export function watchTelegramBinding(b: SessionRuntime) {
+  const botId = b.state?.telegram?.config.botId;
+  const previous = b.telegram.registryWatch;
+  if (previous?.botId === botId) return;
+  previous?.watcher.close();
+  b.telegram.registryWatch = undefined;
+  if (!botId || !b.coordinator.bound(b) || b.blocked) return;
+  const watcher = watchTelegramRegistry(new TelegramMailbox(b.coordinator.agentDir()).root, "account-" + botId,
+    () => { if (b.coordinator.bound(b)) b.coordinator.status(b); });
+  if (watcher) {
+    b.telegram.registryWatch = { botId, watcher };
+    watcher.on("close", () => {
+      if (b.telegram.registryWatch?.watcher === watcher) b.telegram.registryWatch = undefined;
+      b.life.signal.removeEventListener("abort", close);
+    });
+    const close = () => watcher.close();
+    b.life.signal.addEventListener("abort", close, { once: true });
+  }
+}
+
 /** An observed replacement assignment is normal detachment, not a receiver failure. */
 export function observeTelegramMove(b: SessionRuntime, { projection = false } = {}): boolean {
   const state = b.state?.telegram;
@@ -385,12 +408,16 @@ export function observeTelegramMove(b: SessionRuntime, { projection = false } = 
   const { botId, assignmentId, metadata } = state.config;
   try {
     const accounts = b.coordinator.registry();
-    if (removedProjection(accounts, state.config)) {
+    if (accounts.credentialChanging(botId)) {
+      if (b.telegram.run && !b.telegram.run.controller.signal.aborted) stopTelegram(b);
+      return true;
+    }
+    if (removedProjection(accounts, state.config) || sharedTokenTarget(b, state.config)) {
       // Hide obsolete authority from this turn even while submitted work settles.
       b.telegram.movedAssignment = assignmentId;
       if (!b.blocked && b.writer && b.telegram.removing?.assignmentId !== assignmentId) {
         void reconcileRemovedTelegram(b).catch(() => false).then(ok => {
-          if (!ok && b.coordinator.bound(b)) b.ctx.ui.notify("Reopen this session to clear the retired Telegram connection.", "warning");
+          if (!ok && b.coordinator.bound(b)) b.ctx.ui.notify("Reopen this session to reconcile the changed Telegram connection.", "warning");
         });
       }
       return true;
@@ -1989,17 +2016,90 @@ function removedProjection(accounts: TelegramAccounts, config: TelegramConfig) {
       accounts.reservation(config.botId, { readOnly: true })?.assignmentId !== config.assignmentId);
 }
 
+/** Match only the recorded pre-rotation projection of the exact saved owner. */
+function dedicatedTokenTarget(b: SessionRuntime, config: TelegramConfig) {
+  if (config.privateTopicId) return;
+  const accounts = b.coordinator.registry();
+  // A retired owner without a current reservation is an ordinary detach.
+  const owner = accounts.reservation(config.botId, { readOnly: true });
+  if (!owner || owner.sessionId !== b.id || owner.sessionFile !== b.file || owner.assignmentId === config.assignmentId) return;
+  const target = accounts.bindingSnapshot(config.botId);
+  const activation = target.tokenActivation;
+  if (!activation || activation.source.sessionId !== b.id || activation.source.sessionFile !== b.file ||
+      (activation.projectionAssignmentId ?? activation.source.assignmentId) !== config.assignmentId ||
+      !samePersistedValue({ owner }, { owner: target.reservation })) return;
+  return { owner, generation: target.generation, activation, config: projectTelegramConfig(target.configuration, owner.assignmentId),
+    revision: target.configuration.revision };
+}
+
+function sharedTokenTarget(b: SessionRuntime, config: TelegramConfig) {
+  const prior = b.topicAuthority;
+  if (!b.file || !config.privateTopicId || !prior || prior.assignmentId !== config.assignmentId) return;
+  const { topics } = b.coordinator.registry();
+  try { topics.current(prior); return; } catch { /* Re-read exact durable scope. */ }
+  const scope = topics.forSession({ sessionId: b.id, sessionFile: b.file });
+  if (!scope || scope.botId !== prior.botId || scope.generation === prior.generation ||
+      scope.topicId !== prior.topicId || scope.chatId !== prior.chatId || scope.operatorRevision !== prior.operatorRevision) return;
+  const snapshot = topics.snapshot(scope.botId);
+  const link = snapshot.links.find(link => link.topicId === scope.topicId && link.assignment?.assignmentId === scope.assignmentId);
+  if (link?.assignment && !link.assignment.provisional && link.retired.includes(config.assignmentId)) return scope;
+}
+
 /** Under session serialization, including cold restore before switch decisions. */
+async function projectTokenReplacement(b: SessionRuntime, state: BoundTelegramState): Promise<boolean> {
+  const { coordinator } = b;
+  const { config } = state.telegram;
+  if (config.privateTopicId) {
+    const scope = sharedTokenTarget(b, config);
+    if (!scope) return false;
+    await readOwnedTelegram(b, config.botId, () => {
+      if (!coordinator.persisted(b)) throw new ConfigError("Telegram session changed.");
+    });
+    await coordinator.projectTopic(b, scope);
+    return true;
+  }
+  const target = dedicatedTokenTarget(b, config);
+  if (!target) return false;
+  const check = () => {
+    if (!coordinator.persisted(b) || b.state !== state ||
+        !samePersistedValue({ target }, { target: dedicatedTokenTarget(b, config) })) {
+      throw new ConfigError("Telegram token replacement changed.");
+    }
+  };
+  const accounts = coordinator.registry();
+  const lock = await accounts.lockBinding(config.botId, target.owner, b.life.signal);
+  try {
+    await accounts.withAuthority(lock, async () => {
+      await readOwnedTelegram(b, config.botId, check);
+      const telegram = { config: target.config, active: !target.activation.paused, activatedAt: target.activation.since,
+        policyRevision: target.revision };
+      if (!await coordinator.commit(b, { ...state, telegram }, check)) throw new ConfigError("Reopen to finish Telegram token replacement.");
+    }, b.life.signal);
+  } finally { await lock.close(); }
+  return true;
+}
+
+/** Under session serialization: continue an exact replacement before considering detachment. */
 export async function detachRemovedTelegram(b: SessionRuntime, expected = b.state?.telegram?.config) {
   const state = b.state;
-  const config = state?.telegram?.config;
-  if (!state || !config || config.botId !== expected?.botId || config.assignmentId !== expected.assignmentId ||
-      !removedProjection(b.coordinator.registry(), config)) return true;
+  if (!hasTelegram(state)) return true;
+  const { config } = state.telegram;
+  const accounts = b.coordinator.registry();
+  if (config.botId !== expected?.botId || config.assignmentId !== expected.assignmentId ||
+      accounts.credentialChanging(config.botId) ||
+      (!removedProjection(accounts, config) && !sharedTokenTarget(b, config))) return true;
   const { coordinator, writer } = b;
   const current = () => writer && writer === b.writer && coordinator.bound(b) && !b.blocked && b.state === state;
   if (!current() || !samePersistedValue(state, await b.inbox.peekState() ?? {})) return false;
+  if (await projectTokenReplacement(b, state)) {
+    coordinator.clearProviderDiagnostics(b, "telegram");
+    return true;
+  }
   if (!await coordinator.commit(b, { ...state, telegram: undefined }, () => {
-    if (!current() || !removedProjection(coordinator.registry(), config)) throw new ConfigError("Telegram session changed.");
+    if (!current() || accounts.credentialChanging(config.botId) || !removedProjection(accounts, config) ||
+        dedicatedTokenTarget(b, config)) {
+      throw new ConfigError("Telegram session changed.");
+    }
   })) return false;
   b.topicAuthority = undefined;
   coordinator.clearProviderDiagnostics(b, "telegram");
@@ -2010,10 +2110,26 @@ export async function detachRemovedTelegram(b: SessionRuntime, expected = b.stat
 /** Never await receiver shutdown under session serialization or the registry lock. */
 export async function reconcileRemovedTelegram(b: SessionRuntime): Promise<boolean> {
   const config = b.state?.telegram?.config;
-  if (!config || !removedProjection(b.coordinator.registry(), config)) return true;
+  if (!config) return true;
+  const accounts = b.coordinator.registry();
+  if (accounts.credentialChanging(config.botId) ||
+      (!removedProjection(accounts, config) && !sharedTokenTarget(b, config))) return true;
   if (b.telegram.removing?.assignmentId === config.assignmentId) return b.telegram.removing.done;
   if (!b.writer || !b.coordinator.bound(b) || b.blocked) return false;
-  const done = settleTelegram(b).then(() => b.coordinator.serialized(() => detachRemovedTelegram(b, config)));
+  const done = settleTelegram(b).then(async () => {
+    const { ok, replacement } = await b.coordinator.serialized(async () => {
+      const current = b.state?.telegram?.config;
+      if (current?.assignmentId !== config.assignmentId || current.botId !== config.botId) return { ok: true };
+      const ok = await detachRemovedTelegram(b, config);
+      const next = b.state?.telegram?.config;
+      return { ok, replacement: next?.assignmentId !== config.assignmentId ? next : undefined };
+    });
+    if (ok && replacement && replacement === b.state?.telegram?.config) {
+      b.coordinator.status(b);
+      startTelegram(b);
+    }
+    return ok;
+  });
   b.telegram.removing = { assignmentId: config.assignmentId, done };
   try { return await done; }
   finally { if (b.telegram.removing?.done === done) b.telegram.removing = undefined; }

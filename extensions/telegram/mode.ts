@@ -17,7 +17,7 @@ type Pending = Omit<TelegramModeOptions, 'fence'> & {
   attemptId: string; targetGeneration: string; assignmentId?: string;
   submitted: boolean; confirmed: boolean; committing: boolean; prepared?: TopicSnapshot;
 };
-export type TelegramModeSnapshot = Source & { pending?: Pending };
+export type TelegramModeSnapshot = Source & { pending?: Pending; credentialGeneration?: string };
 export type ModeActivation = { assignmentId: string; paused: boolean; since: string };
 export type Conversion = { registrationId: string; dormant: string; activation?: ModeActivation };
 
@@ -25,6 +25,7 @@ export type Conversion = { registrationId: string; dormant: string; activation?:
 // Until commit, provisioning edits only prepared; source files remain untouched.
 export type ModeJournal = {
   source: Source; pending: Pending;
+  repairedGeneration?: string;
   commit?: { since: string; revision: string; writesEnabled?: boolean };
 };
 export const fingerprint = (value: object) => digest(JSON.stringify(value));
@@ -164,11 +165,13 @@ export function remainingWrites(store: BotRegistry, journal: ModeJournal) {
 }
 
 export function modeJournal(value: unknown, checksum: unknown, botId: string, generation: string, mode: TelegramMode): ModeJournal {
-  if (!object(value) || !onlyKeys(value, 'source', 'pending', 'commit') || fingerprint(value) !== checksum ||
+  if (!object(value) || !onlyKeys(value, 'source', 'pending', 'commit', 'repairedGeneration') || fingerprint(value) !== checksum ||
       !object(value.source) || !object(value.pending)) throw storageError();
   const { source, pending, commit } = value;
-  if (source.botId !== botId || source.generation !== generation || source.mode !== mode ||
-      !nonce(pending.attemptId) || !nonce(pending.targetGeneration) || pending.targetGeneration === generation ||
+  const repaired = value.repairedGeneration;
+  if (source.botId !== botId || !nonce(source.generation) || (repaired ?? source.generation) !== generation || source.mode !== mode ||
+      (repaired !== undefined && (!nonce(repaired) || repaired === source.generation)) ||
+      !nonce(pending.attemptId) || !nonce(pending.targetGeneration) || pending.targetGeneration === generation || pending.targetGeneration === source.generation ||
       typeof pending.submitted !== 'boolean' || typeof pending.confirmed !== 'boolean' || pending.committing !== !!commit ||
       (pending.session ? !nonce(pending.assignmentId) : pending.assignmentId !== undefined) ||
       (commit !== undefined && (!object(commit) || !timestamp(commit.since) || !nonce(commit.revision) || !pending.confirmed))) throw storageError();

@@ -710,14 +710,67 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     ctx.ui.notify("Removed " + name + " from Pi Bots.", "info");
     return true;
   };
-  const finishMode = async (account: TelegramAccount) => {
-    const lock = accounts.staleLocks().find(l => l.name === "runtime-" + account.botId);
-    const action = await choose("@" + account.username, [
-      lock ? { id: "release", label: "Recover bot lock", description: "A mode change is pending. Only release after verifying the operation has stopped." } :
-        { id: "review-mode", label: "Review mode change", value: account.mode === "shared" ? "Dedicated" : "Shared",
-          description: "Verify Telegram settings and continue the interrupted change. Normal operations are suspended." },
+  const replaceRow: SettingsRow = { id: "replace", label: "Replace bot token", description: "Review all affected sessions before entering a new token." };
+  const recoverToken = async (account: TelegramAccount) => {
+    const preview = await accounts.tokenSnapshot(account.botId);
+    guard();
+    const repairMode = !!preview.modeAttempt;
+    if (repairMode !== !!account.modePending || preview.pending !== !!account.tokenPending) {
+      throw new ConfigError("Bot changed. Reopen Telegram settings.");
+    }
+    const name = telegramBotLabel(account, true);
+    const scope = preview.count + " assigned · " + preview.eligible + " eligible · " + preview.exceptional +
+      " exceptions (" + preview.provisional + " unfinished) · " + preview.paused + " paused.";
+    const operations = preview.pendingTopics + " pending topic attempts · " + preview.pendingRenames + " pending renames.";
+    if (preview.blockers.length) throw new ConfigError(scope + " " + operations + " " + preview.blockers.join(" "));
+    if ((preview.pending || repairMode) && (preview.runtimeLock || preview.avatarLock)) {
+      throw new ConfigError("Wait for the Telegram operation to release its lock, then retry here. Recover the lock only if you verify the operation stopped.");
+    }
+    if (!preview.pending && !await confirm((repairMode ? "Repair token for " : "Replace token for ") + name + "?",
+      scope + "\n" + operations + "\n" + (repairMode
+        ? "Mode change stays suspended (" + (preview.modeCommitting ? "local commit started" :
+          preview.modeSubmitted ? "request submitted; may be uncertain" : "no settings submission recorded") +
+          "). Keep all recorded effects. No session is activated by this repair."
+        : "Fence old access. Keep eligible links, pause and outgoing blocks. No new topics or pairing.") +
+      "\nWaiting work won’t transfer. Submitted requests may finish." +
+      (repairMode ? "" : " Held locks delay completion."))) return;
+    const token = preview.installed ? undefined : await promptSecret(ctx, signal, "New token for " + name);
+    if (!preview.installed && !token) return;
+    guard();
+    const result = await accounts.replaceToken(preview, token, signal);
+    guard();
+    if (result.pending) {
+      ctx.ui.notify("Old access is fenced. When the operation releases its lock, choose Resume token replacement here.", "warning");
+    } else {
+      ctx.ui.notify(repairMode
+        ? "Credential verified. Choose Review mode change to continue; normal use is still suspended."
+        : "Credential verified. Check connection status in the owning session.", "info");
+    }
+  };
+  const finishToken = async (account: TelegramAccount) => {
+    const locks = accounts.staleLocks().filter(l => l.name === "runtime-" + account.botId || l.name === "avatar-" + account.botId);
+    const action = await choose(telegramBotLabel(account, true) + " · Token replacement pending", [
+      { id: "resume-token", label: "Resume token replacement",
+        description: "Old access is fenced. Wait for operations to release their locks. Re-enter the new token if not yet installed." },
+      ...locks.map(lock => ({ id: lock.name, label: lock.name.startsWith("avatar-") ? "Recover avatar lock" : "Recover bot lock",
+        description: "Only after checking Telegram and verifying the operation has stopped." })),
       removeRow,
     ]);
+    if (action === "resume-token") await recoverToken(account);
+    if (action === "remove") await removeBot(account.botId);
+    const lock = locks.find(l => l.name === action);
+    if (lock) await recoverLock(lock);
+  };
+  const finishMode = async (account: TelegramAccount) => {
+    const lock = accounts.staleLocks().find(l => l.name === "runtime-" + account.botId || l.name === "avatar-" + account.botId);
+    const action = await choose("@" + account.username, [
+      lock ? { id: "release", label: "Recover bot lock", description: "Check Telegram and verify the operation stopped before releasing its lock." } :
+        { id: "review-mode", label: "Review mode change", value: account.mode === "shared" ? "Dedicated" : "Shared",
+          description: "Verify Telegram settings and continue the interrupted change. Normal operations are suspended." },
+      { id: "repair-token", label: "Repair token for mode change", description: "Use if the old token is invalid. Keep the pending mode change and its evidence." },
+      removeRow,
+    ]);
+    if (action === "repair-token") await recoverToken(account);
     if (action === "remove") await removeBot(account.botId);
     if (action === "release" && lock) await recoverLock(lock);
     if (action === "review-mode") await changeMode(account.botId, account.mode ?? "dedicated", true);
@@ -729,6 +782,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       guard();
       const current = accounts.list().find(a => a.botId === botId);
       if (current?.modePending) return finishMode(current);
+      if (current?.tokenPending) return finishToken(current);
       if (current?.mode !== "shared") return;
       const name = telegramBotLabel(current, true);
       const local = current.needsAttention;
@@ -824,7 +878,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         { id: "shuffle-avatar", label: "Shuffle avatar", description: "Bot-wide. Use a random design and this device’s coarse environment." });
       if (!local) rows.push(modeRow("shared"));
       if (lock) rows.push({ id: "release", label: "Recover receiver lock", description: "Bot-wide. Only if the receiver has stopped." });
-      else if (!unresolved && !snapshot.links.some(l => l.assignment)) rows.push({ id: "replace", label: "Replace bot token", description: "Bot-wide. Reconnect sessions individually. Old waiting work won’t transfer." });
+      rows.push(replaceRow);
       rows.push(removeRow);
       const action = added && !local && !operator && !snapshot.accessRevision ? "setup" : await choose("Telegram › " + telegramBotLabel(current, true) + " · Shared" + (local ? " · Verify token" : ""), rows, selected);
       added = false;
@@ -855,7 +909,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             (shuffle ? "a random" : "a handle-based") + " design? Topic icons stay unchanged.")) await avatar(signal, shuffle);
         }
         if (action === "release" && lock) await recoverLock(lock);
-        if (action === "replace" && await importAccount("agent", current, undefined, "shared")) return;
+        if (action === "replace") await recoverToken(current);
         if (action === "remove" && await removeBot(botId)) return;
         if (action === "abandon" && pending) await abandonInitial(snapshot, pending);
         if (action === "automatic-title" && link && scope) {
@@ -953,6 +1007,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       try { account = accounts.list().find(a => a.botId === botId && a.role === "agent"); }
       catch { /* Keep assignment repair available without a readable token. */ }
       if (account?.modePending) return finishMode(account);
+      if (account?.tokenPending) return finishToken(account);
       if (account?.mode === "shared") return;
       const name = telegramBotLabel(account ?? { botId }, true);
       let snapshot: Snapshot | undefined;
@@ -1002,7 +1057,6 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           rows.push({ id: "avatar", label: "Set Pi Bots avatar", description: "Generate a profile picture from this bot’s handle and this device’s coarse environment." });
           rows.push({ id: "shuffle-avatar", label: "Shuffle avatar", description: "Generate a random profile picture and replace the current one." });
         }
-        if (!lock) rows.push({ id: "replace", label: "Replace bot token", description: "Verify a new token for this same Telegram bot." });
         if (snapshot) rows.push({ id: "disconnect", label: "Disconnect bot", description: "Stop listening; keep the registered bot and history." });
       } else if (snapshot && account && !account.needsAttention) {
         rows.push({ id: "use", label: sameSession(reservation) ? "Finish setup" : reservation ? "Move to this session" : "Connect bot",
@@ -1022,10 +1076,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (!outgoing && snapshot && !state) rows.push({ id: "inspect", label: "View settings", description: reservation ? "Move here to edit." : "Inspect saved access and permissions." });
       if (!outgoing && account && reservation) rows.push(sessionsRow(1));
       if (!outgoing && account && !account.needsAttention) rows.push(modeRow("dedicated"));
-      if (!outgoing && !blocked && (!state || !account || account.needsAttention)) {
-        if (account && !lock) rows.push({ id: "replace", label: "Replace bot token" });
-        if (!account && reservation && !state) rows.push({ id: "repair", label: "Recover incomplete connection" });
-      }
+      if (!outgoing && account) rows.push(replaceRow);
+      if (!outgoing && !blocked && !account && reservation && !state) rows.push({ id: "repair", label: "Recover incomplete connection" });
       if (!outgoing && moved && !sameSession(reservation)) rows.push({ id: "disconnect", label: "Remove old session connection", description: "Remove only this session's old connection." });
       if (!outgoing) rows.push(removeRow);
       const action = await choose(outgoing ? title + " › Outgoing messages & feedback" : title, rows, selected);
@@ -1093,9 +1145,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           guard();
           ctx.ui.notify("Telegram profile picture set.", "info");
         }
-        if (action === "replace" && account && await importAccount("agent", account)) {
-          if (currentBinding(botId)?.telegram.active) startTelegram(b);
-        }
+        if (action === "replace" && account) await recoverToken(account);
         if (action === "disconnect" && (moved || snapshot) && await confirm(moved ? "Clear old connection?" : "Disconnect " + name + " from this session?",
           moved ? "Clear only this session's obsolete binding. The bot's new owner and this session's history are unchanged." :
             "Stop listening and retain this session's history. The bot and its settings stay registered.")) {
@@ -1128,8 +1178,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId)])];
       const rows = await Promise.all(ids.map(async botId => {
         const account = registered.find(a => a.botId === botId);
-        if (account?.modePending) return { id: botId, rank: b.state?.telegram?.config.botId === botId ? 0 : 1,
-          label: telegramBotLabel(account, true), value: "Finish mode change ›" };
+        if (account?.modePending || account?.tokenPending) return { id: botId, rank: b.state?.telegram?.config.botId === botId ? 0 : 1,
+          label: telegramBotLabel(account, true), value: account.modePending ? "Finish mode change ›" : "Resume token replacement ›" };
         if (account?.mode === "shared") {
           const here = b.state?.telegram?.config.botId === botId;
           let value = "Attention required";

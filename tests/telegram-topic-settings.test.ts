@@ -21,7 +21,7 @@ function fixture() {
   const prompts: string[] = [];
   const accounts = {
     list: () => [account, { ...account, botId: "711", username: "other_bot", name: "Other" }], reservations: () => [], staleLocks: () => [{ name: "runtime-710" }],
-    retired: () => false, wasRemoved: () => false,
+    retired: () => false, wasRemoved: () => false, credentialChanging: () => false,
     topics: { snapshot: () => snapshot, connectionWrites: () => true },
   };
   const b = {
@@ -135,6 +135,72 @@ test("one removal preview includes offline owners, handles Back and rejects a ch
   assert.equal(confirmations, 2);
   assert.deepEqual(attempts, [preview]);
   assert.match(notices[0], /Assignment changed/);
+});
+
+function enterCandidate(b: SessionRuntime, candidate: string, entered: () => void = () => {}) {
+  Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: (value: boolean) => void) => Component) {
+    entered();
+    let accepted: boolean | undefined;
+    const theme = { fg: (_token: string, value: string) => value } as Theme;
+    const field = factory({ terminal: { rows: 15 }, requestRender() {} }, theme, { matches: () => false },
+      value => { accepted = value; });
+    field.handleInput?.("\x1b[200~" + candidate + "\x1b[201~");
+    assert.ok(!field.render(32).join("").includes(candidate));
+    field.handleInput?.("\n");
+    return Promise.resolve(accepted);
+  } });
+}
+
+test("replacement previews exact scope once, masks entry, and resumes only after cooperative release", async () => {
+  const { b, account, accounts, inspect, notices } = fixture();
+  const candidate = "fixture:new-token";
+  const initial = { botId: account.botId, count: 3, eligible: 3, exceptional: 0, provisional: 0,
+    paused: 1, pendingTopics: 0, pendingRenames: 1, pending: false, blockers: [], runtimeLock: { name: "runtime-710" } };
+  let preview: object = initial;
+  const calls: unknown[][] = [];
+  let pending = false;
+  Object.assign(accounts, {
+    tokenSnapshot: () => preview,
+    replaceToken: (expected: unknown, input: unknown) => {
+      calls.push([expected, input]);
+      pending = calls.length === 1;
+      Object.assign(account, { tokenPending: pending });
+      return { pending, account };
+    },
+  });
+  const screens: { lines: readonly string[]; width: number }[] = [];
+  let entries = 0;
+  let confirmations = 0;
+  b.ctx.ui.confirm = async (title, message) => {
+    const dialog = new ExtensionSelectorComponent(title + "\n" + message, ["Yes", "No"], () => {}, () => {});
+    for (const width of [80, 32, 46, 80]) {
+      const lines = dialog.render(width);
+      screens.push({ lines, width });
+    }
+    return ++confirmations > 1;
+  };
+  enterCandidate(b, candidate, () => { entries++; });
+  await inspect("710", "replace");
+  assert.equal(entries, 0);
+  assert.deepEqual(calls, []);
+  const [, , recovery] = await inspect("710", "replace");
+  for (const { lines, width } of screens) {
+    assert.ok(lines.length <= (width < 80 ? 24 : 16), width + ": " + stripVTControlCharacters(lines.join("\n")));
+    assert.match(stripVTControlCharacters(lines.join("")).replace(/\s/g, ""),
+      /@example_bot.*3assigned.*3eligible.*0exceptions.*1paused.*1pendingrenames.*Waitingworkwon’ttransfer.*Yes.*No/);
+  }
+  assert.ok(recovery.some(row => row.id === "resume-token"), notices.join("\n"));
+  assert.match(notices.at(-1)!, /Old access is fenced.*Resume token replacement/);
+  preview = { ...initial, pending: true };
+  await inspect("710", "resume-token");
+  assert.equal(entries, 1);
+  assert.equal(calls.length, 1);
+  assert.match(notices.at(-1)!, /release its lock.*retry/);
+  preview = { ...preview, runtimeLock: undefined, installed: true };
+  await inspect("710", "resume-token");
+  assert.equal(confirmations, 2);
+  assert.deepEqual(calls, [[initial, candidate], [preview, undefined]]);
+  assert.equal(pending, false);
 });
 
 test("Access presents one informed revoke decision; Back leaves the namespace unchanged", async () => {
@@ -283,13 +349,13 @@ test("token verification permits only exact local recovery, never a live connect
   Object.assign(b.coordinator, { claimWriter: () => true, persisted: () => true, serialized: (run: () => void) => run() });
   Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => { prompts.push(message); return true; } });
   const [, local, dormant] = await inspect("710", "disconnect");
-  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "access", "release", "remove"]);
-  assert.deepEqual(dormant.map(r => r.id), ["sessions", "access", "release", "remove"]);
+  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "access", "release", "replace", "remove"]);
+  assert.deepEqual(dormant.map(r => r.id), ["sessions", "access", "release", "replace", "remove"]);
   snapshot.links.shift();
   Object.assign(snapshot, { attempts: [{ ...session, sessionFile: "other.jsonl", status: "pending", attemptId: "wrong" },
     { ...session, status: "pending", attemptId: "exact" }] });
   const [, pending] = await inspect("710", "abandon");
-  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "access", "release", "remove"]);
+  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "access", "release", "replace", "remove"]);
   assert.match(prompts[1], /already exist.*No replacement or replay.*duplicate/);
   assert.deepEqual(notices, []);
   assert.deepEqual(actions, ["disconnect", "exact"]);
@@ -513,12 +579,37 @@ test("interrupted mode changes allow local removal before verification or ambigu
     pending: { operatorId: "42", prepared: { attempts } } }) });
   const [list, details] = await inspect("710");
   assert.match(list[0].value!, /Finish mode change/);
-  assert.deepEqual(details.map(row => row.id), ["review-mode", "remove"]);
+  assert.deepEqual(details.map(row => row.id), ["review-mode", "repair-token", "remove"]);
   attempts.push({ status: "pending" });
   const [, , recovery] = await inspect("710", "review-mode");
   assert.deepEqual(recovery.map(row => row.id), ["challenge", "replace"]);
   assert.match(recovery[0].description!, /42.*one-use/);
   assert.match(recovery[1].description!, /duplicate/);
+});
+
+test("mode token repair bypasses the broken old token without executing the mode change", async () => {
+  const { b, account, accounts, inspect, notices, prompts } = modeFixture();
+  Object.assign(account, { modePending: true, mode: "dedicated", needsAttention: true });
+  const preview = { modeAttempt: "existing", modeSubmitted: true, pending: false, count: 1, eligible: 0,
+    exceptional: 1, provisional: 0, paused: 1, pendingTopics: 0, pendingRenames: 0, blockers: [] };
+  let repaired: unknown;
+  let modeReads = 0;
+  Object.assign(accounts, {
+    tokenSnapshot: () => preview,
+    modeSnapshot: () => { modeReads++; throw new Error("Old token is invalid"); },
+    replaceToken: (expected: unknown, input: unknown) => {
+      repaired = [expected, input];
+      return { pending: false, account };
+    },
+  });
+  const candidate = "fixture:mode-repair";
+  enterCandidate(b, candidate);
+  b.ctx.ui.confirm = async (_title, body) => { prompts.push(body); return true; };
+  await inspect("710", "repair-token");
+  assert.equal(modeReads, 0);
+  assert.deepEqual(repaired, [preview, candidate]);
+  assert.match(prompts[0], /request submitted; may be uncertain.*Keep all recorded effects/);
+  assert.match(notices[0], /Review mode change.*still suspended/);
 });
 
 test("shared setup, connection and paused details remain accessible after resizing a short terminal", async () => {

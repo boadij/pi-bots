@@ -401,6 +401,51 @@ test('brief independent registry contention does not strand a runtime lock', asy
 });
 
 
+test('dedicated token replacement preserves saved pause and exact-owner policy without rewriting its inbox', async t => {
+  const { dir, root, accounts } = fixture(t);
+  await accounts.importToken(token);
+  const sessionFile = join(dir, 'session.jsonl');
+  writeFileSync(sessionFile, JSON.stringify({ type: 'session', id: owner.sessionId }) + '\n');
+  const saved = { ...owner, sessionFile };
+  accounts.reserve('100', saved);
+  const binding = accounts.bindingSnapshot('100');
+  const policy = { ...binding.configuration.policy, writesEnabled: false,
+    uploadGrant: { scope: 'assignment' as const, assignmentId: saved.assignmentId } };
+  // Existing assignment-scoped grants can come from the legacy migration.
+  const configuration = { revision: binding.configuration.revision, policy };
+  new BotRegistry(dir, 'telegram', id => id === '100').write('config-100', configuration, true);
+  const inbox = new Inbox(dir, saved.sessionId, sessionFile);
+  await inbox.saveState({ version: 6, sessionId: saved.sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: false, activatedAt: new Date().toISOString(), policyRevision: configuration.revision,
+      config: projectTelegramConfig(configuration, saved.assignmentId) } });
+  const stateBefore = await inbox.peekState();
+  const scope = await accounts.tokenSnapshot('100');
+  assert.equal(scope.paused, 1);
+  assert.equal(scope.eligible, 1);
+  assert.equal((await accounts.replaceToken(scope, '100:fixture_new')).pending, false);
+  const fresh = accounts.bindingSnapshot('100');
+  assert.equal(fresh.reservation?.sessionFile, sessionFile);
+  assert.notEqual(fresh.reservation?.assignmentId, saved.assignmentId);
+  assert.notEqual(fresh.generation, binding.generation);
+  assert.deepEqual(fresh.tokenActivation?.source, saved);
+  assert.equal(fresh.tokenActivation?.paused, true);
+  assert.equal(fresh.configuration.policy.writesEnabled, false);
+  assert.equal(fresh.configuration.policy.assignmentFenced, true);
+  assert.equal(fresh.configuration.policy.uploadGrant, undefined);
+  assert.equal(accounts.retired('100', saved.assignmentId), true);
+  await assert.rejects(accounts.open('100', saved), /moved or disconnected/);
+  assert.deepEqual(await inbox.peekState(), stateBefore);
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-100'), 'utf8')).token, '100:fixture_new');
+  const second = await accounts.tokenSnapshot('100');
+  assert.equal(second.paused, 1);
+  assert.equal(second.eligible, 1);
+  await accounts.replaceToken(second, '100:fixture_next');
+  const newest = accounts.bindingSnapshot('100');
+  assert.equal(newest.tokenActivation?.source.assignmentId, fresh.reservation?.assignmentId);
+  assert.equal(newest.tokenActivation?.projectionAssignmentId, saved.assignmentId);
+  assert.deepEqual(await inbox.peekState(), stateBefore);
+});
+
 test('only the exact legacy owner seeds policy; interrupted initialization resumes without reimport', async t => {
   const { dir, root, accounts } = await reserved(t);
   const credential = join(root, 'account-100');

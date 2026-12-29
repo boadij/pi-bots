@@ -26,12 +26,16 @@ const provision = (topicId: number): TopicProvisioner => ({
 async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'pi-topics-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let invalidateInitialToken = false;
   const fetcher: typeof fetch = async input => {
     const [, credential, method] = new URL(String(input)).pathname.split('/');
     const id = Number(credential.slice(3).split(':')[0]);
+    if (invalidateInitialToken && credential === 'bot100:fixture') {
+      return Response.json({ ok: false, error_code: 401, description: 'Unauthorized' }, { status: 401 });
+    }
     if (method === 'getMe') return Response.json({ ok: true, result: { id, is_bot: true, first_name: 'Test', username: 'TestBot', has_topics_enabled: true, can_manage_bots: id === 200, can_join_groups: true, can_read_all_group_messages: false } });
     if (method === 'getManagedBotToken') return Response.json({ ok: true, result: '201:managed' });
-    if (method === 'getWebhookInfo') return Response.json({ ok: true, result: { url: '' } });
+    if (method === 'getWebhookInfo') return Response.json({ ok: true, result: { url: credential.endsWith(':webhook') ? 'https://fixture.invalid/' : '' } });
     throw new Error('Unexpected request');
   };
   const accounts = new TelegramAccounts(dir, fetcher);
@@ -46,7 +50,8 @@ async function fixture(t: TestContext) {
     const link = await topics.prepare(target, transition, 'Project', provision(topicId));
     return topics.activate(target, transition, link);
   };
-  return { dir, accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect, root: join(dir, 'pi-bots', 'telegram') };
+  return { dir, accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect,
+    invalidate: () => { invalidateInitialToken = true; }, root: join(dir, 'pi-bots', 'telegram') };
 }
 
 test('operator revocation retires the exact namespace, survives a prepared archive and isolates chat-local thread IDs', async t => {
@@ -178,6 +183,11 @@ test('prospective promotion preserves assignment, cutoff and mailbox; invalid or
   const address = mailboxScope(before, before.links[0]);
   const receive = () => topics.withReception(scope, new AbortController().signal, current => assert.ok(current()));
   assert.deepEqual(topics.current(scope).provisional, provisional);
+  const replacement = await accounts.tokenSnapshot('100');
+  assert.equal(replacement.provisional, 1);
+  assert.equal(replacement.exceptional, 1);
+  await assert.rejects(accounts.replaceToken(replacement, '100:new'), /Save and promote unfinished sessions/);
+  assert.deepEqual(topics.snapshot('100'), before);
   await assert.rejects(topics.beginRename(scope, 'Project', 'Unexpected', false, yes));
   await assert.rejects(topics.promote(scope, provisional, yes));
   writeFileSync(session.sessionFile, '{"type":"session","id":"other"}\n');
@@ -730,6 +740,124 @@ test('rotation requires all assignments disconnected; reconnect keeps dormant li
   });
 });
 
+test('verified replacement fences the receiver, keeps exact saved topics and resumes from installed credential', async t => {
+  const { dir, root, accounts, other, topics, connect, mailbox, target } = await fixture(t);
+  const owners = ['active', 'paused', 'offline'].map(id => saved(dir, id));
+  const first = await connect(owners[0], 41);
+  const second = await connect(owners[1], 42);
+  await connect(owners[2], 43);
+  const initial = await accounts.tokenSnapshot('100');
+  const paused = await topics.update(second, { paused: true, writesEnabled: false, uploadsEnabled: true, typingEnabled: true }, yes);
+  const preview = await other.tokenSnapshot('100');
+  assert.equal(preview.count, 3);
+  assert.equal(preview.eligible, 3);
+  assert.equal(preview.paused, 1);
+  const before = topics.snapshot('100');
+  await assert.rejects(other.replaceToken(initial, '100:new'), /scope changed/);
+  await assert.rejects(other.replaceToken(preview, '101:new'), /registered bot ID/);
+  await assert.rejects(other.replaceToken(preview, '100:webhook'), /webhook/);
+  const refreshed = await other.replaceToken(preview, '100:fixture');
+  assert.equal(refreshed.pending, false);
+  assert.deepEqual(topics.snapshot('100'), before);
+
+  const old = mailboxScope(before, before.links[0]);
+  const event = { update_id: 1, message: { message_id: 1, chat: { id: 20, type: 'private' },
+    from: { id: 20, is_bot: false }, is_topic_message: true, message_thread_id: 41, text: 'Work' } };
+  await topics.withAuthority(first, () => assert.equal(mailbox.stage(old, event, yes), 'staged'));
+  const receiver = await accounts.openReceiver('100', target.generation);
+  try {
+    assert.equal((await other.replaceToken(preview, '100:new')).pending, true);
+    assert.equal(receiver.fence(), false);
+    assert.equal((await other.tokenSnapshot('100')).installed, false);
+    assert.throws(() => topics.snapshot('100'), /Finish replacing/);
+    await assert.rejects(topics.withAuthority(first, () => assert.fail('old stage ran')));
+    await assert.rejects(other.replaceToken(preview, '100:new'), /scope changed/);
+    const frozen = await other.tokenSnapshot('100');
+    assert.equal((await other.replaceToken(frozen, '100:new')).pending, true);
+    assert.deepEqual((await other.tokenSnapshot('100')).runtimeLock, frozen.runtimeLock);
+  } finally { await receiver.close(); }
+
+  const write = BotRegistry.prototype.write;
+  const fault = t.mock.method(BotRegistry.prototype, 'write', function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+    if (name === 'account-100' && 'sharedToken' in value) throw new Error('injected final publication interruption');
+    write.call(this, name, value, replace);
+  });
+  const frozen = await other.tokenSnapshot('100');
+  try { await assert.rejects(other.replaceToken(frozen, '100:new'), /publication interruption/); }
+  finally { fault.mock.restore(); }
+  const installed = await accounts.tokenSnapshot('100');
+  assert.equal(installed.installed, true);
+  assert.equal(accounts.removalSnapshot('100').count, 3);
+  const protectedRecord = JSON.parse(readFileSync(join(root, 'account-100'), 'utf8'));
+  assert.equal(protectedRecord.transitionToken, '100:new');
+  assert.doesNotMatch(JSON.stringify(protectedRecord.rotation), /100:(fixture|new)/);
+  assert.throws(() => topics.snapshot('100'), /Finish replacing/);
+  assert.equal((await accounts.replaceToken(installed)).pending, false);
+  const fresh = topics.snapshot('100');
+  assert.notEqual(fresh.generation, before.generation);
+  assert.equal(fresh.registrationId, before.registrationId);
+  assert.deepEqual(fresh.operator, before.operator);
+  for (const [i, owner] of owners.entries()) {
+    const current = topics.forSession(owner.session)!;
+    assert.equal(current.topicId, 41 + i);
+    assert.notEqual(current.assignmentId, before.links[i].assignment?.assignmentId);
+    assert.equal(topics.current(current).paused, i === 1);
+    assert.equal(topics.current(current).writesEnabled, i !== 1);
+    assert.equal(topics.current(current).uploadsEnabled, false);
+    assert.equal(topics.current(current).typingEnabled, false);
+    assert.equal(mailbox.count(mailboxScope(fresh, fresh.links[i])), 0);
+  }
+  assert.throws(() => topics.current(paused));
+  assert.equal(mailbox.stage(mailboxScope(fresh, fresh.links[0]), event, yes), 'duplicate');
+  assert.equal(mailbox.count(old), 1);
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-100'), 'utf8')).sharedToken, '100:new');
+});
+
+test('same-bot repair preserves a submitted mode journal and exact partial write prefix', async t => {
+  const { dir, accounts, other, connect, topics, root, invalidate } = await fixture(t);
+  const options = saved(dir);
+  const topic = await connect(options, 41);
+  await topics.update(topic, { paused: true }, yes);
+  const change = await accounts.beginMode(accounts.modeSnapshot('100'), options);
+  await change.submit();
+  await change.confirm();
+  const write = BotRegistry.prototype.write;
+  const fault = t.mock.method(BotRegistry.prototype, 'write', function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+    if (name === 'topics-100') throw new Error('injected mode interruption');
+    write.call(this, name, value, replace);
+  });
+  try { await assert.rejects(change.finish(), /mode interruption/); }
+  finally { fault.mock.restore(); }
+  const before = accounts.modeSnapshot('100');
+  invalidate();
+  await assert.rejects(other.inspectMode(before));
+  const scope = await other.tokenSnapshot('100');
+  try { await assert.rejects(other.replaceToken(scope, '100:new'), /release its lock/); }
+  finally { await change.close(); }
+  assert.equal((await other.replaceToken(scope, '100:new')).account.modePending, true);
+  const after = accounts.modeSnapshot('100');
+  assert.deepEqual({ ...after, credentialGeneration: undefined }, { ...before, credentialGeneration: undefined });
+  assert.notEqual(after.credentialGeneration, before.generation);
+  assert.equal(after.pending?.submitted, true);
+  assert.equal(after.pending?.committing, true);
+  assert.throws(() => topics.snapshot('100'), /Finish/);
+  await assert.rejects(other.beginMode(before, options), /preview again/);
+  const serialized = JSON.parse(readFileSync(join(root, 'account-100'), 'utf8'));
+  assert.equal(serialized.transitionToken, '100:new');
+  assert.doesNotMatch(JSON.stringify(serialized.transition), /100:(fixture|new)/);
+  const resume = await other.beginMode(after, options);
+  try {
+    await assert.rejects(resume.submit(), /Do not retry/);
+    await assert.rejects(resume.cancel());
+    assert.equal((await other.inspectMode(after)).botId, '100');
+    await resume.confirm();
+    await resume.finish();
+  } finally { await resume.close(); }
+  const binding = accounts.bindingSnapshot('100');
+  assert.equal(binding.generation, before.pending?.targetGeneration);
+  assert.equal(binding.reservation?.assignmentId, before.pending?.assignmentId);
+});
+
 test('interrupted shared creation and removal repair only validated empty orphans and never adopt old pairing', async t => {
   const { accounts, topics, root, target } = await fixture(t);
   await accounts.importToken('101:fixture', { mode: 'shared' });
@@ -766,8 +894,8 @@ test('orphaned dormant links, pending attempts and malformed registrations canno
   }
 });
 
-function saved(dir: string) {
-  const session = { sessionId: 'owner', sessionFile: join(dir, 'owner.jsonl') };
+function saved(dir: string, sessionId = 'owner') {
+  const session = { sessionId, sessionFile: join(dir, sessionId + '.jsonl') };
   writeFileSync(session.sessionFile, JSON.stringify({ type: 'session', id: session.sessionId }) + '\n');
   return { session, fence: yes, paused: true, operatorId: '20' };
 }

@@ -7,6 +7,8 @@ import {
 } from '../core/bot-ownership.ts';
 import { archives, commitRemoval, finishRemoval, previewRemoval, removalStorageError, retiredAssignment } from './retirement.ts';
 import { TelegramMailbox } from './mailbox.ts';
+import { readTokenJournal, startToken, tokenActivation, tokenTarget, tokenWrites,
+  type TokenActivation, type TokenJournal } from './token-transition.ts';
 import { TelegramTopics, mailboxScope, validateTopics, type TopicScope, type TopicProvisioner, type TopicSnapshot, type TopicState } from './topics.ts';
 import {
   confirmMode, fingerprint, modeJournal, modeTarget, modeWrites, remainingWrites, requireMode, savedOwner, startMode, topicState,
@@ -27,6 +29,7 @@ export type TelegramAccount = {
   /** Omitted by legacy descriptors only; registry reads always resolve the mode. */
   mode?: TelegramMode;
   modePending?: true;
+  tokenPending?: true;
   botId: string; username: string; name?: string; role: 'agent' | 'manager'; managerCreatorId?: string; needsAttention?: boolean;
 };
 export type ManagedTelegramSetup = { managerId: string; creatorId: string; managerGeneration: string; generation: string; botId: string };
@@ -35,7 +38,7 @@ export type TelegramPolicyAuthority = {
   read(): TelegramBotConfiguration;
   save(expectedRevision: string, next: TelegramBotPolicy): TelegramBotConfiguration;
 };
-type Credential = TelegramAccount & { conversion?: Conversion; transition?: ModeJournal; mode: TelegramMode; registrationId?: string; avatarSetupPending?: true; policyInitialized?: true; token: string; generation: string; managedBy?: string; managedUpdateId?: number };
+type Credential = TelegramAccount & { conversion?: Conversion; transition?: ModeJournal; rotation?: TokenJournal; tokenActivation?: TokenActivation; mode: TelegramMode; registrationId?: string; avatarSetupPending?: true; policyInitialized?: true; token: string; generation: string; managedBy?: string; managedUpdateId?: number };
 export type TelegramOperation = {
   readonly identity: TelegramIdentity;
   readonly client: TelegramClient;
@@ -46,8 +49,8 @@ export type TelegramOperation = {
 const positiveId = (id: unknown): id is string => typeof id === 'string' && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
 const username = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_]{1,32}$/.test(value);
 const validToken = (value: unknown): value is string => typeof value === 'string' && /^\d{1,16}:[A-Za-z0-9_-]{1,128}$/.test(value);
-function publicAccount({ mode, transition, botId, username, name, role, managerCreatorId, needsAttention }: Credential): TelegramAccount {
-  return { mode, ...(transition && { modePending: true as const }), botId, username, ...(name !== undefined && { name }), role, managerCreatorId, needsAttention };
+function publicAccount({ mode, transition, rotation, botId, username, name, role, managerCreatorId, needsAttention }: Credential): TelegramAccount {
+  return { mode, ...(transition && { modePending: true as const }), ...(rotation && { tokenPending: true as const }), botId, username, ...(name !== undefined && { name }), role, managerCreatorId, needsAttention };
 }
 
 export class TelegramAlreadyRegistered extends Error {
@@ -88,6 +91,7 @@ export class TelegramAccounts {
     try { account = this.#store.read('account-' + botId, true); }
     catch (error) { if (orphan) return; throw error; }
     requireMode(account?.retirement === undefined, 'Reopen Telegram settings to finish local removal.');
+    requireMode(!account?.rotation, 'Finish replacing the Telegram token first.');
     requireMode(!account?.transition && !account?.transitionToken, 'Finish the Telegram mode change first.');
   }
 
@@ -107,7 +111,9 @@ export class TelegramAccounts {
     this.#store.ensure();
     const account = this.#credential(botId, true);
     requireMode(account?.role === 'agent' && !account.needsAttention, 'Select a verified Telegram agent bot.');
-    if (account.transition) return { ...account.transition.source, pending: account.transition.pending };
+    requireMode(!account.rotation, 'Finish replacing the Telegram token first.');
+    if (account.transition) return { ...account.transition.source, pending: account.transition.pending,
+      ...(account.transition.repairedGeneration && { credentialGeneration: account.generation }) };
     const { mode, generation } = account;
     const source: TelegramModeSnapshot = { botId, mode, generation };
     if (mode === 'shared') {
@@ -130,7 +136,7 @@ export class TelegramAccounts {
     const current = this.modeSnapshot(expected.botId);
     requireMode(samePersistedValue(current, expected), 'Telegram registration or ownership changed. Check the mode preview again.');
     const account = this.#credential(expected.botId, true);
-    requireMode(account && account.generation === expected.generation && !account.needsAttention);
+    requireMode(account && account.generation === (expected.credentialGeneration ?? expected.generation) && !account.needsAttention);
     return account;
   }
 
@@ -223,13 +229,16 @@ export class TelegramAccounts {
     return {
       client: new TelegramClient(account.token, this.#fetcher, fence), fence, close: lock.close,
       submit: () => mutate(journal => {
-        requireMode(!journal.pending.submitted && !journal.pending.confirmed, 'Verify Threaded Mode before continuing. Do not retry the change.');
+        requireMode(!journal.pending.submitted && !journal.pending.confirmed && !journal.repairedGeneration,
+          'Verify Threaded Mode before continuing. Do not retry the change.');
         journal.pending.submitted = true;
         save(journal);
       }),
       // Only after verified unchanged source, never after a target confirmation.
       cancel: () => mutate(journal => {
         requireMode(!journal.pending.confirmed);
+        requireMode(!journal.repairedGeneration,
+          'This mode change remains frozen after credential repair. Finish the change or remove the registration.');
         this.#writeCredential({ ...account, transition: undefined });
       }),
       // Fresh provider evidence is required again on every resumed operation.
@@ -263,9 +272,172 @@ export class TelegramAccounts {
         const shared = target.mode === 'shared';
         this.#writeCredential({ ...account, mode: target.mode, generation: targetGeneration,
           registrationId: shared ? target.files.topics.registrationId : undefined, conversion: target.conversion,
-          policyInitialized: shared ? undefined : true, avatarSetupPending: undefined, transition: undefined });
+          policyInitialized: shared ? undefined : true, avatarSetupPending: undefined, tokenActivation: undefined, transition: undefined });
       }),
     };
+  }
+
+  async #tokenContext(botId: string) {
+    const account = this.#credential(botId, true);
+    requireMode(account?.role === 'agent', 'Select a Telegram agent bot to replace its token.');
+    const { transition, rotation, generation, mode } = account;
+    const source = rotation?.source ?? (transition ? {
+      reservation: transition.source.reservation, configuration: transition.source.configuration,
+      topics: transition.source.topics && topicState(transition.source.topics),
+    } : {
+      reservation: this.reservation(botId),
+      configuration: mode === 'shared' ? this.#convertedConfiguration(account) : this.#configuration(account),
+      topics: mode === 'shared' ? this.topics.registration(botId, account.registrationId!) :
+        account.conversion ? this.#store.read('topics-' + botId, true) as TopicState : undefined,
+    });
+    const assignments = source.topics?.links.filter(link => link.assignment) ?? [];
+    const provisional = assignments.filter(link => link.assignment!.provisional).length;
+    const pendingTopics = source.topics?.attempts.filter(attempt => attempt.status === 'pending').length ?? 0;
+    const pendingRenames = source.topics?.links.filter(link => link.rename?.generation === generation).length ?? 0;
+    const blockers = new Set<string>();
+    let dedicatedPaused = rotation?.paused ?? transition?.pending.paused;
+    let projectionAssignmentId = rotation?.projectionAssignmentId;
+    const exceptional = new Set(assignments.filter(link => link.assignment!.provisional).map(link => link.sessionId));
+    if (!transition) {
+      if (provisional) blockers.add('Save and promote unfinished sessions, or retire them in Sessions.');
+      if (pendingTopics) blockers.add('Recover or explicitly abandon pending topic creation in Sessions.');
+      for (const owner of [...assignments.filter(link => !link.assignment!.provisional), ...(source.reservation ? [source.reservation] : [])]) {
+        if (!owner.sessionFile || sessionTranscript(owner.sessionFile, owner.sessionId) !== 'saved') {
+          exceptional.add(owner.sessionId);
+          blockers.add('Verify the exact saved session or disconnect its assignment in Sessions.');
+          continue;
+        }
+        try { this.topics.checkModeSlot(this.#store, botId, { sessionId: owner.sessionId, sessionFile: owner.sessionFile }); }
+        catch (error) {
+          if (!(error instanceof TelegramOwnershipError)) throw error;
+          exceptional.add(owner.sessionId);
+          blockers.add('Repair the conflicting Telegram session assignment in Sessions.');
+        }
+      }
+      const owner = source.reservation;
+      if (!rotation?.installed && owner?.sessionFile && !blockers.size) {
+        const state = await new Inbox(this.#agentDir, owner.sessionId, owner.sessionFile).peekState();
+        const binding = state?.telegram;
+        const prior = account.tokenActivation?.assignmentId === owner.assignmentId ? account.tokenActivation : undefined;
+        const projected = binding?.config.assignmentId === owner.assignmentId;
+        const priorProjection = prior?.projectionAssignmentId ?? prior?.source.assignmentId;
+        if (!source.configuration || !binding || binding.config.botId !== botId || binding.config.privateTopicId ||
+            state?.sessionFile !== owner.sessionFile || (!projected && binding.config.assignmentId !== priorProjection)) {
+          exceptional.add(owner.sessionId);
+          blockers.add('Open the exact saved dedicated session to finish setup, or disconnect it in Sessions.');
+        } else {
+          const paused = projected ? !binding.active : prior!.paused;
+          const projection = projected ? undefined : priorProjection;
+          if (rotation && (paused !== rotation.paused || projection !== rotation.projectionAssignmentId)) {
+            exceptional.add(owner.sessionId);
+            blockers.add('Dedicated projection changed after fencing. Remove the frozen registration if it cannot be restored.');
+          } else {
+            dedicatedPaused = paused;
+            projectionAssignmentId = projection;
+          }
+        }
+      }
+    }
+    const count = assignments.length + Number(!!source.reservation);
+    const configuration = source.configuration && { ...source.configuration, policy: { ...source.configuration.policy, metadata: undefined } };
+    const snapshot = {
+      botId, mode, generation, count, eligible: transition ? 0 : count - exceptional.size,
+      exceptional: transition ? count : exceptional.size,
+      provisional, paused: assignments.filter(link => link.assignment!.paused).length + Number(!!source.reservation && dedicatedPaused === true),
+      pendingTopics, pendingRenames, modeAttempt: transition?.pending.attemptId,
+      modeSubmitted: transition?.pending.submitted, modeCommitting: transition?.pending.committing,
+      pending: !!rotation, installed: !!rotation?.installed, blockers: [...blockers],
+      scope: fingerprint({ reservation: source.reservation, configuration, topics: source.topics &&
+        { ...source.topics, links: source.topics.links.map(({ title: _title, observedEdit: _observedEdit, managed: _managed, ...link }) => link) },
+        transition, rotation, dedicatedPaused, projectionAssignmentId, attention: account.needsAttention, managed: account.managedUpdateId }),
+    };
+    return { account, source, dedicatedPaused, projectionAssignmentId, snapshot };
+  }
+
+  /** Read-only administrative preview. No credential, inbox payload or routing grant leaves the registry. */
+  async tokenSnapshot(botId: string) {
+    this.#store.ensure();
+    const { snapshot } = await this.#store.mutateRuntime(() => this.#tokenContext(botId));
+    return { ...snapshot, runtimeLock: this.#store.lockInfo('runtime-' + botId), avatarLock: this.#store.lockInfo('avatar-' + botId) };
+  }
+
+  /**
+   * Once pending, the credential is fenced even when an existing exclusive
+   * operation has not released its lock. Retry after cooperative release.
+   * Before install a retry needs the candidate again; after install it does not.
+   */
+  async replaceToken(expected: Awaited<ReturnType<TelegramAccounts['tokenSnapshot']>>, input?: string, signal?: AbortSignal) {
+    const { botId, runtimeLock: _runtime, avatarLock: _avatar, ...scope } = expected;
+    const read = async () => {
+      const current = await this.#tokenContext(botId);
+      requireMode(samePersistedValue(current.snapshot, { botId, ...scope }),
+        'Telegram token scope changed. Open the replacement preview again.');
+      requireMode(!current.snapshot.blockers.length, current.snapshot.blockers.join(' '));
+      return current;
+    };
+    const previous = await this.#store.mutateRuntime(read, signal);
+    const token = input === undefined && previous.account.rotation?.installed ? previous.account.token : input?.trim();
+    requireMode(validToken(token), 'Enter a valid replacement Telegram bot token.');
+    requireMode(!previous.account.rotation?.installed || token === previous.account.token,
+      'Finish the installed Telegram credential before selecting a different token.');
+    const identity = await this.#verify(botId, new TelegramClient(token, this.#fetcher), signal);
+    if (!previous.account.transition) {
+      if (previous.account.mode === 'shared') requireMode(identity.hasTopicsEnabled && identity.hasTopicSidebar !== false,
+        'Verify Threaded Mode and the topic sidebar in BotFather.');
+      else requireMode(identity.hasTopicsEnabled !== true &&
+        (!previous.account.conversion || identity.hasTopicsEnabled === false), 'Verify Threaded Mode is off in BotFather.');
+    }
+    return this.#store.mutateRuntime(async () => {
+      const { account, source, dedicatedPaused, projectionAssignmentId } = await read();
+      signal?.throwIfAborted();
+      requireMode(sameCredential(account, previous.account));
+      const updated = { ...account, username: identity.username, name: identity.name, needsAttention: undefined };
+      const result = (credential: Credential) => ({ pending: !!credential.rotation, account: publicAccount(credential) });
+      const held = () => this.#store.lockInfo('runtime-' + botId) || this.#store.lockInfo('avatar-' + botId);
+      if (account.transition) {
+        requireMode(!held(), 'Wait for the Telegram operation to release its lock, or recover the verified stopped lock.');
+        if (token !== account.token) {
+          updated.generation = randomUUID();
+          updated.token = token;
+          updated.transition = { ...account.transition, repairedGeneration: updated.generation };
+        }
+        this.#writeCredential(updated);
+        return result(updated);
+      }
+      if (!account.rotation && token === account.token) {
+        this.#writeCredential({ ...updated, needsAttention: account.needsAttention });
+        return result({ ...updated, needsAttention: account.needsAttention });
+      }
+      requireMode(account.rotation?.installed || token !== account.token, 'Enter the new Telegram token, not the previous credential.');
+      let rotation = account.rotation;
+      if (!rotation) {
+        rotation = startToken(botId, account.mode, account.generation, source, dedicatedPaused, projectionAssignmentId);
+        tokenWrites(this.#store, rotation);
+        this.#writeCredential({ ...account, rotation });
+      }
+      if (held()) return result({ ...account, rotation });
+      if (!rotation.installed) {
+        rotation = { ...rotation, since: new Date().toISOString(), installed: true };
+        this.#writeCredential({ ...updated, token, rotation, generation: rotation.targetGeneration });
+      }
+      const writes = tokenWrites(this.#store, rotation);
+      const { files, activation } = tokenTarget(rotation);
+      if (account.mode === 'shared' && files.topics) {
+        const snapshot = { ...files.topics, generation: rotation.targetGeneration };
+        const mailbox = new TelegramMailbox(this.#agentDir);
+        for (const link of snapshot.links) {
+          if (link.assignment) mailbox.initialize(mailboxScope(snapshot, link), () => true);
+        }
+      }
+      for (const write of writes) write();
+      if (tokenWrites(this.#store, rotation).length) throw storageError();
+      const committed = { ...updated, token, generation: rotation.targetGeneration, rotation: undefined,
+        tokenActivation: activation, policyInitialized: files.configuration && account.mode === 'dedicated' ? true as const : account.policyInitialized };
+      this.#writeCredential(committed);
+      const saved = this.#credential(botId);
+      requireMode(saved && sameCredential(saved, committed));
+      return result(saved);
+    }, signal);
   }
 
   #shared(botId: string, localOnly = false) {
@@ -276,8 +448,9 @@ export class TelegramAccounts {
 
   #writeCredential(account: Credential, replace = true) {
     const { token, ...fields } = account;
-    if (account.transition) {
-      this.#store.write('account-' + account.botId, { ...fields, transitionToken: token, checksum: fingerprint(account.transition) }, replace);
+    const pending = account.transition ?? account.rotation;
+    if (pending) {
+      this.#store.write('account-' + account.botId, { ...fields, transitionToken: token, checksum: fingerprint(pending) }, replace);
       return;
     }
     // Older runtimes require a top-level token. Never expose a shared token in that format.
@@ -289,13 +462,15 @@ export class TelegramAccounts {
     const value = this.#store.read('account-' + botId, true);
     if (!value) return undefined;
     requireMode(value.retirement === undefined, 'Reopen Telegram settings to finish local removal.');
-    if (!value.transition && Buffer.byteLength(JSON.stringify(value)) > 65536) throw storageError();
+    if (!value.transition && !value.rotation && Buffer.byteLength(JSON.stringify(value)) > 65536) throw storageError();
     const mode = value.mode === undefined ? 'dedicated' : value.mode;
     if (mode !== 'dedicated' && mode !== 'shared') throw storageError();
     const { registrationId, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending, name } = value;
-    const token = value.transition ? value.transitionToken : mode === 'shared' ? value.sharedToken : value.token;
-    if (value.transition ? (role !== 'agent' || value.token !== undefined || value.sharedToken !== undefined) :
-        (value.transition !== undefined || value.transitionToken !== undefined || value.checksum !== undefined)) throw storageError();
+    if (value.transition !== undefined && value.rotation !== undefined) throw storageError();
+    const changing = value.transition !== undefined || value.rotation !== undefined;
+    const token = changing ? value.transitionToken : mode === 'shared' ? value.sharedToken : value.token;
+    if (changing ? (role !== 'agent' || value.token !== undefined || value.sharedToken !== undefined) :
+        (value.transitionToken !== undefined || value.checksum !== undefined)) throw storageError();
     if (mode === 'shared' ? (!nonce(registrationId) || role !== 'agent' || value.token !== undefined ||
         policyInitialized !== undefined || managerCreatorId !== undefined) :
         (registrationId !== undefined || value.sharedToken !== undefined)) throw storageError();
@@ -306,7 +481,21 @@ export class TelegramAccounts {
       (managedBy !== undefined && !positiveId(managedBy)) ||
       (managedUpdateId !== undefined && (typeof managedUpdateId !== 'number' || !Number.isSafeInteger(managedUpdateId) || managedUpdateId < 0)) ||
       (needsAttention !== undefined && typeof needsAttention !== 'boolean')) throw storageError();
-    const transition = value.transition ? modeJournal(value.transition, value.checksum, botId, generation, mode) : undefined;
+    const transition = value.transition !== undefined ? modeJournal(value.transition, value.checksum, botId, generation, mode) : undefined;
+    const rotation = value.rotation !== undefined ? readTokenJournal(value.rotation, value.checksum, botId, mode, generation) : undefined;
+    if (rotation) {
+      if (!inspect) throw new TelegramOwnershipError('Finish replacing the Telegram token first.');
+      if (mode === 'shared' && rotation.source.topics?.registrationId !== registrationId) throw storageError();
+      tokenWrites(this.#store, rotation);
+    }
+    const activation = tokenActivation(value.tokenActivation);
+    if (activation) {
+      const projection = activation.projectionAssignmentId ?? activation.source.assignmentId;
+      if (mode !== 'dedicated' || role !== 'agent' || !policyInitialized ||
+        !samePersistedValue(activation.source, this.#store.read('disconnected-' + botId + '-' + activation.source.assignmentId) ?? {}) ||
+        !samePersistedValue({ ...activation.source, assignmentId: projection },
+          this.#store.read('disconnected-' + botId + '-' + projection) ?? {})) throw storageError();
+    }
     if (transition && !inspect) throw new TelegramOwnershipError('Finish the Telegram mode change first.');
     if (transition) {
       if (mode === 'shared' ? transition.source.topics?.registrationId !== registrationId :
@@ -331,7 +520,7 @@ export class TelegramAccounts {
               (!transition && this.#store.reservation(botId))))) throw storageError();
     } else if (transition ? (mode === 'dedicated' ? transition.source.topics : transition.source.configuration) :
         this.#store.read((mode === 'dedicated' ? 'topics-' : 'config-') + botId, true)) throw storageError();
-    return { ...(transition && { transition }), ...(marker && { conversion: marker as Conversion }), botId, username: value.username, name: typeof name === 'string' && name.length <= 512 && !/[\uD800-\uDFFF]/u.test(name) ? name : undefined,
+    return { ...(transition && { transition }), ...(rotation && { rotation }), ...(activation && { tokenActivation: activation }), ...(marker && { conversion: marker as Conversion }), botId, username: value.username, name: typeof name === 'string' && name.length <= 512 && !/[\uD800-\uDFFF]/u.test(name) ? name : undefined,
       role, mode, ...(nonce(registrationId) && { registrationId }), token, generation, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending };
   }
 
@@ -503,6 +692,7 @@ export class TelegramAccounts {
     return { generation: account.generation, role: account.role, reservation,
       ...(nonce(accessRevision) && { accessRevision }),
       ...(activation && activation.assignmentId === reservation?.assignmentId && { modeActivation: activation }),
+      ...(account.tokenActivation && account.tokenActivation.assignmentId === reservation?.assignmentId && { tokenActivation: account.tokenActivation }),
       lock: this.#store.lockInfo('runtime-' + account.botId), configuration };
   }
 
@@ -718,6 +908,15 @@ export class TelegramAccounts {
     }, signal);
   }
 
+  credentialChanging(botId: string) {
+    if (!positiveId(botId)) throw storageError();
+    this.#store.ensure();
+    // A hold only denies authority. Even a partially published journal must
+    // prevent an owner from interpreting intermediate files as detachment.
+    const account = this.#store.read('account-' + botId, true);
+    return account?.rotation !== undefined || account?.transition !== undefined;
+  }
+
   wasRemoved(botId: string) {
     if (!positiveId(botId)) throw storageError();
     this.#store.ensure();
@@ -747,8 +946,9 @@ export class TelegramAccounts {
     if (account?.role === 'manager') throw new TelegramOwnershipError('Remove creation accounts in the creation account settings.');
     if (!account && !reservation) throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
     const source = account?.transition?.source;
-    let topics = source?.topics && topicState(source.topics);
-    if (!source) {
+    const rotating = account?.rotation?.source;
+    let topics = rotating?.topics ?? (source?.topics && topicState(source.topics));
+    if (!source && !rotating) {
       if (account?.mode === 'shared' || account?.conversion) {
         const value = this.#store.read('topics-' + botId, true);
         validateTopics(value, botId);
@@ -761,7 +961,12 @@ export class TelegramAccounts {
         if (config && (!validTelegramBotConfiguration(config) || config.policy.botId !== botId)) throw storageError();
       }
     }
-    return previewRemoval(this.#store, botId, account, source ? source.reservation : reservation, topics);
+    const preview = previewRemoval(this.#store, botId, account, source ? source.reservation : rotating ? rotating.reservation : reservation, topics);
+    if (rotating) {
+      preview.snapshot.uncertain = true;
+      preview.retirement.uncertain = true;
+    }
+    return preview;
   }
 
   removalSnapshot(botId: string) {

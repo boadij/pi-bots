@@ -26,15 +26,20 @@ type Worker = Participant & {
   admit(stage: TelegramStage, update: TelegramUpdate): Promise<'retire' | 'hold'>;
 };
 
+/** Directory watches are hints; subscribers must recheck durable authority. */
+export function watchTelegramRegistry(root: string, name: string, notify: () => void): FSWatcher | undefined {
+  try {
+    const watcher = watch(root, { persistent: false }, (_, path) => { if (!path || path === name) notify(); });
+    watcher.on('error', () => watcher.close());
+    return watcher;
+  } catch { return undefined; }
+}
+
 // Subscribe before inspecting durable state. Coalesce hints, including events
 // during a pass. Missing, unsupported or failed watches only add latency.
 function wakeups(root: string, name: string, signal: AbortSignal) {
-  let watcher: FSWatcher | undefined;
   let wake = new AbortController();
-  try {
-    watcher = watch(root, (_, path) => { if (path === name) wake.abort(); });
-    watcher.on('error', () => watcher?.close());
-  } catch { /* Reconcile on the timer. */ }
+  const watcher = watchTelegramRegistry(root, name, () => wake.abort());
   return {
     notify() { wake.abort(); },
     close() { watcher?.close(); },

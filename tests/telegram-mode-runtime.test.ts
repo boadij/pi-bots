@@ -30,14 +30,18 @@ async function fixture(t: TestContext, owner = true) {
   const api = {
     threaded: false as boolean | undefined, webhook: false, error: 0, loseCreate: false,
     notices: [] as string[], settings: [] as unknown[], creates: 0, control: "", confirms: 0, marker: false,
-    polling: pollStarted(), listening: 0,
+    polling: pollStarted(), listening: 0, oldTokenInvalid: false,
   };
   const fetcher: typeof fetch = async (input, init) => {
     const ok = (result: unknown) => Response.json({ ok: true, result });
     const args = JSON.parse(String(init?.body));
     switch (String(input).split("/").at(-1)) {
-      case "getMe": return ok({ id: String(input).includes("bot711:") ? 711 : 710, first_name: "Bot", is_bot: true, username: "test_bot",
-        has_topics_enabled: api.threaded, has_topic_sidebar: api.threaded, can_join_groups: true, can_read_all_group_messages: false });
+      case "getMe":
+        if (api.oldTokenInvalid && String(input).includes("bot710:fixture/")) {
+          return Response.json({ ok: false, error_code: 401 }, { status: 401 });
+        }
+        return ok({ id: String(input).includes("bot711:") ? 711 : 710, first_name: "Bot", is_bot: true, username: "test_bot",
+          has_topics_enabled: api.threaded, has_topic_sidebar: api.threaded, can_join_groups: true, can_read_all_group_messages: false });
       case "getWebhookInfo": return ok({ url: api.webhook ? "https://example.invalid" : "" });
       case "setMySettings":
         api.marker = !!accounts.modeSnapshot(botId).pending?.submitted;
@@ -196,6 +200,52 @@ test("already threaded callback setup is not repeated after response loss", asyn
   assert.equal(await f.convert(), true);
   assert.deepEqual(f.api.settings, [{ callback_query_mode: "default" }]);
   assert.ok(f.api.notices.some(message => message.includes("default, not inline")));
+});
+
+test("cold Dedicated owner restores an exact skipped token projection with its group policy", async t => {
+  const f = await fixture(t);
+  const old = f.b.state!.telegram!;
+  const original = old.config.assignmentId;
+  for (const token of ["710:replacement", "710:second"]) {
+    assert.equal((await f.accounts.replaceToken(await f.accounts.tokenSnapshot("710"), token, f.signal)).pending, false);
+  }
+  const { tokenActivation, reservation } = f.accounts.bindingSnapshot("710");
+  assert.notEqual(tokenActivation?.source.assignmentId, original);
+  assert.equal(tokenActivation?.projectionAssignmentId, original);
+  await f.restart();
+  const binding = f.b.state?.telegram;
+  assert.equal(binding?.active, false);
+  assert.equal(binding?.config.assignmentId, reservation?.assignmentId);
+  assert.equal(binding?.activatedAt, tokenActivation?.since);
+  assert.deepEqual(binding?.config.chats, old.config.chats);
+  assert.deepEqual(binding?.config.senders, old.config.senders);
+  assert.equal(binding?.config.uploadsEnabled, true);
+  assert.equal(binding?.config.writesEnabled, false);
+  assert.equal(binding?.config.assignmentFenced, true);
+});
+
+test("repaired pending mode uses the new token to verify without resending the uncertain operation", async t => {
+  const f = await fixture(t);
+  f.api.error = 500;
+  await assert.rejects(f.convert(), /do not retry/);
+  const original = f.accounts.modeSnapshot("710");
+  assert.equal(original.pending?.submitted, true);
+  f.api.oldTokenInvalid = true;
+  await assert.rejects(f.preview());
+  await f.accounts.replaceToken(await f.accounts.tokenSnapshot("710"), "710:replacement", f.signal);
+  const { credentialGeneration, ...repaired } = f.accounts.modeSnapshot("710");
+  assert.ok(credentialGeneration);
+  assert.deepEqual(repaired, original);
+  await f.restart();
+  await assert.rejects(f.convert(), /BotFather/);
+  assert.equal(f.api.settings.length, 1);
+  assert.equal(f.api.creates, 0);
+  f.api.threaded = true;
+  assert.equal(await f.convert(), true);
+  assert.equal(f.api.settings.length, 1);
+  assert.equal(f.api.creates, 1);
+  assert.equal(f.b.state?.telegram?.config.privateTopicId, 101);
+  assert.equal(f.b.state?.telegram?.active, false);
 });
 
 test("idle private pairing stays idle; disable requires explicit evidence even after restart", async t => {
