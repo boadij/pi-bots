@@ -79,6 +79,39 @@ test("private topic setup changes only requested settings, validates flags, crea
   }
 });
 
+test("only exact private thread routing failures signal an unavailable topic", async () => {
+  const missing = "Bad Request: message thread not found";
+  const invalid = "Bad Request: TOPIC_ID_INVALID";
+  const failure = (description: string, code = 400, status = code) => new TelegramClient("710:synthetic", async () =>
+    Response.json({ ok: false, error_code: code, description }, { status }));
+  const send = (client: TelegramClient) => client.publish(target, "Hi", "rich", undefined, false, undefined, 101);
+  const unavailable = { kind: "topic_unavailable", definitive: true, message: "Telegram private topic unavailable" };
+  const rejected = { kind: "rejected", definitive: true, message: "Telegram rejected the request" };
+  const client = failure(missing);
+  await assert.rejects(send(client), unavailable);
+  const upload = { bytes: Buffer.from("ok"), fileName: "test.txt", presentation: "document" as const };
+  await assert.rejects(client.publish(target, "", upload, undefined, false, undefined, 101), unavailable);
+  await assert.rejects(failure(invalid).editForumTopic("42", 101, "Next"), unavailable);
+  for (const [body, mode] of [["Hi", "rich"], ["", upload]] as const) {
+    await assert.rejects(client.publish(result, body, mode, undefined, false, undefined, 101), rejected);
+    await assert.rejects(client.publish({ ...target, chatId: "-42" }, body, mode), rejected);
+    await assert.rejects(client.publish({ botId: "710", chatId: "42" }, body, mode), rejected);
+  }
+  await assert.rejects(client.typing(target, AbortSignal.timeout(1000)), rejected);
+  await assert.rejects(failure(invalid).createForumTopic("42", "Next", telegramTopicColors[0]), rejected);
+  await assert.rejects(failure("Bad Request: chat not found").createForumTopic("42", "Next", telegramTopicColors[0]),
+    { kind: "private_chat", definitive: true });
+  for (const description of ["Bad Request", "Bad Request: message to be replied not found", "Bad Request: TOPIC_CLOSED",
+    "Bad Request: not enough rights", missing + " private detail", invalid]) {
+    await assert.rejects(send(failure(description)), rejected);
+  }
+  await assert.rejects(send(failure(missing, 403)), rejected);
+  await assert.rejects(send(failure(missing, 429)), { kind: "rate_limited" });
+  await assert.rejects(send(failure(missing, 400, 502)), { kind: "unavailable", definitive: false });
+  await assert.rejects(send(new TelegramClient("710:synthetic", async () => { throw new Error(missing); })),
+    { kind: "unavailable", definitive: false });
+});
+
 test("private sends use an explicit thread and exact anchor without supergroup root assumptions or fallback", async () => {
   const calls: unknown[] = [];
   const anchor = { ...message, from: human, message_id: 26 };

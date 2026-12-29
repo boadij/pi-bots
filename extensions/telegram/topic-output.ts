@@ -180,6 +180,11 @@ export class TopicOutput {
       if (error instanceof TelegramError && error.kind === 'rate_limited' && !(error instanceof Deferred)) {
         await this.#budget.limited(error.retryAfter ?? 60);
       }
+      if (submitted && error instanceof TelegramError && error.definitive && error.kind === 'topic_unavailable') {
+        // Advisory only. A stale completion must not annotate a new assignment
+        // or mask the original publication outcome.
+        try { await this.#accounts.topics.markUnavailable(this.#scope, fence); } catch { /* No longer authoritative. */ }
+      }
       if (!submitted && !(error instanceof TelegramError && error.definitive)) throw new TelegramError('unavailable', true);
       throw error;
     } finally { open = false; }

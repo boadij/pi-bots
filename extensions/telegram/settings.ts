@@ -15,14 +15,15 @@ import { TelegramError } from "./telegram.ts";
 import { executeTelegramMode, previewTelegramMode } from "./mode-runtime.ts";
 import { TelegramMailbox } from "./mailbox.ts";
 import { runSharedReceiver, waitingTelegramTopics } from "./receiver.ts";
+import { truncateToWidth } from "@earendil-works/pi-tui";
 import { topicLink } from "./topic-output.ts";
-import { topicScope, type TopicSnapshot } from "./topics.ts";
+import { topicScope, type TopicLink, type TopicSnapshot } from "./topics.ts";
 import { promptSecret, promptText, waitForTelegram, selectSettingsAction, type SettingsRow } from "../settings.ts";
 import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramPolicy, telegramReady, assignedTelegram,
   linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
-  activateTelegram, setTelegramAvatar, connectTelegramTopic, telegramTopicTitle, setupTelegramTopic,
+  activateTelegram, setTelegramAvatar, connectTelegramTopic, replaceTelegramTopic, telegramTopicTitle, setupTelegramTopic,
   editTelegramTopic, disconnectTelegramTopic, disconnectLocalTelegramTopic, abandonTelegramTopic, renameTelegramTopic,
 } from "./runtime.ts";
 import {
@@ -525,13 +526,15 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       }
     }
   };
-  const recover = async (account: TelegramAccount, snapshot: TopicSnapshot, attemptId: string, effects: string, check: () => void) => {
+  const recover = async (account: TelegramAccount, snapshot: TopicSnapshot, attemptId: string, effects: string, check: () => void, old?: TopicLink) => {
     check();
     const { botId, generation } = snapshot;
-    const code = await b.coordinator.recoverTopic(b, snapshot, attemptId, "challenge", signal);
+    const saved = old && snapshot.attempts.find(a => a.attemptId === attemptId && a.replaceAttemptId === old.attemptId)?.challenge;
+    const candidate = saved?.generation === generation && saved.expires > Date.now() ? saved.candidate : undefined;
+    const code = candidate ? saved!.code : await b.coordinator.recoverTopic(b, snapshot, attemptId, "challenge", signal, old);
     if (typeof code !== "string") throw new ConfigError("Could not start topic recovery.");
-    let topicId: number | undefined;
-    const expired = await waitForTelegram(ctx, signal,
+    let topicId = candidate;
+    const expired = !topicId && await waitForTelegram(ctx, signal,
       "Send this once inside the intended topic of @" + account.username + " from the paired account within five minutes:\n/recover " + code,
       async waiting => {
         const done = new AbortController();
@@ -551,11 +554,12 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       });
     guard();
     if (expired) throw new ConfigError("Recovery expired. Verify the paired account and topic, then try again.");
-    if (!topicId || !await confirm("Connect this existing topic?", topicLink(account.username, topicId) + "\n" + effects)) return;
+    if (!topicId || !await confirm(old ? "Use this replacement topic?" : "Connect this existing topic?", topicLink(account.username, topicId) + "\n" + effects)) return;
     check();
-    await b.coordinator.recoverTopic(b, snapshot, attemptId, { code, topicId }, signal);
+    await b.coordinator.recoverTopic(b, snapshot, attemptId, { code, topicId }, signal, old);
     check();
-    await connectTelegramTopic(b, snapshot, signal);
+    if (old) await replaceTelegramTopic(b, snapshot, old, signal, attemptId);
+    else await connectTelegramTopic(b, snapshot, signal);
   };
   const modeRow = (mode: TelegramMode): SettingsRow => ({
     id: "mode", label: "Mode", value: (mode === "shared" ? "Shared" : "Dedicated") + " ›",
@@ -617,7 +621,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const snapshot = local ? accounts.topics.disconnectSnapshot(botId) : accounts.topics.snapshot(botId);
       const link = snapshot.links.find(sameSession);
       const pending = snapshot.attempts.find(a => sameSession(a) && a.status === "pending");
+      const replacing = pending?.replaceAttemptId !== undefined;
       const assignment = link?.assignment;
+      const repairable = !local && snapshot.operator && link && b.file && link.sessionFile === b.file &&
+        !assignment?.provisional && (!pending || (replacing && pending.replaceAttemptId === link.attemptId));
       const scope = assignment ? topicScope(snapshot, link) : undefined;
       const operator = snapshot.operator;
       const source = () => {
@@ -652,7 +659,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           description: url + " · Paired account " + operator?.chatId + " only." },
           { id: "lifecycle", label: assignment.paused ? "Resume this session" : "Pause this session",
             description: "Messages wait while paused. Another active session can store them locally. Processing and sending stop here." });
-        if (!assignment.provisional) rows.push({ id: "rename", label: "Rename topic",
+        if (!assignment.provisional && !replacing) rows.push({ id: "rename", label: "Rename topic",
           value: link.rename ? "Check Telegram" : link.managed ? "Automatic" : "Manual",
           description: "A manual title stops automatic renaming. Check Telegram first if a previous change is uncertain." });
         rows.push({ id: "writes", label: "Send messages & feedback", value: outgoingPermissionLabel(assignment.writesEnabled),
@@ -661,13 +668,20 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             description: "This assignment only. Requires outgoing messages & feedback." },
           { id: "disconnect", label: "Disconnect this session", description: "Stop new storage and communication. Keep the topic and history." });
         if (!assignment.paused && !b.telegram.run) rows.push({ id: "retry", label: "Retry connection" });
-      } else if (pending && (!pending.result || pending.challenge || pending.generation !== snapshot.generation)) {
+      } else if (!replacing && pending && (!pending.result || pending.challenge || pending.generation !== snapshot.generation)) {
         rows.push({ id: "recover", label: "Connect an existing topic", description: "Creation may have succeeded. Verify the topic from the paired account." },
           { id: "replacement", label: "Create a replacement", description: "May leave a duplicate in Telegram." });
-      } else {
+      } else if (!replacing) {
         rows.push({ id: "connect", label: switching ? "Switch to this bot" : "Connect this session",
           description: (link ? "Reuse " : "Create ") + oneLine(pending?.title ?? telegramTopicTitle(b, snapshot)) +
+            (link ? "\n" + topicLink(current.username, link.topicId) : "") +
             "\n" + (switching ? "Operator " + operator?.chatId + " · Review switch ›" : effects) });
+      }
+      if (repairable) {
+        const repair = { id: "repair", label: replacing ? "Recover replacement" : link.unavailable ? "Topic unavailable" : "Topic missing?",
+          description: replacing ? "Check the pending replacement. The old link is still in place." : "Create replacement topic ›" };
+        if (link.unavailable || replacing) rows.unshift(repair);
+        else rows.push(repair);
       }
       const unresolved = snapshot.attempts.some(a => a.status === "pending");
       if (snapshot.links.length || unresolved) {
@@ -710,7 +724,29 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           checkSource();
           await connectTelegramTopic(b, snapshot, signal);
         }
-        if (pending) {
+        if (action === "repair" && repairable) {
+          const title = truncateToWidth(oneLine(link.title), pending ? 16 : 26);
+          const effects = title + " #" + link.topicId + " · Original kept if present. Deleted messages stay lost. Waiting work won’t move.";
+          const ready = pending?.result && !pending.challenge && pending.generation === snapshot.generation;
+          const options: SettingsRow[] = !pending
+            ? [{ id: "create", label: "Create replacement topic", description: effects }]
+            : [ready
+              ? { id: "finish", label: "Finish replacement #" + pending.result, description: effects }
+              : { id: "verify", label: "Verify replacement topic", description: "Use a code in the intended replacement. Check its link before accepting." },
+              { id: "abandon", label: "Abandon replacement", description: "Keep the old link. A new topic may already exist. Creating another can leave a duplicate." }];
+          const decision = await choose("@" + current.username, options);
+          if (!decision) continue;
+          checkSource();
+          if (pending && decision === "abandon") {
+            await b.coordinator.recoverTopic(b, snapshot, pending.attemptId, "replace", signal, link);
+          } else if (pending && decision === "verify") {
+            await recover(current, snapshot, pending.attemptId, effects, checkSource, link);
+          } else {
+            await replaceTelegramTopic(b, snapshot, link, signal, pending?.attemptId);
+            selected = assignment ? "open" : "connect";
+          }
+        }
+        if (pending && !replacing) {
           if (action === "recover") await recover(account, snapshot, pending.attemptId, effects, checkSource);
           if (action === "replacement" && await confirm("Create a replacement topic?",
             "The original may exist. It stays in Telegram without a connection. " + effects)) {

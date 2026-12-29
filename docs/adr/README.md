@@ -25,6 +25,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0047: Shared Telegram private topics](0047-shared-telegram-topics.md) | How can independent sessions share a bot without sharing topics, grants or inbox writers? |
 | [0048: Fresh Telegram topics](0048-fresh-telegram-topics.md) | How can Telegram supply the first prompt before Pi saves a transcript? |
 | [0049: Telegram mode changes](0049-telegram-mode-changes.md) | How can the same bot change mode without reviving old access? |
+| [0050: Linked Telegram topic replacement](0050-linked-telegram-topic-replacement.md) | How can an owner replace a missing topic without replay or duplicate routes? |
 
 <a name="superseded"></a>
 
@@ -78,4 +79,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0048), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0051), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

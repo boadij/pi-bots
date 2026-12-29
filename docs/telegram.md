@@ -51,7 +51,11 @@ If creation is unresolved, inspect Telegram before trying again. An unmapped mes
 - **Connect an existing topic**: send the displayed `/recover` command once from the paired account inside the intended unassigned topic within five minutes. Check the link and confirm in Pi. A title or pasted ID cannot prove ownership.
 - **Create a replacement**: confirm only if willing to leave a possible duplicate in Telegram.
 
-These options resolve pending creation attempts, not deletion of an already linked topic. Replacing a linked topic is not supported. The Bot API has no topic inventory or reliable deletion notification. A missing topic, lost capability or uncertain result is not permission to recreate, resend or fall back to General.
+**Missing an already linked topic?** Open the shared bot in the original saved session. Choose **Topic unavailable** if shown, or **Topic missing?** otherwise. Telegram has no topic inventory or reliable deletion notification. The warning does not prove deletion. Pi never recreates a topic automatically, resends to a replacement or falls back to General.
+
+Check the bot and old topic. Back changes nothing. **Create replacement topic** acts immediately, using the old title and paired account. A surviving original stays in Telegram. Deleted messages cannot be restored. Pi retains history, but waiting work, buttons and file grants do not transfer. Pause and outgoing restrictions remain; a disconnected link stays disconnected. To stop communication instead, choose **Disconnect this session** in the bot’s details.
+
+If interrupted, choose **Recover replacement**. The old link remains until Pi commits the new one. **Finish replacement** uses the recorded result. If uncertain, **Verify replacement topic** uses the paired account and the one-use code described above. Check the exact replacement link before accepting. **Abandon replacement** ends that attempt without changing the old link; creating another can leave a duplicate.
 
 [Bot API support](https://core.telegram.org/bots/api-changelog) varies by deployment: private messages in topics require 9.3, creation 9.4, direct links 10.4 and automatic settings/sidebar support 10.5. Client navigation and sidebar visibility vary. A successful create does not prove that messages will arrive in the right place. Check actual inbound and outbound behavior before relying on a deployment. Pi treats bot and chat rate limits as shared across topics; do not assume independent quotas or unlimited renames.
 

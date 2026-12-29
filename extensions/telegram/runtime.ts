@@ -35,7 +35,7 @@ import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.
 import { TelegramMailbox } from "./mailbox.ts";
 import { drainTelegramMailbox, runSharedReceiver } from "./receiver.ts";
 import { TopicBudget, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
-import type { TopicAssignment, TopicProvisioner, TopicScope, TopicSnapshot } from "./topics.ts";
+import type { TopicAssignment, TopicLink, TopicProvisioner, TopicScope, TopicSnapshot } from "./topics.ts";
 
 export type TelegramRuntime = {
   run?: TelegramRun;
@@ -1217,6 +1217,14 @@ export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot,
   const { botId, generation } = snapshot;
   const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
   return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), transport, signal, source);
+}
+
+export function replaceTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink, signal: AbortSignal,
+  resumeAttemptId?: string) {
+  const { botId, generation } = snapshot;
+  const accounts = b.coordinator.registry();
+  const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
+  return b.coordinator.connectTopic(b, snapshot, old.title, transport, signal, undefined, { old, resumeAttemptId });
 }
 
 export function topicProvisioner(b: SessionRuntime, botId: string, signal: AbortSignal,

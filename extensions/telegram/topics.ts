@@ -26,6 +26,8 @@ const assignment = record({
 const attempt = record({
   ...session, provisional, attemptId: key, generation: key, title, startedAt: Type.String(),
   status: Type.Union([Type.Literal('pending'), Type.Literal('rejected'), Type.Literal('replaced'), Type.Literal('resolved')]),
+  replaceAttemptId: Type.Optional(key),
+  prepared: Type.Optional(record({ nextAssignmentId: key, managed: Type.Boolean() })),
   result: Type.Optional(thread), abandonedCandidate: Type.Optional(thread),
   challenge: Type.Optional(record({ code: Type.String({ pattern: '^[A-Za-z0-9_-]{32}$' }), generation: key,
     expires: Type.Integer(), candidate: Type.Optional(thread) })),
@@ -33,11 +35,13 @@ const attempt = record({
 const link = record({
   ...session, topicId: thread, attemptId: key, title, managed: Type.Boolean(), assignment: Type.Optional(assignment),
   nextAssignmentId: key, retired: Type.Array(key),
+  unavailable: Type.Optional(Type.Literal(true)),
   observedEdit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   rename: Type.Optional(record({ attemptId: key, generation: key, assignmentId: key, revision: key, title, managed: Type.Boolean() })),
 });
 const schema = record({
   botId: id, registrationId: key, operator: Type.Optional(operator), attempts: Type.Array(attempt), links: Type.Array(link),
+  retiredLinks: Type.Optional(Type.Array(link)),
 });
 export type TopicState = Static<typeof schema>;
 type State = TopicState;
@@ -51,7 +55,7 @@ export type TopicScope = TopicSession & {
 };
 type Target = Pick<TopicSnapshot, 'botId' | 'generation' | 'operator'>;
 type Source = TelegramReplacement | TopicScope;
-export type TopicTransition = { provisional?: SessionWriterInfo; session: TopicSession; replace?: Source; fence(): boolean };
+export type TopicTransition = { provisional?: SessionWriterInfo; session: TopicSession; replace?: Source; replaceLink?: TopicLink; fence(): boolean };
 export type TopicProvisioner = {
   /** Verify current bot, permissions, webhook and private topics before any mutation. */
   verify(fence: () => boolean): Promise<void>;
@@ -73,13 +77,19 @@ function unique<T>(items: T[], field: keyof T) {
 
 export function validateTopics(value: unknown, botId: string): asserts value is State {
   if (!Check(schema, value) || value.botId !== botId || !Number.isSafeInteger(Number(botId)) || Number(botId) >= 2 ** 52) throw storageError();
-  const { operator: human, attempts, links } = value;
+  const { operator: human, attempts, links: current, retiredLinks = [] } = value;
+  const links = [...current, ...retiredLinks];
+  const pending = attempts.filter(a => a.status === 'pending');
   const assignments = links.flatMap(l => [l.nextAssignmentId, ...l.retired, ...(l.assignment ? [l.assignment.assignmentId] : [])]);
+  const reserved = pending.filter(a => a.prepared);
+  assignments.push(...reserved.map(a => a.prepared!.nextAssignmentId));
   if ((!human && (attempts.length || links.length)) ||
       (human && (!timestamp(human.since) || !Number.isSafeInteger(Number(human.chatId)) || Number(human.chatId) >= 2 ** 52 || human.chatId === botId)) ||
-      !unique(links, 'sessionId') || !unique(links, 'topicId') || !unique(links, 'attemptId') ||
+      !unique(current, 'sessionId') || retiredLinks.some(l => l.assignment) ||
+      !unique(links, 'topicId') || !unique(links, 'attemptId') || !unique(reserved, 'result') ||
+      reserved.some(a => links.some(l => l.topicId === a.result)) ||
       new Set(assignments).size !== assignments.length || !unique(attempts, 'attemptId') ||
-      !unique(attempts.filter(a => a.status === 'pending' || a.status === 'resolved'), 'sessionId')) throw storageError();
+      !unique(pending, 'sessionId')) throw storageError();
   const owners = new Map<string, string>();
   const resolved = new Map(links.map(l => [l.attemptId, l]));
   for (const entry of [...attempts, ...links]) {
@@ -93,8 +103,14 @@ export function validateTopics(value: unknown, botId: string): asserts value is 
     if (l.rename && (l.managed || !l.rename.title.trim() || /[\uD800-\uDFFF]/u.test(l.rename.title) ||
         (l.rename.assignmentId !== l.assignment?.assignmentId && !l.retired.includes(l.rename.assignmentId)))) throw storageError();
   }
+  // Resolved attempts form one append-only replacement chain per session.
+  const latest = new Map<string, TopicLink>();
   for (const a of attempts) {
     const l = resolved.get(a.attemptId);
+    if ((l || a.status === 'pending') && a.replaceAttemptId !== latest.get(a.sessionId)?.attemptId) throw storageError();
+    if (a.status === 'pending' && a.replaceAttemptId && a.provisional) throw storageError();
+    if (l) latest.set(l.sessionId, l);
+    if (a.prepared && (a.status !== 'pending' || !a.replaceAttemptId || a.challenge || !a.result)) throw storageError();
     if (!timestamp(a.startedAt) || Date.parse(a.startedAt) < Date.parse(human!.since) ||
         (a.abandonedCandidate !== undefined && a.status !== 'replaced') ||
         (a.status === 'rejected' && a.result !== undefined) || (a.challenge && a.status !== 'pending') || (a.status === 'resolved') !== !!l ||
@@ -103,7 +119,12 @@ export function validateTopics(value: unknown, botId: string): asserts value is 
             !timestamp(l.assignment.since) || Date.parse(l.assignment.since) < Date.parse(a.startedAt)))))) throw storageError();
     resolved.delete(a.attemptId);
   }
-  if (resolved.size) throw storageError();
+  if (resolved.size || latest.size !== current.length || current.some(l => latest.get(l.sessionId) !== l)) throw storageError();
+}
+
+function occupied(state: State, topicId: number, except?: string) {
+  return state.links.some(l => l.topicId === topicId) || state.retiredLinks?.some(l => l.topicId === topicId) ||
+    state.attempts.some(a => a.attemptId !== except && a.prepared && a.result === topicId);
 }
 
 export function topicScope(snapshot: TopicSnapshot, link: TopicLink): TopicScope {
@@ -317,6 +338,17 @@ export class TelegramTopics {
     });
   }
 
+  /** A definitive provider failure is advisory, never revocation or permission to replace. */
+  markUnavailable(scope: TopicScope, fence: () => boolean) {
+    return this.#store.mutateRuntime(() => {
+      const { state, link } = this.#scoped(scope);
+      requireAuthority(fence());
+      if (link.unavailable) return;
+      link.unavailable = true;
+      this.#save(state);
+    });
+  }
+
   /** Only decoded private service edits, never reply context or a title match. */
   observeTopic(target: Target, observation: TelegramObservation, fence: () => boolean) {
     return this.#store.mutateRuntime(() => {
@@ -440,6 +472,14 @@ export class TelegramTopics {
   #available(target: Target, transition: TopicTransition) {
     const state = this.#current(target);
     requireAuthority(state.operator && target.botId !== transition.replace?.botId);
+    const old = transition.replaceLink;
+    if (old) {
+      requireAuthority(!this.#conversion && !transition.replace && !transition.provisional && !old.assignment?.provisional &&
+        sameSession(old, transition.session) && isDeepStrictEqual(old, state.links.find(l => sameSession(l, old))) &&
+        sessionTranscript(old.sessionFile, old.sessionId) === 'saved' && transition.fence());
+      if (old.assignment) this.checkModeSlot(this.#store, target.botId, old);
+      return state;
+    }
     this.#transition(transition);
     this.#checkStart(state, transition);
     return state;
@@ -447,7 +487,7 @@ export class TelegramTopics {
 
   #checkStart(state: State, { session, provisional }: TopicTransition) {
     const prior = state.attempts.find(a => a.sessionId === session.sessionId &&
-      (a.status === 'pending' || a.status === 'resolved'));
+      (a.status === 'pending' || state.links.some(l => l.attemptId === a.attemptId)));
     if (!prior || (!provisional && !prior.provisional)) return;
     // A retired empty connection may reuse the topic, never a pending attempt or live assignment.
     if (provisional && prior.provisional && sameSession(prior, session) &&
@@ -467,7 +507,8 @@ export class TelegramTopics {
   /** Reserve once, mutate remotely without a lock, and record a verified result before activation. */
   async prepare(target: Target, transition: TopicTransition, name: string, transport: TopicProvisioner) {
     transition = await this.#writerTransition(transition);
-    const { session } = transition;
+    const { session, replaceLink } = transition;
+    requireAuthority(!replaceLink || name === replaceLink.title);
     const fence = () => {
       try { this.#available(target, transition); return true; } catch { return false; }
     };
@@ -476,16 +517,18 @@ export class TelegramTopics {
     const prepared = await this.#store.mutateRuntime(() => {
       const state = this.#available(target, transition);
       const existing = state.links.find(l => sameSession(l, session));
-      if (existing) return existing;
+      if (existing && !replaceLink) return existing;
       const pending = state.attempts.find(a => a.sessionId === session.sessionId && a.status === 'pending');
       if (pending) {
         if (pending.result && pending.generation === target.generation && !pending.challenge && sameSession(pending, session)) {
+          if (pending.prepared) return this.#candidate(pending);
           return this.#resolve(state, pending, pending.result, true);
         }
         throw new BotOwnershipError('Topic creation may have succeeded. Recover the topic before continuing.');
       }
       const attemptId = randomUUID();
       state.attempts.push({ sessionId: session.sessionId, sessionFile: session.sessionFile, generation: target.generation,
+        replaceAttemptId: replaceLink?.attemptId,
         provisional: transition.provisional, attemptId, title: name, startedAt: new Date().toISOString(), status: 'pending' });
       this.#save(state);
       return attemptId;
@@ -504,8 +547,9 @@ export class TelegramTopics {
       const state = this.#read(target.botId);
       const a = state.attempts.find(item => item.attemptId === prepared);
       requireAuthority(a && sameSession(a, session) && a.generation === target.generation);
+      requireAuthority(!a.prepared);
       if (a.status !== 'pending' || !fence()) {
-        if ('topicId' in result && Check(thread, result.topicId)) {
+        if (a.status !== 'resolved' && 'topicId' in result && Check(thread, result.topicId)) {
           a.result = result.topicId;
           this.#save(state);
         }
@@ -519,7 +563,7 @@ export class TelegramTopics {
       }
       if (!Check(thread, result.topicId)) throw new BotOwnershipError('Unverified Telegram topic. Recover before retrying.');
       a.result = result.topicId;
-      if (a.challenge || state.links.some(l => l.topicId === result.topicId)) {
+      if (a.challenge || occupied(state, result.topicId)) {
         this.#save(state);
         throw new BotOwnershipError('Topic creation needs recovery.');
       }
@@ -528,7 +572,16 @@ export class TelegramTopics {
   }
 
   #resolve(state: State, a: Static<typeof attempt>, topicId: number, managed: boolean) {
-    requireAuthority(!state.links.some(l => l.topicId === topicId));
+    requireAuthority(!occupied(state, topicId));
+    if (a.replaceAttemptId) {
+      const old = state.links.find(l => l.attemptId === a.replaceAttemptId);
+      requireAuthority(old && old.title === a.title);
+      delete a.challenge;
+      a.result = topicId;
+      a.prepared = { nextAssignmentId: randomUUID(), managed: managed && old.managed };
+      this.#save(state);
+      return this.#candidate(a);
+    }
     a.status = 'resolved';
     delete a.challenge;
     const link = { sessionId: a.sessionId, sessionFile: a.sessionFile, topicId, title: a.title, managed, attemptId: a.attemptId,
@@ -538,11 +591,62 @@ export class TelegramTopics {
     return link;
   }
 
+  #candidate(a: Static<typeof attempt>): TopicLink {
+    requireAuthority(a.prepared && a.result);
+    return { sessionId: a.sessionId, sessionFile: a.sessionFile, topicId: a.result, attemptId: a.attemptId,
+      title: a.title, ...a.prepared, retired: [] };
+  }
+
+  /** Keep the source authoritative through every preflight and mailbox failure.
+   * Only the final registry write publishes both retirement and replacement. */
+  #swap(target: Target, transition: TopicTransition, prepared: TopicLink, active: boolean) {
+    const state = this.#available(target, transition);
+    const old = transition.replaceLink;
+    const a = state.attempts.find(item => item.attemptId === prepared.attemptId);
+    requireAuthority(old && !!old.assignment === active && a?.status === 'pending' && a.prepared &&
+      a.replaceAttemptId === old.attemptId && a.generation === target.generation && a.title === old.title &&
+      isDeepStrictEqual(this.#candidate(a), prepared) && !occupied(state, prepared.topicId, a.attemptId));
+    const link = this.#candidate(a);
+    if (active) {
+      // Consume the cursor ID durably before publishing an immutable mailbox.
+      link.nextAssignmentId = randomUUID();
+      a.prepared.nextAssignmentId = link.nextAssignmentId;
+      this.#save(state);
+    }
+    link.managed &&= old.managed;
+    const index = state.links.findIndex(l => l.attemptId === old.attemptId);
+    const retired = state.links[index];
+    if (retired.assignment) {
+      retired.retired.push(retired.assignment.assignmentId);
+      delete retired.assignment;
+    }
+    (state.retiredLinks ??= []).push(retired);
+    state.links[index] = link;
+    a.status = 'resolved';
+    delete a.prepared;
+    return { state, link };
+  }
+
+  activateDormant(target: Target, transition: TopicTransition, prepared: TopicLink) {
+    return this.#store.mutateRuntime(() => {
+      const { state } = this.#swap(target, transition, prepared, false);
+      requireAuthority(transition.fence());
+      this.#save(state);
+    });
+  }
+
   /** The caller prepares its non-runnable projection with prepared.nextAssignmentId under its session writer first. */
   async activate(target: Target, transition: TopicTransition, prepared: TopicLink) {
     requireAuthority(!this.#conversion);
     transition = await this.#writerTransition(transition);
     return this.#store.mutateRuntime(() => {
+      if (transition.replaceLink) {
+        const { state, link } = this.#swap(target, transition, prepared, true);
+        const { paused, writesEnabled } = transition.replaceLink.assignment!;
+        link.assignment = { assignmentId: prepared.nextAssignmentId, revision: randomUUID(), since: new Date().toISOString(),
+          paused, writesEnabled, uploadsEnabled: false, typingEnabled: false };
+        return this.#publish(state, link, target, transition);
+      }
       const state = this.#current(target);
       const link = state.links.find(l => sameSession(l, transition.session));
       requireAuthority(link && !link.assignment && link.topicId === prepared.topicId && link.attemptId === prepared.attemptId &&
@@ -561,18 +665,23 @@ export class TelegramTopics {
       if (transition.provisional && sessionTranscript(link.sessionFile, link.sessionId) === 'saved') {
         link.assignment.savedObserved = true;
       }
-      validateTopics(state, state.botId);
-      const snapshot = { ...state, generation: target.generation };
-      this.#mailbox.initialize(mailboxScope(snapshot, link), () => transition.fence());
-      requireAuthority(transition.fence());
-      release?.();
-      this.#save(state);
-      return topicScope(snapshot, link);
+      return this.#publish(state, link, target, transition, release);
     });
+  }
+
+  #publish(state: State, link: TopicLink, target: Target, transition: TopicTransition, release?: () => void) {
+    validateTopics(state, state.botId);
+    const snapshot = { ...state, generation: target.generation };
+    this.#mailbox.initialize(mailboxScope(snapshot, link), () => transition.fence());
+    requireAuthority(transition.fence());
+    release?.();
+    this.#save(state);
+    return topicScope(snapshot, link);
   }
 
   #abandon(state: State, a: Static<typeof attempt>) {
     a.status = 'replaced';
+    delete a.prepared;
     if (a.challenge?.candidate) a.abandonedCandidate = a.challenge.candidate;
     delete a.challenge;
     this.#save(state);
@@ -596,10 +705,12 @@ export class TelegramTopics {
       const state = this.#available(target, transition);
       const a = state.attempts.find(item => item.attemptId === attemptId);
       requireAuthority(a?.status === 'pending' && sameSession(a, transition.session));
+      requireAuthority(a.replaceAttemptId === transition.replaceLink?.attemptId);
       if (decision === 'replace') {
         this.#abandon(state, a);
         return;
       }
+      requireAuthority(!a.prepared);
       if (decision === 'challenge') {
         a.challenge = { code: randomBytes(24).toString('base64url'), expires: Date.now() + 300_000, generation: target.generation };
       } else {
@@ -620,7 +731,7 @@ export class TelegramTopics {
       const c = state.attempts.find(a => a.challenge?.code === control.code)?.challenge;
       if (!c || c.candidate || c.generation !== target.generation || Date.now() < c.expires - 300_000 || Date.now() >= c.expires ||
           control.senderId !== state.operator?.chatId || control.chatId !== control.senderId ||
-          !Check(thread, control.topicId) || state.links.some(l => l.topicId === control.topicId)) return false;
+          !Check(thread, control.topicId) || occupied(state, control.topicId)) return false;
       requireAuthority(fence());
       c.candidate = control.topicId;
       this.#save(state);

@@ -317,6 +317,7 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
   if (first === "named reconnect") manager.appendSessionInfo("Work");
   const remote = ["Telegram", "reload before", "first load", "explicit path", "named reconnect"].includes(first);
   let ready = first !== "named reconnect";
+  let replaced = false;
   let creations = 0;
   const file = manager.getSessionFile()!;
   const inbox = new Inbox(agentDir, manager.getSessionId(), file);
@@ -339,6 +340,10 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
       if (remote && ready && !received) {
         received = true;
         await release.observed;
+        if (replaced) return telegramOk([
+          { update_id: 2, message: { ...message, message_id: 29, message_thread_id: 101, text: "Retired route" } },
+          { update_id: 3, message },
+        ]);
         return telegramOk([{ update_id: 1, message }]);
       }
       const signal = init!.signal!;
@@ -348,7 +353,7 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
     if (!existsSync(file) || topics.snapshot("710").links[0].assignment?.provisional) premature.push(method);
     if (method === "sendRichMessage") {
       sent.push(JSON.parse(String(init?.body)));
-      return telegramOk({ ...message, message_id: 28, from: telegramBot, reply_to_message: message, rich_message: { blocks: [] } });
+      return telegramOk({ ...message, message_id: replaced ? 31 : 28, from: telegramBot, reply_to_message: message, rich_message: { blocks: [] } });
     }
     assert.equal(method, "setMessageReaction");
     return telegramOk(true);
@@ -364,7 +369,7 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
     fauxAssistantMessage("ok"),
   ]);
   let enabled = first !== "first load";
-  const runtime = await productionRuntime(dir, agentDir, manager, pi => {
+  let runtime = await productionRuntime(dir, agentDir, manager, pi => {
     if (enabled) registerBot(pi, () => agentDir, () => fakeGithub as never, undefined, transport, async () => choices.shift());
   }, { notify: (text: string) => notices.push(text), setStatus() {} } as unknown as ExtensionUIContext, faux);
   t.after(async () => { release.signal(); if (first !== "exit") await runtime.dispose(); await cleanup(); });
@@ -416,6 +421,42 @@ for (const first of ["Telegram", "reload before", "first load", "explicit path",
     assert.equal(current.assignmentId, assignment.assignmentId);
     assert.equal(current.revision, assignment.revision);
     assert.equal(current.since, assignment.since);
+    if (first === "Telegram") {
+      // Model interruption between registry commit and inbox projection. The
+      // next native runtime must ignore the old route, including new traffic.
+      await runtime.dispose();
+      const target = topics.snapshot("710");
+      const old = target.links[0];
+      const transition = { session: { sessionId: manager.getSessionId(), sessionFile: file }, replaceLink: old, fence: () => true };
+      const candidate = await topics.prepare(target, transition, old.title, {
+        async verify() {}, async create() { return { topicId: 102 }; },
+      });
+      const next = await topics.activate(target, transition, candidate);
+      replaced = true;
+      received = false;
+      Object.assign(message, { message_thread_id: 102, message_id: 30, text: "Second request", date: Math.ceil(Date.now() / 1000) + 10 });
+      const responder = makeFaux();
+      responder.setResponses([
+        fauxAssistantMessage(fauxToolCall("bot_send", { destination: "telegram:710:42:102:30", body: "Second answer" }), { stopReason: "toolUse" }),
+        fauxAssistantMessage("ok"),
+      ]);
+      runtime = await productionRuntime(dir, agentDir, SessionManager.open(file), productionFactory(agentDir, transport), undefined, responder);
+      const restored = await waitFor(async () => {
+        const saved = await inbox.peekState();
+        return saved && Object.values(saved.replies).filter(r => r.status === "published").length === 2 ? saved : undefined;
+      });
+      await runtime.session.waitForIdle();
+      assert.equal(restored.telegram?.config.assignmentId, next.assignmentId);
+      assert.equal(Object.keys(restored.messages).length, 2);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[1], { chat_id: 42, message_thread_id: 102, rich_message: { markdown: "Second answer" },
+        reply_parameters: { message_id: 30, allow_sending_without_reply: false } });
+      const transcript = await readFile(file, "utf8");
+      assert.match(transcript, /First request/);
+      assert.match(transcript, /Second request/);
+      assert.doesNotMatch(transcript, /Retired route/);
+      assert.equal(creations, 1);
+    }
   } else {
     if (first === "new") {
       await runtime.session.prompt("/bot-stop");

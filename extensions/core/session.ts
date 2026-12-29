@@ -19,7 +19,7 @@ import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
   connectTelegramTopic, startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
-import { topicScope, type TopicAssignment, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
+import { topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
 import { projectTelegramConfig, type TelegramBinding } from "../telegram/model.ts";
 import { canonicalRepositoryIds, githubPolicy, newContextGrant, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
 import { patchRecord, reconcile, schedulePump } from "./delivery.ts";
@@ -291,19 +291,49 @@ export class SessionCoordinator {
     return { session, replace, fence, provisional };
   }
 
+  private async replacementTransition(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink,
+    signal: AbortSignal, resumeAttemptId?: string): Promise<TopicTransition> {
+    if (!b.ctx.hasUI || old.sessionId !== b.id || old.sessionFile !== b.file || !await this.claimWriter(b)) {
+      throw new ConfigError("Open the saved owning session to replace this topic.");
+    }
+    const writer = b.writer;
+    const prior = bindingAuthority(b.state?.telegram);
+    const scope = old.assignment && topicScope(snapshot, old);
+    const fence = () => {
+      if (!b.ctx.hasUI || signal.aborted || b.telegram.changingMode || b.telegram.policyApplying ||
+          writer !== b.writer || !this.persisted(b) || !samePersistedValue({ prior }, { prior: bindingAuthority(b.state?.telegram) })) return false;
+      if (scope && !samePersistedValue(scope, this.topicScope(b))) return false;
+      if (!scope && prior?.config.botId === snapshot.botId) return false;
+      // A stale Finish action must never turn into a new native creation.
+      return resumeAttemptId === undefined || this.registry().topics.snapshot(snapshot.botId).attempts.some(a =>
+        a.attemptId === resumeAttemptId && a.status === "pending" && a.replaceAttemptId === old.attemptId);
+    };
+    if (!fence() || !samePersistedValue({ stored: await b.inbox.peekState() }, { stored: b.state })) {
+      throw new ConfigError("Telegram connection changed. Reopen the session.");
+    }
+    return { session: { sessionId: b.id, sessionFile: old.sessionFile }, replaceLink: old, fence };
+  }
+
   recoverTopic(b: SessionRuntime, snapshot: TopicSnapshot, attemptId: string,
-    decision: "replace" | "challenge" | { code: string; topicId: number }, signal: AbortSignal) {
+    decision: "replace" | "challenge" | { code: string; topicId: number }, signal: AbortSignal, old?: TopicLink) {
     const prior = b.state?.telegram;
-    return this.serialized(async () => this.registry().topics.recover(snapshot, await this.topicTransition(b, signal, prior), attemptId, decision));
+    return this.serialized(async () => this.registry().topics.recover(snapshot, old
+      ? await this.replacementTransition(b, snapshot, old, signal, attemptId)
+      : await this.topicTransition(b, signal, prior), attemptId, decision));
   }
 
   async connectTopic(b: SessionRuntime, snapshot: TopicSnapshot, title: string, transport: TopicProvisioner,
-    signal: AbortSignal, source?: TopicScope) {
+    signal: AbortSignal, source?: TopicScope, replacement?: { old: TopicLink; resumeAttemptId?: string }) {
     const topics = this.registry().topics;
     if (source && source.botId !== snapshot.botId) throw new ConfigError("Telegram parent changed.");
     const prior = b.state?.telegram;
-    const transition = await this.serialized(() => this.topicTransition(b, signal, prior, source));
+    const transition = await this.serialized(() => replacement
+      ? this.replacementTransition(b, snapshot, replacement.old, signal, replacement.resumeAttemptId)
+      : this.topicTransition(b, signal, prior, source));
     const prepared = await topics.prepare(snapshot, transition, title, transport);
+    if (replacement && !replacement.old.assignment) {
+      return this.serialized(() => topics.activateDormant(snapshot, transition, prepared));
+    }
     // The durable link (including nextAssignmentId) is the inactive destination
     // projection. Keep the existing inbox binding intact until the registry
     // commits so an interrupted preflight never erases a dedicated connection.
@@ -1774,7 +1804,7 @@ export class SessionCoordinator {
     // dedicated replacement follows the existing Finish setup path.
     const retired = () => {
       const current = accounts.modeSnapshot(config.botId);
-      return !current.pending && current.topics?.links.some(link =>
+      return !current.pending && current.topics && [...current.topics.links, ...current.topics.retiredLinks ?? []].some(link =>
         link.topicId === config.privateTopicId && link.sessionId === b.id && link.sessionFile === b.file &&
         link.retired.includes(config.assignmentId));
     };

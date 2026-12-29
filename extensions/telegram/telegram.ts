@@ -21,7 +21,7 @@ export type TelegramIdentity = Pick<TelegramProfile, "name" | "username" | "user
 };
 
 type ErrorKind = "invalid_request" | "cancelled" | "credential" | "conflict" | "rate_limited" |
-  "private_chat" | "rejected" | "unavailable" | "invalid_response" | "held";
+  "private_chat" | "topic_unavailable" | "rejected" | "unavailable" | "invalid_response" | "held";
 export class TelegramError extends Error {
   readonly kind: ErrorKind;
   readonly definitive: boolean;
@@ -32,7 +32,7 @@ export class TelegramError extends Error {
       invalid_request: "Invalid Telegram request", cancelled: "Telegram operation cancelled",
       credential: "Telegram credential rejected", conflict: "Telegram receiver or webhook conflict",
       rate_limited: "Telegram rate limit reached", rejected: "Telegram rejected the request",
-      private_chat: "Telegram private chat unavailable",
+      private_chat: "Telegram private chat unavailable", topic_unavailable: "Telegram private topic unavailable",
       unavailable: "Telegram API unavailable", invalid_response: "Unverified Telegram API response",
       held: "Telegram update held: required handling did not complete",
     }[kind]);
@@ -252,6 +252,19 @@ export class TelegramClient {
       /^Bad Request: message is not modified(?::|$)/.test(data.description)) return undefined;
     if (method === "createForumTopic" && definitive && (code === 403 ||
       (code === 400 && data.description === "Bad Request: chat not found"))) throw new TelegramError("private_chat", true);
+    // Observed routing failures (tdlib/telegram-bot-api#905), not proof of deletion.
+    if (definitive && code === 400 && !Object.hasOwn(data, "result")) {
+      if (method === "editForumTopic" && data.description === "Bad Request: TOPIC_ID_INVALID") {
+        throw new TelegramError("topic_unavailable", true);
+      }
+      if ((method === "sendRichMessage" || method === "sendDocument" || method === "sendPhoto") &&
+        data.description === "Bad Request: message thread not found") {
+        const standalonePrivate = multipart ?
+          Number(params.get("chat_id")) > 0 && params.has("message_thread_id") && !params.has("reply_parameters") :
+          Number(params.chat_id) > 0 && params.message_thread_id !== undefined && params.reply_parameters === undefined;
+        if (standalonePrivate) throw new TelegramError("topic_unavailable", true);
+      }
+    }
     if (definitive) throw new TelegramError("rejected", true);
     if (response.status >= 500 || (code !== undefined && code >= 500)) throw new TelegramError("unavailable");
     return invalid();

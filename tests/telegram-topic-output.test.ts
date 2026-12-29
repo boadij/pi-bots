@@ -112,6 +112,22 @@ test('cosmetic reservations collapse and cannot delay a send', async t => {
   await budget.reserve('send', yes);
 });
 
+test('only definitive unavailable evidence from a current submission annotates the link without revoking it', async t => {
+  const { output, state, scope, topics } = await fixture(t);
+  const reject = (error: TelegramError, stale = false) => assert.rejects(output.run('feedback', async () => {
+    state.writer = !stale;
+    throw error;
+  }), error);
+  await reject(new TelegramError('rejected', true));
+  await reject(new TelegramError('topic_unavailable', false));
+  await reject(new TelegramError('topic_unavailable', true), true);
+  assert.equal(topics.snapshot('100').links[0].unavailable, undefined);
+  state.writer = true;
+  await reject(new TelegramError('topic_unavailable', true));
+  assert.equal(topics.snapshot('100').links[0].unavailable, true);
+  assert.equal(topics.current(scope).paused, false);
+});
+
 test('revocation after rename submission leaves title ownership suspended', async t => {
   const { output, topics, state } = await fixture(t);
   state.after = method => { if (method === 'editForumTopic') state.writer = false; };

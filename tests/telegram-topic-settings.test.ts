@@ -13,7 +13,7 @@ initTheme("dark");
 function fixture() {
   const account = { botId: "710", username: "example_bot", name: "Example", role: "agent", mode: "shared" };
   const assignment = { assignmentId: "current", revision: "revision", paused: true, writesEnabled: true, uploadsEnabled: false };
-  const here = { sessionId: "a", sessionFile: "a.jsonl", topicId: 101, title: "Work", assignment };
+  const here = { sessionId: "a", sessionFile: "a.jsonl", topicId: 101, attemptId: "old", title: "Work", assignment };
   const sibling = { sessionId: "b", sessionFile: "b.jsonl", topicId: 202, title: "Sibling" };
   const snapshot = { botId: account.botId, generation: "generation", operator: { chatId: "42" }, links: [here, sibling], attempts: [] };
   const notices: string[] = [];
@@ -169,6 +169,58 @@ test("dormant links offer reuse, while ambiguous creation requires deliberate re
   assert.match(prompts[0], /original may exist/);
 });
 
+test("only the exact linked session can preview and replace, without a second prompt", async () => {
+  const { b, here, inspect, prompts, notices } = fixture();
+  const calls: unknown[][] = [];
+  Object.assign(b.coordinator, { connectTopic: (...args: unknown[]) => calls.push(args) });
+  const [, detail, preview] = await inspect("710", "repair");
+  assert.equal(detail.find(row => row.id === "repair")?.label, "Topic missing?");
+  assert.equal(preview[0].label, "Create replacement topic");
+  assert.match(preview[0].description!, /Work.*Original kept.*Deleted messages.*Waiting work/);
+  assert.equal(calls.length, 0);
+  Object.assign(here, { unavailable: true });
+  const [, warning] = await inspect("710", "repair", "create");
+  assert.equal(warning[0].label, "Topic unavailable");
+  assert.ok(warning.some(row => row.id === "disconnect"));
+  assert.deepEqual(calls.map(args => args[6]), [{ old: here, resumeAttemptId: undefined }]);
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(notices, []);
+  here.sessionFile = "elsewhere.jsonl";
+  const [, other] = await inspect("710");
+  assert.ok(!other.some(row => row.id === "repair"));
+});
+
+test("dormant replacement recovery binds the old link and pending attempt, never initial Connect", async () => {
+  const { b, here, inspect, snapshot, notices } = fixture();
+  Reflect.deleteProperty(here, "assignment");
+  b.state = undefined;
+  const pending = { ...here, status: "pending", generation: snapshot.generation, attemptId: "new", replaceAttemptId: "old" };
+  Object.assign(snapshot, { attempts: [pending] });
+  const calls: unknown[][] = [];
+  Object.assign(b.coordinator, {
+    recoverTopic: (...args: unknown[]) => calls.push(args),
+    connectTopic: (...args: unknown[]) => calls.push(args),
+  });
+  const [, detail, recovery] = await inspect("710", "repair", "abandon");
+  assert.ok(!detail.some(row => ["connect", "replacement", "recover"].includes(row.id)));
+  assert.deepEqual(recovery.map(row => row.id), ["verify", "abandon"]);
+  assert.deepEqual(calls[0].slice(2, 4), ["new", "replace"]);
+  assert.equal(calls[0][5], here);
+  Object.assign(pending, { result: 303 });
+  const [, , finish] = await inspect("710", "repair", "finish");
+  assert.match(finish[0].label, /#303/);
+  assert.deepEqual(calls[1][6], { old: here, resumeAttemptId: "new" });
+  Object.assign(pending, { result: undefined, challenge: {
+    code: "proof", generation: snapshot.generation, candidate: 404, expires: Date.now() + 60_000,
+  } });
+  Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => message.includes("example_bot/404") });
+  await inspect("710", "repair", "verify");
+  assert.deepEqual(calls[2].slice(2, 4), ["new", { code: "proof", topicId: 404 }]);
+  assert.equal(calls[2][5], here);
+  assert.deepEqual(calls[3][6], { old: here, resumeAttemptId: "new" });
+  assert.deepEqual(notices, []);
+});
+
 test("a switch discloses the old connection once, before making a claim", async () => {
   const { b, here, inspect, prompts, notices } = fixture();
   Reflect.deleteProperty(here, "assignment");
@@ -252,6 +304,15 @@ test("shared setup, connection and paused details remain accessible after resizi
   const { b, here, inspect, account, accounts, snapshot } = modeFixture();
   const [list, modes] = await inspect("import");
   const [, rows] = await inspect("710");
+  here.title = "Work" + "界".repeat(124);
+  const [, , replacement] = await inspect("710", "repair");
+  Object.assign(snapshot, { attempts: [{ ...here, status: "pending", generation: snapshot.generation,
+    attemptId: "new", replaceAttemptId: "old", result: 303 }] });
+  account.username = "a".repeat(28) + "_bot";
+  const [, , finish] = await inspect("710", "repair");
+  snapshot.attempts = [];
+  account.username = "example_bot";
+  here.title = "Work";
   Reflect.deleteProperty(here, "assignment");
   const [, connect] = await inspect("710");
   account.mode = "dedicated";
@@ -281,6 +342,10 @@ test("shared setup, connection and paused details remain accessible after resizi
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
+  expected = /@a{28}_bot.*Createreplacementtopic.*Work.*Originalkept.*Deletedmessages.*Waitingworkwon’tmove/;
+  await selectSettingsAction(b.ctx, signal, "@" + account.username, replacement);
+  expected = /Finishreplacement#303.*Work.*Waitingworkwon’tmove/;
+  await selectSettingsAction(b.ctx, signal, "@" + account.username, finish);
   expected = /@a{28}_bot.*ToShared.*Idle.*Bot-wide.*15%Stars.*User4000000000000000only.*Nogroups.*Writesoff.*Noqueuemoves/;
   await selectSettingsAction(b.ctx, signal, "@" + account.username, preview);
   expected = /Nogroups.*15%Stars/;

@@ -9,7 +9,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  abandonTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -74,6 +74,7 @@ test("shared runtime drains a private file and a racing button through the sessi
   const human = { id: 42, first_name: "Operator", is_bot: false };
   const chat = { id: 42, type: "private" };
   const message = { chat, from: human, message_id: 27, date: Math.ceil(Date.now() / 1000) + 10, message_thread_id: 101, is_topic_message: true };
+  let nextTopic = 101;
   const button = deferred<unknown>();
   const acknowledged = deferred<void>();
   const received = deferred<void>();
@@ -87,7 +88,7 @@ test("shared runtime drains a private file and a racing button through the sessi
     switch (method) {
       case "getMe": return ok(bot);
       case "getWebhookInfo": return ok({ url: "" });
-      case "createForumTopic": return ok({ ...args, message_thread_id: 101 });
+      case "createForumTopic": return ok({ ...args, message_thread_id: nextTopic++ });
       case "getUpdates": {
         if (++page === 1) return ok([{ update_id: 1, message: { ...message, message_thread_id: 102, text: "not ours" } },
           { update_id: 2, message: { ...message, caption: "read", document: { file_id: "file", file_unique_id: "unique",
@@ -112,7 +113,7 @@ test("shared runtime drains a private file and a racing button through the sessi
     }
   };
   const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, fetcher);
-  const b = { id, file, coordinator, ctx: { cwd: dir, ui: { notify() {} }, sessionManager: {
+  const b = { id, file, coordinator, ctx: { cwd: dir, hasUI: true, ui: { notify() {} }, sessionManager: {
     getSessionId: () => id, getSessionFile: () => file, getSessionName: () => "Work",
   } }, life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map(), blocked: false } as unknown as SessionRuntime;
   coordinator.current = b;
@@ -167,33 +168,47 @@ test("shared runtime drains a private file and a racing button through the sessi
   assert.equal(telegramWrite(coordinator, b.ctx), undefined);
   const paused = coordinator.topicScope(b);
   assert.equal(accounts.topics.current(paused).paused, true);
-  await disconnectTelegramTopic(b, paused, b.life.signal);
+  const before = accounts.topics.snapshot("710");
+  assert.equal(before.links[0].unavailable, undefined);
+  await replaceTelegramTopic(b, before, before.links[0], b.life.signal);
+  const next = coordinator.topicScope(b);
+  assert.equal(next.topicId, 102);
+  assert.equal(accounts.topics.current(next).paused, true);
+  assert.throws(() => accounts.topics.current(paused));
+  const history = (await b.inbox.peekState())!;
+  assert.equal(history.replies.wrong.status, "uncertain");
+  assert.equal(await b.inbox.readArtifact(history.messages[selection.messageId]), "Yes");
+  assert.equal(sent.length, 2);
+  await disconnectTelegramTopic(b, next, b.life.signal);
   assert.equal(b.state?.telegram, undefined);
   assert.equal(accounts.topics.snapshot("710").links[0].assignment, undefined);
 });
 
-async function linkedSession(t: TestContext, create: () => Response) {
+async function linkedSession(t: TestContext, create: (body: Record<string, unknown>) => Response) {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-local-"));
   const id = "local";
   const file = join(dir, "session.jsonl");
   const save = (id: string) => writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
   save(id);
   let requests = 0;
-  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, async input => {
+  const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, async (input, init) => {
     requests++;
     const [, credential, method] = new URL(String(input)).pathname.split("/");
     const id = Number(credential.slice(3).split(":")[0]);
-    if (method === "createForumTopic") return create();
+    if (method === "createForumTopic") return create(JSON.parse(String(init?.body)));
+    if (method === "getUpdates") return new Promise((_resolve, reject) =>
+      init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
     if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "" } });
     if (method !== "getMe") throw new Error("Unexpected Telegram method");
     return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username: "test_bot",
       has_topics_enabled: true, can_join_groups: true, can_read_all_group_messages: false } });
   });
-  const b = { id, file, coordinator, ctx: { cwd: dir, sessionManager: { getSessionName: () => "Work", getSessionId: () => id, getSessionFile: () => file } },
+  const b = { id, file, coordinator, ctx: { cwd: dir, hasUI: true, sessionManager: { getSessionName: () => "Work", getSessionId: () => id, getSessionFile: () => file } },
     life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map() } as unknown as SessionRuntime;
   coordinator.current = b;
   coordinator.status = () => {};
   t.after(async () => {
+    await settleTelegram(b);
     await b.writer?.close();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -212,6 +227,96 @@ async function linkedSession(t: TestContext, create: () => Response) {
   await coordinator.projectTopic(b, scope);
   return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
 }
+
+test("manual replacement requires UI and current authority; cold repair sees only the committed new route", async t => {
+  let creates = 0;
+  const { b, topics, coordinator, scope } = await linkedSession(t, body => {
+    creates++;
+    assert.equal(body.name, "Work");
+    assert.equal(coordinator.topicScope(b).topicId, 101);
+    return Response.json({ ok: true, result: { ...body, message_thread_id: 202 } });
+  });
+  const snapshot = topics.snapshot("710");
+  const replace = () => replaceTelegramTopic(b, snapshot, snapshot.links[0], b.life.signal);
+  Object.assign(b.ctx, { hasUI: false });
+  await assert.rejects(replace());
+  Object.assign(b.ctx, { hasUI: true });
+  b.telegram.changingMode = true;
+  await assert.rejects(replace());
+  b.telegram.changingMode = false;
+  assert.equal(creates, 0);
+  const projection = t.mock.method(coordinator, "projectTopic", async () => { throw new Error("interrupted"); });
+  await assert.rejects(replace(), /interrupted/);
+  projection.mock.restore();
+  assert.throws(() => topics.current(scope));
+  assert.equal((await b.inbox.peekState())!.telegram!.config.privateTopicId, 101);
+  b.topicAuthority = undefined;
+  await coordinator.repairTopic(b);
+  assert.equal(coordinator.topicScope(b).topicId, 202);
+  assert.equal(b.state?.telegram?.active, true);
+  assert.notEqual(b.state?.telegram?.config.assignmentId, scope.assignmentId);
+  await assert.rejects(replace());
+  assert.equal(creates, 1);
+});
+
+for (const status of [403, 500]) test("linked replacement retains source after " + status, async t => {
+  let creates = 0;
+  const { b, topics, coordinator, scope } = await linkedSession(t, () => {
+    creates++;
+    return Response.json({ ok: false, error_code: status, description: "fixture" }, { status });
+  });
+  const snapshot = topics.snapshot("710");
+  const old = snapshot.links[0];
+  const replace = () => replaceTelegramTopic(b, snapshot, old, b.life.signal);
+  await assert.rejects(replace(), status === 403 ? /unblock/ : /unavailable/);
+  assert.deepEqual(coordinator.topicScope(b), scope);
+  const fresh = coordinator.registry().topics.snapshot("710");
+  const attempt = fresh.attempts.at(-1)!;
+  assert.equal(attempt.status, status === 403 ? "rejected" : "pending");
+  if (status === 403) return;
+  await b.writer!.close();
+  b.writer = undefined;
+  b.topicAuthority = undefined;
+  b.state = await b.inbox.loadState();
+  await coordinator.repairTopic(b);
+  assert.deepEqual(coordinator.topicScope(b), scope);
+  await assert.rejects(replace(), /Recover/);
+  const code = await coordinator.recoverTopic(b, fresh, attempt.attemptId, "challenge", b.life.signal, old);
+  assert.ok(typeof code === "string");
+  await topics.observeRecovery(fresh, { chatId: "42", senderId: "42", topicId: 222, code }, () => true);
+  await coordinator.recoverTopic(b, fresh, attempt.attemptId, { code, topicId: 222 }, b.life.signal, old);
+  await replaceTelegramTopic(b, fresh, old, b.life.signal, attempt.attemptId);
+  assert.equal(coordinator.topicScope(b).topicId, 222);
+  assert.throws(() => topics.current(scope));
+  assert.equal(creates, 1);
+});
+
+test("a mode change during creation fences the result without stopping or replacing the source", async t => {
+  const { b, topics, coordinator, scope } = await linkedSession(t, body => {
+    b.telegram.changingMode = true;
+    return Response.json({ ok: true, result: { ...body, message_thread_id: 203 } });
+  });
+  const snapshot = topics.snapshot("710");
+  await assert.rejects(replaceTelegramTopic(b, snapshot, snapshot.links[0], b.life.signal));
+  assert.deepEqual(coordinator.topicScope(b), scope);
+  assert.equal(topics.snapshot("710").attempts.at(-1)?.status, "pending");
+});
+
+test("dormant replacement leaves the other active bot and inbox untouched", async t => {
+  const { b, topics, coordinator, scope } = await linkedSession(t, body =>
+    Response.json({ ok: true, result: { ...body, message_thread_id: 204 } }));
+  const target = topics.snapshot("711");
+  const transition = { session: { sessionId: b.id, sessionFile: b.file! }, fence: () => true };
+  await topics.prepare(target, { ...transition, replace: scope }, "Dormant", { async verify() {}, async create() { return { topicId: 103 }; } });
+  const dormant = topics.snapshot("711");
+  const before = await b.inbox.peekState();
+  await replaceTelegramTopic(b, dormant, dormant.links[0], b.life.signal);
+  const next = topics.snapshot("711").links[0];
+  assert.equal(next.topicId, 204);
+  assert.equal(next.assignment, undefined);
+  assert.deepEqual(coordinator.topicScope(b), scope);
+  assert.deepEqual(await b.inbox.peekState(), before);
+});
 
 test("a local reservation failure closes the attempt without blaming Telegram or submitting", async t => {
   let creates = 0;
