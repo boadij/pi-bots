@@ -9,7 +9,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  startTelegram, topicAvatarAction, abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -184,7 +184,8 @@ test("shared runtime drains a private file and a racing button through the sessi
   assert.equal(accounts.topics.snapshot("710").links[0].assignment, undefined);
 });
 
-async function linkedSession(t: TestContext, create: (body: Record<string, unknown>) => Response) {
+async function linkedSession(t: TestContext, create: (body: Record<string, unknown>) => Response,
+  avatar?: (method: string, init?: RequestInit) => Promise<Response>) {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-local-"));
   const id = "local";
   const file = join(dir, "session.jsonl");
@@ -195,6 +196,7 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
     requests++;
     const [, credential, method] = new URL(String(input)).pathname.split("/");
     const id = Number(credential.slice(3).split(":")[0]);
+    if (avatar && (method === "getUserProfilePhotos" || method === "setMyProfilePhoto")) return avatar(method, init);
     if (method === "createForumTopic") return create(JSON.parse(String(init?.body)));
     if (method === "getUpdates") return new Promise((_resolve, reject) =>
       init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
@@ -227,6 +229,86 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   await coordinator.projectTopic(b, scope);
   return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
 }
+
+for (const present of [true, false]) test("shared avatar setup, existing photo: " + present, { timeout: 30000 }, async t => {
+  const lookup = deferred<void>();
+  const resume = deferred<void>();
+  let checks = 0;
+  let uploads = 0;
+  let uncertain = false;
+  const { b, coordinator, topics, scope, dir, save } = await linkedSession(t, () => assert.fail(), async (method, init) => {
+    if (method === "getUserProfilePhotos") {
+      checks++;
+      lookup.resolve();
+      await resume.promise;
+      return Response.json({ ok: true, result: present ? { total_count: 1, photos: [[{}]] } : { total_count: 0, photos: [] } });
+    }
+    assert.ok((init!.body as FormData).get("avatar") instanceof File);
+    uploads++;
+    if (uncertain) throw new Error("response lost");
+    return Response.json({ ok: true, result: true });
+  });
+  coordinator.reconcile = async () => {};
+  coordinator.schedulePump = () => {};
+  startTelegram(b);
+  await lookup.promise;
+  const setup = b.telegram.run!.avatarTask;
+  const snapshot = topics.snapshot("710");
+  const action = topicAvatarAction(b, snapshot)!;
+  const accounts = coordinator.registry();
+  try {
+    assert.equal(b.telegram.run!.ready, true);
+    const raw = JSON.parse(readFileSync(join(dir, "pi-bots", "telegram", "account-710"), "utf8"));
+    assert.equal(raw.avatarSetupPending, undefined);
+    assert.equal(raw.token, undefined);
+    assert.equal(raw.sharedToken, "710:fixture");
+    await assert.rejects(action(b.life.signal, true), /progress/);
+    const sibling = { session: { sessionId: "other", sessionFile: join(dir, "other.jsonl") }, fence: () => true };
+    writeFileSync(sibling.session.sessionFile, JSON.stringify({ type: "session", id: "other" }) + "\n");
+    const link = await topics.prepare(snapshot, sibling, "Other", { async verify() {}, async create() { return { topicId: 102 }; } });
+    const other = await topics.activate(snapshot, sibling, link);
+    assert.equal(await accounts.claimSharedAvatar(other, snapshot.registrationId, true, sibling.fence, b.life.signal), undefined);
+    await assert.rejects(accounts.claimSharedAvatar(other, snapshot.registrationId, false, sibling.fence, b.life.signal), /progress/);
+  } finally { resume.resolve(); }
+  await setup;
+  assert.equal(uploads, present ? 0 : 1);
+  await action(b.life.signal, false);
+  await action(b.life.signal, true);
+  assert.equal(uploads, present ? 2 : 3);
+  assert.equal(checks, 1);
+  uncertain = true;
+  await assert.rejects(action(b.life.signal, false), /unconfirmed/);
+  const lock = accounts.staleLocks().find(l => l.name === "avatar-710")!;
+  assert.ok(lock);
+  await assert.rejects(action(b.life.signal, false), /unconfirmed/);
+  assert.ok(b.telegram.run!.operation!.fence());
+  accounts.recoverLock(lock);
+  save("different");
+  await assert.rejects(action(b.life.signal, false));
+  assert.equal(topicAvatarAction(b, snapshot), undefined);
+  assert.equal(uploads, present ? 3 : 4);
+  assert.equal(scope.assignmentId, b.topicAuthority!.assignmentId);
+});
+
+test("shared avatar lookup flood evidence defers manual work without holding the avatar lock", { timeout: 15000 }, async t => {
+  const started = deferred<void>();
+  let photos = 0;
+  const { b, coordinator, dir, topics } = await linkedSession(t, () => assert.fail(), async method => {
+    photos++;
+    assert.equal(method, "getUserProfilePhotos");
+    started.resolve();
+    return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 120 } }, { status: 429 });
+  });
+  coordinator.reconcile = async () => {};
+  coordinator.schedulePump = () => {};
+  startTelegram(b);
+  await started.promise;
+  await assert.rejects(b.telegram.run!.avatarTask!, /rate limit/);
+  assert.throws(() => new TopicBudget(dir, "710").check());
+  assert.ok(!coordinator.registry().staleLocks().some(l => l.name === "avatar-710"));
+  await assert.rejects(topicAvatarAction(b, topics.snapshot("710"))!(b.life.signal, false), /rate limit/);
+  assert.equal(photos, 1);
+});
 
 test("manual replacement requires UI and current authority; cold repair sees only the committed new route", async t => {
   let creates = 0;

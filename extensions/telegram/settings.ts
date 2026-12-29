@@ -23,7 +23,7 @@ import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramPolicy, telegramReady, assignedTelegram,
   linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, removeTelegram,
-  activateTelegram, setTelegramAvatar, connectTelegramTopic, replaceTelegramTopic, telegramTopicTitle, setupTelegramTopic,
+  activateTelegram, setTelegramAvatar, topicAvatarAction, connectTelegramTopic, replaceTelegramTopic, telegramTopicTitle, setupTelegramTopic,
   editTelegramTopic, disconnectTelegramTopic, disconnectLocalTelegramTopic, abandonTelegramTopic, renameTelegramTopic,
 } from "./runtime.ts";
 import {
@@ -642,7 +642,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         " here. Keep history and any topic link. Waiting work won’t transfer. Submitted requests may finish. " : "") +
         "Operator " + operator?.chatId + " · Messages and feedback on. Files and typing off.";
       const rows: SettingsRow[] = [];
-      const lock = accounts.staleLocks().find(l => l.name === "runtime-" + botId);
+      const locks = accounts.staleLocks();
+      const lock = locks.find(l => l.name === "runtime-" + botId);
+      const avatarLock = locks.find(l => l.name === "avatar-" + botId);
+      const avatar = !local && !avatarLock && topicAvatarAction(b, snapshot);
       if (local) {
         if (scope && b.file && isDeepStrictEqual(scope, accounts.topics.forSession(
           { sessionId: b.id, sessionFile: b.file }, { localOnly: true }))) {
@@ -688,6 +691,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         rows.push({ id: "sessions", label: "Linked sessions", value: snapshot.links.length + " ›",
           description: "Before replacing the token, disconnect all sessions and resolve pending creations." });
       }
+      if (avatarLock) rows.push({ id: "recover-avatar", label: "Recover avatar lock",
+        description: "Check the public picture and verify the update stopped." });
+      else if (avatar) rows.push(
+        { id: "avatar", label: "Set Pi Bots avatar", description: "Bot-wide. Use the bot’s handle and this device’s coarse environment." },
+        { id: "shuffle-avatar", label: "Shuffle avatar", description: "Bot-wide. Use a random design and this device’s coarse environment." });
       if (!local) rows.push(modeRow("shared"));
       if (lock) rows.push({ id: "release", label: "Recover receiver lock", description: "Bot-wide. Only if the receiver has stopped." });
       else if (!unresolved && !snapshot.links.some(l => l.assignment)) rows.push({ id: "replace", label: "Replace bot token", description: "Bot-wide. Reconnect sessions individually. Old waiting work won’t transfer." });
@@ -708,6 +716,17 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         }
         if (action === "mode" && await changeMode(botId, "shared")) return;
         if (action === "sessions") await linkedSessions(account, snapshot);
+        if (action === "recover-avatar" && avatarLock && await confirm("Release avatar lock for @" + account.username + "?",
+          "Only after you’ve independently verified the update stopped (PID " + avatarLock.pid +
+          " alone is not proof) and inspected the public profile. Telegram may still apply an earlier upload.")) {
+          accounts.recoverLock(avatarLock);
+        }
+        if (avatar && (action === "avatar" || action === "shuffle-avatar")) {
+          const shuffle = action === "shuffle-avatar";
+          if (await confirm((shuffle ? "Shuffle" : "Set") + " avatar for @" + account.username + "?",
+            "Replace the public picture for the whole bot, not just this topic, with " +
+            (shuffle ? "a random" : "a handle-based") + " design? Topic icons stay unchanged.")) await avatar(signal, shuffle);
+        }
         if (action === "release" && lock) await recoverLock(lock);
         if (action === "replace" && await importAccount("agent", account, undefined, "shared")) return;
         if (action === "remove" && await confirm("Remove " + name + "?", "Remove its local registration, not the Telegram bot or history.")) {

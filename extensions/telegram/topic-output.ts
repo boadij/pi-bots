@@ -103,6 +103,12 @@ export class TopicBudget {
     }
   }
 
+  async observe(error: unknown) {
+    if (error instanceof TelegramError && error.kind === 'rate_limited' && !(error instanceof Deferred)) {
+      await this.limited(error.retryAfter ?? 60);
+    }
+  }
+
   async limited(seconds: number) {
     const until = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + seconds * 1000);
     if (!Number.isSafeInteger(until) || seconds <= 0) throw storageError();
@@ -177,9 +183,7 @@ export class TopicOutput {
       if (!fence()) throw new TelegramError('conflict');
       return result;
     } catch (error) {
-      if (error instanceof TelegramError && error.kind === 'rate_limited' && !(error instanceof Deferred)) {
-        await this.#budget.limited(error.retryAfter ?? 60);
-      }
+      await this.#budget.observe(error);
       if (submitted && error instanceof TelegramError && error.definitive && error.kind === 'topic_unavailable') {
         // Advisory only. A stale completion must not annotate a new assignment
         // or mask the original publication outcome.

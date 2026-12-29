@@ -248,6 +248,53 @@ test("switch approval tolerates display updates but not changed authority", asyn
   assert.deepEqual(notices, ["Telegram changed. Review the connection again."]);
 });
 
+function enableAvatar({ b, accounts, here, snapshot }: ReturnType<typeof fixture>) {
+  Object.assign(b, { writer: { fence: () => true }, life: new AbortController() });
+  Object.assign(b.coordinator, { topicScope: () => ({
+    botId: snapshot.botId, generation: snapshot.generation, chatId: snapshot.operator.chatId,
+    operatorRevision: undefined, sessionId: here.sessionId, sessionFile: here.sessionFile, topicId: here.topicId,
+    assignmentId: here.assignment.assignmentId, revision: here.assignment.revision,
+  }) });
+  let claims = 0;
+  Object.assign(accounts, { claimSharedAvatar: () => { claims++; } });
+  return () => claims;
+}
+
+test("shared avatar actions require a saved owner and one bot-wide confirmation per replacement", async () => {
+  const f = fixture();
+  const { b, inspect, prompts } = f;
+  assert.ok(!(await inspect("710"))[1].some(row => row.id.includes("avatar")));
+  const claims = enableAvatar(f);
+  await inspect("710", "avatar", "shuffle-avatar");
+  assert.equal(claims(), 0);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0], /public picture for the whole bot.*handle-based/);
+  assert.match(prompts[1], /public picture for the whole bot.*random/);
+  b.ctx.ui.confirm = async () => true;
+  await inspect("710", "avatar", "shuffle-avatar");
+  assert.equal(claims(), 2);
+});
+
+test("avatar recovery confirms stopped operation and profile inspection against the observed lock", async () => {
+  const f = fixture();
+  enableAvatar(f);
+  const { accounts, inspect, prompts, b } = f;
+  const observed = { name: "avatar-710", pid: 123, nonce: "observed" };
+  accounts.staleLocks = () => [{ name: "avatar-711" }, observed];
+  const released: unknown[] = [];
+  Object.assign(accounts, { recoverLock: (lock: unknown) => released.push(lock) });
+  const [, rows] = await inspect("710", "recover-avatar");
+  assert.ok(!rows.some(row => row.id === "avatar" || row.id === "shuffle-avatar"));
+  assert.deepEqual(released, []);
+  assert.match(prompts[0], /verified the update stopped.*123.*inspected the public profile.*may still apply/);
+  b.ctx.ui.confirm = async () => {
+    accounts.staleLocks = () => [{ ...observed, nonce: "new" }];
+    return true;
+  };
+  await inspect("710", "recover-avatar");
+  assert.deepEqual(released, [observed]);
+});
+
 function modeFixture() {
   const f = fixture();
   const { account, accounts, snapshot, b, here } = f;
@@ -301,7 +348,9 @@ test("interrupted mode changes expose only verification and contextual ambiguous
 });
 
 test("shared setup, connection and paused details remain accessible after resizing a short terminal", async () => {
-  const { b, here, inspect, account, accounts, snapshot } = modeFixture();
+  const f = modeFixture();
+  enableAvatar(f);
+  const { b, here, inspect, account, accounts, snapshot } = f;
   const [list, modes] = await inspect("import");
   const [, rows] = await inspect("710");
   here.title = "Work" + "界".repeat(124);
@@ -342,6 +391,10 @@ test("shared setup, connection and paused details remain accessible after resizi
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
+  expected = /SetPiBotsavatar.*Bot-wide.*handle.*coarseenvironment/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "avatar");
+  expected = /Shuffleavatar.*Bot-wide.*random.*coarseenvironment/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "shuffle-avatar");
   expected = /@a{28}_bot.*Createreplacementtopic.*Work.*Originalkept.*Deletedmessages.*Waitingworkwon’tmove/;
   await selectSettingsAction(b.ctx, signal, "@" + account.username, replacement);
   expected = /Finishreplacement#303.*Work.*Waitingworkwon’tmove/;

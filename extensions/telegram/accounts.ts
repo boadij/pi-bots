@@ -14,7 +14,7 @@ import {
 export type { TelegramModeOptions, TelegramModeSnapshot } from './mode.ts';
 import { suggestBotName } from '../core/bot-name.ts';
 import { object, onlyKeys, samePersistedValue, timestamp } from '../core/model.ts';
-import { Inbox } from '../core/inbox.ts';
+import { Inbox, sessionTranscript } from '../core/inbox.ts';
 import { validTelegramBotConfiguration, type TelegramBotConfiguration, type TelegramBotPolicy } from './model.ts';
 import { TelegramClient, authoredTelegramControl, type TelegramIdentity, type TelegramUpdate } from './telegram.ts';
 
@@ -164,6 +164,7 @@ export class TelegramAccounts {
     const { account, lock } = await this.#store.mutateRuntime(() => {
       const account = this.#modeAccount(expected);
       this.#idle(botId, 'agent');
+      requireMode(!this.#store.lockInfo('avatar-' + botId), 'Wait for the Telegram avatar update or recover its lock before changing mode.');
       const journal = account.transition ?? startMode(this.modeSnapshot(botId), options);
       const { session, paused, operatorId } = journal.pending;
       requireMode(paused === options.paused && operatorId === options.operatorId &&
@@ -288,7 +289,7 @@ export class TelegramAccounts {
     if (value.transition ? (role !== 'agent' || value.token !== undefined || value.sharedToken !== undefined) :
         (value.transition !== undefined || value.transitionToken !== undefined || value.checksum !== undefined)) throw storageError();
     if (mode === 'shared' ? (!nonce(registrationId) || role !== 'agent' || value.token !== undefined ||
-        policyInitialized !== undefined || avatarSetupPending !== undefined || managerCreatorId !== undefined) :
+        policyInitialized !== undefined || managerCreatorId !== undefined) :
         (registrationId !== undefined || value.sharedToken !== undefined)) throw storageError();
     if (value.botId !== botId || !username(value.username) || !validToken(token) || !nonce(generation) ||
       (role !== 'agent' && role !== 'manager') || (managerCreatorId !== undefined && !positiveId(managerCreatorId)) ||
@@ -370,9 +371,10 @@ export class TelegramAccounts {
         // Never adopt an orphan left by interrupted registration or deletion.
         this.#store.write('config-' + botId, this.#defaults(botId), true);
         account.policyInitialized = true;
-        account.avatarSetupPending = true;
       }
+      if (account.role === 'agent') account.avatarSetupPending = true;
     } else if (current.mode === 'shared') {
+      delete account.avatarSetupPending;
       if (!current.registrationId) throw storageError();
       // Management notifications revoke live access immediately via needsAttention;
       // they never rebind existing mailbox cursors to a new credential generation.
@@ -828,6 +830,33 @@ export class TelegramAccounts {
     return state;
   }
 
+  /** Independent of receiver ownership. Manual replacement also retires any unclaimed setup. */
+  async claimSharedAvatar(scope: TopicScope, registrationId: string, automatic: boolean, live: () => boolean, signal: AbortSignal) {
+    const { botId, generation } = scope;
+    if (automatic && !this.#shared(botId).avatarSetupPending) return;
+    const current = () => {
+      const account = this.#shared(botId);
+      const assignment = this.topics.current(scope);
+      if (account.registrationId !== registrationId || account.generation !== generation || assignment.provisional ||
+          (automatic && assignment.paused) || signal.aborted || !live() ||
+          sessionTranscript(scope.sessionFile, scope.sessionId) !== 'saved') {
+        throw new TelegramOwnershipError('Telegram avatar authority changed.');
+      }
+      return account;
+    };
+    return this.#store.mutateRuntime(() => {
+      const account = current();
+      if (automatic && !account.avatarSetupPending) return;
+      const name = 'avatar-' + botId;
+      if (this.#store.lockInfo(name)) throw new TelegramOwnershipError('Avatar update in progress or unconfirmed. Check the profile and avatar lock.');
+      if (account.avatarSetupPending) {
+        delete account.avatarSetupPending;
+        this.#writeCredential(account);
+      }
+      return this.#store.operationLock(name, () => sameCredential(current(), account));
+    }, signal);
+  }
+
   /** Consume the one-shot first-connection opportunity before any remote mutation. */
   async takeAvatarSetup(operation: TelegramOperation, signal: AbortSignal): Promise<boolean> {
     const { identity } = this.#operation(operation, 'agent');
@@ -837,7 +866,7 @@ export class TelegramAccounts {
       const current = this.#agent(identity.botId);
       if (!current.avatarSetupPending) return false;
       delete current.avatarSetupPending;
-      this.#store.write('account-' + identity.botId, current, true);
+      this.#writeCredential(current);
       return true;
     }, signal);
   }

@@ -50,7 +50,7 @@ async function fixture(t: TestContext) {
 }
 
 test('prospective promotion preserves assignment, cutoff and mailbox; invalid or lost evidence fails closed', async t => {
-  const { dir, topics, target, connect, mailbox } = await fixture(t);
+  const { dir, topics, target, connect, mailbox, accounts } = await fixture(t);
   const session = { sessionId: 'new', sessionFile: join(dir, 'new.jsonl') };
   const inbox = new Inbox(dir, session.sessionId, session.sessionFile);
   const writer = await inbox.claimWriter();
@@ -87,7 +87,12 @@ test('prospective promotion preserves assignment, cutoff and mailbox; invalid or
   writeFileSync(session.sessionFile, saved);
   await assert.rejects(topics.promote(scope, provisional, yes));
   await assert.rejects(topics.promote(scope, next.proof, () => false));
+  const claimAvatar = () => accounts.claimSharedAvatar(scope, target.registrationId, true, next.fence, new AbortController().signal);
+  await assert.rejects(claimAvatar(), /authority/);
   await topics.promote(scope, next.proof, next.fence);
+  const avatar = await claimAvatar();
+  assert.ok(avatar && avatar.fence());
+  await avatar.close();
   assert.equal(topics.current(scope).provisional, undefined);
   const after = topics.snapshot(target.botId);
   assert.deepEqual(mailboxScope(after, after.links[0]), address);
@@ -148,6 +153,7 @@ test('only fresh managed registration offers creator access; replay and ownershi
   const event = { kind: 'managed_bot' as const, updateId: 7, creatorId: '20', botId: '201' };
   const registration = await accounts.registerManaged(manager, event, undefined, 'shared');
   assert.ok(registration?.managedSetup);
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-201'), 'utf8')).avatarSetupPending, true);
   assert.equal((await accounts.registerManaged(manager, event))?.managedSetup, undefined);
   assert.equal(topics.snapshot('201').operator, undefined);
   await assert.rejects(accounts.pairManagedTopic({ ...registration.managedSetup, creatorId: '21' }, yes));
@@ -414,7 +420,7 @@ test('pending creation blocks rotation until deliberate recovery; no evidence or
 });
 
 test('rotation requires all assignments disconnected; reconnect keeps dormant links but never inherits the old mailbox', async t => {
-  const { connect, accounts, topics, mailbox, other } = await fixture(t);
+  const { connect, accounts, topics, mailbox, other, root } = await fixture(t);
   const rotate = () => other.importToken('100:rotated', { replaceBotId: '100' });
   const first = await connect(a, 42);
   await assert.rejects(rotate(), /Disconnect/);
@@ -430,6 +436,7 @@ test('rotation requires all assignments disconnected; reconnect keeps dormant li
   await topics.disconnect(paused, yes);
   await rotate();
   const fresh = topics.snapshot('100');
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-100'), 'utf8')).avatarSetupPending, undefined);
   assert.notEqual(fresh.generation, paused.generation);
   assert.deepEqual(fresh.operator, before.operator);
   assert.equal(fresh.links.length, 2);
@@ -592,6 +599,13 @@ test('mode changes freeze both authorities, restore only operator access and reu
   const { accounts, topics, other, connect, dir, root, mailbox } = await fixture(t);
   const options = saved(dir);
   const scope = await connect(options, 23);
+  const signal = new AbortController().signal;
+  const registration = topics.snapshot('100').registrationId;
+  const avatar = await accounts.claimSharedAvatar(scope, registration, false, yes, signal);
+  assert.ok(avatar && avatar.fence());
+  await assert.rejects(other.beginMode(other.modeSnapshot('100'), options), /avatar/);
+  await avatar.close();
+  assert.equal(await accounts.claimSharedAvatar(scope, registration, true, yes, signal), undefined);
   const rename = await topics.beginRename(scope, 'Project', 'Manual', false, yes);
   assert.ok(await topics.finishRename(scope, rename, yes));
   await topics.update(scope, { paused: true, uploadsEnabled: true, writesEnabled: false }, yes);
@@ -803,6 +817,7 @@ test('conversion retains inactive dedicated policy but never restores groups, pe
   await enable.finish();
   await enable.close();
   const shared = accounts.modeSnapshot('101');
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-101'), 'utf8')).avatarSetupPending, undefined);
   assert.deepEqual(shared.configuration?.policy, policy);
   assert.equal(shared.topics!.links[0].assignment!.writesEnabled, false);
   assert.equal(shared.topics!.links[0].assignment!.uploadsEnabled, false);
@@ -811,6 +826,7 @@ test('conversion retains inactive dedicated policy but never restores groups, pe
   await disable.finish();
   await disable.close();
   const dedicated = accounts.bindingSnapshot('101');
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-101'), 'utf8')).avatarSetupPending, undefined);
   const since = dedicated.modeActivation!.since;
   assert.deepEqual(dedicated.configuration.policy, { botId: '101', writesEnabled: false, operatorId: '20',
     assignmentFenced: true, chats: { '20': since }, senders: { '20': since } });

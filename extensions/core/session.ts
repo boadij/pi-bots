@@ -17,7 +17,7 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, stopTelegram, settleTelegram, telegramError,
-  connectTelegramTopic, startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
+  connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
 import { projectTelegramConfig, type TelegramBinding } from "../telegram/model.ts";
@@ -222,6 +222,7 @@ export class SessionCoordinator {
       await topics.promote(scope, b.writer!.proof, () => this.persisted(b) && this.freshWriter(b));
       b.fresh = undefined;
       this.schedulePump(b);
+      initialTopicAvatar(b);
     });
   }
 

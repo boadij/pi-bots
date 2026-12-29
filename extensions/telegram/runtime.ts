@@ -35,7 +35,7 @@ import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.
 import { TelegramMailbox } from "./mailbox.ts";
 import { drainTelegramMailbox, runSharedReceiver } from "./receiver.ts";
 import { TopicBudget, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
-import type { TopicAssignment, TopicLink, TopicProvisioner, TopicScope, TopicSnapshot } from "./topics.ts";
+import { topicScope, type TopicAssignment, type TopicLink, type TopicProvisioner, type TopicScope, type TopicSnapshot } from "./topics.ts";
 
 export type TelegramRuntime = {
   run?: TelegramRun;
@@ -221,7 +221,8 @@ function trackAvatar(run: TelegramRun, work: Promise<void>): Promise<void> {
   return work;
 }
 
-async function applyAvatar(operation: TelegramOperation, handle: string, fence: () => void, signal: AbortSignal, shuffle = false) {
+async function applyAvatar(operation: Pick<TelegramOperation, "client">, handle: string, fence: () => void, signal: AbortSignal,
+  shuffle = false, uncertain?: () => void) {
   fence();
   let bytes: Buffer;
   try { bytes = shuffle ? shuffleAvatar() : generateAvatar(handle); }
@@ -230,8 +231,83 @@ async function applyAvatar(operation: TelegramOperation, handle: string, fence: 
   try { await operation.client.setProfilePhoto(bytes, signal); }
   catch (error) {
     if (error instanceof TelegramError && error.definitive) throw error;
-    throw new ConfigError("Telegram avatar update unconfirmed. Check the profile before retrying.");
+    uncertain?.();
+    throw new ConfigError(uncertain ? "Telegram avatar update unconfirmed. Check the profile before recovering the avatar lock." :
+      "Telegram avatar update unconfirmed. Check the profile before retrying.", { cause: error });
   }
+}
+
+/** Capture exact saved owner and participant before asking for bot-wide confirmation. */
+export function topicAvatarAction(b: SessionRuntime, snapshot: TopicSnapshot) {
+  return sharedAvatar(b, snapshot, false);
+}
+
+function sharedAvatar(b: SessionRuntime, snapshot: TopicSnapshot, automatic: boolean) {
+  const { writer } = b;
+  const { run } = b.telegram;
+  const accounts = b.coordinator.registry();
+  const { botId, generation, registrationId } = snapshot;
+  try {
+    const link = snapshot.links.find(item => item.sessionId === b.id && item.sessionFile === b.file);
+    if (!writer || !link?.assignment || link.assignment.provisional) return;
+    const scope = topicScope(snapshot, link);
+    const live = () => {
+      try {
+        return !b.life.signal.aborted && !b.telegram.changingMode && !b.telegram.policyApplying &&
+          b.writer === writer && writer.fence() && samePersistedValue(scope, b.coordinator.topicScope(b)) &&
+          b.telegram.run === run && (run ? !!run.topic && telegramLive(b, run) : !b.state?.telegram?.active);
+      } catch { return false; }
+    };
+    if (!live() || accounts.topics.snapshot(botId).registrationId !== registrationId) return;
+    return (signal: AbortSignal, shuffle: boolean) => {
+      const cancel = AbortSignal.any([signal, b.life.signal, ...(run ? [run.controller.signal] : [])]);
+      const work = async () => {
+        const lock = await accounts.claimSharedAvatar(scope, registrationId, automatic, live, cancel);
+        if (!lock) return;
+        const budget = new TopicBudget(b.coordinator.agentDir(), botId);
+        let held = false;
+        const fence = () => {
+          if (!lock.fence()) throw new TelegramError("conflict", true);
+          budget.check();
+        };
+        try {
+          fence();
+          // Profile calls share bot-wide flood evidence, not the private chat's send/typing slots.
+          const client = accounts.sharedClient(botId, generation, () => {
+            try { fence(); return true; } catch { return false; }
+          });
+          const identity = await verifyTopicClient(client, botId, cancel);
+          fence();
+          if (automatic && await client.hasProfilePhoto(cancel)) return;
+          await applyAvatar({ client }, identity.username, fence, cancel, shuffle, () => { held = true; });
+          fence();
+        } catch (error) {
+          await budget.observe(held && error instanceof ConfigError ? error.cause : error);
+          throw error;
+        } finally {
+          // A lost response cannot establish whether Telegram will still apply the upload.
+          if (!held) await lock.close();
+        }
+      };
+      if (run?.avatarTask) return Promise.reject(new ConfigError("Avatar update in progress. Try again shortly."));
+      return run ? trackAvatar(run, work()) : work();
+    };
+  } catch { return; }
+}
+
+export function initialTopicAvatar(b: SessionRuntime) {
+  const run = b.telegram.run;
+  if (!run?.topic || !run.ready || run.avatarTask) return;
+  const { signal } = run.controller;
+  void (async () => {
+    try {
+      const action = sharedAvatar(b, b.coordinator.registry().topics.snapshot(run.topic!.scope.botId), true);
+      await action?.(signal, false);
+    } catch (error) {
+      if (telegramLive(b, run)) b.ctx.ui?.notify(error instanceof ConfigError ? error.message :
+        "Telegram avatar setup skipped. Check the profile before updating manually.", "warning");
+    }
+  })();
 }
 
 function initialAvatar(b: SessionRuntime, accounts: TelegramAccounts, run: TelegramRun, operation: TelegramOperation, fence: () => void) {
@@ -697,6 +773,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
     fence();
     return "retire";
   } });
+  initialTopicAvatar(b);
   // Stop and settle both paths before freeing the writer or changing assignment.
   try {
     await Promise.race([receiver, worker]);
