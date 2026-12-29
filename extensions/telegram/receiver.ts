@@ -1,5 +1,5 @@
 import { watch, type FSWatcher } from 'node:fs';
-import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as yieldTurn, setTimeout as delay } from 'node:timers/promises';
 import { sessionTranscript, type SessionWriter } from '../core/inbox.ts';
 import { RegistryBusy } from '../core/bot-ownership.ts';
 import { isTelegramPairingControl, TelegramLockCleanupError, type TelegramAccounts } from './accounts.ts';
@@ -27,19 +27,75 @@ type Worker = Participant & {
 };
 
 /** Directory watches are hints; subscribers must recheck durable authority. */
-export function watchTelegramRegistry(root: string, name: string, notify: () => void): FSWatcher | undefined {
+function watchTelegramRegistry(root: string, notify: (path: string | null) => void): FSWatcher | undefined {
   try {
-    const watcher = watch(root, { persistent: false }, (_, path) => { if (!path || path === name) notify(); });
+    const watcher = watch(root, { persistent: false }, (_, path) => notify(path));
     watcher.on('error', () => watcher.close());
     return watcher;
   } catch { return undefined; }
+}
+
+// One local fallback per profile, only while bindings are registered. It
+// checks durable state, not Telegram, and also covers missing/coalesced hints.
+function bindingWakeups(root: string) {
+  const subscribers = new Map<() => void, string>();
+  const pending = new Set<() => void>();
+  let flush: NodeJS.Immediate | undefined;
+  let watcher: FSWatcher | undefined;
+
+  const queue = (path?: string | null) => {
+    for (const [check, account] of subscribers) if (!path || path === account) pending.add(check);
+    if (!pending.size || flush) return;
+    flush = setImmediate(() => {
+      flush = undefined;
+      const checks = [...pending];
+      pending.clear();
+      for (const check of checks) if (subscribers.has(check)) check();
+    }).unref();
+  };
+  const open = () => {
+    if (watcher) return;
+    watcher = watchTelegramRegistry(root, queue);
+    watcher?.once('close', () => {
+      watcher = undefined;
+      queue();
+    });
+  };
+  const timer = setInterval(() => { open(); queue(); }, 3_000).unref();
+  return {
+    subscribe(account: string, check: () => void) {
+      subscribers.set(check, account);
+      open();
+      return () => {
+        pending.delete(check);
+        subscribers.delete(check);
+        if (subscribers.size) return;
+        clearInterval(timer);
+        if (flush) clearImmediate(flush);
+        watcher?.close();
+        bindingProfiles.delete(root);
+      };
+    },
+  };
+}
+
+const bindingProfiles = new Map<string, ReturnType<typeof bindingWakeups>>();
+
+/** Register before the caller checks the binding's durable authority. */
+export function subscribeTelegramBinding(root: string, botId: string, check: () => void) {
+  let profile = bindingProfiles.get(root);
+  if (!profile) {
+    profile = bindingWakeups(root);
+    bindingProfiles.set(root, profile);
+  }
+  return profile.subscribe('account-' + botId, check);
 }
 
 // Subscribe before inspecting durable state. Coalesce hints, including events
 // during a pass. Missing, unsupported or failed watches only add latency.
 function wakeups(root: string, name: string, signal: AbortSignal) {
   let wake = new AbortController();
-  const watcher = watchTelegramRegistry(root, name, () => wake.abort());
+  const watcher = watchTelegramRegistry(root, path => { if (!path || path === name) wake.abort(); });
   return {
     notify() { wake.abort(); },
     close() { watcher?.close(); },
@@ -193,7 +249,7 @@ export async function drainTelegramMailbox(options: Worker): Promise<void> {
           await topics.withAuthority(scope, assignment => mailbox.retire(stage, () => owns(assignment)), signal);
           failures = 0;
         }
-        await setImmediate();
+        await yieldTurn();
       } catch (error) {
         if (!live()) return;
         onError?.(error);

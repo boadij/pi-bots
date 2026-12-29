@@ -1,4 +1,4 @@
-import type { FSWatcher } from "node:fs";
+import { resolve } from "node:path";
 import timers from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Inbox, envelope } from "../core/inbox.ts";
@@ -34,7 +34,7 @@ import { prepareLocalFile, published, WritePreparationError, type AttachmentInpu
 import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.ts";
 
 import { TelegramMailbox } from "./mailbox.ts";
-import { drainTelegramMailbox, runSharedReceiver, watchTelegramRegistry } from "./receiver.ts";
+import { drainTelegramMailbox, runSharedReceiver, subscribeTelegramBinding } from "./receiver.ts";
 import { TopicBudget, TopicDeferred, TopicPreflightError, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicProvisioner, type TopicScope, type TopicSnapshot } from "./topics.ts";
 
@@ -51,7 +51,7 @@ export type TelegramRuntime = {
   verificationPending?: boolean;
   movedAssignment?: string;
   removing?: { assignmentId: string; done: Promise<boolean> };
-  registryWatch?: { botId: string; watcher: FSWatcher };
+  registryWatch?: { botId: string; root: string; close(): void };
   movingAssignment?: string;
   problem?: { kind: "retrying" | "blocked"; detail: string; label?: string };
   visibilityWarnings?: { assignmentId: string; group?: boolean; peer?: boolean };
@@ -380,25 +380,26 @@ export async function settleTelegram(b: SessionRuntime) {
   await run?.task;
 }
 
-/** One account wake subscription per bound session, including paused owners. */
+/** Status subscribes before observing authority, including for paused owners. */
 export function watchTelegramBinding(b: SessionRuntime) {
-  const botId = b.state?.telegram?.config.botId;
+  const botId = !b.blocked && b.coordinator.bound(b) ? b.state?.telegram?.config.botId : undefined;
+  const root = botId ? resolve(new TelegramMailbox(b.coordinator.agentDir()).root) : undefined;
   const previous = b.telegram.registryWatch;
-  if (previous?.botId === botId) return;
-  previous?.watcher.close();
-  b.telegram.registryWatch = undefined;
-  if (!botId || !b.coordinator.bound(b) || b.blocked) return;
-  const watcher = watchTelegramRegistry(new TelegramMailbox(b.coordinator.agentDir()).root, "account-" + botId,
-    () => { if (b.coordinator.bound(b)) b.coordinator.status(b); });
-  if (watcher) {
-    b.telegram.registryWatch = { botId, watcher };
-    watcher.on("close", () => {
-      if (b.telegram.registryWatch?.watcher === watcher) b.telegram.registryWatch = undefined;
-      b.life.signal.removeEventListener("abort", close);
-    });
-    const close = () => watcher.close();
-    b.life.signal.addEventListener("abort", close, { once: true });
-  }
+  if (previous && previous.botId === botId && previous.root === root) return;
+  previous?.close();
+  if (!botId || !root) return;
+
+  const unsubscribe = subscribeTelegramBinding(root, botId, () => {
+    if (!b.blocked && b.coordinator.bound(b)) b.coordinator.status(b);
+    else close();
+  });
+  const close = () => {
+    unsubscribe();
+    b.telegram.registryWatch = undefined;
+    b.life.signal.removeEventListener("abort", close);
+  };
+  b.telegram.registryWatch = { botId, root, close };
+  b.life.signal.addEventListener("abort", close, { once: true });
 }
 
 /** An observed replacement assignment is normal detachment, not a receiver failure. */

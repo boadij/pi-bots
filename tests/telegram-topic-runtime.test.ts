@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,7 +13,6 @@ import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.t
 import { resolveTelegramDestination } from "../extensions/telegram/model.ts";
 import { digest, isTelegramRecord } from "../extensions/core/model.ts";
 import { TelegramMailbox } from "../extensions/telegram/mailbox.ts";
-import { watchTelegramRegistry } from "../extensions/telegram/receiver.ts";
 import { TopicBudget } from "../extensions/telegram/topic-output.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
@@ -513,7 +513,23 @@ for (const action of ["removal", "access revocation"]) test(action + " from a pa
   } finally { await other.writer?.close(); }
 });
 
-test("foreign token rotation wakes idle active and paused owners and cold-restores the offline owner", { timeout: 15000 }, async t => {
+for (const suppressWatch of [false, true]) test(
+  "foreign token rotation reconciles idle active, paused and offline owners" + (suppressWatch ? " without watch hints" : ""),
+  { timeout: 15000 }, async t => {
+  if (suppressWatch) {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    // Successful subscriptions, but no change events, including for the
+    // worker and receiver. Only durable reconciliation can wake the owners.
+    const watch = t.mock.method(fs, "watch", () => {
+      const watcher = new EventEmitter();
+      return Object.assign(watcher, { close() { watcher.emit("close"); } });
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      watch.mock.restore();
+      syncBuiltinESMExports();
+    });
+  }
   const started = deferred<void>();
   const aborted = deferred<void>();
   const nextPoll = deferred<void>();
@@ -619,23 +635,24 @@ test("foreign token rotation wakes idle active and paused owners and cold-restor
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const reply = () => Promise.race([once(child, "message"), exited.then((status) => assert.fail("Rotation process exited: " + status))]);
   assert.equal((await reply())[0], true);
+  if (suppressWatch) t.mock.timers.tick(5_000);
   await aborted.promise;
   assert.deepEqual(coordinator.registry().staleLocks().find(lock => lock.name === "runtime-710"), oldLock);
   assert.equal(telegramWrite(coordinator, b.ctx), undefined);
   assert.throws(() => output.assertLive("telegram:710:42:101", { botId: "710", chatId: "42", topicId: 101 }));
-  const released = deferred<void>();
-  const wake = watchTelegramRegistry(new TelegramMailbox(dir).root, "runtime-710", () => {
-    if (!coordinator.registry().staleLocks().some(lock => lock.name === "runtime-710")) released.resolve();
-  });
-  assert.ok(wake);
-  t.after(() => wake.close());
   late.resolve();
-  await released.promise;
+  // Observe actual release while the submitted publish is still unsettled.
+  // Neither a watch event nor completion of the whole runtime proves this.
+  const releaseDeadline = AbortSignal.any([t.signal, AbortSignal.timeout(4_000)]);
+  while (coordinator.registry().staleLocks().some(lock => lock.name === "runtime-710")) {
+    await delay(25, undefined, { signal: releaseDeadline });
+  }
   const installed = reply();
   child.send("released");
   assert.equal((await installed)[0], false);
   assert.deepEqual(await exited, [0, null]);
 
+  if (suppressWatch) t.mock.timers.tick(5_000);
   await pausedProjection.promise;
   assert.equal((await b.inbox.peekState())?.telegram?.config.assignmentId, scope.assignmentId, "active owner is still settling");
   confirmation.resolve();
