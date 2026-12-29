@@ -43,6 +43,14 @@ function publicAccount({ mode, botId, username, name, role, managerCreatorId, ne
   return { mode, botId, username, ...(name !== undefined && { name }), role, managerCreatorId, needsAttention };
 }
 
+export class TelegramAlreadyRegistered extends Error {
+  readonly account: TelegramAccount;
+  constructor(account: TelegramAccount) {
+    super('Telegram account is already registered.');
+    this.account = account;
+  }
+}
+
 export class TelegramAccounts {
   readonly topics: TelegramTopics;
   readonly #agentDir: string;
@@ -192,6 +200,9 @@ export class TelegramAccounts {
     return this.#store.mutate(() => {
       if (options.signal?.aborted) throw new Error('Telegram registration cancelled.');
       const current = this.#credential(identity.botId);
+      if (!previous && current?.role === 'agent' && options.role !== 'manager') {
+        throw new TelegramAlreadyRegistered(publicAccount(current));
+      }
       if (current?.generation !== previous?.generation || current?.needsAttention !== previous?.needsAttention ||
           current?.managedUpdateId !== previous?.managedUpdateId) throw new Error('Telegram account is already registered or changed; reselect it before replacing credentials.');
       const role = previous?.role ?? options.role ?? 'agent';

@@ -11,9 +11,9 @@ One trusted local Pi profile, one bot, one verified Telegram account and private
 > [!IMPORTANT]
 > Enabling private topics changes the bot for everyone. Under [Telegram Bot Developer Terms §6.2.6](https://telegram.org/tos/bot-developers#6-2-6-enabling-topics-in-private-chats), Telegram withholds a non-refundable **15%** from subsequent Telegram Stars purchases in that bot while topics are enabled. This is not a per-message fee. Disconnecting Pi does not disable topics.
 
-1. [Stop older runtimes](behavior.md#upgrades-and-incompatible-state) throughout the profile. In a saved session, open `/bot-telegram`, then choose **Create shared bot** or **Import shared bot**. Review the settings change before enabling it on an imported bot. If automatic setup is unavailable, check private topics, sidebar and message-based callbacks in BotFather. To continue incomplete setup, choose **Enable private topics & pair**. Pi needs verified topic support and access to the originating message for buttons.
+1. [Stop older runtimes](behavior.md#upgrades-and-incompatible-state) throughout the profile. In a saved session, open `/bot-telegram`, then choose **Create bot** or **Import bot**, then **Shared**. Review the settings change before enabling it on an imported bot. If automatic setup is unavailable, check **Threads → Threaded Mode**, sidebar and message-based callbacks in BotFather. To continue incomplete setup, choose **Enable private topics & pair**. Pi needs verified topic support and access to the originating message for buttons.
 2. Confirm the verified creator or follow the one-use private pairing prompt. Start the chat if necessary. Pair once for the bot, not once per session.
-3. Select the shared bot, check the operator and proposed topic, then **Connect this session**. Choose **Open in Telegram** to display the link. Open it with the paired account and send a message inside that topic. General, unknown topics and messages without verified topic identity do not route to a session. Repeat this step in other saved sessions.
+3. Select the shared bot, check the operator and proposed topic, then **Connect this session**. Choose **Open topic** to display the link. Open it with the paired account and send a message inside that topic. General, unknown topics and messages without verified topic identity do not route to a session. Repeat this step in other saved sessions.
 
 The topic title can disclose the project directory name and Pi session name to Telegram. Use a suitable name before connecting. Pi-managed titles can follow session name changes; manual names and observed Telegram overrides take precedence. Use **Rename topic** while connected with writes allowed to set a manual title. If a change is uncertain, check Telegram before editing again. Titles are not identities. Renaming a topic does not rename the bot or transfer access.
 
@@ -51,7 +51,7 @@ These options resolve pending creation attempts, not deletion of an already link
 
 For **dedicated** bots:
 
-1. Open `/bot-telegram` (or `/bot` → **Telegram**). Select a registered bot, choose **Create bot** or use **Import bot** with a BotFather token.
+1. Open `/bot-telegram` (or `/bot` → **Telegram**). Select a registered bot, or choose **Create bot** or **Import bot** → **Dedicated**. Import uses a BotFather token. Importing an existing bot opens its details without changing its mode or replacing its token.
 2. For an available registered bot, choose **Connect bot**. Creation and import continue automatically. If there is no usable access, open the pairing link in Telegram, press Start and confirm the observed human and chat IDs in Pi. The link is single-use, expires in five minutes and does not deliver a request. Managed creation can confirm the bot and previously paired creator instead.
 3. Message the bot privately, or [add it to a group](#group-conversations) after reviewing the disclosure below. Initial operator confirmation includes group participation and [activity disclosure](#activity-indicators). Private communication must be initiated by the operator.
 

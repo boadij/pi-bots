@@ -103,14 +103,31 @@ test("token verification permits only exact local recovery, never a live connect
   assert.deepEqual(actions, ["disconnect", "exact"]);
 });
 
+test("one mode choice precedes creation or import; Back restores the originating action", async () => {
+  const { b, notices, prompts } = fixture();
+  for (const action of ["create", "import"]) {
+    const focus: (string | undefined)[] = [];
+    await telegramSettings(async (_ctx, _signal, _title, rows, selected) => {
+      focus.push(selected);
+      if (focus.length === 2) {
+        assert.deepEqual(rows.map(row => row.id), ["dedicated", "shared"]);
+        assert.match(rows[1].description!, /No groups.*session\/fork.*queue.*15%/);
+      } else {
+        assert.deepEqual(rows.map(row => row.id), ["710", "711", "create", "import"]);
+      }
+      return focus.length === 1 ? action : undefined;
+    }, b, new AbortController().signal);
+    assert.deepEqual(focus, ["710", undefined, action]);
+  }
+  assert.deepEqual(notices, []);
+  assert.deepEqual(prompts, []);
+});
+
 test("shared setup discloses the Stars purchase fee before changing native settings", async () => {
   const { snapshot, prompts, notices, inspect } = fixture();
   Reflect.deleteProperty(snapshot, "operator");
   snapshot.links.length = 0;
-  const [list] = await inspect("710", "setup");
-  for (const id of ["create-shared", "import-shared"]) {
-    assert.match(list.find(row => row.id === id)!.description!, /No groups.*forks.*queue.*15%/);
-  }
+  await inspect("710", "setup");
   assert.match(prompts[0], /15% of Stars purchases.*not a message fee/);
   assert.deepEqual(notices, []);
 });
@@ -158,7 +175,8 @@ test("switch approval tolerates display updates but not changed authority", asyn
 
 test("shared setup, connection and paused details remain accessible after resizing a short terminal", async () => {
   const { b, here, inspect } = fixture();
-  const [list, rows] = await inspect("710");
+  const [list, modes] = await inspect("import");
+  const [, rows] = await inspect("710");
   Reflect.deleteProperty(here, "assignment");
   const [, connect] = await inspect("710");
   let expected: RegExp;
@@ -173,10 +191,12 @@ test("shared setup, connection and paused details remain accessible after resizi
     }
   } });
   const signal = new AbortController().signal;
+  expected = /Shared.*Here.*2topics/;
+  await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
   expected = /Nogroups.*15%Stars/;
-  await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "import-shared");
+  await selectSettingsAction(b.ctx, signal, "Telegram › Import bot", modes, "shared");
   expected = /ReuseWork.*Operator42.*typingoff/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", connect, "connect");
 });

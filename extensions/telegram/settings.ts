@@ -8,7 +8,7 @@ import {
   updateConversationReception, projectTelegramConfig, type TelegramBotPolicy, type TelegramConfig, type TelegramReceptionSelection, pruneTelegramMetadata,
 } from "./model.ts";
 import {
-  TelegramAccounts, TelegramLockCleanupError, TelegramOwnershipError, matchesTelegramOwner,
+  TelegramAccounts, TelegramAlreadyRegistered, TelegramLockCleanupError, TelegramOwnershipError, matchesTelegramOwner,
   type TelegramMode, type TelegramAccount, type RegisteredTelegramAccount, type TelegramOwner,
 } from "./accounts.ts";
 import { TelegramError } from "./telegram.ts";
@@ -29,7 +29,7 @@ import {
   telegramSenderLabel, outgoingPermissionLabel, typingScopeLabel, fileSendingLabel, peerMessagesLabel, telegramBotLabel,
 } from "../presentation.ts";
 
-const sharedDisclosure = "One user. No groups. New sessions/forks get topics. Local queue. 15% Stars purchase fee.";
+const sharedDisclosure = "One private user. No groups. A topic per session/fork. Messages can queue locally. 15% Stars purchase fee.";
 
 export async function telegramSettings(selectAction: typeof selectSettingsAction, b: SessionRuntime, signal: AbortSignal): Promise<void> {
   const ctx = b.ctx;
@@ -238,9 +238,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           manager = accounts.list().find(account => account.botId === managerId && account.role === "manager");
           if (!manager?.managerCreatorId) throw new ConfigError("Creation account changed. Verify ownership again.");
         }
-        const registered = await registerManaged(b, manager, signal, mode);
-        // A recovered event still requires approval of the exact account and creator in useBot.
-        return registered && (registered.managedSetup || registered.mode === "shared") && !registered.needsAttention ? registered : undefined;
+        return await registerManaged(b, manager, signal, mode);
       } catch (error) {
         if (error instanceof TelegramLockCleanupError) throw error;
         guard();
@@ -575,7 +573,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         const url = topicLink(account.username, link.topicId);
         const status = prior?.config.assignmentId !== assignment.assignmentId || b.telegram.problem ? "Needs attention" : assignment.paused ? "Paused" :
           b.coordinator.telegramLive(b) ? "Ready" : "Not verified";
-        rows.push({ id: "open", label: "Open in Telegram", value: oneLine(link.title) + " · " + status,
+        rows.push({ id: "open", label: "Open topic", value: oneLine(link.title) + " · " + status,
           description: url + " · Paired account " + operator?.chatId + " only." },
           { id: "lifecycle", label: assignment.paused ? "Resume this session" : "Pause this session",
             description: "Messages wait while paused. Another active session can store them locally. Processing and sending stop here." },
@@ -854,9 +852,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   for (;;) {
     if (signal.aborted || !b.coordinator.bound(b) || b.blocked) return;
     try {
-      let registered: TelegramAccount[] = [];
-      try { registered = accounts.list().filter(account => account.role === "agent"); }
+      let all: TelegramAccount[] = [];
+      try { all = accounts.list(); }
       catch (error) { report(error); }
+      const registered = all.filter(account => account.role === "agent");
       const reservations = accounts.reservations();
       const locks = accounts.staleLocks();
       const ids = [...new Set([...registered.map(account => account.botId), ...reservations.map(r => r.botId),
@@ -868,7 +867,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           let value = "Attention required";
           try {
             const count = (account.needsAttention ? accounts.topics.disconnectSnapshot(botId) : accounts.topics.snapshot(botId)).links.length;
-            value = account.needsAttention ? "Verify token" : count + (count === 1 ? " topic" : " topics") + (here ? " · Here" : "");
+            value = account.needsAttention ? "Verify token" : (here ? "Here · " : "") + count + (count === 1 ? " topic" : " topics");
           } catch { /* Keep token repair available. */ }
           return { id: botId, rank: here ? 0 : 1, label: telegramBotLabel(account, true), value: "Shared · " + value + " ›" };
         }
@@ -878,16 +877,17 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         const condition = await accountCondition(botId, account, reservation, state, held);
         return { id: botId, label: account ? listLabel(account, registered) : "Bot " + botId,
           rank: state ? 0 : condition === "Available" ? 1 : 2,
-          value: (condition ?? (!state ? "Unknown" : !state.telegram.activatedAt ? "Finish setup" : state.telegram.active ? "Assigned here" : "Paused")) + " ›",
+          value: (account ? "Dedicated · " : "") + (condition ?? (!state ? "Unknown" : !state.telegram.activatedAt ? "Finish setup" : state.telegram.active ? "Assigned here" : "Paused")) + " ›",
           description: account && "@" + account.username };
       }));
       rows.sort((a, b) => a.rank - b.rank);
       const action = await choose("Pi Bots settings › Telegram · Changes apply immediately", [
-        ...rows, { id: "create", label: "Create bot", value: "Dedicated" },
-        { id: "create-shared", label: "Create shared bot", description: sharedDisclosure },
-        { id: "import", label: "Import bot", value: "Dedicated", description: "Register a bot using its token, then connect it to this session." },
-        { id: "import-shared", label: "Import shared bot", description: sharedDisclosure },
-        { id: "creation-accounts", label: "Bot creation accounts", value: "›", description: "Manage accounts used to create bots, not to send agent messages." },
+        ...rows, { id: "create", label: "Create bot", value: "›" },
+        { id: "import", label: "Import bot", value: "›", description: "Register a bot using its token." },
+        ...all.some(account => account.role === "manager") ? [{
+          id: "creation-accounts", label: "Bot creation accounts", value: "›",
+          description: "Manage accounts used to create bots, not to send agent messages.",
+        }] : [],
         ...locks.filter(l => l.name === "registry.lock" || l.name === "management.lock").map(l => ({
           id: l.name, label: l.name === "registry.lock" ? "Release registry lock" : "Release bot creation lock",
         })),
@@ -899,13 +899,27 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         if (selected?.mode === "shared") await sharedMenu(selected);
         else if (ids.includes(action)) await botMenu(action);
         else if (action === "creation-accounts") await creationAccounts();
-        else if (action.startsWith("create") || action.startsWith("import")) {
-          const mode = action.endsWith("-shared") ? "shared" : "dedicated";
-          const account = action.startsWith("create") ? await createBot(mode) : await importAccount("agent", undefined, undefined, mode);
+        else if (action === "create" || action === "import") {
+          const mode = await choose(action === "create" ? "Telegram › Create bot" : "Telegram › Import bot", [
+            { id: "dedicated", label: "Dedicated", description: "One session, private chats and groups." },
+            { id: "shared", label: "Shared", description: sharedDisclosure },
+          ]);
+          if (mode !== "dedicated" && mode !== "shared") continue;
+          let account: RegisteredTelegramAccount | undefined;
+          let existing = false;
+          try {
+            account = action === "create" ? await createBot(mode) : await importAccount("agent", undefined, undefined, mode);
+          } catch (error) {
+            if (!(error instanceof TelegramAlreadyRegistered)) throw error;
+            account = error.account;
+            existing = true;
+          }
           if (account) {
             selectedBot = account.botId;
-            if (account.mode === "shared") await sharedMenu(account, true);
-            else if (await useBot(account)) await botMenu(account.botId);
+            // Managed recovery can report an existing bot or a credential requiring repair.
+            existing ||= !!account.needsAttention || registered.some(bot => bot.botId === selectedBot);
+            if (account.mode === "shared") await sharedMenu(account, !existing);
+            else if (existing || await useBot(account)) await botMenu(account.botId);
           }
         } else {
           const lock = locks.find(l => l.name === action);

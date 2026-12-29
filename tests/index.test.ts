@@ -4053,7 +4053,7 @@ for (const accepted of [false, true]) test("managed Telegram creation: " + (acce
   await manager.close();
   const s = h.session("managed-onboarding");
   await s.start();
-  s.selections.push("Telegram", "Create bot");
+  s.selections.push("Telegram", "Create bot", "Dedicated");
   s.confirmations.push(accepted);
   await s.command("bot");
   assert.ok(s.telegramWaits[0].includes("https://t.me/newbot/Manager_bot/"));
@@ -4115,7 +4115,7 @@ test("reopening settings cancels pending Telegram pairing and releases its opera
   assert.ok(hasTelegram(saved) && !saved.telegram.active && !saved.telegram.activatedAt);
   assert.equal(accounts.reservation("710")?.sessionId, "pairing-reopen");
   assert.equal(s.values.get("telegram"), "Fixture · Finish setup ›");
-  assert.equal(s.values.get("710"), "Finish setup ›");
+  assert.equal(s.values.get("710"), "Dedicated · Finish setup ›");
   s.selections.push("Telegram", 0, "Finish setup");
   s.cancelTelegramWaits.push(true);
   await s.command("bot");
@@ -6643,8 +6643,8 @@ for (const interruption of [undefined, "owner", "runtime", "inbox"]) test("Teleg
     webhook = true;
     await connect();
     assert.ok(s.notifications.some(message => message.includes("webhook is active")));
-    assert.equal(s.values.get("710"), "Assigned here ›");
-    assert.equal(s.values.get("711"), "Available ›");
+    assert.equal(s.values.get("710"), "Dedicated · Assigned here ›");
+    assert.equal(s.values.get("711"), "Dedicated · Available ›");
     assert.deepEqual(accounts.bindingSnapshot("710"), original);
     assert.equal(signal.aborted, false);
     assert.equal(accounts.reservation("711"), undefined);

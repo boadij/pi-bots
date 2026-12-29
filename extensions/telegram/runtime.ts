@@ -642,7 +642,7 @@ async function verifyTelegramRun<T>(b: SessionRuntime, signal: AbortSignal, open
 
 async function verifyTopicClient(client: TelegramOperation["client"], botId: string, signal: AbortSignal) {
   const identity = await client.getMe(signal);
-  if (identity.botId !== botId || !identity.hasTopicsEnabled) throw new TelegramOwnershipError("Verify the bot identity and enable private topics in BotFather.");
+  if (identity.botId !== botId || !identity.hasTopicsEnabled) throw new TelegramOwnershipError("Verify the bot identity and enable Threaded Mode in BotFather.");
   if ((await client.getWebhookInfo(signal)).active) throw new TelegramOwnershipError("Telegram webhook is active; polling was not started.");
   return identity;
 }
@@ -1195,7 +1195,7 @@ function topicCreationFailure(error: unknown, submitted: boolean, username?: str
     }
     if (submitted && error.kind === "credential") return "Telegram rejected the credential. Verify the bot token before retrying.";
     if (submitted && error.kind === "conflict") return "Check bot ownership and webhook or receiver conflicts before retrying topic creation.";
-    if (submitted && error.kind === "rejected") return "Telegram rejected topic creation. Check private topics in BotFather and paired chat access before retrying.";
+    if (submitted && error.kind === "rejected") return "Telegram rejected topic creation. Check Threaded Mode in BotFather and paired chat access before retrying.";
   }
   return "Topic creation was not sent. Check local bot ownership and storage, then reopen settings and retry.";
 }
@@ -1701,7 +1701,7 @@ export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredT
   try { await client.setPrivateTopicSettings(!!managedSetup, signal); }
   catch (error) {
     if (!(error instanceof TelegramError) || !["invalid_request", "rejected"].includes(error.kind)) throw error;
-    b.ctx.ui.notify("Check private topics, sidebar and message-bearing callbacks in BotFather. Automatic settings were unavailable.", "warning");
+    b.ctx.ui.notify("Check Threaded Mode, sidebar and message-bearing callbacks in BotFather. Automatic settings were unavailable.", "warning");
   }
   await verifyTopicClient(client, botId, signal);
   if (managedSetup) {

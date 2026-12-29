@@ -4,7 +4,7 @@ import timers from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram/accounts.ts';
+import { createTelegramPairing, isTelegramPairingControl, TelegramAlreadyRegistered, TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { Github } from '../extensions/github/github.ts';
 import { Inbox } from '../extensions/core/inbox.ts';
 import { projectTelegramConfig, validTelegramBotConfiguration } from '../extensions/telegram/model.ts';
@@ -54,6 +54,47 @@ function fixture(t: TestContext, updates?: Updates) {
     activeWebhook: () => { webhook = true; }, rename: (next: string) => { name = next; } };
 }
 
+for (const action of ['create', 'import']) for (const mode of ['shared', 'dedicated']) {
+  test(`Telegram ${action} keeps ${mode} through token entry and redirects a duplicate to details`, async t => {
+    const f = fixture(t);
+    const prompts: string[] = [];
+    const b = {
+      id: 'session', file: 'session.jsonl', telegram: {},
+      coordinator: { registry: () => f.accounts, bound: () => true, agentDir: () => f.dir },
+      ctx: { ui: {
+        notify() {},
+        confirm(title: string) { prompts.push(title); return false; },
+        custom(build: (tui: unknown, theme: unknown, keys: unknown, done: (value: boolean) => void) => { handleInput(data: string): void }) {
+          let accepted = false;
+          const component = build({ terminal: { rows: 15 }, requestRender() {} }, { fg: (_: string, text: string) => text },
+            { matches: () => false }, (value: boolean) => { accepted = value; });
+          component.handleInput('\x1b[200~' + token + '\x1b[201~');
+          component.handleInput('\n');
+          return accepted;
+        },
+      } },
+    } as unknown as SessionRuntime;
+    const run = async (choice: string) => {
+      const choices = [action, choice, ...(action === 'create' ? ['manual'] : [])];
+      const menus: string[][] = [];
+      await telegramSettings(async (_ctx, _signal, _title, rows) => {
+        menus.push(rows.map(row => row.id));
+        return choices.shift();
+      }, b, new AbortController().signal);
+      return menus;
+    };
+    await run(mode);
+    const registration = f.accounts.list()[0];
+    assert.equal(registration.mode, mode);
+    assert.match(prompts[0], /PrimaryBot/);
+    prompts.length = 0;
+    const menus = await run(mode === 'shared' ? 'dedicated' : 'shared');
+    assert.equal(menus[action === 'create' ? 3 : 2][0], mode === 'shared' ? 'setup' : 'use');
+    assert.deepEqual(prompts, []);
+    assert.deepEqual(f.accounts.list(), [registration]);
+  });
+}
+
 test('managed creation offers a fallback on failure but not when permission is declined', async t => {
   const f = fixture(t);
   await f.accounts.importToken(managerToken, { role: 'manager' });
@@ -68,9 +109,10 @@ test('managed creation offers a fallback on failure but not when permission is d
     const menus: string[][] = [];
     await telegramSettings(async (_ctx, _signal, _title, rows) => {
       menus.push(rows.map(row => row.id));
-      return menus.length === 1 ? 'create' : undefined;
+      return menus.length === 1 ? 'create' : menus.length === 2 ? 'dedicated' : undefined;
     }, b, new AbortController().signal);
-    return menus[1];
+    assert.deepEqual(menus[1], ['dedicated', 'shared']);
+    return menus[2];
   };
   assert.ok((await create()).includes('create'));
   f.activeWebhook();
@@ -112,7 +154,13 @@ test('credentials are protected, redacted, verified, and replace only the same u
     rmSync(file);
     await f.accounts.importToken(token);
   }
-  await assert.rejects(f.accounts.importToken(token), /already registered/);
+  const before = f.accounts.list();
+  await assert.rejects(f.accounts.importToken('100:fixture_other', { mode: 'shared' }), error => {
+    assert.ok(error instanceof TelegramAlreadyRegistered);
+    assert.deepEqual(error.account, before.find(account => account.botId === '100'));
+    return true;
+  });
+  assert.deepEqual(f.accounts.list(), before);
   await assert.rejects(f.accounts.importToken(managerToken, { replaceBotId: '100' }), /same Telegram account/);
   assert.match(readFileSync(file, 'utf8'), /fixture_agent/);
 });

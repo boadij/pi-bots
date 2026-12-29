@@ -49,7 +49,7 @@ Use [the GitHub guide](docs/github.md) to address agents with labels and reactio
 ### Telegram
 
 1. Open a saved Pi session and run `/bot-telegram`.
-2. Select a saved bot or use **Create bot** / **Import bot** for dedicated use, including groups. For [one private topic per saved session](docs/telegram.md#shared-private-topics) with one Telegram account, use **Create shared bot** or **Import shared bot**. Review the Telegram Stars purchase fee before enabling topics.
+2. Select a saved bot or choose **Create bot** or **Import bot**, then **Dedicated** for one session including groups, or **Shared** for [one private topic per saved session](docs/telegram.md#shared-private-topics) with one Telegram account. Review the Telegram Stars purchase fee before enabling topics.
 3. If prompted, open the pairing link in Telegram, press Start and confirm the chat and sender in Pi. Message a dedicated bot directly. For a shared bot choose **Connect this session** and message it in that topic, not General.
 
 Use [the Telegram guide](docs/telegram.md) for groups, forwards, files and inline choices. Ordinary group messages require covered chats/topics and followed allowed senders. [Review disclosures before adding the bot to a group](docs/telegram.md#disclosure-and-individual-consent).
