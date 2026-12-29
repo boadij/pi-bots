@@ -908,7 +908,7 @@ export function observeTelegram<T extends TelegramConfig>(config: T, { chatId, s
 }
 
 // Derive a bounded participant view from admitted publications, not credentials or a second roster.
-export function telegramConversationSnapshot(state: TelegramState, chatId: string, usernames: readonly string[]) {
+export function telegramConversationSnapshot(state: TelegramState, chatId: string, usernames: readonly string[], currentUsername?: string) {
   const { config } = state.telegram;
   if (!state.telegram.active || !chatId.startsWith("-") || !Object.hasOwn(config.chats, chatId)) return;
   const chat = config.metadata?.chats[chatId];
@@ -934,7 +934,7 @@ export function telegramConversationSnapshot(state: TelegramState, chatId: strin
   }));
   const details = chat?.details;
   return { chatId, name: chat?.name, type: chat?.isForum ? "forum" : chat?.type,
-    receiver: { id: config.botId, username: config.metadata?.self?.username ?? receiver, membership: details?.selfStatus },
+    receiver: { id: config.botId, username: currentUsername ?? config.metadata?.self?.username ?? receiver, membership: details?.selfStatus },
     description: details?.description, memberCount: details?.memberCount,
     knownAdministrators: details?.administratorIds?.filter(id => id === config.botId || participants.has(id)),
     observedParticipants: [...participants.values()].sort((a, z) => a.id.localeCompare(z.id)),

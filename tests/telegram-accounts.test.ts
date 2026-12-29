@@ -132,13 +132,15 @@ for (const mode of ['shared', 'dedicated'] as const) {
     await run('100', 'refresh-profile', 'avatar');
     assert.deepEqual(f.calls, ['getMe']);
     assert.equal(prompts.length, 1);
-    assert.deepEqual(saved(), { ...before, name: 'Renamed', username: 'RenamedBot' });
+    const refreshed = { name: 'Renamed', username: 'RenamedBot',
+      ...(mode === 'dedicated' && { usernames: ['renamedbot', 'otherbot'] }) };
+    assert.deepEqual(saved(), { ...before, ...refreshed });
     decide = () => true;
     await run('100', 'shuffle-avatar');
     assert.deepEqual(f.calls, ['getMe', 'getMe', 'setMyProfilePhoto']);
     assert.match(prompts[1], /public picture for the whole bot.*random.*coarse environment/);
     const { avatarSetupPending: _pending, ...rest } = before;
-    assert.deepEqual(saved(), { ...rest, name: 'Renamed', username: 'RenamedBot' });
+    assert.deepEqual(saved(), { ...rest, ...refreshed });
     assert.equal(b.writer, undefined);
     assert.equal(b.state, undefined);
     assert.equal(f.accounts.reservation('100'), undefined);

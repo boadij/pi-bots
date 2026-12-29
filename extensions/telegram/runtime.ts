@@ -332,9 +332,10 @@ export function telegramProfileActions(b: SessionRuntime, botId: string) {
       const project = () => {
         if (stop.aborted || !profile.fence() || !owns()) throw new ConfigError("Telegram profile changed. Reopen settings.");
       };
-      await coordinator.serialized(() => projectTelegramIdentity(b, botId, identity, project));
-      coordinator.status(b);
       const run = b.telegram.run;
+      await coordinator.serialized(() => projectTelegramIdentity(b, botId,
+        !run?.topic && run?.operation?.identity.botId === botId && telegramLive(b, run) ? run.operation.identity : identity, project));
+      coordinator.status(b);
       if (run?.operation?.identity.botId === botId && !run.metadataRefresh) {
         // The details menu need not wait for optional reads.
         refreshTelegramProfile(b, run, { client: profile.client, identity }, stop);
@@ -543,7 +544,8 @@ export function refreshTelegramGroup(b: SessionRuntime, chatId: string) {
         const config = latest.telegram.config;
         const previous = config.metadata?.chats[chatId];
         if (!chat && !previous) return;
-        const snapshot = telegramConversationSnapshot(latest, chatId, operation.identity.usernames);
+        const identity = operation.identity;
+        const snapshot = telegramConversationSnapshot(latest, chatId, identity.usernames, identity.username);
         if (details.administratorIds) details.administratorIds = details.administratorIds.filter(id =>
           id === config.botId || snapshot?.observedParticipants.some(p => p.id === id)).sort().slice(0, 64);
         const { observedAt: priorAt, ...priorDetails } = previous?.details ?? {};
@@ -584,8 +586,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   if (update.kind === "callback") {
     if (!update.candidate) return;
     const { candidate, queryId, updateId, observedAt } = update;
-    callback = { ...candidate, queryId, updateId, observedAt,
-      context: { ...candidate.context, botUsername: operation.identity.username } };
+    callback = { ...candidate, queryId, updateId, observedAt };
     const { state, telegram: { run } } = b;
     // Only wait for the matching in-flight publication, never feedback or typing.
     // Admission resolves the registered origin again under serialization.
@@ -612,7 +613,8 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
   const admit = (outcome?: TelegramAcquisition) => b.coordinator.serialized(() => admissionAuthority(b, operation, async authority => {
     fence();
     const state = b.state;
-    if (!hasTelegram(state) || state.telegram.config.botId !== operation.identity.botId) throw new TelegramError("conflict");
+    const identity = operation.identity;
+    if (!hasTelegram(state) || state.telegram.config.botId !== identity.botId) throw new TelegramError("conflict");
     const saveAuthorization = async (config: TelegramConfig) => {
       if (!authority || !await commitTelegramPolicy(b, authority, { ...state, telegram: { ...state.telegram, config } })) throw new TelegramError("held");
       fence();
@@ -673,9 +675,9 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
         "message " + source.target.messageId + " at " + source.triggeredAt + ": " + result);
     };
     if (update.kind === "unsupported") {
-      const source = telegramMessageSource(operation.identity, update.message);
+      const source = telegramMessageSource(identity, update.message);
       observePeer(source, "unsupported publication");
-      if (source && source.addressing.kind !== "unaddressed" && matchesTelegramReception(source, state.telegram, operation.identity.usernames)) {
+      if (source && source.addressing.kind !== "unaddressed" && matchesTelegramReception(source, state.telegram, identity.usernames)) {
         const chat = source.target.chatId;
         const problems = b.telegram.unsupported ??= new Map();
         if ((problems.get(chat) ?? 0) < source.target.messageId) {
@@ -696,20 +698,21 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
     };
     try {
       if (update.kind === "callback") {
-        if (await b.inbox.acceptTelegramCallback(state, callback!, operation.identity.usernames, current) === "accepted") {
+        const input = { ...callback!, context: { ...callback!.context, botUsername: identity.username } };
+        if (await b.inbox.acceptTelegramCallback(state, input, identity.usernames, current) === "accepted") {
           b.coordinator.schedulePump(b);
         }
         return;
       }
       if (update.kind === "reaction") {
-        if (await b.inbox.acceptTelegramReaction(state, operation.identity.botId, {
-          ...update, context: { ...update.context, botUsername: operation.identity.username },
-        }, operation.identity.usernames) === "accepted") b.coordinator.schedulePump(b);
+        if (await b.inbox.acceptTelegramReaction(state, identity.botId, {
+          ...update, context: { ...update.context, botUsername: identity.username },
+        }, identity.usernames) === "accepted") b.coordinator.schedulePump(b);
         return;
       }
-      const legacy = telegramLegacyConversationControl(operation.identity, update.message);
+      const legacy = telegramLegacyConversationControl(identity, update.message);
       if (legacy !== undefined) {
-        const source = telegramMessageSource(operation.identity, update.message);
+        const source = telegramMessageSource(identity, update.message);
         // Retired opt-ins never grant access or start inference. Keep the existing
         // withdrawal promise: a verified, current withdrawal only narrows reception.
         if (source && !Object.hasOwn(state.messages, telegramEventId(source.target))) {
@@ -719,7 +722,7 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
             const since = policy?.senders?.[source.senderId];
             const continuous = policy?.withdrawalSince?.[source.senderId];
             if (policy && since && Date.parse(source.triggeredAt) >= Date.parse(continuous ?? since) &&
-                (continuous || matchesTelegramReception(source, state.telegram, operation.identity.usernames))) {
+                (continuous || matchesTelegramReception(source, state.telegram, identity.usernames))) {
               const config = { ...state.telegram.config, conversationReception: {
                 ...state.telegram.config.conversationReception,
                 [chatId]: updateConversationSenders(policy, Object.keys(policy.senders ?? {}).filter(id => id !== source.senderId), source.triggeredAt),
@@ -733,14 +736,14 @@ async function admitTelegram(b: SessionRuntime, operation: TelegramOperation, up
           return;
         }
       }
-      const message = normalizeTelegramMessage(operation.identity, update.message);
+      const message = normalizeTelegramMessage(identity, update.message);
       if (message) {
         const result = message.attachment && !outcome
-          ? await b.inbox.preflightTelegram(state, message, operation.identity.usernames)
-          : await b.inbox.acceptTelegram(state, message, operation.identity.usernames, update.message.topic, outcome, current);
+          ? await b.inbox.preflightTelegram(state, message, identity.usernames)
+          : await b.inbox.acceptTelegram(state, message, identity.usernames, update.message.topic, outcome, current);
         if (result === "eligible") return message;
         observePeer(message, result === "irrelevant" ?
-          telegramReceptionExclusion(message, state.telegram, operation.identity.usernames) ?? result : result);
+          telegramReceptionExclusion(message, state.telegram, identity.usernames) ?? result : result);
         if (result === "accepted") {
           b.coordinator.schedulePump(b);
           refreshTelegramGroup(b, message.target.chatId);
@@ -1202,8 +1205,9 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
     r.status === "delivered" && r.source.target.botId === state.telegram.config.botId && r.feedback !== undefined && r.feedback.status !== "applied");
   const cooldown = records.reduce((until, r) => r.feedback?.status === "attempted" && r.feedback.rateLimited
     ? Math.max(until, Date.parse(r.feedback.retryAt!)) : until, 0);
+  const { usernames } = operation.identity;
   const eligibleRecords = telegramFeedbackRecords(Object.values(state.messages)).filter(r => r.feedback?.status !== "applied" &&
-    r.source.attachment?.status !== "unavailable" && matchesTelegramDelivery(r, state.telegram, operation.identity.usernames));
+    r.source.attachment?.status !== "unavailable" && matchesTelegramDelivery(r, state.telegram, usernames));
   const due = (r: TelegramRecord) => r.feedback?.status === "queued" ? now : telegramFeedbackRetryAt(r.feedback, now) ?? Infinity;
   const earliest = eligibleRecords.reduce((at, r) => Math.min(at, due(r)), Infinity);
   if (!Number.isFinite(earliest)) return;
@@ -2110,8 +2114,11 @@ async function projectTokenReplacement(b: SessionRuntime, state: BoundTelegramSt
   try {
     await accounts.withAuthority(lock, async () => {
       await readOwnedTelegram(b, config.botId, check);
-      const telegram = { config: target.config, active: !target.activation.paused, activatedAt: target.activation.since,
-        policyRevision: target.revision };
+      // The rotation cutoff fences older work; it does not prove first activation.
+      // Also preserve the exact source's unfinished state with older journals.
+      const activatedAt = !target.activation.setupIncomplete && state.telegram.activatedAt ? target.activation.since : undefined;
+      const telegram = { config: target.config, policyRevision: target.revision,
+        ...(activatedAt ? { active: !target.activation.paused, activatedAt } : { active: false as const }) };
       if (!await coordinator.commit(b, { ...state, telegram }, check)) throw new ConfigError("Reopen to finish Telegram token replacement.");
     }, b.life.signal);
   } finally { await lock.close(); }

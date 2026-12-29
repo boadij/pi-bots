@@ -760,7 +760,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     }
     const name = telegramBotLabel(account, true);
     const scope = preview.count + " assigned · " + preview.eligible + " eligible · " + preview.exceptional +
-      " exceptions (" + preview.provisional + " unfinished) · " + preview.paused + " paused.";
+      " exceptions (" + preview.provisional + " unfinished) · " + preview.paused + " paused" +
+      (preview.setupIncomplete ? " · 1 setup incomplete." : ".");
     const operations = preview.pendingTopics + " pending topic attempts · " + preview.pendingRenames + " pending renames.";
     if (preview.blockers.length) throw new ConfigError(scope + " " + operations + " " + preview.blockers.join(" "));
     if ((preview.pending || repairMode) && (preview.runtimeLock || preview.avatarLock)) {

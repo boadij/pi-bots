@@ -7,18 +7,19 @@ import { validTelegramBotConfiguration, type TelegramBotConfiguration } from './
 import { validateTopics, type TopicState } from './topics.ts';
 
 export type TokenActivation = {
-  source: BotOwner; assignmentId: string; paused: boolean; since: string; projectionAssignmentId?: string;
+  source: BotOwner; assignmentId: string; paused: boolean; since: string; projectionAssignmentId?: string; setupIncomplete?: true;
 };
 type Files = { reservation?: BotOwner; configuration?: TelegramBotConfiguration; topics?: TopicState };
 export type TokenJournal = {
   botId: string; mode: TelegramMode; sourceGeneration: string; targetGeneration: string;
   source: Files; since: string; revision: string; assignments: Record<string, string>;
-  paused?: boolean; installed?: true; projectionAssignmentId?: string;
+  paused?: boolean; installed?: true; projectionAssignmentId?: string; setupIncomplete?: true;
 };
 
-export function startToken(botId: string, mode: TelegramMode, generation: string, source: Files, paused?: boolean, projectionAssignmentId?: string): TokenJournal {
+export function startToken(botId: string, mode: TelegramMode, generation: string, source: Files,
+  paused?: boolean, projectionAssignmentId?: string, setupIncomplete?: true): TokenJournal {
   const assignments = Object.fromEntries(owners(source).map(id => [id, randomUUID()]));
-  return { botId, mode, sourceGeneration: generation, targetGeneration: randomUUID(), source, paused, projectionAssignmentId,
+  return { botId, mode, sourceGeneration: generation, targetGeneration: randomUUID(), source, paused, projectionAssignmentId, setupIncomplete,
     since: new Date().toISOString(), revision: randomUUID(), assignments };
 }
 
@@ -29,25 +30,26 @@ function owners(source: Files) {
 
 export function tokenActivation(value: unknown): TokenActivation | undefined {
   if (value === undefined) return;
-  if (!object(value) || !onlyKeys(value, 'source', 'assignmentId', 'paused', 'since', 'projectionAssignmentId') ||
-    !object(value.source) || !nonce(value.assignmentId) || typeof value.paused !== 'boolean' || typeof value.since !== 'string' || !timestamp(value.since)) throw storageError();
+  if (!object(value) || !onlyKeys(value, 'source', 'assignmentId', 'paused', 'since', 'projectionAssignmentId', 'setupIncomplete') ||
+    !object(value.source) || !nonce(value.assignmentId) || typeof value.paused !== 'boolean' ||
+    (value.setupIncomplete !== undefined && (value.setupIncomplete !== true || !value.paused)) || typeof value.since !== 'string' || !timestamp(value.since)) throw storageError();
   const source = ownerOf(value.source);
   if (!source.sessionFile || source.assignmentId === value.assignmentId) throw storageError();
   const projection = value.projectionAssignmentId;
   if (projection !== undefined && (!nonce(projection) || projection === source.assignmentId || projection === value.assignmentId)) throw storageError();
   return { source, assignmentId: value.assignmentId, paused: value.paused, since: value.since,
-    ...(projection && { projectionAssignmentId: projection }) };
+    ...(projection && { projectionAssignmentId: projection }), ...(value.setupIncomplete && { setupIncomplete: true }) };
 }
 
 export function readTokenJournal(value: unknown, checksum: unknown, botId: string, mode: TelegramMode, generation: string): TokenJournal {
   if (!object(value) || !onlyKeys(value, 'botId', 'mode', 'sourceGeneration', 'targetGeneration', 'source',
-    'since', 'revision', 'assignments', 'paused', 'installed', 'projectionAssignmentId') || fingerprint(value) !== checksum ||
+    'since', 'revision', 'assignments', 'paused', 'installed', 'projectionAssignmentId', 'setupIncomplete') || fingerprint(value) !== checksum ||
     value.botId !== botId || value.mode !== mode || !nonce(value.sourceGeneration) || !nonce(value.targetGeneration) ||
     value.sourceGeneration === value.targetGeneration || generation !== (value.installed ? value.targetGeneration : value.sourceGeneration) ||
     (value.installed !== undefined && value.installed !== true) || !timestamp(value.since) || !nonce(value.revision) ||
     !object(value.source) || !onlyKeys(value.source, 'reservation', 'configuration', 'topics') || !object(value.assignments)) throw storageError();
   const journal = value as TokenJournal;
-  const { source, assignments, paused, projectionAssignmentId } = journal;
+  const { source, assignments, paused, projectionAssignmentId, setupIncomplete } = journal;
   if (source.topics !== undefined) validateTopics(source.topics, botId);
   if (source.configuration !== undefined &&
       (!validTelegramBotConfiguration(source.configuration) || source.configuration.policy.botId !== botId)) throw storageError();
@@ -56,6 +58,7 @@ export function readTokenJournal(value: unknown, checksum: unknown, botId: strin
   if ((mode === 'shared' && (!source.topics || source.reservation)) ||
       (mode === 'dedicated' && source.topics?.links.some(l => l.assignment)) ||
       (!source.reservation && paused !== undefined) ||
+      (setupIncomplete !== undefined && (setupIncomplete !== true || !source.reservation || !paused)) ||
       (projectionAssignmentId !== undefined && (!source.reservation || !nonce(projectionAssignmentId) ||
         projectionAssignmentId === source.reservation.assignmentId)) || source.topics?.attempts.some(a => a.status === 'pending') ||
       source.topics?.links.some(l => l.assignment?.provisional)) throw storageError();
@@ -74,7 +77,8 @@ export function tokenTarget(journal: TokenJournal) {
     const owner = files.reservation;
     const assignmentId = assignments[owner.assignmentId];
     activation = { source: { ...owner }, assignmentId, paused: paused!, since,
-      ...(journal.projectionAssignmentId && { projectionAssignmentId: journal.projectionAssignmentId }) };
+      ...(journal.projectionAssignmentId && { projectionAssignmentId: journal.projectionAssignmentId }),
+      ...(journal.setupIncomplete && { setupIncomplete: true }) };
     owner.assignmentId = assignmentId;
     const { uploadGrant, ...policy } = files.configuration!.policy;
     files.configuration = { revision, policy: { ...policy, assignmentFenced: true,

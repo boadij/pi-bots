@@ -636,6 +636,11 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
   const tg = b.state?.telegram?.config.assignmentId === b.telegram.movedAssignment ? undefined : b.state?.telegram;
   const dc = b.state?.discord;
   const sl = b.state?.slack;
+  const operation = b.telegram.run?.operation;
+  const identity = tg && operation?.fence() ? operation.identity : undefined;
+  const profile = tg?.config.metadata?.self;
+  const currentProfile = identity && tg && !tg.config.privateTopicId && identity.botId === tg.config.botId
+    ? { ...profile, name: identity.name, username: identity.username, usernames: [...identity.usernames].sort() } : profile;
   const config = [
     ...(gh ? [{
       platform: "GitHub", handle: gh.config.handle, account: gh.account.login,
@@ -648,7 +653,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
     }] : []),
     ...(tg ? [{
       platform: "Telegram", botId: tg.config.botId,
-      profile: tg.config.metadata?.self, operatorId: tg.config.operatorId,
+      profile: currentProfile, operatorId: tg.config.operatorId,
       destinations: telegramDestinations(tg.config), authorizedSenders: Object.keys(tg.config.senders).sort().map(id => ({
         id, name: tg.config.metadata?.senders[id]?.name, username: tg.config.metadata?.senders[id]?.username,
       })),
@@ -682,7 +687,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
   const relevant = (matchesTrigger && groupRecords.find(matchesTrigger)) || groupRecords.at(-1);
   const chatId = relevant && isTelegramRecord(relevant) ? relevant.source.target.chatId : undefined;
   const conversation = chatId && hasTelegram(b.state) ? telegramConversationSnapshot(b.state, chatId,
-    b.telegram.run?.operation?.identity.usernames ?? []) : undefined;
+    identity?.usernames ?? [], currentProfile?.username) : undefined;
   if (chatId) b.coordinator.refreshTelegramGroup(b, chatId);
   const data = JSON.stringify(config.length ? { bindings: config, ...(conversation ? { telegramConversation: conversation } : {}) } : { binding: "not configured or unavailable" })
     .replaceAll("<", "\\u003c").replaceAll(">", "\\u003e").replaceAll("&", "\\u0026");

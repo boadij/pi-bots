@@ -69,7 +69,7 @@ const feedbackTransport: FeedbackTransport = {
 
 async function harness(t: TestContext, scan: Scan = async () => noMessages, identity: (login?: string) => Promise<typeof account> = async () => account, credential = () => "initial",
   reactionPages?: Github["reactionPages"], feedback: FeedbackTransport = feedbackTransport,
-  replyTransport?: Pick<Github, "resolveReply" | "publishReply">, telegramFetch?: typeof fetch) {
+  replyTransport?: Pick<Github, "resolveReply" | "publishReply">, telegramFetch?: typeof fetch, profileDir?: string) {
   const dir = await mkdtemp(join(tmpdir(), "pi-bots-index-"));
   type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
   const handlers = new Map<string, Handler>();
@@ -116,7 +116,7 @@ async function harness(t: TestContext, scan: Scan = async () => noMessages, iden
     run?: (draft: SettingsDraft) => Promise<string | undefined>, switchBot?: () => Promise<boolean>) => Promise<void>;
   const settings = new Map<ExtensionContext, { edits: SettingsScript[]; values: Map<string, string | undefined>;
     choose: (title: string) => string | number | undefined }>();
-  registerBot(api, () => dir, () => github, async (ctx, draft, { save, remove, lifecycle, switchBot }) => {
+  registerBot(api, () => profileDir ?? dir, () => github, async (ctx, draft, { save, remove, lifecycle, switchBot }) => {
     await settings.get(ctx)?.edits.shift()?.(draft, save, remove, lifecycle?.run, switchBot);
   }, telegramFetch, async (ctx, _signal, title, rows) => {
     const fixture = settings.get(ctx);
@@ -3965,8 +3965,8 @@ for (const differentAccount of [true, false]) {
   });
 }
 
-function telegramHarness(t: TestContext, fakeFetch: typeof fetch) {
-  return harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch);
+function telegramHarness(t: TestContext, fakeFetch: typeof fetch, profileDir?: string) {
+  return harness(t, async () => assert.fail("No GitHub scan"), undefined, undefined, undefined, undefined, undefined, fakeFetch, profileDir);
 }
 
 const telegramToken = "710:synthetic_telegram_token";
@@ -3978,7 +3978,7 @@ const forum = { id: -1001, type: "supergroup", title: "Pi Bots", is_forum: true 
 const telegramOk = (result: unknown) => Response.json({ ok: true, result });
 
 function telegramFixture(handle: (method: string, body: Record<string, unknown>, signal: AbortSignal) => Response | Promise<Response>, webhook: () => Response | Promise<Response> = () => telegramOk({ url: "" }),
-  profile?: (method: string, body: Record<string, unknown>) => Response | Promise<Response>): typeof fetch {
+  profile?: (method: string, body: Record<string, unknown>) => Response | Promise<Response>, getMe = () => telegramBot): typeof fetch {
   return async (input, init) => {
     const url = new URL(String(input));
     assert.equal(url.origin, "https://api.telegram.org");
@@ -3988,7 +3988,7 @@ function telegramFixture(handle: (method: string, body: Record<string, unknown>,
     }
     assert.equal(url.pathname.split("/")[1], "bot" + telegramToken);
     const method = url.pathname.split("/")[2];
-    if (method === "getMe") return telegramOk(telegramBot);
+    if (method === "getMe") return telegramOk(getMe());
     if (method === "getWebhookInfo") return webhook();
     if (method === "getMyDescription") return telegramOk({ description: "" });
     if (method === "getMyShortDescription") return telegramOk({ short_description: "" });
@@ -4087,18 +4087,41 @@ for (const accepted of [false, true]) test("managed Telegram creation: " + (acce
   await s.command("bot-stop");
 });
 
-test("reopening settings cancels pending Telegram pairing and releases its operation lock", async t => {
+for (const paused of [false, true]) test("cold repeated Dedicated token replacement preserves " +
+  (paused ? "a real pause" : "interrupted pairing"), { timeout: 15_000 }, async t => {
   let polling = false;
-  const fakeFetch = telegramFixture(async (method, _body, signal) => {
+  let finishPairing = false;
+  let acknowledged = false;
+  let currentToken = telegramToken;
+  const requests: string[] = [];
+  const fixture = telegramFixture(async (method, body, signal) => {
     assert.equal(method, "getUpdates");
+    if (body.offset !== undefined) { acknowledged = true; return telegramOk([]); }
+    if (finishPairing) {
+      finishPairing = false;
+      const link = s.telegramWaits.at(-1)?.match(/https:\/\/t\.me\/\S+/)?.[0];
+      assert.ok(link);
+      const challenge = new URL(link).searchParams.get("start");
+      return telegramOk([{ update_id: 1, message: { chat: privateChat, message_id: 1, from: telegramHuman,
+        date: Math.ceil(Date.now() / 1000) + 1, text: "/start " + challenge,
+        entities: [{ type: "bot_command", offset: 0, length: 6 }] } }]);
+    }
     polling = true;
     try { return await untilAborted(signal); }
     finally { polling = false; }
   });
+  const fakeFetch: typeof fetch = (input, init) => {
+    const url = new URL(String(input));
+    const token = url.pathname.split("/")[1].slice(3);
+    requests.push(token);
+    assert.equal(token, currentToken, "revoked credentials cannot be verified");
+    return fixture(url.href.replace("bot" + token + "/", "bot" + telegramToken + "/"), init);
+  };
   const h = await telegramHarness(t, fakeFetch);
   const accounts = new TelegramAccounts(h.dir, fakeFetch);
   await accounts.importToken(telegramToken);
-  const s = h.session("pairing-reopen");
+  let s = h.session("pairing-reopen");
+  await writeFile(s.file, JSON.stringify({ type: "session", id: "pairing-reopen" }) + "\n");
   await s.start();
   s.selections.push("Telegram", 0, "Connect bot");
   const pending = s.command("bot");
@@ -4121,10 +4144,204 @@ test("reopening settings cancels pending Telegram pairing and releases its opera
   await s.command("bot");
   assert.equal(s.telegramWaits.length, 2);
   assert.deepEqual(await s.inbox.peekState(), saved);
+  const finish = async () => {
+    finishPairing = true;
+    acknowledged = false;
+    s.selections.push("Telegram", 0, "Finish setup");
+    await s.command("bot");
+    assert.ok(acknowledged, "first activation must persist pairing before acknowledging it");
+    const state = await s.inbox.peekState();
+    assert.ok(hasTelegram(state) && state.telegram.active && state.telegram.activatedAt);
+    assert.equal(state.telegram.config.operatorId, "42");
+    assert.equal(state.telegram.config.activityChatId, "42");
+    assert.equal(state.telegram.config.chats["42"], state.telegram.activatedAt);
+    assert.equal(state.telegram.config.senders["42"], state.telegram.activatedAt);
+    return state.telegram;
+  };
+  if (paused) {
+    await finish();
+    s.selections.push("Telegram", 0, "Pause bot");
+    await s.command("bot");
+  }
+  await s.shutdown();
+  const prior = await s.inbox.peekState();
+  assert.ok(hasTelegram(prior) && !prior.telegram.active);
+  assert.equal(!!prior.telegram.activatedAt, paused);
+  requests.length = 0;
+  let cutover: string | undefined;
+  for (const token of ["710:replacement", "710:second_replacement"]) {
+    currentToken = token;
+    const calls = requests.length;
+    const preview = await accounts.tokenSnapshot("710");
+    assert.equal(preview.eligible, 1);
+    assert.equal(preview.paused, Number(paused));
+    assert.equal(preview.setupIncomplete, !paused);
+    assert.deepEqual(preview.blockers, []);
+    assert.equal(requests.length, calls, "preview is offline");
+    assert.equal((await accounts.replaceToken(preview, token)).pending, false);
+    assert.deepEqual(requests.slice(calls), [token, token]);
+    assert.deepEqual(await s.inbox.peekState(), prior, "rotation cannot project an offline owner's inbox");
+    const activation = accounts.bindingSnapshot("710").tokenActivation;
+    assert.ok(activation);
+    assert.equal(!!activation.setupIncomplete, !paused);
+    assert.equal(activation.projectionAssignmentId ?? activation.source.assignmentId, prior.telegram.config.assignmentId);
+    cutover = activation.since;
+  }
+
+  s = h.session("pairing-reopen");
+  const calls = requests.length;
+  await s.start();
+  const cold = await s.inbox.peekState();
+  assert.ok(hasTelegram(cold) && !cold.telegram.active);
+  assert.notEqual(cold.telegram.config.assignmentId, prior.telegram.config.assignmentId);
+  assert.equal(cold.telegram.config.assignmentId, accounts.reservation("710")?.assignmentId);
+  assert.equal(cold.telegram.activatedAt, paused ? cutover : undefined);
+  assert.equal(requests.length, calls, "cold projection does not verify tokens or start polling");
+  s.selections.push("Telegram", 0);
+  await s.command("bot");
+  assert.equal(s.values.get("710"), paused ? "Dedicated · Paused ›" : "Dedicated · Finish setup ›");
+  if (paused) {
+    await s.resumeProvider("telegram");
+    const resumed = await s.inbox.peekState();
+    assert.ok(hasTelegram(resumed) && resumed.telegram.active);
+    assert.equal(resumed.telegram.activatedAt, cutover, "resume is not first activation");
+  } else {
+    assert.deepEqual(cold.telegram.config.chats, {});
+    assert.deepEqual(cold.telegram.config.senders, {});
+    const activated = await finish();
+    assert.ok(Date.parse(activated.activatedAt!) >= Date.parse(cutover!));
+    assert.equal(activated.config.assignmentId, cold.telegram.config.assignmentId);
+  }
+  await s.command("bot-stop");
   await rm(join(h.dir, "pi-bots", "telegram", "account-710"));
   s.selections.push("Telegram");
   await s.command("bot");
   assert.equal(s.values.get("710"), "Token missing ›");
+});
+
+test("verified Telegram profile refresh replaces live Dedicated addresses from either trusted session", { timeout: 15_000 }, async t => {
+  const polls = [gate<unknown[]>(), gate<unknown[]>(), gate<unknown[]>()];
+  const waiting = [gate<void>(), gate<void>(), gate<void>()];
+  const ack = [gate<void>(), gate<void>(), gate<void>()];
+  let step = 0;
+  let getMeCalls = 0;
+  let inflight = 0;
+  let profile = { ...telegramBot, active_usernames: ["Retained_bot", "Expired_bot"] };
+  const chat = { id: -22, type: "group", title: "Pi Bots" };
+  const now = () => Math.ceil(Date.now() / 1000) + 1;
+  const batch = (first: number, ...tokens: string[]) => tokens.map((token, i) => ({
+    update_id: first + i, message: { chat, from: telegramHuman, date: now(), message_id: first + i,
+      text: token + " inspect", entities: [{ type: token.startsWith("/") ? "bot_command" : "mention", offset: 0, length: token.length }] },
+  }));
+  const reactions: unknown[] = [];
+  const fakeFetch = telegramFixture(async (method, body, signal) => {
+    if (method === "setMessageReaction") { reactions.push(body.message_id); return telegramOk(true); }
+    assert.equal(method, "getUpdates");
+    assert.equal(++inflight, 1);
+    try {
+      if (step === 0) {
+        step++;
+        const link = owner.telegramWaits.at(-1)?.match(/https:\/\/t\.me\/\S+/)?.[0];
+        assert.ok(link);
+        const challenge = new URL(link).searchParams.get("start");
+        return telegramOk([{ update_id: 1, message: { chat: privateChat, message_id: 1, from: telegramHuman,
+          date: now(), text: "/start " + challenge, entities: [{ type: "bot_command", offset: 0, length: 6 }] } }]);
+      }
+      if (body.offset === 2) return telegramOk([]);
+      if (step === 1) {
+        step++;
+        return telegramOk([{ update_id: 2, my_chat_member: { chat, from: telegramHuman, date: now(),
+          old_chat_member: { user: telegramBot, status: "left" }, new_chat_member: { user: telegramBot, status: "member" } } }]);
+      }
+      const acknowledged = [13, 24, 35].indexOf(Number(body.offset));
+      if (acknowledged >= 0) ack[acknowledged].release();
+      const next = step - 2;
+      if (next >= polls.length) return await untilAborted(signal);
+      step++;
+      waiting[next].release();
+      return telegramOk(await Promise.race([polls[next].promise, untilAborted(signal)]));
+    } finally { inflight--; }
+  }, undefined, undefined, () => { getMeCalls++; return profile; });
+  const h = await telegramHarness(t, fakeFetch);
+  const accounts = new TelegramAccounts(h.dir, fakeFetch);
+  await accounts.importToken(telegramToken);
+  const owner = h.session("address-owner");
+  await owner.start();
+  owner.setIdle(false);
+  owner.selections.push("Telegram", 0, "Connect bot");
+  await owner.command("bot");
+  await waiting[0].promise;
+  owner.selections.push("Telegram", 0, "Connected chats", "Pi Bots", "Group message scope", "Direct requests only");
+  await owner.command("bot");
+  assert.equal((await owner.inbox.peekState())?.telegram?.config.conversationReception?.["-22"], undefined);
+  const verifiedAtStartup = getMeCalls;
+  const lock = accounts.staleLocks().find(item => item.name === "runtime-710");
+  assert.ok(lock);
+  const reservation = accounts.reservation("710");
+
+  const persistReceipt = async (delivery: (typeof h.sent)[number]) => {
+    const entry = delivery.message ? customEntry(delivery.text, "pi-bots-telegram") : userEntry(delivery.text);
+    owner.entries.push(entry);
+    await appendFile(owner.file, JSON.stringify(entry) + "\n");
+    await owner.settled();
+  };
+  polls[0].release(batch(10, "@Review_bot", "/go@Retained_bot", "@Expired_bot"));
+  await ack[0].promise;
+  await waiting[1].promise;
+  const old = await owner.inbox.peekState();
+  assert.deepEqual(Object.keys(old!.messages), ["telegram:710:-22:10", "telegram:710:-22:11", "telegram:710:-22:12"]);
+  owner.setIdle(true);
+  await owner.settled();
+  const oldDelivery = await waitFor(() => h.sent[0]);
+  assert.match(oldDelivery.text, /Message ID: 10/);
+  owner.setIdle(false);
+
+  profile = { ...profile, username: "Latest_bot", active_usernames: ["Retained_bot", "Added_bot"] };
+  owner.selections.push("Telegram", 0, "Refresh profile");
+  await owner.command("bot");
+  assert.ok(owner.notifications.includes("Telegram profile verified."));
+  polls[1].release(batch(20, "@Latest_bot", "/go@Added_bot", "@Review_bot", "/go@Expired_bot"));
+  await ack[1].promise;
+  await waiting[2].promise;
+  assert.deepEqual(Object.keys((await owner.inbox.peekState())!.messages), ["telegram:710:-22:10", "telegram:710:-22:11", "telegram:710:-22:12",
+    "telegram:710:-22:20", "telegram:710:-22:21"]);
+
+  const sibling = (await telegramHarness(t, fakeFetch, h.dir)).session("address-sibling");
+  await sibling.start();
+  profile = { ...profile, active_usernames: ["Retained_bot", "Third_bot"] };
+  const beforeForeignRefresh = await owner.inbox.peekState();
+  sibling.selections.push("Telegram", 0, "Refresh profile");
+  await sibling.command("bot");
+  assert.ok(sibling.notifications.includes("Telegram profile verified."));
+  assert.deepEqual(await owner.inbox.peekState(), beforeForeignRefresh, "foreign refresh cannot write the owner inbox");
+  assert.deepEqual(accounts.staleLocks().find(item => item.name === "runtime-710"), lock);
+  assert.deepEqual(accounts.reservation("710"), reservation);
+  assert.equal(getMeCalls, verifiedAtStartup + 2);
+
+  polls[2].release(batch(30, "@Third_bot", "/go@Latest_bot", "@Added_bot", "/go@Review_bot", "@Expired_bot"));
+  await ack[2].promise;
+  const after = await owner.inbox.peekState();
+  assert.deepEqual(Object.keys(after!.messages), ["telegram:710:-22:10", "telegram:710:-22:11", "telegram:710:-22:12",
+    "telegram:710:-22:20", "telegram:710:-22:21", "telegram:710:-22:30", "telegram:710:-22:31"]);
+  assert.match(String((await owner.promptContext()).message?.content), /"usernames":\["latest_bot","retained_bot","third_bot"\]/);
+  assert.match(String((await owner.promptContext()).message?.content), /"receiver":\{"id":"710","username":"Latest_bot"/);
+  await persistReceipt(oldDelivery);
+  await waitFor(async () => (await owner.observeState())?.messages["telegram:710:-22:10"].status === "delivered");
+  owner.setIdle(true);
+  await owner.settled();
+  const delivered = await waitFor(() => h.sent[1]);
+  assert.match(delivered.text, /Receiving bot: @Review_bot/, "accepted context is historical");
+  assert.match(delivered.text, /Message ID: 11/);
+  owner.setIdle(false);
+  await persistReceipt(delivered);
+  await waitFor(() => reactions.includes(11));
+  assert.deepEqual(reactions, [11], "delivery proof for a stale alias does not authorize feedback");
+  owner.setIdle(true);
+  await owner.settled();
+  assert.match((await waitFor(() => h.sent[2])).text, /Receiving bot: @Latest_bot/);
+  assert.equal((await owner.inbox.peekState())!.messages["telegram:710:-22:12"].status, "pending");
+  assert.equal((await owner.inbox.peekState())!.messages["telegram:710:-22:21"].status, "pending");
+  await owner.shutdown();
 });
 
 test("Telegram settings pair and activate, admit while busy, publish one exact topic reply, settle and remove", async t => {

@@ -38,7 +38,7 @@ export type TelegramPolicyAuthority = {
   read(): TelegramBotConfiguration;
   save(expectedRevision: string, next: TelegramBotPolicy): TelegramBotConfiguration;
 };
-type Credential = TelegramAccount & { conversion?: Conversion; transition?: ModeJournal; rotation?: TokenJournal; tokenActivation?: TokenActivation; mode: TelegramMode; registrationId?: string; avatarSetupPending?: true; policyInitialized?: true; token: string; generation: string; managedBy?: string; managedUpdateId?: number };
+type Credential = TelegramAccount & { usernames?: readonly string[]; conversion?: Conversion; transition?: ModeJournal; rotation?: TokenJournal; tokenActivation?: TokenActivation; mode: TelegramMode; registrationId?: string; avatarSetupPending?: true; policyInitialized?: true; token: string; generation: string; managedBy?: string; managedUpdateId?: number };
 export type TelegramOperation = {
   readonly identity: TelegramIdentity;
   readonly client: TelegramClient;
@@ -271,7 +271,7 @@ export class TelegramAccounts {
         for (const write of writes) write();
         const shared = target.mode === 'shared';
         this.#writeCredential({ ...account, mode: target.mode, generation: targetGeneration,
-          registrationId: shared ? target.files.topics.registrationId : undefined, conversion: target.conversion,
+          registrationId: shared ? target.files.topics.registrationId : undefined, conversion: target.conversion, usernames: undefined,
           policyInitialized: shared ? undefined : true, avatarSetupPending: undefined, tokenActivation: undefined, transition: undefined });
       }),
     };
@@ -297,6 +297,7 @@ export class TelegramAccounts {
     const blockers = new Set<string>();
     let dedicatedPaused = rotation?.paused ?? transition?.pending.paused;
     let projectionAssignmentId = rotation?.projectionAssignmentId;
+    let setupIncomplete = rotation?.setupIncomplete;
     const exceptional = new Set(assignments.filter(link => link.assignment!.provisional).map(link => link.sessionId));
     if (!transition) {
       if (provisional) blockers.add('Save and promote unfinished sessions, or retire them in Sessions.');
@@ -327,12 +328,17 @@ export class TelegramAccounts {
           blockers.add('Open the exact saved dedicated session to finish setup, or disconnect it in Sessions.');
         } else {
           const paused = projected ? !binding.active : prior!.paused;
+          // Keep the durable inactive flag for both states, but do not
+          // count or project an exact never-activated source as paused.
+          const unfinished = paused && !binding.activatedAt ? true : undefined;
           const projection = projected ? undefined : priorProjection;
-          if (rotation && (paused !== rotation.paused || projection !== rotation.projectionAssignmentId)) {
+          if (rotation && (paused !== rotation.paused || projection !== rotation.projectionAssignmentId ||
+              (rotation.setupIncomplete && !unfinished))) {
             exceptional.add(owner.sessionId);
             blockers.add('Dedicated projection changed after fencing. Remove the frozen registration if it cannot be restored.');
           } else {
             dedicatedPaused = paused;
+            setupIncomplete = unfinished;
             projectionAssignmentId = projection;
           }
         }
@@ -343,15 +349,16 @@ export class TelegramAccounts {
     const snapshot = {
       botId, mode, generation, count, eligible: transition ? 0 : count - exceptional.size,
       exceptional: transition ? count : exceptional.size,
-      provisional, paused: assignments.filter(link => link.assignment!.paused).length + Number(!!source.reservation && dedicatedPaused === true),
+      provisional, paused: assignments.filter(link => link.assignment!.paused).length + Number(!!source.reservation && dedicatedPaused === true && !setupIncomplete),
+      setupIncomplete: !!setupIncomplete,
       pendingTopics, pendingRenames, modeAttempt: transition?.pending.attemptId,
       modeSubmitted: transition?.pending.submitted, modeCommitting: transition?.pending.committing,
       pending: !!rotation, installed: !!rotation?.installed, blockers: [...blockers],
       scope: fingerprint({ reservation: source.reservation, configuration, topics: source.topics &&
         { ...source.topics, links: source.topics.links.map(({ title: _title, observedEdit: _observedEdit, managed: _managed, ...link }) => link) },
-        transition, rotation, dedicatedPaused, projectionAssignmentId, attention: account.needsAttention, managed: account.managedUpdateId }),
+        transition, rotation, dedicatedPaused, setupIncomplete, projectionAssignmentId, attention: account.needsAttention, managed: account.managedUpdateId }),
     };
-    return { account, source, dedicatedPaused, projectionAssignmentId, snapshot };
+    return { account, source, dedicatedPaused, projectionAssignmentId, setupIncomplete, snapshot };
   }
 
   /** Read-only administrative preview. No credential, inbox payload or routing grant leaves the registry. */
@@ -388,10 +395,11 @@ export class TelegramAccounts {
         (!previous.account.conversion || identity.hasTopicsEnabled === false), 'Verify Threaded Mode is off in BotFather.');
     }
     return this.#store.mutateRuntime(async () => {
-      const { account, source, dedicatedPaused, projectionAssignmentId } = await read();
+      const { account, source, dedicatedPaused, projectionAssignmentId, setupIncomplete } = await read();
       signal?.throwIfAborted();
       requireMode(sameCredential(account, previous.account));
-      const updated = { ...account, username: identity.username, name: identity.name, needsAttention: undefined };
+      const updated = { ...account, username: identity.username, name: identity.name,
+        usernames: account.mode === 'dedicated' ? identity.usernames : undefined, needsAttention: undefined };
       const result = (credential: Credential) => ({ pending: !!credential.rotation, account: publicAccount(credential) });
       const held = () => this.#store.lockInfo('runtime-' + botId) || this.#store.lockInfo('avatar-' + botId);
       if (account.transition) {
@@ -411,7 +419,7 @@ export class TelegramAccounts {
       requireMode(account.rotation?.installed || token !== account.token, 'Enter the new Telegram token, not the previous credential.');
       let rotation = account.rotation;
       if (!rotation) {
-        rotation = startToken(botId, account.mode, account.generation, source, dedicatedPaused, projectionAssignmentId);
+        rotation = startToken(botId, account.mode, account.generation, source, dedicatedPaused, projectionAssignmentId, setupIncomplete);
         tokenWrites(this.#store, rotation);
         this.#writeCredential({ ...account, rotation });
       }
@@ -465,7 +473,7 @@ export class TelegramAccounts {
     if (!value.transition && !value.rotation && Buffer.byteLength(JSON.stringify(value)) > 65536) throw storageError();
     const mode = value.mode === undefined ? 'dedicated' : value.mode;
     if (mode !== 'dedicated' && mode !== 'shared') throw storageError();
-    const { registrationId, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending, name } = value;
+    const { registrationId, generation, role, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending, name, usernames } = value;
     if (value.transition !== undefined && value.rotation !== undefined) throw storageError();
     const changing = value.transition !== undefined || value.rotation !== undefined;
     const token = changing ? value.transitionToken : mode === 'shared' ? value.sharedToken : value.token;
@@ -481,6 +489,9 @@ export class TelegramAccounts {
       (managedBy !== undefined && !positiveId(managedBy)) ||
       (managedUpdateId !== undefined && (typeof managedUpdateId !== 'number' || !Number.isSafeInteger(managedUpdateId) || managedUpdateId < 0)) ||
       (needsAttention !== undefined && typeof needsAttention !== 'boolean')) throw storageError();
+    if (usernames !== undefined && (!Array.isArray(usernames) ||
+        !usernames.every(alias => username(alias) && alias === alias.toLowerCase()) ||
+        !usernames.includes(value.username.toLowerCase()) || new Set(usernames).size !== usernames.length)) throw storageError();
     const transition = value.transition !== undefined ? modeJournal(value.transition, value.checksum, botId, generation, mode) : undefined;
     const rotation = value.rotation !== undefined ? readTokenJournal(value.rotation, value.checksum, botId, mode, generation) : undefined;
     if (rotation) {
@@ -520,7 +531,7 @@ export class TelegramAccounts {
               (!transition && this.#store.reservation(botId))))) throw storageError();
     } else if (transition ? (mode === 'dedicated' ? transition.source.topics : transition.source.configuration) :
         this.#store.read((mode === 'dedicated' ? 'topics-' : 'config-') + botId, true)) throw storageError();
-    return { ...(transition && { transition }), ...(rotation && { rotation }), ...(activation && { tokenActivation: activation }), ...(marker && { conversion: marker as Conversion }), botId, username: value.username, name: typeof name === 'string' && name.length <= 512 && !/[\uD800-\uDFFF]/u.test(name) ? name : undefined,
+    return { ...(transition && { transition }), ...(rotation && { rotation }), ...(activation && { tokenActivation: activation }), ...(marker && { conversion: marker as Conversion }), botId, username: value.username, usernames, name: typeof name === 'string' && name.length <= 512 && !/[\uD800-\uDFFF]/u.test(name) ? name : undefined,
       role, mode, ...(nonce(registrationId) && { registrationId }), token, generation, managerCreatorId, needsAttention, managedBy, managedUpdateId, policyInitialized, avatarSetupPending };
   }
 
@@ -1068,7 +1079,7 @@ export class TelegramAccounts {
   }
 
   #identityClient(expected: Credential, fence: () => boolean) {
-    return new TelegramClient(expected.token, this.#fetcher, fence, async ({ botId, name, username }, signal) => {
+    return new TelegramClient(expected.token, this.#fetcher, fence, async ({ botId, name, username, usernames }, signal) => {
       const current = () => {
         const saved = this.#credential(expected.botId);
         if (!saved || botId !== expected.botId || saved.mode !== expected.mode || saved.role !== expected.role ||
@@ -1077,10 +1088,12 @@ export class TelegramAccounts {
         }
         return saved;
       };
-      const observed = current();
-      if (observed.name === name && observed.username === username) return;
+      const matches = (saved: Credential) => saved.name === name && saved.username === username &&
+        (saved.mode !== 'dedicated' || samePersistedValue(saved.usernames ?? [], usernames));
+      if (matches(current())) return;
       await this.#store.mutateRuntime(() => {
-        this.#writeCredential({ ...current(), name, username });
+        const saved = current();
+        if (!matches(saved)) this.#writeCredential({ ...saved, name, username, usernames: saved.mode === 'dedicated' ? usernames : undefined });
       }, signal);
     });
   }
@@ -1126,13 +1139,15 @@ export class TelegramAccounts {
       const lock = owner ? this.#bindingLock(botId, owner) : this.#store.operationLock('management.lock');
       return { credential: saved, ...lock };
     }, signal);
-    const fence = () => {
+    const ownedCredential = () => {
       try {
-        if (signal?.aborted || !ownsLock()) return false;
+        if (signal?.aborted || !ownsLock()) return;
         const current = this.#credential(botId);
-        return !!current && sameCredential(current, credential) && !current.needsAttention;
-      } catch { return false; }
+        if (current && !current.needsAttention && current.mode === credential.mode && current.role === credential.role &&
+            current.registrationId === credential.registrationId && sameCredential(current, credential)) return current;
+      } catch { /* The operation has no authority if its credential cannot be read. */ }
     };
+    const fence = () => !!ownedCredential();
     try {
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const client = this.#identityClient(credential, fence);
@@ -1140,7 +1155,15 @@ export class TelegramAccounts {
       this.#verifyDedicated(credential, identity);
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const state = { identity, role: credential.role };
-      const operation = { get identity() { return state.identity; }, client, fence, close };
+      // The registry is the cross-process handoff for verified addresses; the
+      // owner retains its own capability checks, client, assignment and poll.
+      const currentIdentity = () => {
+        const identity = state.identity;
+        const saved = owner && ownedCredential();
+        if (!saved?.usernames) return identity;
+        return { ...identity, name: saved.name, username: saved.username, usernames: saved.usernames };
+      };
+      const operation = { get identity() { return currentIdentity(); }, client, fence, close };
       this.#operations.set(operation, state);
       if (owner) TelegramAccounts.#agents.set(operation, { root: this.#store.root, botId, fence: operation.fence });
       return operation;
@@ -1346,7 +1369,7 @@ export class TelegramAccounts {
       }
       const credential: Credential = {
         ...(current ?? { botId: identity.botId, role: 'agent', mode, token }),
-        name: identity.name, username: identity.username,
+        name: identity.name, username: identity.username, usernames: undefined,
         generation: randomUUID(), managedBy: manager.botId, managedUpdateId: update.updateId,
         needsAttention: !!current,
       };
