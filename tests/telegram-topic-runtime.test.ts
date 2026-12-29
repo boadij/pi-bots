@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +8,7 @@ import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.ts";
 import { digest, isTelegramRecord } from "../extensions/core/model.ts";
+import { TelegramMailbox } from "../extensions/telegram/mailbox.ts";
 import { TopicBudget } from "../extensions/telegram/topic-output.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
@@ -67,6 +70,21 @@ test("initial setup enables imported private topics without changing user creati
 });
 
 test("shared runtime drains a private file and a racing button through the session writer; pause and disconnect revoke output", { timeout: 15000 }, async t => {
+  // Simulate a platform dropping mailbox watch events. The worker must
+  // have inspected the empty mailbox before the first page is released.
+  const watch = t.mock.method(fs, "watch", () => { throw new Error("Watch unavailable"); });
+  syncBuiltinESMExports();
+  t.after(() => {
+    watch.mock.restore();
+    syncBuiltinESMExports();
+  });
+  const inspected = deferred<void>();
+  const pending = TelegramMailbox.prototype.pending;
+  t.mock.method(TelegramMailbox.prototype, "pending", function (this: TelegramMailbox, ...args: Parameters<typeof pending>) {
+    const batch = pending.apply(this, args);
+    if (!batch.length) inspected.resolve();
+    return batch;
+  });
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-runtime-"));
   const id = "topic-session";
   const file = join(dir, "session.jsonl");
@@ -93,10 +111,13 @@ test("shared runtime drains a private file and a racing button through the sessi
       case "getWebhookInfo": return ok({ url: "" });
       case "createForumTopic": return ok({ ...args, message_thread_id: nextTopic++ });
       case "getUpdates": {
-        if (++page === 1) return ok([{ update_id: 1, message: { ...message, message_thread_id: 102, text: "not ours" } },
-          { update_id: 2, message: { ...message, message_id: 26, text: "partial", widget: {} } },
-          { update_id: 3, message: { ...message, caption: "read", document: { file_id: "file", file_unique_id: "unique",
-            file_name: "note.txt", file_size: 2 } } }]);
+        if (++page === 1) {
+          await inspected.promise;
+          return ok([{ update_id: 1, message: { ...message, message_thread_id: 102, text: "not ours" } },
+            { update_id: 2, message: { ...message, message_id: 26, text: "partial", widget: {} } },
+            { update_id: 3, message: { ...message, caption: "read", document: { file_id: "file", file_unique_id: "unique",
+              file_name: "note.txt", file_size: 2 } } }]);
+        }
         if (page === 2) return ok([await button.promise]);
         acknowledged.resolve();
         return new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
@@ -137,6 +158,7 @@ test("shared runtime drains a private file and a racing button through the sessi
     if (messages === 2) pressed.resolve();
   };
   t.after(async () => {
+    inspected.resolve();
     button.resolve({});
     acknowledged.resolve();
     await settleTelegram(b);

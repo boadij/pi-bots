@@ -70,11 +70,19 @@ const journalName = (botId: string) => 'mailbox-commit-' + botId;
 // A directory watch is only a wake hint: reconcile via pending on cold start too.
 export class TelegramMailbox {
   readonly #store: BotRegistry;
+  readonly #staged = new EventTarget();
   constructor(agentDir: string) {
     this.#store = new BotRegistry(agentDir, 'telegram', id);
   }
 
   get root() { return this.#store.root; }
+
+  // Local receiver and worker share this instance. Cross-process workers
+  // still rely on the directory watch and periodic durable reconciliation.
+  onStage(assignmentId: string, wake: () => void) {
+    this.#staged.addEventListener(assignmentId, wake);
+    return () => this.#staged.removeEventListener(assignmentId, wake);
+  }
 
   #read(name: string) {
     const row = this.#store.read(name, true);
@@ -181,6 +189,7 @@ export class TelegramMailbox {
     checkFence(fence);
     this.#write(journalName(scope.botId), { action: 'stage', item });
     this.#finish(scope.botId);
+    this.#staged.dispatchEvent(new Event(scope.assignmentId));
     return 'staged' as const;
   }
 

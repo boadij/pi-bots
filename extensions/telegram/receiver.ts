@@ -36,6 +36,7 @@ function wakeups(root: string, name: string, signal: AbortSignal) {
     watcher.on('error', () => watcher?.close());
   } catch { /* Reconcile on the timer. */ }
   return {
+    notify() { wake.abort(); },
     close() { watcher?.close(); },
     async wait() {
       await delay(15_000, undefined, { signal: AbortSignal.any([signal, wake.signal]) }).catch(() => undefined);
@@ -160,6 +161,7 @@ export async function drainTelegramMailbox(options: Worker): Promise<void> {
     return transcript === 'saved' || (transcript === 'missing' && !savedObserved);
   };
   const wake = wakeups(mailbox.root, 'mailbox-' + scope.botId + '-' + scope.assignmentId, signal);
+  const unsubscribe = mailbox.onStage(scope.assignmentId, wake.notify);
   try {
     const snapshot = topics.snapshot(scope.botId);
     const link = snapshot.links.find(item => item.topicId === scope.topicId);
@@ -193,5 +195,8 @@ export async function drainTelegramMailbox(options: Worker): Promise<void> {
         await waitTelegramRetry(signal, failures++, error instanceof TelegramError ? error : undefined);
       }
     }
-  } finally { wake.close(); }
+  } finally {
+    unsubscribe();
+    wake.close();
+  }
 }
