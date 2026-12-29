@@ -49,6 +49,22 @@ async function fixture(t: TestContext) {
   return { dir, accounts, topics, mailbox: new TelegramMailbox(dir), other: new TelegramAccounts(dir, fetcher), target, register, connect, root: join(dir, 'pi-bots', 'telegram') };
 }
 
+for (const change of ['rotate', 'remove']) test('late shared identity cannot cross ' + change, async t => {
+  const { dir, target, accounts, register } = await fixture(t);
+  const delayed = new TelegramAccounts(dir, async () => {
+    if (change === 'rotate') await accounts.importToken('100:rotated', { replaceBotId: '100' });
+    else {
+      await accounts.retireRegistration('100', accounts.removalSnapshot('100'));
+      await register('100');
+    }
+    return Response.json({ ok: true, result: { id: 100, is_bot: true, first_name: 'Old', username: 'old_bot',
+      can_join_groups: true, can_read_all_group_messages: false } });
+  });
+  await assert.rejects(delayed.sharedClient('100', target.generation, yes).getMe());
+  assert.notEqual(accounts.topics.snapshot('100').generation, target.generation);
+  assert.equal(accounts.list()[0].username, 'TestBot');
+});
+
 test('prospective promotion preserves assignment, cutoff and mailbox; invalid or lost evidence fails closed', async t => {
   const { dir, topics, target, connect, mailbox, accounts } = await fixture(t);
   const session = { sessionId: 'new', sessionFile: join(dir, 'new.jsonl') };

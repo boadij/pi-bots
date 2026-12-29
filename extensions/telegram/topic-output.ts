@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { BotRegistry, storageError } from '../core/bot-ownership.ts';
+import { BotRegistry, RegistryBusy, storageError } from '../core/bot-ownership.ts';
 import type { TelegramAccounts } from './accounts.ts';
 import type { TopicScope } from './topics.ts';
 import { type TelegramClient, TelegramError, telegramTopicColors } from './telegram.ts';
@@ -53,7 +53,8 @@ export function topicLink(verifiedUsername: string, topicId: number) {
 }
 
 type Kind = 'send' | 'upload' | 'feedback' | 'typing' | 'rename';
-class Deferred extends TelegramError {}
+export class TopicPreflightError extends TelegramError {}
+export class TopicDeferred extends TopicPreflightError {}
 type Budget = { until: number; nextSend: number; nextCosmetic: number };
 
 // One verified private chat per bot. Keep flood evidence across credential and assignment changes.
@@ -77,7 +78,7 @@ export class TopicBudget {
 
   check() {
     const remaining = this.#read().until - Date.now();
-    if (remaining > 0) throw new Deferred('rate_limited', true, Math.ceil(remaining / 1000));
+    if (remaining > 0) throw new TopicDeferred('rate_limited', true, Math.ceil(remaining / 1000));
   }
 
   async reserve(kind: Kind, fence: () => boolean, signal?: AbortSignal) {
@@ -90,7 +91,7 @@ export class TopicBudget {
         const remaining = (cosmetic ? budget.nextCosmetic : kind === 'feedback' ? 0 : budget.nextSend) - now;
         if (budget.until > now || remaining > 0) {
           if (budget.until <= now && !cosmetic && attempt < 3 && remaining <= 1000) return remaining;
-          throw new Deferred('rate_limited', true, Math.ceil(Math.max(budget.until - now, remaining) / 1000));
+          throw new TopicDeferred('rate_limited', true, Math.ceil(Math.max(budget.until - now, remaining) / 1000));
         }
         // Activity and metadata can never take a send slot. Feedback does not post a message.
         if (kind === 'send' || kind === 'upload') budget.nextSend = now + 1000;
@@ -104,7 +105,7 @@ export class TopicBudget {
   }
 
   async observe(error: unknown) {
-    if (error instanceof TelegramError && error.kind === 'rate_limited' && !(error instanceof Deferred)) {
+    if (error instanceof TelegramError && error.kind === 'rate_limited' && !(error instanceof TopicDeferred)) {
       await this.limited(error.retryAfter ?? 60);
     }
   }
@@ -132,6 +133,8 @@ export class TopicOutput {
     this.#writer = writer;
     this.#budget = new TopicBudget(agentDir, scope.botId);
   }
+
+  checkBudget() { this.#budget.check(); }
 
   fence(kind: Kind) {
     try {
@@ -163,6 +166,9 @@ export class TopicOutput {
     const fence = () => open && !signal?.aborted && this.fence(kind);
     const { botId, generation } = this.#scope;
     let submitted = false;
+    // sharedClient turns a denied transport fence into a generic conflict.
+    // Keep the cause only for this operation, never infer it from a later cooldown.
+    let denied: TopicPreflightError | undefined;
     try {
       if (!fence()) throw new TelegramError('conflict', true);
       this.#budget.check();
@@ -170,7 +176,14 @@ export class TopicOutput {
       const cosmetic = kind === 'rename' || kind === 'typing';
       if (cosmetic) await this.#budget.reserve(kind, fence, signal);
       const client = this.#accounts.sharedClient(botId, generation, () => {
-        try { this.#budget.check(); return fence(); } catch { return false; }
+        try { this.#budget.check(); }
+        catch (error) {
+          denied = error instanceof TopicDeferred ? error : new TopicPreflightError('unavailable', true);
+          return false;
+        }
+        if (fence()) return true;
+        denied = new TopicPreflightError('conflict', true);
+        return false;
       });
       const me = await client.getMe(signal);
       if (!fence() || me.botId !== botId || !me.hasTopicsEnabled || (await client.getWebhookInfo(signal)).active) {
@@ -183,13 +196,22 @@ export class TopicOutput {
       if (!fence()) throw new TelegramError('conflict');
       return result;
     } catch (error) {
-      await this.#budget.observe(error);
+      if (denied && (!submitted || (error instanceof TelegramError && error.definitive && error.kind === 'conflict'))) throw denied;
+      // A callback error alone cannot prove that the write was never submitted.
+      if (submitted && error instanceof TopicPreflightError) throw new TelegramError('unavailable');
+      if (!submitted && error instanceof RegistryBusy) throw new TopicDeferred('rate_limited', true, 1);
+      try { await this.#budget.observe(error); }
+      catch { /* A cooldown storage failure cannot change the RPC outcome. */ }
       if (submitted && error instanceof TelegramError && error.definitive && error.kind === 'topic_unavailable') {
         // Advisory only. A stale completion must not annotate a new assignment
         // or mask the original publication outcome.
         try { await this.#accounts.topics.markUnavailable(this.#scope, fence); } catch { /* No longer authoritative. */ }
       }
-      if (!submitted && !(error instanceof TelegramError && error.definitive)) throw new TelegramError('unavailable', true);
+      if (!submitted && !(error instanceof TopicDeferred)) {
+        throw error instanceof TelegramError
+          ? new TopicPreflightError(error.kind, true, error.retryAfter)
+          : new TopicPreflightError('unavailable', true);
+      }
       throw error;
     } finally { open = false; }
   }

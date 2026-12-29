@@ -9,7 +9,7 @@ import { archives, commitRemoval, finishRemoval, previewRemoval, removalStorageE
 import { TelegramMailbox } from './mailbox.ts';
 import { TelegramTopics, mailboxScope, validateTopics, type TopicScope, type TopicProvisioner, type TopicState } from './topics.ts';
 import {
-  confirmMode, fingerprint, modeJournal, modeTarget, remainingWrites, requireMode, savedOwner, startMode, topicState,
+  confirmMode, fingerprint, modeJournal, modeTarget, modeWrites, remainingWrites, requireMode, savedOwner, startMode, topicState,
   type Conversion, type ModeJournal, type TelegramModeOptions, type TelegramModeSnapshot,
 } from './mode.ts';
 export type { TelegramModeOptions, TelegramModeSnapshot } from './mode.ts';
@@ -72,7 +72,9 @@ export class TelegramAccounts {
     this.#fetcher = fetcher;
     this.topics = new TelegramTopics(agentDir, this.#store, new TelegramMailbox(agentDir), (botId, localOnly) => {
       const account = this.#shared(botId, localOnly);
-      return { generation: account.generation, registrationId: account.registrationId };
+      return { generation: account.generation, registrationId: account.registrationId,
+        // The fingerprinted dormant policy supplies only a restriction, never grants.
+        connectionWrites: () => modeWrites({ configuration: this.#convertedConfiguration(account) }) };
     }, source => sameBinding(this.bindingSnapshot(source.botId), {
       reservation: source.owner, generation: source.generation, configuration: source,
     }));
@@ -94,6 +96,13 @@ export class TelegramAccounts {
       'Verify Threaded Mode is off in BotFather before using this dedicated bot.');
   }
 
+  #convertedConfiguration(account: Credential) {
+    if (!account.conversion) return;
+    const configuration = this.#store.read('config-' + account.botId, true);
+    if (!validTelegramBotConfiguration(configuration) || fingerprint(configuration) !== account.conversion.dormant) throw storageError();
+    return configuration;
+  }
+
   modeSnapshot(botId: string): TelegramModeSnapshot {
     this.#store.ensure();
     const account = this.#credential(botId, true);
@@ -103,11 +112,7 @@ export class TelegramAccounts {
     const source: TelegramModeSnapshot = { botId, mode, generation };
     if (mode === 'shared') {
       source.topics = this.topics.snapshot(botId);
-      if (account.conversion) {
-        const configuration = this.#store.read('config-' + botId, true);
-        if (!validTelegramBotConfiguration(configuration)) throw storageError();
-        source.configuration = configuration;
-      }
+      if (account.conversion) source.configuration = this.#convertedConfiguration(account);
     } else {
       const { configuration, reservation } = this.bindingSnapshot(botId);
       source.configuration = configuration;
@@ -797,6 +802,24 @@ export class TelegramAccounts {
     });
   }
 
+  #identityClient(expected: Credential, fence: () => boolean) {
+    return new TelegramClient(expected.token, this.#fetcher, fence, async ({ botId, name, username }, signal) => {
+      const current = () => {
+        const saved = this.#credential(expected.botId);
+        if (!saved || botId !== expected.botId || saved.mode !== expected.mode || saved.role !== expected.role ||
+            saved.registrationId !== expected.registrationId || !sameCredential(saved, expected) || !fence()) {
+          throw new TelegramOwnershipError('Telegram account operation lost local authority.');
+        }
+        return saved;
+      };
+      const observed = current();
+      if (observed.name === name && observed.username === username) return;
+      await this.#store.mutateRuntime(() => {
+        this.#writeCredential({ ...current(), name, username });
+      }, signal);
+    });
+  }
+
   /** Session-owned shared calls require their own scope fence, independent of receiver ownership. */
   sharedClient(botId: string, generation: string, fence: () => boolean) {
     const credential = this.#shared(botId);
@@ -805,7 +828,7 @@ export class TelegramAccounts {
     const current = () => {
       try { return fence() && sameCredential(this.#shared(botId), credential); } catch { return false; }
     };
-    return new TelegramClient(credential.token, this.#fetcher, current);
+    return this.#identityClient(credential, current);
   }
 
   async openReceiver(botId: string, generation: string, signal?: AbortSignal): Promise<TelegramOperation> {
@@ -842,18 +865,9 @@ export class TelegramAccounts {
     };
     try {
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
-      const client = new TelegramClient(credential.token, this.#fetcher, fence);
+      const client = this.#identityClient(credential, fence);
       const identity = await this.#verify(botId, client, signal);
       this.#verifyDedicated(credential, identity);
-      if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
-      // Refresh descriptive identity only after verification, under the existing registry and operation fences.
-      if (identity.name !== credential.name || identity.username !== credential.username) {
-        await this.#store.mutateRuntime(() => {
-          if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
-          const current = this.#credential(botId)!;
-          this.#store.write('account-' + botId, { ...current, name: identity.name, username: identity.username }, true);
-        }, signal);
-      }
       if (!fence()) throw new TelegramOwnershipError('Telegram account operation lost local authority.');
       const state = { identity, role: credential.role };
       const operation = { get identity() { return state.identity; }, client, fence, close };

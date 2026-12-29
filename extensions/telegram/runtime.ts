@@ -34,7 +34,7 @@ import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.
 
 import { TelegramMailbox } from "./mailbox.ts";
 import { drainTelegramMailbox, runSharedReceiver } from "./receiver.ts";
-import { TopicBudget, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
+import { TopicBudget, TopicDeferred, TopicPreflightError, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicProvisioner, type TopicScope, type TopicSnapshot } from "./topics.ts";
 
 export type TelegramRuntime = {
@@ -65,6 +65,7 @@ type TelegramRun = {
   typingTask?: Promise<void>;
   ready?: boolean;
   feedback?: boolean;
+  feedbackDeferredUntil?: number;
   metadataRefresh?: Promise<void>;
   avatarTask?: Promise<void>;
   metadataDue?: Map<string, number>;
@@ -738,6 +739,18 @@ async function verifyTopicClient(client: TelegramOperation["client"], botId: str
   return identity;
 }
 
+async function projectTelegramIdentity(b: SessionRuntime, botId: string, identity: TelegramOperation["identity"], fence: () => void) {
+  const latest = await readOwnedTelegram(b, botId, fence);
+  if (!latest.telegram.active) throw new TelegramError("conflict");
+  const config = latest.telegram.config;
+  const { name, username, usernames } = identity;
+  const metadata = config.metadata ?? { senders: {}, chats: {} };
+  const self = { ...metadata.self, name, username, usernames: [...usernames].sort() };
+  if ((b.file && !latest.sessionFile || !metadata.self || !samePersistedValue(metadata.self, self)) &&
+      !await b.coordinator.commit(b, { ...latest, telegram: { ...latest.telegram, config: { ...config, metadata: { ...metadata, self } } } }, fence)) throw new TelegramError("conflict");
+  fence();
+}
+
 async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts: TelegramAccounts) {
   const scope = b.coordinator.topicScope(b);
   const { signal } = run.controller;
@@ -761,7 +774,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   run.topic = { scope, output: new TopicOutput(b.coordinator.agentDir(), accounts, scope,
     () => live() && b.coordinator.persisted(b) && !accounts.topics.current(scope).provisional) };
   await b.coordinator.serialized(async () => {
-    await readOwnedTelegram(b, botId, fence);
+    await projectTelegramIdentity(b, botId, identity, fence);
     run.ready = true;
     await b.coordinator.reconcile(b);
   });
@@ -884,14 +897,7 @@ export function startTelegram(b: SessionRuntime) {
       }
       fence();
       await b.coordinator.serialized(async () => {
-        const latest = await readOwnedTelegram(b, botId, fence);
-        if (!latest.telegram.active) throw new TelegramError("conflict");
-        const config = latest.telegram.config;
-        const { name, username, usernames } = operation.identity;
-        const metadata = config.metadata ?? { senders: {}, chats: {} };
-        const self = { ...metadata.self, name, username, usernames: [...usernames].sort() };
-        if ((b.file && !latest.sessionFile || !metadata.self || !samePersistedValue(metadata.self, self)) &&
-            !await b.coordinator.commit(b, { ...latest, telegram: { ...latest.telegram, config: { ...config, metadata: { ...metadata, self } } } })) return;
+        await projectTelegramIdentity(b, botId, operation.identity, fence);
         run.ready = true;
         refreshTelegramProfile(b, run, operation);
         await b.coordinator.reconcile(b);
@@ -969,6 +975,8 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
   try { if (!attachment) mode = selectTelegramPublication(body); }
   catch { return reject("invalid_request", "Telegram text must be nonblank valid Unicode up to 256 KiB in UTF-8."); }
   const prepFailure = (error: unknown) => error instanceof WritePreparationError ? error.reason : "verification_failed";
+  const retryDetail = (error: TelegramError) => error.retryAfter === undefined ? undefined :
+    `Telegram output is rate limited. Wait at least ${error.retryAfter} seconds before trying again.`;
   const handleFailure = (error: TelegramError) => {
     deferTyping(b, run, error);
     if ((error.kind === "credential" || error.kind === "conflict") && telegramLive(b, run)) {
@@ -1006,7 +1014,8 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
         if (error instanceof TelegramError) handleFailure(error);
         try { check(); }
         catch (changed) { return reject(prepFailure(changed)); }
-        return reject(error instanceof TelegramError && error.kind === "rate_limited" ? "rate_limited" : prepFailure(error));
+        return error instanceof TelegramError && error.kind === "rate_limited"
+          ? reject("rate_limited", retryDetail(error)) : reject(prepFailure(error));
       }
     }
     const intent: TelegramReply = { provider: "telegram", id: toolCallId, target, bodyDigest: digest(body), bodyStored: true,
@@ -1050,6 +1059,13 @@ export function publishTelegram(telegram: TelegramWrite, toolCallId: string,
       if (error instanceof WritePreparationError || !submitting) return prepFailure(error);
       if (error instanceof TelegramError) {
         handleFailure(error);
+        if (error.definitive && error.kind === "rate_limited") {
+          const detail = retryDetail(error);
+          return detail ? { reason: "rate_limited" as const, detail } : "rate_limited";
+        }
+        if (error instanceof TopicPreflightError) return "verification_failed";
+        if (error.definitive && error.kind === "cancelled") return "cancelled";
+        if (error.definitive && error.kind === "invalid_request") return "invalid_request";
         if (run.topic && error.kind === "invalid_response") {
           invalidRoute = true;
           run.controller.abort();
@@ -1125,10 +1141,14 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
   const due = (r: TelegramRecord) => r.feedback?.status === "queued" ? now : telegramFeedbackRetryAt(r.feedback, now) ?? Infinity;
   const earliest = eligibleRecords.reduce((at, r) => Math.min(at, due(r)), Infinity);
   if (!Number.isFinite(earliest)) return;
-  const next = Math.max(earliest, cooldown);
+  const next = Math.max(earliest, cooldown, run!.feedbackDeferredUntil ?? 0);
   if (next > now) return Math.min(60_000, next - now);
   const candidate = eligibleRecords.find(r => due(r) <= now);
   if (!candidate) return;
+  try { run!.topic?.output.checkBudget(); }
+  catch (error) {
+    return error instanceof TopicDeferred ? Math.min(60, error.retryAfter ?? 60) * 1000 : 30_000;
+  }
   const previous = candidate.feedback?.status === "attempted" ? candidate.feedback : undefined;
   const firstAttemptAt = previous?.firstAttemptAt ?? new Date(now).toISOString();
   const attempts = (previous?.attempts ?? 0) + 1;
@@ -1174,11 +1194,20 @@ export function telegramFeedback(b: SessionRuntime): number | undefined {
       });
     } catch (error) {
       const kind = error instanceof TelegramError ? error.kind : undefined;
+      if (error instanceof TopicDeferred) {
+        // A sibling took the budget after our check. Only undo our own reservation,
+        // preserving any earlier remote attempt and its original recovery window.
+        run!.feedbackDeferredUntil = Date.now() + (error.retryAfter ?? 60) * 1000;
+        await b.coordinator.serialized(async () => {
+          if (sameAttempt()) await b.coordinator.patchRecord(b, candidate);
+        });
+        return;
+      }
       // A cancelled, ambiguous request keeps its previously reserved recovery deadline.
       if (kind !== "cancelled" || telegramLive(b, run)) {
         const rateLimited = kind === "rate_limited";
         if (error instanceof TelegramError) deferTyping(b, run!, error);
-        const invalidRoute = run!.topic && kind === "invalid_response";
+        const invalidRoute = run!.topic && !(error instanceof TopicPreflightError) && kind === "invalid_response";
         const rejected = invalidRoute || kind === "rejected" || kind === "invalid_request";
         const retryDelay = rateLimited && error instanceof TelegramError ? (error.retryAfter ?? 60) * 1000 : 1000 * 2 ** (attempts - 1);
         const feedback = { ...attempt.feedback, retryAt: rejected ? undefined :

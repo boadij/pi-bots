@@ -11,7 +11,7 @@ import { executeTelegramMode, previewTelegramMode } from "../extensions/telegram
 import { hasTelegram, isTelegramRecord } from "../extensions/core/model.ts";
 import { decodeTelegramUpdate, normalizeTelegramMessage } from "../extensions/telegram/telegram.ts";
 import { matchesTelegramDelivery, projectTelegramConfig, resolveTelegramDestination } from "../extensions/telegram/model.ts";
-import { settleTelegram } from "../extensions/telegram/runtime.ts";
+import { connectTelegramTopic, settleTelegram, unbindTelegram } from "../extensions/telegram/runtime.ts";
 
 function pollStarted() {
   let resolve!: () => void;
@@ -28,7 +28,7 @@ async function fixture(t: TestContext, owner = true) {
   const botId = "710";
   const api = {
     threaded: false as boolean | undefined, webhook: false, error: 0, loseCreate: false,
-    settings: [] as unknown[], creates: 0, control: "", confirms: 0, marker: false,
+    notices: [] as string[], settings: [] as unknown[], creates: 0, control: "", confirms: 0, marker: false,
     polling: pollStarted(), listening: 0,
   };
   const fetcher: typeof fetch = async (input, init) => {
@@ -43,7 +43,7 @@ async function fixture(t: TestContext, owner = true) {
         api.settings.push(args);
         if (api.error === 500) throw new Error("lost response");
         if (api.error) return Response.json({ ok: false, error_code: api.error, parameters: { retry_after: 1 } }, { status: api.error });
-        api.threaded = args.has_topics_enabled;
+        api.threaded = args.has_topics_enabled ?? api.threaded;
         return ok(true);
       case "createForumTopic":
         api.creates++;
@@ -71,7 +71,7 @@ async function fixture(t: TestContext, owner = true) {
   function runtime() {
     const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, fetcher);
     const b = { id, file, coordinator, ctx: { cwd: dir, ui: {
-      notify() {},
+      notify(message: string) { api.notices.push(message); },
       select(title: string, _rows: string[], { signal }: { signal: AbortSignal }) {
         api.control = title.includes("start=") ? "/start " + /start=([A-Za-z0-9_-]{32})/.exec(title)![1] : title.split("\n").at(-1)!;
         return new Promise(resolve => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
@@ -152,11 +152,41 @@ test("same bot round trip preserves pause and writes off, strips prior grants an
   assert.notEqual(f.b.state!.telegram!.config.assignmentId, shared.config.assignmentId);
 });
 
+test("idle conversion keeps the dedicated block on first connection without reviving grants", async t => {
+  const f = await fixture(t);
+  await unbindTelegram(f.b, f.signal);
+  assert.equal((await f.preview()).here, false);
+  f.api.threaded = true;
+  await f.convert();
+  assert.deepEqual(f.api.settings, [{ callback_query_mode: "default" }]);
+  await f.restart();
+  const snapshot = f.accounts.topics.snapshot("710");
+  assert.equal(f.accounts.topics.connectionWrites(snapshot), false);
+  await connectTelegramTopic(f.b, snapshot, f.signal);
+  const config = f.b.state!.telegram!.config;
+  assert.equal(config.writesEnabled, false);
+  assert.ok(!config.uploadsEnabled && !config.activityChatId);
+  assert.deepEqual(Object.keys(config.chats), ["42"]);
+});
+
+test("already threaded callback setup is not repeated after response loss", async t => {
+  const f = await fixture(t);
+  f.api.threaded = true;
+  f.api.error = 500;
+  await assert.rejects(f.convert(), /message-bearing callbacks/);
+  assert.equal(f.api.marker, true);
+  await f.restart();
+  assert.equal(await f.convert(), true);
+  assert.deepEqual(f.api.settings, [{ callback_query_mode: "default" }]);
+  assert.ok(f.api.notices.some(message => message.includes("default, not inline")));
+});
+
 test("idle private pairing stays idle; disable requires explicit evidence even after restart", async t => {
   const f = await fixture(t, false);
   await f.convert();
   assert.equal(f.api.confirms, 1);
   assert.equal(f.api.creates, 0);
+  assert.equal(f.accounts.topics.connectionWrites(f.accounts.topics.snapshot("710")), true);
   assert.equal(f.b.state?.telegram, undefined);
   f.api.threaded = undefined;
   f.api.error = 404;
@@ -199,8 +229,9 @@ for (const status of [403, 404, 429]) test("verified unchanged after rejection "
   assert.deepEqual(f.accounts.modeSnapshot("710"), expected);
   assert.deepEqual(f.b.state, prior);
   f.api.threaded = true;
+  f.api.error = 0;
   await f.convert();
-  assert.equal(f.api.settings.length, 1);
+  assert.deepEqual(f.api.settings.at(-1), { callback_query_mode: "default" });
 });
 
 test("active owner settles its sole poller and cold-repairs interrupted projections in both directions", { timeout: 10000 }, async t => {

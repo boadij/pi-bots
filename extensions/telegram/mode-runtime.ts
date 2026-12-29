@@ -149,12 +149,14 @@ async function change(b: SessionRuntime, preview: TelegramModePreview, op: Opera
     return me;
   };
   let identity = await verify();
-  if (identity.hasTopicsEnabled !== enable && !pending?.submitted && !pending?.confirmed) {
+  let callbacksConfirmed = false;
+  if ((enable || identity.hasTopicsEnabled !== enable) && !pending?.submitted && !pending?.confirmed) {
     await op.submit();
     let rejected = false;
     try {
-      if (enable) await op.client.setPrivateTopicSettings(false, signal);
+      if (enable) await op.client.setPrivateTopicSettings(false, signal, identity);
       else await op.client.setThreadedMode(false, signal);
+      callbacksConfirmed = enable;
     } catch (error) {
       if (!(error instanceof TelegramError) || error.kind === "cancelled") throw error;
       if (!error.definitive) {
@@ -182,6 +184,9 @@ async function change(b: SessionRuntime, preview: TelegramModePreview, op: Opera
   // require explicit topic evidence; callbacks still require their source message.
   if (identity.hasTopicsEnabled !== enable || (enable && identity.hasTopicSidebar === false)) {
     throw new ConfigError("Finish mode change. " + guidance);
+  }
+  if (enable && !callbacksConfirmed && !pending?.confirmed) {
+    b.ctx.ui.notify("Telegram cannot verify callback mode. Check message-based callbacks (default, not inline) in BotFather before using buttons.", "warning");
   }
   await op.confirm();
   if (enable && here && !pending?.committing) {

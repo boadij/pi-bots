@@ -67,13 +67,13 @@ async function route({ accounts: { topics }, mailbox, botId, generation, signal 
     // Publication time and registered keyboard are verified by the session,
     // not inferred from the native callback message's second-granularity date.
     time = update.observedAt;
-  } else if (update.kind === 'message') {
+  } else if (update.kind === 'message' || update.kind === 'unsupported') {
     const m = update.message;
     if (m.chatType !== 'private' || m.chatId !== chatId || m.senderId !== chatId || m.senderBot ||
         !m.isTopicMessage || !m.topicId || m.topicId <= 1 || isTelegramPairingControl(update)) return;
     topicId = m.topicId;
     time = m.triggeredAt;
-    const recovery = /^\/recover ([A-Za-z0-9_-]{32})$/.exec(m.text ?? '');
+    const recovery = update.kind === 'message' && /^\/recover ([A-Za-z0-9_-]{32})$/.exec(m.text ?? '');
     if (recovery) {
       if (authoredTelegramControl(m) && recovery[0] === m.text && Date.parse(time) >= Date.parse(since)) {
         await topics.observeRecovery(snapshot, { chatId, senderId: m.senderId, topicId, code: recovery[1] }, fence);
@@ -84,6 +84,7 @@ async function route({ accounts: { topics }, mailbox, botId, generation, signal 
   if (Date.parse(time) < Date.parse(since)) return;
   const link = snapshot.links.find(item => item.topicId === topicId);
   if (!link) {
+    if (snapshot.retiredLinks?.some(item => item.topicId === topicId)) return;
     // Don't guess which pending creation produced a thread. Once recovery
     // starts the original create cannot activate it; allow the challenge through.
     if (snapshot.attempts.some(a => a.status === 'pending' && !a.challenge &&
@@ -94,7 +95,8 @@ async function route({ accounts: { topics }, mailbox, botId, generation, signal 
   // Paused and offline assignments still receive. Revalidate the exact
   // snapshot under the registry lock before allowing the poll prefix to move.
   await topics.withReception(topicScope(snapshot, link), signal, current => {
-    mailbox.stage(mailboxScope(snapshot, link), raw, () => fence() && current(), update.kind === 'callback' ? time : undefined);
+    mailbox.stage(mailboxScope(snapshot, link), raw, () => fence() && current(),
+      update.kind === 'callback' ? time : undefined, update.kind === 'unsupported');
   });
 }
 
@@ -175,8 +177,12 @@ export async function drainTelegramMailbox(options: Worker): Promise<void> {
         }
         for (const stage of batch) {
           if (!owns(topics.current(scope))) return;
-          const update = decodeTelegramUpdate(stage.update, stage.observedAt);
-          if (await admit(stage, update) !== 'retire') throw new TelegramError('held');
+          const decoded = decodeTelegramUpdate(stage.update, stage.observedAt);
+          // A decoder upgrade must never turn a staged warning into a request.
+          if (stage.diagnosticOnly) {
+            if (decoded.kind !== 'message' && decoded.kind !== 'unsupported') throw new TelegramError('held');
+            if (await admit(stage, { ...decoded, kind: 'unsupported' }) !== 'retire') throw new TelegramError('held');
+          } else if (await admit(stage, decoded) !== 'retire') throw new TelegramError('held');
           await topics.withAuthority(scope, assignment => mailbox.retire(stage, () => owns(assignment)), signal);
           failures = 0;
         }

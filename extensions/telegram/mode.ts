@@ -91,13 +91,18 @@ export function confirmMode({ source, pending }: ModeJournal) {
 
 type Files = { configuration?: TelegramBotConfiguration; topics?: TopicState; reservation?: BotOwner };
 
+export function modeWrites({ configuration, topics }: Pick<Source, 'configuration' | 'topics'>) {
+  return configuration?.policy.writesEnabled !== false &&
+    topics?.links.find(link => link.assignment)?.assignment?.writesEnabled !== false;
+}
+
 export function modeTarget({ source, pending, commit }: ModeJournal) {
   requireMode(commit && pending.confirmed);
   const { botId, configuration } = source;
   const { operatorId, session, assignmentId, paused } = pending;
   const { since, revision } = commit;
   const activation = assignmentId && { assignmentId, paused, since };
-  let writesEnabled = configuration?.policy.writesEnabled ?? true;
+  const writesEnabled = modeWrites(source);
   if (source.mode === 'dedicated') {
     const topics = topicState(structuredClone(pending.prepared!));
     if (session && assignmentId) {
@@ -114,7 +119,6 @@ export function modeTarget({ source, pending, commit }: ModeJournal) {
   const topics = topicState(structuredClone(source.topics!));
   const link = topics.links.find(l => l.assignment);
   if (link?.assignment) {
-    writesEnabled &&= link.assignment.writesEnabled;
     link.retired.push(link.assignment.assignmentId);
     delete link.assignment;
   }

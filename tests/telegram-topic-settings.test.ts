@@ -22,7 +22,7 @@ function fixture() {
   const accounts = {
     list: () => [account, { ...account, botId: "711", username: "other_bot", name: "Other" }], reservations: () => [], staleLocks: () => [{ name: "runtime-710" }],
     retired: () => false, wasRemoved: () => false,
-    topics: { snapshot: () => snapshot },
+    topics: { snapshot: () => snapshot, connectionWrites: () => true },
   };
   const b = {
     id: here.sessionId, file: here.sessionFile, telegram: {},
@@ -46,6 +46,15 @@ function fixture() {
   return { b, here, snapshot, notices, prompts, inspect, account, accounts };
 }
 
+test("Connect displays the effective converted write restriction", async () => {
+  const { b, snapshot, accounts, inspect } = fixture();
+  Reflect.deleteProperty(snapshot.links[0], "assignment");
+  delete b.state!.telegram;
+  accounts.topics.connectionWrites = () => false;
+  const [, detail] = await inspect("710");
+  assert.match(detail.find(row => row.id === "connect")!.description!, /Messages and feedback off\. Files and typing off/);
+});
+
 test("shared receiver contention does not hide topic controls or expose sibling routes to the model", async () => {
   const { b, notices, inspect, prompts } = fixture();
   const [list, detail] = await inspect("710", "open", "uploads");
@@ -59,6 +68,24 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   const notice = configurationNotice(b, b.ctx)!.message.content;
   assert.match(notice, /telegram:710:42:101"/);
   assert.doesNotMatch(notice, /Sibling|:202|:0"|b\.jsonl/);
+});
+
+test("an open shared menu reads the latest verified handle when opening and redrawing a topic", async () => {
+  const { b, accounts, account, notices } = fixture();
+  let step = 0;
+  await telegramSettings(async (_ctx, _signal, title, rows) => {
+    if (++step === 1) return "710";
+    if (step === 2) {
+      accounts.list = () => [{ ...account, username: "renamed_bot" }];
+      return "open";
+    }
+    if (step === 3) {
+      assert.match(title, /@renamed_bot/);
+      assert.match(rows.find(row => row.id === "open")!.description!, /renamed_bot\/101/);
+    }
+  }, b, new AbortController().signal);
+  assert.deepEqual(notices, ["https://t.me/renamed_bot/101"]);
+  assert.ok(step >= 3);
 });
 
 test("one removal preview includes offline owners, handles Back and rejects a changed scope", async () => {
@@ -254,7 +281,7 @@ test("only the exact linked session can preview and replace, without a second pr
 });
 
 test("dormant replacement recovery binds the old link and pending attempt, never initial Connect", async () => {
-  const { b, here, inspect, snapshot, notices } = fixture();
+  const { b, here, inspect, snapshot, notices, accounts, account } = fixture();
   Reflect.deleteProperty(here, "assignment");
   b.state = undefined;
   const pending = { ...here, status: "pending", generation: snapshot.generation, attemptId: "new", replaceAttemptId: "old" };
@@ -276,8 +303,13 @@ test("dormant replacement recovery binds the old link and pending attempt, never
   Object.assign(pending, { result: undefined, challenge: {
     code: "proof", generation: snapshot.generation, candidate: 404, expires: Date.now() + 60_000,
   } });
-  Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => message.includes("example_bot/404") });
-  await inspect("710", "repair", "verify");
+  Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => message.includes("renamed_bot/404") });
+  const choices = ["710", "repair", "verify"];
+  await telegramSettings(async () => {
+    const choice = choices.shift();
+    if (choice === "verify") accounts.list = () => [{ ...account, username: "renamed_bot" }];
+    return choice;
+  }, b, new AbortController().signal);
   assert.deepEqual(calls[2].slice(2, 4), ["new", { code: "proof", topicId: 404 }]);
   assert.equal(calls[2][5], here);
   assert.deepEqual(calls[3][6], { old: here, resumeAttemptId: "new" });

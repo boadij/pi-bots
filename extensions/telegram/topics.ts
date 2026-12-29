@@ -182,6 +182,12 @@ export class TelegramTopics {
     return state;
   }
 
+  connectionWrites(target: Target) {
+    const identity = this.#identity(target.botId, false);
+    requireAuthority(identity.generation === target.generation && identity.connectionWrites);
+    return identity.connectionWrites();
+  }
+
   snapshot(botId: string) { return this.#snapshot(botId, false); }
 
   /** For verified local revocation only. Never grants authority to use a credential. */
@@ -654,6 +660,7 @@ export class TelegramTopics {
         target.botId !== transition.replace?.botId);
       this.#checkStart(state, transition);
       const release = this.#transition(transition);
+      const writesEnabled = this.connectionWrites(target);
       const assignmentId = link.nextAssignmentId;
       // Consume the prepared ID before publishing its immutable cursor. If interrupted,
       // a fresh projection can retry without reusing a cursor with a different cutoff.
@@ -661,7 +668,7 @@ export class TelegramTopics {
       this.#save(state);
       state.attempts.find(a => a.attemptId === link.attemptId)!.provisional = transition.provisional;
       link.assignment = { provisional: transition.provisional, assignmentId, revision: randomUUID(), since: new Date().toISOString(),
-        paused: false, writesEnabled: true, uploadsEnabled: false, typingEnabled: false };
+        paused: false, writesEnabled, uploadsEnabled: false, typingEnabled: false };
       if (transition.provisional && sessionTranscript(link.sessionFile, link.sessionId) === 'saved') {
         link.assignment.savedObserved = true;
       }
@@ -740,4 +747,4 @@ export class TelegramTopics {
   }
 }
 
-type TelegramTopicsIdentity = (botId: string, localOnly: boolean) => { generation: string; registrationId: string };
+type TelegramTopicsIdentity = (botId: string, localOnly: boolean) => { generation: string; registrationId: string; connectionWrites?(): boolean };

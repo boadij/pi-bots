@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.ts";
+import { digest, isTelegramRecord } from "../extensions/core/model.ts";
 import { TopicBudget } from "../extensions/telegram/topic-output.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  startTelegram, reconcileRemovedTelegram, removeTelegram, detachRemovedTelegram, topicAvatarAction, abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  telegramFeedback, startTelegram, reconcileRemovedTelegram, removeTelegram, detachRemovedTelegram, topicAvatarAction, abandonTelegramTopic, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -74,6 +76,7 @@ test("shared runtime drains a private file and a racing button through the sessi
   const human = { id: 42, first_name: "Operator", is_bot: false };
   const chat = { id: 42, type: "private" };
   const message = { chat, from: human, message_id: 27, date: Math.ceil(Date.now() / 1000) + 10, message_thread_id: 101, is_topic_message: true };
+  const warnings: string[] = [];
   let nextTopic = 101;
   const button = deferred<unknown>();
   const acknowledged = deferred<void>();
@@ -91,7 +94,8 @@ test("shared runtime drains a private file and a racing button through the sessi
       case "createForumTopic": return ok({ ...args, message_thread_id: nextTopic++ });
       case "getUpdates": {
         if (++page === 1) return ok([{ update_id: 1, message: { ...message, message_thread_id: 102, text: "not ours" } },
-          { update_id: 2, message: { ...message, caption: "read", document: { file_id: "file", file_unique_id: "unique",
+          { update_id: 2, message: { ...message, message_id: 26, text: "partial", widget: {} } },
+          { update_id: 3, message: { ...message, caption: "read", document: { file_id: "file", file_unique_id: "unique",
             file_name: "note.txt", file_size: 2 } } }]);
         if (page === 2) return ok([await button.promise]);
         acknowledged.resolve();
@@ -104,7 +108,7 @@ test("shared runtime drains a private file and a racing button through the sessi
         sent.push(args);
         const result = { ...message, from: bot, message_id: 28, rich_message: { blocks: [] }, reply_markup: args.reply_markup };
         if (sent.length === 2) return ok({ ...result, message_thread_id: 102 });
-        button.resolve({ update_id: 3, callback_query: { id: "opaque", from: human, chat_instance: "chat",
+        button.resolve({ update_id: 4, callback_query: { id: "opaque", from: human, chat_instance: "chat",
           data: args.reply_markup.inline_keyboard[0][0].callback_data, message: result } });
         await acknowledged.promise;
         return ok(result);
@@ -113,7 +117,9 @@ test("shared runtime drains a private file and a racing button through the sessi
     }
   };
   const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, fetcher);
-  const b = { id, file, coordinator, ctx: { cwd: dir, hasUI: true, ui: { notify() {} }, sessionManager: {
+  const b = { id, file, coordinator, ctx: { cwd: dir, hasUI: true, ui: { notify(detail: string) {
+    if (detail.startsWith("Unsupported Telegram request")) warnings.push(detail);
+  } }, sessionManager: {
     getSessionId: () => id, getSessionFile: () => file, getSessionName: () => "Work",
   } }, life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map(), blocked: false } as unknown as SessionRuntime;
   coordinator.current = b;
@@ -140,11 +146,21 @@ test("shared runtime drains a private file and a racing button through the sessi
   const accounts = coordinator.registry();
   await accounts.importToken("710:fixture", { mode: "shared" });
   await accounts.topics.pair(accounts.topics.snapshot("710"), "42", () => true);
-  await connectTelegramTopic(b, accounts.topics.snapshot("710"), b.life.signal);
+  const imported = accounts.topics.snapshot("710");
+  Object.assign(bot, { first_name: "Renamed", username: "renamed_bot" });
+  await connectTelegramTopic(b, imported, b.life.signal);
   await received.promise;
   const scope = coordinator.topicScope(b);
+  assert.equal(scope.generation, imported.generation);
+  assert.equal(accounts.list()[0].username, "renamed_bot");
+  assert.equal(accounts.list()[0].name, "Renamed");
+  assert.deepEqual(b.state!.telegram!.config.metadata?.self, { name: "Renamed", username: "renamed_bot", usernames: ["renamed_bot"] });
   const first = Object.values(b.state!.messages)[0];
   assert.equal(first.source.provider, "telegram");
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /partial/);
+  assert.equal(Object.keys(b.state!.messages).length, 1);
+  assert.equal(first.source.target.messageId, 27);
   assert.equal(first.source.target.topicId, 101);
   assert.equal(first.source.attachment?.status, "available");
   const write = telegramWrite(coordinator, b.ctx)!;
@@ -231,6 +247,112 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   await coordinator.projectTopic(b, scope);
   return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
 }
+
+async function readyOutput(t: TestContext) {
+  const received = deferred<void>();
+  let first = true;
+  const fixture = await linkedSession(t, () => assert.fail(),
+    async () => Response.json({ ok: true, result: { total_count: 1, photos: [[{}]] } }),
+    async () => {
+      if (!first) return new Promise<Response>(() => {});
+      first = false;
+      return Response.json({ ok: true, result: [{ update_id: 1, message: {
+        chat: { id: 42, type: "private" }, from: { id: 42, first_name: "Operator", is_bot: false },
+        message_id: 27, date: Math.ceil(Date.now() / 1000) + 10, message_thread_id: 101, is_topic_message: true, text: "Hello",
+      } }] });
+    });
+  const { b, coordinator } = fixture;
+  coordinator.reconcile = async () => {};
+  coordinator.schedulePump = () => { if (Object.keys(b.state!.messages).length) received.resolve(); };
+  startTelegram(b);
+  await received.promise;
+  await b.telegram.run!.avatarTask;
+  return fixture;
+}
+
+test("shared publication distinguishes preflight, local cooldown and native outcomes without retry", { timeout: 15000 }, async t => {
+  const { b, coordinator, dir } = await readyOutput(t);
+  const write = telegramWrite(coordinator, b.ctx)!;
+  const send = (id: string) => publishTelegram(write, id, { destination: "telegram:710:42:101", body: "Hello" },
+    replyTransaction(coordinator, b.ctx, id, "telegram"));
+  const native = t.mock.method(TelegramClient.prototype, "publish", async () => { throw new TelegramError("rejected", true); });
+  const verify = t.mock.method(TelegramClient.prototype, "getWebhookInfo", async () => { throw new TelegramError("rejected", true); });
+  assert.deepEqual((await send("verify")).structuredContent, { status: "failed", reason: "verification_failed" });
+  verify.mock.restore();
+  const budget = new TopicBudget(dir, "710");
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  await budget.limited(30);
+  const limited = await send("local");
+  assert.deepEqual(limited.structuredContent, { status: "failed", reason: "rate_limited" });
+  assert.match(limited.content[0].text, /30 seconds/);
+  assert.equal(native.mock.callCount(), 0);
+  clock.mock.mockImplementation(() => now + 31_000);
+  assert.deepEqual((await send("reject")).structuredContent, { status: "failed", reason: "write_rejected" });
+  clock.mock.mockImplementation(() => now + 33_000);
+  native.mock.mockImplementation(async () => { throw new TelegramError("rate_limited", true, 12); });
+  const remote = await send("remote");
+  assert.deepEqual(remote.structuredContent, { status: "failed", reason: "rate_limited" });
+  assert.match(remote.content[0].text, /12 seconds/);
+  clock.mock.mockImplementation(() => now + 46_000);
+  native.mock.mockImplementation(async () => { throw new TelegramError("rate_limited"); });
+  assert.equal((await send("unknown")).structuredContent.status, "uncertain");
+  assert.equal(native.mock.callCount(), 3);
+});
+
+test("shared feedback restores only unsent reservations and retains the original deadline", { timeout: 15000 }, async t => {
+  const { b, coordinator, dir, requests } = await readyOutput(t);
+  const record = Object.values(b.state!.messages)[0];
+  assert.ok(isTelegramRecord(record));
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  const firstAttemptAt = new Date(now - 1000).toISOString();
+  const previous = { status: "attempted" as const, attempts: 2, firstAttemptAt, retryAt: new Date(now).toISOString() };
+  assert.ok(await coordinator.patchRecord(b, { ...record, status: "delivered", dispatchedAt: firstAttemptAt,
+    deliveredAt: firstAttemptAt, envelopeDigest: digest("confirmed"), feedback: previous }));
+  const saved = async () => {
+    const current = (await b.inbox.peekState())!.messages[record.messageId];
+    assert.ok(isTelegramRecord(current));
+    return current.feedback;
+  };
+  const budget = new TopicBudget(dir, "710");
+  await budget.limited(30);
+  const before = requests();
+  for (let i = 0; i < 4; i++) assert.equal(telegramFeedback(b), 30_000);
+  const run = b.telegram.run!;
+  clock.mock.mockImplementation(() => now + 31_000);
+  const reserve = TopicBudget.prototype.reserve;
+  const race = t.mock.method(TopicBudget.prototype, "reserve", async function(this: TopicBudget, ...args: Parameters<typeof reserve>) {
+    await reserve.apply(this, args);
+    // A sibling can trigger a cooldown even after reservation, before fetch.
+    await budget.limited(15);
+  });
+  telegramFeedback(b);
+  await Promise.all(run.writes.keys());
+  assert.equal(requests(), before + 2); // getMe and getWebhookInfo only
+  assert.deepEqual(await saved(), previous);
+  assert.equal(telegramFeedback(b), 15_000);
+  race.mock.restore();
+  const submitted = deferred<void>();
+  const response = deferred<void>();
+  const react = t.mock.method(TelegramClient.prototype, "react", async () => {
+    submitted.resolve();
+    await response.promise;
+    throw new TelegramError("rate_limited", true, 10);
+  });
+  clock.mock.mockImplementation(() => now + 47_000);
+  telegramFeedback(b);
+  await submitted.promise;
+  try {
+    assert.deepEqual(await saved(), { ...previous, attempts: 3, retryAt: new Date(now + 77_000).toISOString() });
+  } finally { response.resolve(); }
+  await Promise.all(run.writes.keys());
+  assert.equal(react.mock.callCount(), 1);
+  assert.deepEqual(await saved(), { ...previous, attempts: 3, retryAt: new Date(now + 57_000).toISOString(), rateLimited: true });
+  clock.mock.mockImplementation(() => now + 60_000);
+  assert.equal(telegramFeedback(b), undefined);
+  assert.equal(react.mock.callCount(), 1);
+});
 
 test("removal from a paused participant fences the receiver; each writer detaches only its retired projection", { timeout: 15000 }, async t => {
   const polling = deferred<void>();

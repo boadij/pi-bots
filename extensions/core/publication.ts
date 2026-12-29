@@ -33,6 +33,7 @@ const replyFailureReason = Type.Union([
   Type.Literal("attachment_rejected"), Type.Literal("previously_failed"), Type.Literal("call_id_conflict"),
 ]);
 export type ReplyFailureReason = Static<typeof replyFailureReason>;
+type SubmissionFailure = ReplyFailureReason | { reason: ReplyFailureReason; detail: string } | undefined;
 const replyFailureMessages: Record<ReplyFailureReason, string> = {
   not_authorized: "An active, verified session with GitHub writes enabled is required.",
   authority_changed: "GitHub write authorization changed before submission. Check the session and GitHub authentication.",
@@ -137,7 +138,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     invalid_request: "Expected a Telegram destination, valid call ID and nonblank Markdown or one attachment with an optional plain caption.",
     destination_rejected: "The Telegram destination is invalid or outside the current authorized scope.",
     verification_failed: "Could not verify the Telegram binding, destination or attachment.",
-    rate_limited: "Telegram rate limited verification before submission.",
+    rate_limited: "Telegram output is rate limited. Wait before trying again.",
     write_rejected: "Telegram definitively rejected the message.",
   };
   const discordProblems: Partial<Record<ReplyFailureReason, string>> = {
@@ -229,7 +230,7 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
     if (!await b.coordinator.commit(b, { ...state, replies: { ...state.replies, [intent.id]: intent } })) return failed("storage_failed");
   });
   async function submit<T>(b: SessionRuntime, intent: Exclude<ProviderReply, { status: "published" }>, sameSession: () => boolean,
-    check: () => void | Promise<void>, send: () => Promise<T>, classify: (error: unknown, submitting: boolean) => ReplyFailureReason | undefined | Promise<ReplyFailureReason | undefined>,
+    check: () => void | Promise<void>, send: () => Promise<T>, classify: (error: unknown, submitting: boolean) => SubmissionFailure | Promise<SubmissionFailure>,
     complete: (result: T) => ProviderReply, present: (result: T, registered: boolean) => ReturnType<typeof sendResult>,
     reactionTarget?: (result: T) => GitHubState["reactionTargets"][string], currentIntent = () => intent) {
     if (intent.id !== toolCallId || intent.provider !== provider || intent.status !== "publishing" ||
@@ -244,7 +245,8 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       const reason = await classify(error, submitting);
       const pending = currentIntent();
       await registerReplyOutcome(b, sameSession, pending, { ...pending, status: reason ? "failed" : "uncertain" });
-      return reason ? failed(reason) : uncertain();
+      if (!reason) return uncertain();
+      return typeof reason === "string" ? failed(reason) : failed(reason.reason, reason.detail);
     }
     const registered = await registerReplyOutcome(b, sameSession, currentIntent(), complete(result), reactionTarget?.(result));
     return present(result, registered);

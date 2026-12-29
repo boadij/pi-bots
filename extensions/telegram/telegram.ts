@@ -201,7 +201,11 @@ export class TelegramClient {
   readonly #fetch: typeof fetch;
   readonly #fence?: () => boolean;
 
-  constructor(token: string, fetcher: typeof fetch = fetch, fence?: () => boolean) {
+  readonly #observedIdentity?: (identity: TelegramIdentity, signal?: AbortSignal) => Promise<void>;
+
+  constructor(token: string, fetcher: typeof fetch = fetch, fence?: () => boolean,
+    observedIdentity?: (identity: TelegramIdentity, signal?: AbortSignal) => Promise<void>) {
+    this.#observedIdentity = observedIdentity;
     const id = tokenPattern.exec(token)?.[1];
     if (!id || !decimal(id)) throw new TelegramError("invalid_request", true);
     this.#token = token;
@@ -322,12 +326,14 @@ export class TelegramClient {
     if (!actor.bot || actor.id !== this.#botId) throw new TelegramError("credential");
     const primary = username(me.username);
     const aliases = me.active_usernames === undefined ? [] : array(me.active_usernames).map(username);
-    return { botId: actor.id, name: actor.peer.name, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
+    const identity = { botId: actor.id, name: actor.peer.name, username: primary, usernames: [...new Set([primary, ...aliases].map(n => n.toLowerCase()))],
       canJoinGroups: boolean(me.can_join_groups), canReadAllGroupMessages: boolean(me.can_read_all_group_messages),
       ...(me.has_topics_enabled === undefined ? {} : { hasTopicsEnabled: boolean(me.has_topics_enabled) }),
       ...(me.allows_users_to_create_topics === undefined ? {} : { allowsUsersToCreateTopics: boolean(me.allows_users_to_create_topics) }),
       ...(me.has_topic_sidebar === undefined ? {} : { hasTopicSidebar: boolean(me.has_topic_sidebar) }),
       canManageBots: me.can_manage_bots === undefined ? false : boolean(me.can_manage_bots) };
+    await this.#observedIdentity?.(identity, signal);
+    return identity;
   }
 
   async hasProfilePhoto(signal?: AbortSignal): Promise<boolean> {
@@ -442,8 +448,9 @@ export class TelegramClient {
     if (await this.#call("setMySettings", { has_topics_enabled: enabled }, signal) !== true) invalid();
   }
 
-  async setPrivateTopicSettings(fresh: boolean, signal?: AbortSignal): Promise<void> {
-    if (await this.#call("setMySettings", { has_topics_enabled: true, has_topic_sidebar: true,
+  async setPrivateTopicSettings(fresh: boolean, signal?: AbortSignal, current?: TelegramIdentity): Promise<void> {
+    if (await this.#call("setMySettings", { has_topics_enabled: current?.hasTopicsEnabled ? undefined : true,
+      has_topic_sidebar: current?.hasTopicSidebar ? undefined : true,
       allows_users_to_create_topics: fresh ? false : undefined, callback_query_mode: "default" }, signal) !== true) invalid();
   }
 

@@ -8,7 +8,7 @@ export type TelegramMailboxScope = {
 };
 
 export type TelegramStage = {
-  scope: TelegramMailboxScope; sequence: number; observedAt: string; update: unknown;
+  scope: TelegramMailboxScope; sequence: number; observedAt: string; update: unknown; diagnosticOnly?: true;
 };
 
 const id = (v: unknown): v is string => nonempty(v) && /^[1-9]\d*$/.test(v) && Number(v) < 2 ** 52;
@@ -44,7 +44,8 @@ function event(scope: TelegramMailboxScope, update: unknown) {
 }
 
 function checkStage(v: unknown): asserts v is TelegramStage {
-  if (!object(v) || !onlyKeys(v, 'scope', 'sequence', 'observedAt', 'update') ||
+  if (!object(v) || !onlyKeys(v, 'scope', 'sequence', 'observedAt', 'update', 'diagnosticOnly') ||
+    (v.diagnosticOnly !== undefined && v.diagnosticOnly !== true) ||
     !positiveInteger(v.sequence) || !timestamp(v.observedAt)) throw storageError();
   checkScope(v.scope);
   event(v.scope, v.update);
@@ -155,9 +156,10 @@ export class TelegramMailbox {
     this.#immutable(cursorName(scope), { scope, first: 1, next: 1 });
   }
 
-  stage(scope: TelegramMailboxScope, update: unknown, fence: () => boolean, observedAt = new Date().toISOString()) {
+  stage(scope: TelegramMailboxScope, update: unknown, fence: () => boolean, observedAt = new Date().toISOString(),
+    diagnosticOnly = false) {
     const { next } = this.#ready(scope);
-    const item = { scope, sequence: next, observedAt, update };
+    const item = { scope, sequence: next, observedAt, update, ...(diagnosticOnly ? { diagnosticOnly: true } : {}) };
     checkStage(item);
     if (!positiveInteger(next + 1)) throw storageError();
     const native = event(scope, update);

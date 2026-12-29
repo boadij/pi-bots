@@ -176,6 +176,68 @@ test('poll stages paused and offline topics before ACK; cold drain preserves cal
   await assert.rejects(waitingTelegramTopics(f.options.accounts, f.mailbox, stale, stale.links[0]));
 });
 
+test('retired messages and callbacks cannot hold a sibling behind an uncertain replacement', async t => {
+  const offsets: (number | undefined)[] = [];
+  const data = 'pb1:' + 'a'.repeat(43);
+  const f = await fixture(t, offset => {
+    offsets.push(offset);
+    if (!offset) return [event(1, 41), event(2, 42)];
+    if (offset === 3) return [{ update_id: 3, callback_query: { id: 'opaque', from, chat_instance: 'chat', data,
+      message: { ...message(90, 41), from: bot, reply_markup: { inline_keyboard: [[{ text: 'Go', callback_data: data }]] } } } }];
+    f.controller.abort();
+    return [];
+  });
+  await f.connect(41);
+  await f.connect(42);
+  const target = f.snapshot();
+  const old = target.links[0];
+  const { sessionId, sessionFile } = old;
+  writeFileSync(sessionFile, JSON.stringify({ type: 'session', id: sessionId }) + '\n');
+  const replace = { session: { sessionId, sessionFile }, fence: yes, replaceLink: old };
+  const prepared = await f.topics.prepare(target, replace, old.title, {
+    async verify() {}, async create() { return { topicId: 43 }; },
+  });
+  await f.topics.activate(target, replace, prepared);
+  const current = f.snapshot();
+  await assert.rejects(f.topics.prepare(current, { ...replace, replaceLink: current.links.find(l => l.topicId === 43)! },
+    prepared.title, { async verify() {}, async create() { throw new Error('Lost response'); } }), /Lost response/);
+  await runSharedReceiver({ ...f.options, onError(error) { throw error; } });
+  assert.deepEqual(offsets, [undefined, 3, 4]);
+  assert.equal(f.mailbox.count(mailboxScope(target, old)), 0);
+  assert.equal(await f.count(42), 1);
+  assert.equal(await f.count(43), 0);
+});
+
+test('unsupported requests stage warnings only for the current operator and exact topic', async t => {
+  const widget = (id: number, topic: number) => ({ ...message(id, topic), widget: {} });
+  const f = await fixture(t, offset => {
+    if (offset) { f.controller.abort(); return []; }
+    return [
+      { ...widget(1, 41), from: { ...from, id: 21 } },
+      { ...widget(2, 41), date: 1 },
+      { ...widget(3, 41), is_topic_message: undefined, message_thread_id: undefined },
+      widget(4, 42), widget(5, 41),
+    ].map((item, index) => ({ update_id: index + 1, message: item }));
+  });
+  const scope = await f.connect(41);
+  await f.connect(42);
+  await runSharedReceiver({ ...f.options, onError(error) { throw error; } });
+  assert.equal(await f.count(41), 1);
+  assert.equal(await f.count(42), 1);
+  const seen: number[] = [];
+  await drainTelegramMailbox({ ...f.options, scope, signal: stopAfter(f.mailbox, 1),
+    onError(error) { throw error; },
+    async admit(stage, update) {
+      assert.equal(stage.diagnosticOnly, true);
+      assert.equal(update.kind, 'unsupported');
+      seen.push(update.updateId);
+      return 'retire';
+    },
+  });
+  assert.deepEqual(seen, [5]);
+  assert.equal(await f.count(42), 1);
+});
+
 test('failed staging acknowledges only the durable prefix and holds later topics', async t => {
   const offsets: (number | undefined)[] = [];
   const f = await fixture(t, offset => {
