@@ -1184,14 +1184,34 @@ export function telegramTopicTitle(b: SessionRuntime, snapshot: TopicSnapshot) {
   return snapshot.links.find(l => l.sessionId === b.id && l.sessionFile === b.file)?.title ?? suggestedTitle(b, snapshot);
 }
 
+function topicCreationFailure(error: unknown, submitted: boolean, username?: string) {
+  if (error instanceof TelegramError) {
+    if (error.kind === "rate_limited") {
+      const reason = submitted ? "Telegram rate limit reached." : "Topic creation not sent during cooldown.";
+      return `${reason} Wait ${error.retryAfter ?? 60} seconds before retrying.`;
+    }
+    if (submitted && error.kind === "private_chat" && username) {
+      return `Check private chat access. With the paired account, open https://t.me/${username}, press Start or unblock the bot if needed, then retry.`;
+    }
+    if (submitted && error.kind === "credential") return "Telegram rejected the credential. Verify the bot token before retrying.";
+    if (submitted && error.kind === "conflict") return "Check bot ownership and webhook or receiver conflicts before retrying topic creation.";
+    if (submitted && error.kind === "rejected") return "Telegram rejected topic creation. Check private topics in BotFather and paired chat access before retrying.";
+  }
+  return "Topic creation was not sent. Check local bot ownership and storage, then reopen settings and retry.";
+}
+
 export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal, source?: TopicScope) {
   const accounts = b.coordinator.registry();
   const { botId, generation } = snapshot;
   const budget = new TopicBudget(b.coordinator.agentDir(), botId);
+  let username: string | undefined;
   return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), {
     async verify(fence) {
-      budget.check();
-      await verifyTopicClient(accounts.sharedClient(botId, generation, fence), botId, signal);
+      try { budget.check(); } catch (error) {
+        if (error instanceof TelegramError && error.kind === "rate_limited") throw new TelegramOwnershipError(topicCreationFailure(error, false));
+        throw error;
+      }
+      username = (await verifyTopicClient(accounts.sharedClient(botId, generation, fence), botId, signal)).username;
     },
     async create(chatId, name, fence) {
       let submitted = false;
@@ -1202,7 +1222,9 @@ export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot,
         return { topicId: await client.createForumTopic(chatId, name, topicColor(b.id), signal) };
       } catch (error) {
         if (error instanceof TelegramError && error.kind === "rate_limited" && submitted) await budget.limited(error.retryAfter ?? 60);
-        if (!submitted || (error instanceof TelegramError && error.definitive)) return "rejected";
+        if (!submitted || (error instanceof TelegramError && error.definitive)) {
+          return { rejected: topicCreationFailure(error, submitted, username) };
+        }
         throw error;
       }
     },

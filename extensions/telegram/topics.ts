@@ -51,7 +51,7 @@ export type TopicProvisioner = {
   /** Verify current bot, permissions, webhook and private topics before any mutation. */
   verify(fence: () => boolean): Promise<void>;
   /** Only report rejected for definite rejection/non-submission. Any exception is ambiguous. */
-  create(chatId: string, title: string, fence: () => boolean): Promise<{ topicId: number } | 'rejected'>;
+  create(chatId: string, title: string, fence: () => boolean): Promise<{ topicId: number } | { rejected: string }>;
 };
 
 function requireAuthority(ok: unknown): asserts ok {
@@ -376,17 +376,17 @@ export class TelegramTopics {
       const a = state.attempts.find(item => item.attemptId === prepared);
       requireAuthority(a && sameSession(a, session) && a.generation === target.generation);
       if (a.status !== 'pending' || !fence()) {
-        if (result !== 'rejected' && Check(thread, result.topicId)) {
+        if ('topicId' in result && Check(thread, result.topicId)) {
           a.result = result.topicId;
           this.#save(state);
         }
         throw new BotOwnershipError('Topic creation authority changed. Inspect the saved attempt.');
       }
-      if (result === 'rejected') {
+      if ('rejected' in result) {
         a.status = 'rejected';
         delete a.challenge;
         this.#save(state);
-        throw new BotOwnershipError('Telegram rejected topic creation.');
+        throw new BotOwnershipError(result.rejected);
       }
       if (!Check(thread, result.topicId)) throw new BotOwnershipError('Unverified Telegram topic. Recover before retrying.');
       a.result = result.topicId;

@@ -338,7 +338,7 @@ test('pending creation blocks rotation until deliberate recovery; no evidence or
   await assert.rejects(client.getMe());
   const fresh = topics.snapshot('100');
   assert.equal(fresh.attempts[0].result, 52);
-  await assert.rejects(topics.prepare(fresh, a, 'Work', { ...provision(53), async create() { return 'rejected'; } }), /rejected/);
+  await assert.rejects(topics.prepare(fresh, a, 'Work', { ...provision(53), async create() { return { rejected: 'Check access' }; } }), /Check access/);
   await topics.prepare(fresh, a, 'Work', provision(54));
   assert.deepEqual(topics.snapshot('100').attempts.map(item => item.status), ['replaced', 'rejected', 'resolved']);
 });

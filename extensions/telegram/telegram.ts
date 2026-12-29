@@ -21,7 +21,7 @@ export type TelegramIdentity = Pick<TelegramProfile, "name" | "username" | "user
 };
 
 type ErrorKind = "invalid_request" | "cancelled" | "credential" | "conflict" | "rate_limited" |
-  "rejected" | "unavailable" | "invalid_response" | "held";
+  "private_chat" | "rejected" | "unavailable" | "invalid_response" | "held";
 export class TelegramError extends Error {
   readonly kind: ErrorKind;
   readonly definitive: boolean;
@@ -32,6 +32,7 @@ export class TelegramError extends Error {
       invalid_request: "Invalid Telegram request", cancelled: "Telegram operation cancelled",
       credential: "Telegram credential rejected", conflict: "Telegram receiver or webhook conflict",
       rate_limited: "Telegram rate limit reached", rejected: "Telegram rejected the request",
+      private_chat: "Telegram private chat unavailable",
       unavailable: "Telegram API unavailable", invalid_response: "Unverified Telegram API response",
       held: "Telegram update held: required handling did not complete",
     }[kind]);
@@ -249,6 +250,8 @@ export class TelegramClient {
     // Repeating the exact markup after an interrupted edit is safe.
     if (method === "editMessageReplyMarkup" && definitive && code === 400 && typeof data.description === "string" &&
       /^Bad Request: message is not modified(?::|$)/.test(data.description)) return undefined;
+    if (method === "createForumTopic" && definitive && (code === 403 ||
+      (code === 400 && data.description === "Bad Request: chat not found"))) throw new TelegramError("private_chat", true);
     if (definitive) throw new TelegramError("rejected", true);
     if (response.status >= 500 || (code !== undefined && code >= 500)) throw new TelegramError("unavailable");
     return invalid();

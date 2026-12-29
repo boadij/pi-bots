@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { TopicBudget } from "../extensions/telegram/topic-output.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
@@ -171,7 +172,7 @@ test("shared runtime drains a private file and a racing button through the sessi
   assert.equal(accounts.topics.snapshot("710").links[0].assignment, undefined);
 });
 
-test("credential attention allows only exact saved-session local abandonment and disconnect", async t => {
+async function linkedSession(t: TestContext, create: () => Response) {
   const dir = mkdtempSync(join(tmpdir(), "pi-telegram-local-"));
   const id = "local";
   const file = join(dir, "session.jsonl");
@@ -182,12 +183,13 @@ test("credential attention allows only exact saved-session local abandonment and
     requests++;
     const [, credential, method] = new URL(String(input)).pathname.split("/");
     const id = Number(credential.slice(3).split(":")[0]);
+    if (method === "createForumTopic") return create();
     if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "" } });
     if (method !== "getMe") throw new Error("Unexpected Telegram method");
     return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username: "test_bot",
       has_topics_enabled: true, can_join_groups: true, can_read_all_group_messages: false } });
   });
-  const b = { id, file, coordinator, ctx: { sessionManager: { getSessionId: () => id, getSessionFile: () => file } },
+  const b = { id, file, coordinator, ctx: { cwd: dir, sessionManager: { getSessionName: () => "Work", getSessionId: () => id, getSessionFile: () => file } },
     life: new AbortController(), telegram: {}, inbox: new Inbox(dir, id, file), holds: new Map() } as unknown as SessionRuntime;
   coordinator.current = b;
   coordinator.status = () => {};
@@ -203,21 +205,68 @@ test("credential attention allows only exact saved-session local abandonment and
     await topics.pair(topics.snapshot(botId), "42", transition.fence);
   }
   const provision = { async verify() {}, async create() { return { topicId: 101 }; } };
-  await assert.rejects(topics.prepare(topics.snapshot("711"), transition, "Lost", {
-    ...provision, async create() { throw new Error("Unknown result"); },
-  }));
   const target = topics.snapshot("710");
   const link = await topics.prepare(target, transition, "Work", provision);
   const scope = await topics.activate(target, transition, link);
   await coordinator.claimWriter(b);
   await coordinator.projectTopic(b, scope);
+  return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
+}
+
+test("a local reservation failure closes the attempt without blaming Telegram or submitting", async t => {
+  let creates = 0;
+  const { b, topics } = await linkedSession(t, () => { creates++; throw new Error("Unexpected create"); });
+  t.mock.method(TopicBudget.prototype, "reserve", async () => { throw new Error("private fixture"); });
+  await assert.rejects(connectTelegramTopic(b, topics.snapshot("711"), b.life.signal), /not sent.*local/);
+  assert.equal(creates, 0);
+  assert.equal(topics.snapshot("711").attempts[0].status, "rejected");
+});
+
+for (const [code, description, remedy] of [
+  [400, "Bad Request: chat not found", /paired.*https:\/\/t\.me\/test_bot.*Start.*unblock/],
+  [403, "private fixture", /https:\/\/t\.me\/test_bot.*unblock/],
+  [401, "private fixture", /token/],
+  [400, "private fixture", /BotFather/],
+  [429, "private fixture", /Wait 32 seconds/],
+  [500, "private fixture", /unavailable/],
+] as const) {
+  test(`topic switch keeps the source on ${code} ${description}`, async t => {
+    let creates = 0;
+    const { b, topics, scope, requests } = await linkedSession(t, () => {
+      creates++;
+      return Response.json({ ok: false, error_code: code, description, parameters: { retry_after: 32 } }, { status: code });
+    });
+    const target = () => topics.snapshot("711");
+    const connect = () => connectTelegramTopic(b, target(), b.life.signal);
+    await assert.rejects(connect(), (error: Error) => {
+      assert.match(error.message, remedy);
+      assert.doesNotMatch(error.message, /fixture|Bad Request/);
+      return true;
+    });
+    const before = requests();
+    if (code === 429) {
+      await assert.rejects(connect(), /not sent.*Wait \d+ seconds/);
+      assert.equal(requests(), before);
+    }
+    if (code === 500) await assert.rejects(connect(), /Recover/);
+    assert.equal(creates, 1);
+    assert.deepEqual(target().attempts.map(a => a.status), [code === 500 ? "pending" : "rejected"]);
+    assert.equal(target().links.length, 0);
+    assert.equal(topics.snapshot("710").links[0].assignment?.assignmentId, scope.assignmentId);
+    assert.equal((await b.inbox.peekState())?.telegram?.config.assignmentId, scope.assignmentId);
+  });
+}
+
+test("credential attention allows only exact saved-session local abandonment and disconnect", async t => {
+  const { b, dir, id, save, coordinator, topics, scope, requests } = await linkedSession(t, () => { throw new Error("Unknown result"); });
+  await assert.rejects(connectTelegramTopic(b, topics.snapshot("711"), b.life.signal), /unavailable/);
   const signal = b.life.signal;
   await assert.rejects(disconnectLocalTelegramTopic(b, scope, signal));
   for (const botId of ["710", "711"]) {
     const path = join(dir, "pi-bots", "telegram", "account-" + botId);
     writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, "utf8")), needsAttention: true }));
   }
-  const before = requests;
+  const before = requests();
   assert.throws(() => coordinator.topicScope(b));
   const pending = topics.disconnectSnapshot("711");
   const attempt = pending.attempts[0].attemptId;
@@ -232,5 +281,5 @@ test("credential attention allows only exact saved-session local abandonment and
   assert.equal(await disconnectLocalTelegramTopic(b, scope, signal), true);
   assert.equal((await b.inbox.peekState())?.telegram, undefined);
   assert.equal(topics.disconnectSnapshot("710").links[0].assignment, undefined);
-  assert.equal(requests, before);
+  assert.equal(requests(), before);
 });

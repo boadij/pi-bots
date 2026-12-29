@@ -36,6 +36,8 @@ Once no assignment, pending creation or receiver lock remains, choose **Replace 
 
 ### Topic recovery and limits
 
+If Pi reports a private chat access problem during creation, open the bot link with the paired account and press **Start** or unblock the bot if needed, then retry. For a rate limit, wait the indicated interval before retrying. Pi does not retry creation automatically.
+
 If creation is unresolved, inspect Telegram before trying again. An unmapped message during creation can hold up later updates across the bot. In the original session, when offered:
 
 - **Connect an existing topic**: send the displayed `/recover` command once from the paired account inside the intended unassigned topic within five minutes. Check the link and confirm in Pi. A title or pasted ID cannot prove ownership.
