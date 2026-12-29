@@ -92,7 +92,7 @@ Use separate bots on Discord and Slack. On Telegram, use separate bots or separa
 | :--- | :--- |
 | `/bot` | Manage connections, permissions and accounts; choose **Connect** or **Resume** explicitly |
 | `/bot-github`, `/bot-telegram`, `/bot-discord`, `/bot-slack` | Open provider settings directly, even before setup, without connecting or resuming |
-| `/bot-status` | Check listeners and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
+| `/bot-status` | Check reception evidence and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
 | `/bot-stop` | Pause communication without losing accepted history |
 
 `/bot` replaces `/bot-config` and no longer takes a handle or resumes bots when opened.

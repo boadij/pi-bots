@@ -1007,6 +1007,7 @@ export class TelegramAccounts {
   }
 
   staleLocks() { return this.#store.staleLocks(); }
+  receiverClaimed(botId: string) { return !!this.#store.lockInfo('runtime-' + botId); }
   recoverLock(observed: TelegramLockInfo, owner?: TelegramOwner) {
     // A prior dedicated assignment is not authority to displace a mode operation.
     this.#store.recoverLock(observed, owner, owner && observed.name.startsWith('runtime-')
@@ -1152,45 +1153,86 @@ export class TelegramAccounts {
     return state;
   }
 
-  /** Independent of receiver ownership. Manual replacement also retires any unclaimed setup. */
-  async claimSharedAvatar(scope: TopicScope, registrationId: string, automatic: boolean, live: () => boolean, signal: AbortSignal) {
+  /** Bot-wide profile access is independent of session and receiver claims. */
+  profile(botId: string, live: () => boolean) {
+    const expected = this.#credential(botId);
+    if (expected?.role !== 'agent' || expected.needsAttention) throw new TelegramOwnershipError('Verify the Telegram registration.');
+    const current = () => {
+      const account = this.#credential(botId);
+      if (!account || account.role !== expected.role || account.mode !== expected.mode ||
+          account.registrationId !== expected.registrationId || account.needsAttention ||
+          !sameCredential(account, expected) || !live()) {
+        throw new TelegramOwnershipError('Telegram profile authority changed. Reopen settings.');
+      }
+      return account;
+    };
+    const fence = () => {
+      try { return !!current(); } catch { return false; }
+    };
+    const { username, name, mode } = expected;
+    const client = this.#identityClient(expected, fence);
+    return {
+      identity: { botId, username, name, mode },
+      fence,
+      client: {
+        getMe: (signal: AbortSignal) => client.getMe(signal),
+        getProfileDescriptions: (signal: AbortSignal) => client.getProfileDescriptions(signal),
+      },
+      claimAvatar: async (signal: AbortSignal) => {
+        const lock = await this.#claimAvatar(botId, current, false, signal);
+        if (!lock) return;
+        const avatar = this.#identityClient(expected, lock.fence);
+        return { ...lock, client: {
+          getMe: () => avatar.getMe(signal),
+          setProfilePhoto: (bytes: Buffer) => avatar.setProfilePhoto(bytes, signal),
+        } };
+      },
+    };
+  }
+
+  /** Automatic shared setup still requires the exact saved, active assignment. */
+  async claimSharedAvatar(scope: TopicScope, registrationId: string, live: () => boolean, signal: AbortSignal) {
     const { botId, generation } = scope;
-    if (automatic && !this.#shared(botId).avatarSetupPending) return;
+    if (!this.#shared(botId).avatarSetupPending) return;
     const current = () => {
       const account = this.#shared(botId);
       const assignment = this.topics.current(scope);
       if (account.registrationId !== registrationId || account.generation !== generation || assignment.provisional ||
-          (automatic && assignment.paused) || signal.aborted || !live() ||
+          assignment.paused || signal.aborted || !live() ||
           sessionTranscript(scope.sessionFile, scope.sessionId) !== 'saved') {
         throw new TelegramOwnershipError('Telegram avatar authority changed.');
       }
       return account;
     };
+    return this.#claimAvatar(botId, current, true, signal);
+  }
+
+  #claimAvatar(botId: string, current: () => Credential, automatic: boolean, signal: AbortSignal) {
     return this.#store.mutateRuntime(() => {
+      signal.throwIfAborted();
       const account = current();
       if (automatic && !account.avatarSetupPending) return;
       const name = 'avatar-' + botId;
-      if (this.#store.lockInfo(name)) throw new TelegramOwnershipError('Avatar update in progress or unconfirmed. Check the profile and avatar lock.');
+      if (this.#store.lockInfo(name)) {
+        if (automatic) return;
+        throw new TelegramOwnershipError('Avatar update in progress or unconfirmed. Check the profile and avatar lock.');
+      }
       if (account.avatarSetupPending) {
         delete account.avatarSetupPending;
         this.#writeCredential(account);
       }
-      return this.#store.operationLock(name, () => sameCredential(current(), account));
+      return this.#store.operationLock(name, () => !signal.aborted && sameCredential(current(), account));
     }, signal);
   }
 
   /** Consume the one-shot first-connection opportunity before any remote mutation. */
-  async takeAvatarSetup(operation: TelegramOperation, signal: AbortSignal): Promise<boolean> {
+  async claimDedicatedAvatarSetup(operation: TelegramOperation, signal: AbortSignal) {
     const { identity } = this.#operation(operation, 'agent');
-    if (!this.#credential(identity.botId)?.avatarSetupPending) return false;
-    return this.#store.mutateRuntime(() => {
+    if (!this.#credential(identity.botId)?.avatarSetupPending) return;
+    return this.#claimAvatar(identity.botId, () => {
       this.#operation(operation, 'agent');
-      const current = this.#agent(identity.botId);
-      if (!current.avatarSetupPending) return false;
-      delete current.avatarSetupPending;
-      this.#writeCredential(current);
-      return true;
-    }, signal);
+      return this.#agent(identity.botId);
+    }, true, signal);
   }
 
   setManagerCreator(operation: TelegramOperation, creatorId: string): void {

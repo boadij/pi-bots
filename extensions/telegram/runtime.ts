@@ -34,7 +34,7 @@ import { prepareLocalFile, published, WritePreparationError, type AttachmentInpu
 import { peerLabel, telegramChatLabel, telegramBotLabel } from "../presentation.ts";
 
 import { TelegramMailbox } from "./mailbox.ts";
-import { drainTelegramMailbox, runSharedReceiver, subscribeTelegramBinding } from "./receiver.ts";
+import { drainTelegramMailbox, runSharedReceiver, subscribeTelegramBinding, waitingTelegramTopics } from "./receiver.ts";
 import { TopicBudget, TopicDeferred, TopicPreflightError, TopicOutput, TopicRenamer, topicColor, topicTitle } from "./topic-output.ts";
 import { topicScope, type TopicAssignment, type TopicLink, type TopicProvisioner, type TopicScope, type TopicSnapshot } from "./topics.ts";
 
@@ -44,7 +44,7 @@ export type TelegramRuntime = {
   changingMode?: boolean;
   activity?: Activity;
   typingCooldown?: { botId: string; assignmentId: string; until: number };
-  contact?: string;
+  contact?: { botId: string; assignmentId: string; at: string; observed: number; ownsReceiver: () => boolean };
   feedbackProblems?: Map<string, string>;
   unsupported?: Map<string, number>;
   epoch?: number;
@@ -78,6 +78,49 @@ type TelegramRun = {
   uploading?: { id: string; reserved: Promise<void> };
   writes: Map<Promise<unknown>, string | undefined>;
 };
+
+function observeTelegramContact(b: SessionRuntime, ownsReceiver: () => boolean) {
+  const config = b.state?.telegram?.config;
+  if (config?.assignmentId) b.telegram.contact = { botId: config.botId, assignmentId: config.assignmentId,
+    at: new Date().toISOString(), observed: performance.now(), ownsReceiver };
+}
+
+/** Read on explicit inspection, never from a render callback. */
+function telegramReceptionEvidence(b: SessionRuntime, botId: string, assignmentId: string | undefined, claimed: boolean) {
+  const contact = b.telegram.contact;
+  const local = contact?.botId === botId && contact.assignmentId === assignmentId ? contact : undefined;
+  let recent = false;
+  try {
+    // Successful polls normally complete within 30 seconds; a stale sample is not liveness.
+    recent = !!local && performance.now() - local.observed < 60_000 && local.ownsReceiver() && !b.telegram.problem;
+  } catch { /* Lost or unverifiable authority. */ }
+  return { recent, claimed, contact: local?.at };
+}
+
+export async function inspectTelegramStatus(b: SessionRuntime, signal: AbortSignal) {
+  const binding = b.state?.telegram;
+  if (!binding) return;
+  const { botId, assignmentId, privateTopicId } = binding.config;
+  const accounts = b.coordinator.registry();
+  let claimed = false;
+  let waiting: number | "unavailable" | undefined = privateTopicId ? "unavailable" : undefined;
+  let owned = false;
+  try {
+    claimed = accounts.receiverClaimed(botId);
+    owned = b.coordinator.ownsTelegram(b, accounts, botId);
+    if (privateTopicId && owned) {
+      const scope = b.coordinator.topicScope(b);
+      const snapshot = accounts.topics.snapshot(botId);
+      const link = snapshot.links.find(item => item.topicId === scope.topicId);
+      if (link && samePersistedValue(topicScope(snapshot, link), scope)) {
+        waiting = await waitingTelegramTopics(accounts, new TelegramMailbox(b.coordinator.agentDir()), snapshot, link, signal);
+        owned = b.coordinator.ownsTelegram(b, accounts, botId);
+      }
+    }
+  } catch { /* Unavailable, never assume an empty mailbox or verified receiver. */ }
+  if (signal.aborted || b.state?.telegram !== binding) return;
+  return { ...telegramReceptionEvidence(b, botId, owned ? assignmentId : undefined, claimed), waiting: owned ? waiting : privateTopicId ? "unavailable" as const : undefined };
+}
 
 export const telegramOwner = (b: SessionRuntime): TelegramOwner => {
   if (!b.state?.telegram) throw new TelegramError("conflict");
@@ -225,148 +268,136 @@ function trackAvatar(run: TelegramRun, work: Promise<void>): Promise<void> {
   return work;
 }
 
-async function applyAvatar(operation: Pick<TelegramOperation, "client">, handle: string, fence: () => void, signal: AbortSignal,
-  shuffle = false, uncertain?: () => void) {
-  fence();
-  let bytes: Buffer;
-  try { bytes = shuffle ? shuffleAvatar() : generateAvatar(handle); }
-  catch { throw new ConfigError("Telegram avatar generation failed. Install Pi Bots dependencies (npm ci in a checkout)."); }
-  fence();
-  try { await operation.client.setProfilePhoto(bytes, signal); }
-  catch (error) {
-    if (error instanceof TelegramError && error.definitive) throw error;
-    uncertain?.();
-    throw new ConfigError(uncertain ? "Telegram avatar update unconfirmed. Check the profile before recovering the avatar lock." :
-      "Telegram avatar update unconfirmed. Check the profile before retrying.", { cause: error });
+async function updateAvatar(lock: Pick<TelegramOperation, "fence" | "close">,
+  budget: TopicBudget, signal: AbortSignal, shuffle: boolean,
+  prepare: (check: () => void) => Promise<{ client: Pick<TelegramOperation["client"], "setProfilePhoto">; handle: string } | undefined>,
+  sessionFence?: () => void) {
+  let uncertain = false;
+  const fence = () => {
+    signal.throwIfAborted();
+    if (!lock.fence()) throw new TelegramError("conflict", true);
+    sessionFence?.();
+    budget.check();
+  };
+  try {
+    fence();
+    const target = await prepare(fence);
+    if (!target) return;
+    let bytes: Buffer;
+    try { bytes = shuffle ? shuffleAvatar() : generateAvatar(target.handle); }
+    catch { throw new ConfigError("Telegram avatar generation failed. Install Pi Bots dependencies (npm ci in a checkout)."); }
+    fence();
+    // Only a possible submission should retain the exact-nonce lock.
+    try { await target.client.setProfilePhoto(bytes, signal); }
+    catch (error) {
+      if (error instanceof TelegramError && error.definitive) throw error;
+      uncertain = true;
+      throw new ConfigError("Telegram avatar update unconfirmed. Check the profile before recovering the avatar lock.", { cause: error });
+    }
+    fence();
+  } catch (error) {
+    await budget.observe(uncertain && error instanceof ConfigError ? error.cause : error);
+    throw error;
+  } finally {
+    if (!uncertain) await lock.close();
   }
 }
 
-/** Capture exact saved owner and participant before asking for bot-wide confirmation. */
-export function topicAvatarAction(b: SessionRuntime, snapshot: TopicSnapshot) {
-  return sharedAvatar(b, snapshot, false);
-}
-
-function sharedAvatar(b: SessionRuntime, snapshot: TopicSnapshot, automatic: boolean) {
-  const { writer } = b;
-  const { run } = b.telegram;
-  const accounts = b.coordinator.registry();
-  const { botId, generation, registrationId } = snapshot;
-  try {
-    const link = snapshot.links.find(item => item.sessionId === b.id && item.sessionFile === b.file);
-    if (!writer || !link?.assignment || link.assignment.provisional) return;
-    const scope = topicScope(snapshot, link);
-    const live = () => {
-      try {
-        return !b.life.signal.aborted && !b.telegram.changingMode && !b.telegram.policyApplying &&
-          b.writer === writer && writer.fence() && samePersistedValue(scope, b.coordinator.topicScope(b)) &&
-          b.telegram.run === run && (run ? !!run.topic && telegramLive(b, run) : !b.state?.telegram?.active);
-      } catch { return false; }
-    };
-    if (!live() || accounts.topics.snapshot(botId).registrationId !== registrationId) return;
-    return (signal: AbortSignal, shuffle: boolean) => {
-      const cancel = AbortSignal.any([signal, b.life.signal, ...(run ? [run.controller.signal] : [])]);
-      const work = async () => {
-        const lock = await accounts.claimSharedAvatar(scope, registrationId, automatic, live, cancel);
-        if (!lock) return;
-        const budget = new TopicBudget(b.coordinator.agentDir(), botId);
-        let held = false;
-        const fence = () => {
-          if (!lock.fence()) throw new TelegramError("conflict", true);
-          budget.check();
-        };
-        try {
-          fence();
-          // Profile calls share bot-wide flood evidence, not the private chat's send/typing slots.
-          const client = accounts.sharedClient(botId, generation, () => {
-            try { fence(); return true; } catch { return false; }
-          });
-          const identity = await verifyTopicClient(client, botId, cancel);
-          fence();
-          if (automatic && await client.hasProfilePhoto(cancel)) return;
-          await applyAvatar({ client }, identity.username, fence, cancel, shuffle, () => { held = true; });
-          fence();
-        } catch (error) {
-          await budget.observe(held && error instanceof ConfigError ? error.cause : error);
-          throw error;
-        } finally {
-          // A lost response cannot establish whether Telegram will still apply the upload.
-          if (!held) await lock.close();
-        }
+/** Capture the registration before any confirmation, not a session or receiver claim. */
+export function telegramProfileActions(b: SessionRuntime, botId: string) {
+  const { coordinator } = b;
+  const live = () => b.ctx.hasUI && coordinator.bound(b) && !b.blocked && !b.life.signal.aborted;
+  const profile = coordinator.registry().profile(botId, live);
+  const budget = new TopicBudget(coordinator.agentDir(), botId);
+  const cancel = (signal: AbortSignal) => AbortSignal.any([signal, b.life.signal]);
+  return {
+    identity: profile.identity,
+    async refresh(signal: AbortSignal) {
+      const stop = cancel(signal);
+      const fence = () => {
+        stop.throwIfAborted();
+        if (!profile.fence()) throw new TelegramError("conflict", true);
       };
-      if (run?.avatarTask) return Promise.reject(new ConfigError("Avatar update in progress. Try again shortly."));
-      return run ? trackAvatar(run, work()) : work();
-    };
-  } catch { return; }
+      budget.check();
+      const identity = await profile.client.getMe(stop).catch(async error => {
+        await budget.observe(error);
+        throw error;
+      });
+      fence();
+      // Never claim a writer or project settings for a sibling.
+      const assignmentId = b.state?.telegram?.config.assignmentId;
+      const owns = () => !!assignmentId && b.state?.telegram?.config.botId === botId &&
+        b.state.telegram.config.assignmentId === assignmentId && !!b.writer?.fence() && coordinator.ownsTelegram(b, coordinator.registry(), botId);
+      if (!owns()) return;
+      const project = () => {
+        if (stop.aborted || !profile.fence() || !owns()) throw new ConfigError("Telegram profile changed. Reopen settings.");
+      };
+      await coordinator.serialized(() => projectTelegramIdentity(b, botId, identity, project));
+      coordinator.status(b);
+      const run = b.telegram.run;
+      if (run?.operation?.identity.botId === botId && !run.metadataRefresh) {
+        // The details menu need not wait for optional reads.
+        refreshTelegramProfile(b, run, { client: profile.client, identity }, stop);
+      }
+    },
+    async avatar(signal: AbortSignal, shuffle: boolean) {
+      const stop = cancel(signal);
+      budget.check();
+      const lock = await profile.claimAvatar(stop);
+      if (!lock) return;
+      await updateAvatar(lock, budget, stop, shuffle, async () =>
+        ({ client: lock.client, handle: (await lock.client.getMe()).username }));
+    },
+  };
 }
 
 export function initialTopicAvatar(b: SessionRuntime) {
   const run = b.telegram.run;
-  if (!run?.topic || !run.ready || run.avatarTask) return;
+  const writer = b.writer;
+  if (!run?.topic || !run.ready || run.avatarTask || !writer) return;
   const { signal } = run.controller;
-  void (async () => {
+  const { scope } = run.topic;
+  const live = () => {
     try {
-      const action = sharedAvatar(b, b.coordinator.registry().topics.snapshot(run.topic!.scope.botId), true);
-      await action?.(signal, false);
-    } catch (error) {
-      if (telegramLive(b, run)) b.ctx.ui?.notify(error instanceof ConfigError ? error.message :
-        "Telegram avatar setup skipped. Check the profile before updating manually.", "warning");
-    }
-  })();
+      return !b.life.signal.aborted && !b.telegram.changingMode && !b.telegram.policyApplying &&
+        b.writer === writer && writer.fence() && telegramLive(b, run) && samePersistedValue(scope, b.coordinator.topicScope(b));
+    } catch { return false; }
+  };
+  void trackAvatar(run, (async () => {
+    const accounts = b.coordinator.registry();
+    const { botId, generation } = scope;
+    const { registrationId } = accounts.topics.snapshot(botId);
+    const lock = await accounts.claimSharedAvatar(scope, registrationId, live, signal);
+    if (!lock) return;
+    await updateAvatar(lock, new TopicBudget(b.coordinator.agentDir(), botId), signal, false, async check => {
+      const client = accounts.sharedClient(botId, generation, lock.fence);
+      const identity = await verifyTopicClient(client, botId, signal);
+      check();
+      if (!await client.hasProfilePhoto(signal)) return { client, handle: identity.username };
+    });
+  })()).catch(error => {
+    if (telegramLive(b, run)) b.ctx.ui?.notify(error instanceof ConfigError ? error.message :
+      "Telegram avatar setup skipped. Check the profile before updating manually.", "warning");
+  });
 }
 
 function initialAvatar(b: SessionRuntime, accounts: TelegramAccounts, run: TelegramRun, operation: TelegramOperation, fence: () => void) {
   const signal = run.controller.signal;
   void trackAvatar(run, (async () => {
-    try {
-      fence();
-      if (!await accounts.takeAvatarSetup(operation, signal)) return;
-      fence();
-      if (!await operation.client.hasProfilePhoto(signal)) {
-        await applyAvatar(operation, operation.identity.username, fence, signal);
-      }
-    } catch (error) {
-      if (!signal.aborted && b.coordinator.bound(b) && operation.fence()) {
-        b.ctx.ui.notify(error instanceof ConfigError ? error.message :
-          "Telegram avatar setup skipped. Use Set Pi Bots avatar to try manually.", "warning");
-      }
+    fence();
+    const lock = await accounts.claimDedicatedAvatarSetup(operation, signal);
+    if (!lock) return;
+    await updateAvatar(lock, new TopicBudget(b.coordinator.agentDir(), operation.identity.botId), signal, false, async () => {
+      if (!await operation.client.hasProfilePhoto(signal)) return { client: operation.client, handle: operation.identity.username };
+    }, fence);
+  })()).catch(error => {
+    if (!signal.aborted && b.coordinator.bound(b) && operation.fence()) {
+      b.ctx.ui.notify(error instanceof ConfigError ? error.message :
+        "Telegram avatar setup skipped. Check the profile before updating manually.", "warning");
     }
-  })());
+  });
 }
 
-export async function setTelegramAvatar(b: SessionRuntime, expected: BindingSnapshot, signal: AbortSignal, shuffle = false) {
-  const accounts = b.coordinator.registry();
-  const botId = expected.configuration.policy.botId;
-  const active = b.state?.telegram?.active;
-  const run = b.telegram.run;
-  const check = () => {
-    if (signal.aborted || !b.coordinator.bound(b) || b.blocked || !b.writer || !hasTelegram(b.state) ||
-        b.state.telegram.config.botId !== botId || !b.state.telegram.activatedAt || b.state.telegram.active !== active ||
-        !matchesTelegramOwner(expected.reservation, telegramOwner(b))) throw new TelegramError("conflict", true);
-    const current = accounts.bindingSnapshot(botId);
-    if (current.generation !== expected.generation || !matchesTelegramOwner(current.reservation, telegramOwner(b)) ||
-        (run ? !telegramLive(b, run) : !!b.telegram.run)) throw new TelegramError("conflict", true);
-  };
-  check();
-  const apply = async (operation: TelegramOperation, cancel: AbortSignal) => {
-    const fence = () => {
-      check();
-      if (cancel.aborted || !operation.fence()) throw new TelegramError("conflict", true);
-    };
-    fence();
-    const identity = await operation.client.getMe(cancel);
-    if (identity.botId !== botId) throw new TelegramError("credential", true);
-    await applyAvatar(operation, identity.username, fence, cancel, shuffle);
-  };
-  if (run) {
-    if (run.avatarTask) throw new ConfigError("Avatar update in progress. Try again shortly.");
-    await trackAvatar(run, apply(run.operation!, AbortSignal.any([signal, run.controller.signal])));
-  } else {
-    if (active) throw new ConfigError("Wait for Telegram verification or pause communication first.");
-    const operation = await accounts.open(botId, telegramOwner(b), signal);
-    try { await apply(operation, signal); }
-    finally { await operation.close(); }
-  }
-}
 
 export function stopTelegram(b: SessionRuntime) {
   b.telegram.epoch = (b.telegram.epoch ?? 0) + 1;
@@ -458,15 +489,23 @@ export function telegramError(b: SessionRuntime, error: unknown, kind: "blocked"
 }
 
 // ponytail: descriptions refresh once per owned listener lifecycle, not on every turn or message.
-function refreshTelegramProfile(b: SessionRuntime, run: TelegramRun, operation: TelegramOperation) {
+function refreshTelegramProfile(b: SessionRuntime, run: TelegramRun, operation: { client: Pick<TelegramOperation["client"], "getProfileDescriptions">; identity: TelegramOperation["identity"] },
+  signal = run.controller.signal) {
+  const stop = AbortSignal.any([signal, run.controller.signal]);
   const work = (async () => {
     try {
-      const { retryAfter, ...descriptions } = await operation.client.getProfileDescriptions(run.controller.signal);
-      if (retryAfter !== undefined) run.metadataCooldown = Math.max(run.metadataCooldown ?? 0, Date.now() + retryAfter * 1000);
+      const budget = new TopicBudget(b.coordinator.agentDir(), operation.identity.botId);
+      if ((run.metadataCooldown ?? 0) > Date.now()) return;
+      budget.check();
+      const { retryAfter, ...descriptions } = await operation.client.getProfileDescriptions(stop);
+      if (retryAfter !== undefined) {
+        run.metadataCooldown = Math.max(run.metadataCooldown ?? 0, Date.now() + retryAfter * 1000);
+        await budget.observe(new TelegramError("rate_limited", true, retryAfter));
+      }
       if (!Object.keys(descriptions).length) return;
       await b.coordinator.serialized(async () => {
         const latest = b.state;
-        if (!telegramLive(b, run) || !hasTelegram(latest) || latest.telegram.config.botId !== operation.identity.botId) return;
+        if (stop.aborted || !telegramLive(b, run) || !hasTelegram(latest) || latest.telegram.config.botId !== operation.identity.botId) return;
         const config = latest.telegram.config;
         const metadata = config.metadata;
         if (!metadata?.self) return;
@@ -769,7 +808,6 @@ async function verifyTopicClient(client: TelegramOperation["client"], botId: str
 
 async function projectTelegramIdentity(b: SessionRuntime, botId: string, identity: TelegramOperation["identity"], fence: () => void) {
   const latest = await readOwnedTelegram(b, botId, fence);
-  if (!latest.telegram.active) throw new TelegramError("conflict");
   const config = latest.telegram.config;
   const { name, username, usernames } = identity;
   const metadata = config.metadata ?? { senders: {}, chats: {} };
@@ -816,8 +854,8 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   const participant = { accounts, mailbox, signal, fence: live, onError(error: unknown) {
     if (live()) telegramError(b, error, "retrying");
   } };
-  const receiver = runSharedReceiver({ ...participant, botId, generation, onContact() {
-    b.telegram.contact = new Date().toISOString();
+  const receiver = runSharedReceiver({ ...participant, botId, generation, onContact(ownsReceiver) {
+    observeTelegramContact(b, ownsReceiver);
     if (b.telegram.problem?.kind === "retrying") { b.telegram.problem = undefined; b.coordinator.status(b); }
   } });
   const worker = drainTelegramMailbox({ ...participant, scope, writer: b.writer, async admit(_stage, update) {
@@ -940,7 +978,7 @@ export function startTelegram(b: SessionRuntime) {
       await pollTelegram(operation.client, {
         signal, fence, retryInitialConflict: moving, allowedUpdates: ["message", "message_reaction", "my_chat_member", "callback_query"], handle: update => admitTelegram(b, operation, update, fence, signal),
         onContact: () => {
-          b.telegram.contact = new Date().toISOString();
+          observeTelegramContact(b, () => !signal.aborted && operation.fence());
           if (moving && b.telegram.movingAssignment === state?.telegram?.config.assignmentId) {
             b.telegram.movingAssignment = undefined;
             b.ctx.ui.notify("Telegram: " + telegramBotLabel(operation.identity) + " connected.", "info");

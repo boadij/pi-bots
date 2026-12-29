@@ -20,6 +20,12 @@ Explicit confirmed reassignment is allowed even with an active or abandoned rece
 
 For replacing A with B, verify B's identity/webhook first without polling, recheck both claims then release A before assigning B. Apply B's own policy, not A's. Recheck identity at startup. Never roll back revoked ownership.
 
+## Amendment: bot-wide profile and local receiver evidence
+
+Profile refresh and confirmed manual avatar replacement belong to the trusted local registration, in either mode, not the current assignment. Verify identity with `getMe` and fence against registration, generation, mode and lifecycle changes. Only descriptive fields may refresh. Manual replacement uses an independent bot-wide avatar lock, not the receiver or assignment; an uncertain upload retains the lock until verified-stopped recovery and public-profile inspection. Automatic setup retains its existing one-shot, verified-connection and positive photo-absence requirements.
+
+Local readiness, an observed claim, and successful local poll contact are different evidence. Do not infer a healthy receiver from a sibling’s claim, or count stages as deliveries. Inspect the existing mailbox under exact assignment authority on demand; status does not poll Telegram.
+
 ## Consequences
 
 Ownership is local, not distributed; tokens must not be reused across profiles, machines or receivers. Already-submitted remote calls may finish. Registry and session writes are not atomic together; interruption may leave an incomplete assignment recoverable through setup, not implicit rollback. Registry/credential lock recovery is separate and requires actual owner shutdown. Local grants do not prove membership continuity or consent; expiry of updates can cause gaps. No task/history transfer or exactly-once handover.

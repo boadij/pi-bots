@@ -17,7 +17,7 @@ type Participant = {
 type Receiver = Participant & {
   botId: string;
   generation: string;
-  onContact?(): void;
+  onContact?(ownsReceiver: () => boolean): void;
 };
 type Worker = Participant & {
   writer?: SessionWriter;
@@ -189,7 +189,7 @@ export async function runSharedReceiver(options: Receiver): Promise<void> {
       const live = () => !signal.aborted && operation.fence() && options.fence();
       try {
         await pollTelegram(operation.client, {
-          signal, onContact, onError, allowedUpdates: ['message', 'callback_query'], retryInitialConflict: true,
+          signal, onContact: () => onContact?.(live), onError, allowedUpdates: ['message', 'callback_query'], retryInitialConflict: true,
           fence() { if (!live()) throw new TelegramError('cancelled'); },
           handle: (update, raw) => route(options, update, raw, live),
         });

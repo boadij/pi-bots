@@ -301,7 +301,7 @@ export function operationalStatus(b: SessionRuntime) {
     !b.github.poll || b.github.poll.signal.aborted || b.github.verification === "unverified" ? "not verified" : "listening";
   const tgReadiness = !tg ? "not configured" : tgMoved ? tg.config.privateTopicId ? "not connected" : "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
     b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
-    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : tg.config.privateTopicId ? "topic ready" : "listening";
+    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : tg.config.privateTopicId ? "topic ready here" : "ready here";
   const visibility = b.telegram.visibilityWarnings;
   const limited = visibility && visibility.assignmentId === tg?.config.assignmentId && (visibility.group || visibility.peer);
   const provider = (name: ProviderId, readiness: string, problem: SessionRuntime["telegram"]["problem"], fallback?: string) => {
@@ -311,7 +311,7 @@ export function operationalStatus(b: SessionRuntime) {
     const review = [deliveries[name] && deliveries[name] + (deliveries[name] === 1 ? " delivery" : " deliveries"),
       sends[name] && sends[name] + (sends[name] === 1 ? " send" : " sends")].filter(Boolean).join(", ");
     const history = review ? review + " to review" : undefined;
-    const indicator = readiness === "listening" ? undefined : readiness;
+    const indicator = readiness === "listening" || readiness === "ready here" ? undefined : readiness;
     const label = [indicator, condition, history || (!indicator && !condition && pending[name] && pending[name] + " pending")]
       .filter(Boolean).join(" · ") || undefined;
     return { readiness, condition, history, label };
@@ -360,7 +360,12 @@ function historyDetails({ inbox, replies, uncertainReplies, unreviewed }: Return
     (inbox.uncertain ? "\nInspect uncertain deliveries in /bot-status; retries may execute them again." : "");
 }
 
-export function statusDetails(b: SessionRuntime): string {
+export function telegramReceptionLabel(evidence: { recent: boolean; claimed: boolean } | undefined, shared: boolean) {
+  return evidence?.recent ? "Recent local poll" : evidence?.claimed ? (shared ? "Receiver claimed" : "Bot operation claimed") + " · Reception not verified" :
+    "Reception not verified";
+}
+
+export function statusDetails(b: SessionRuntime, telegramEvidence?: { recent: boolean; claimed: boolean; contact?: string; waiting?: number | "unavailable" }): string {
   const s = hasGitHub(b.state) ? b.state : undefined;
   const describe = (state: GitHubState, operational: ReturnType<typeof operationalStatus>) => {
     const { config } = state.github;
@@ -400,22 +405,24 @@ export function statusDetails(b: SessionRuntime): string {
     const state = b.state;
     let connection: string = operational.telegram.readiness;
     const liveIdentity = b.telegram.run?.operation?.identity;
-    const identity = liveIdentity?.botId === state.telegram.config.botId ? liveIdentity : undefined;
-    let name = telegramBotLabel(identity ?? { botId: state.telegram.config.botId }, true);
+    const { botId } = state.telegram.config;
+    const profile = state.telegram.config.metadata?.self ?? (liveIdentity?.botId === botId ? liveIdentity : undefined);
+    let name = telegramBotLabel({ botId, ...profile }, true);
     if (state.telegram.config.botId) {
       try {
         const accounts = b.coordinator.registry();
         if (!operational.tgMoved && !b.coordinator.ownsTelegram(b, accounts, state.telegram.config.botId)) connection = "not connected";
         const account = accounts.list().find(a => a.botId === state.telegram.config.botId);
-        if (account && !identity) name = telegramBotLabel(account, true);
+        if (account) name = telegramBotLabel(account, true);
       } catch { connection = "ownership/credential unavailable"; }
     }
     const unconfirmed = telegramFeedbackRecords(Object.values(state.messages)).filter(r =>
       r.source.target.botId === state.telegram.config.botId && r.feedback?.status === "attempted");
     const retryable = unconfirmed.filter(r => telegramFeedbackRetryAt(r.feedback) !== undefined).length;
     parts.push("Telegram: " + connection + " · " + name +
+      "\n" + telegramReceptionLabel(telegramEvidence, !!state.telegram.config.privateTopicId) +
       (state.telegram.config.privateTopicId ? "\nPrivate topic: " + state.telegram.config.privateTopicId +
-        (state.telegram.active ? "" : " · Messages wait while paused.") : "") +
+        "\nWaiting stages: " + (telegramEvidence?.waiting ?? "unavailable") + " (not Pi deliveries)" : "") +
       "\nAuthorized chats: " + (telegramScopeLabel(state.telegram.config, true) || "none") +
       "\nAuthorized senders: " + (telegramScopeLabel(state.telegram.config, false) || "none") +
       Object.keys(state.telegram.config.chats).filter(id => id.startsWith("-")).map(id => {
@@ -425,7 +432,7 @@ export function statusDetails(b: SessionRuntime): string {
       }).join("") +
       "\nOutgoing messages & feedback: " + outgoingPermissionLabel(state.telegram.config.writesEnabled) +
       "\nTyping indicator scope: " + typingScopeLabel(state.telegram.config) +
-      "\nSend local files: " + fileSendingLabel(state.telegram.config) + "\nLast contact: " + (b.telegram.contact ?? "not observed") +
+      "\nSend local files: " + fileSendingLabel(state.telegram.config) + "\nLast local poll contact: " + (telegramEvidence?.contact ?? "not observed") +
       ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
       (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +
       (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram.run?.peerVisibility ?? "not verified") : "") +
@@ -511,8 +518,8 @@ export function renderStatus(b: SessionRuntime) {
     const botId = s.telegram.config.botId;
     let name: string | undefined;
     if (!compact) {
-      const identity = b.telegram.run?.operation?.identity;
-      if (identity?.botId === botId) name = telegramBotLabel(identity);
+      const profile = s.telegram.config.metadata?.self;
+      if (profile) name = telegramBotLabel({ botId, ...profile });
       else {
         try {
           const account = b.coordinator.registry().list().find(account => account.botId === botId);

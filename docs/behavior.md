@@ -150,7 +150,7 @@ PID and lock age alone do not prove abandonment. Inspect invalid/empty locks onl
 
 ### Status and troubleshooting
 
-The provider list in `/bot` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for live readiness, full identity, scope, coverage, feedback and publication diagnostics (including detached history).
+The provider list in `/bot` shows configured identities and setup or assignment state, not live readiness. The footer prioritizes operational conditions over bot identities, with shared storage problems first. Use `/bot-status` for local readiness, observed reception evidence, full identity, scope, coverage, feedback and publication diagnostics (including detached history). A Telegram receiver claim is not proof of reception, and a shared [waiting stage](telegram.md#status-and-troubleshooting) is not a Pi delivery.
 
 | Status | Meaning |
 | --- | --- |

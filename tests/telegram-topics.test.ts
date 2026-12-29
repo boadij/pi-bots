@@ -208,7 +208,7 @@ test('prospective promotion preserves assignment, cutoff and mailbox; invalid or
   writeFileSync(session.sessionFile, saved);
   await assert.rejects(topics.promote(scope, provisional, yes));
   await assert.rejects(topics.promote(scope, next.proof, () => false));
-  const claimAvatar = () => accounts.claimSharedAvatar(scope, target.registrationId, true, next.fence, new AbortController().signal);
+  const claimAvatar = () => accounts.claimSharedAvatar(scope, target.registrationId, next.fence, new AbortController().signal);
   await assert.rejects(claimAvatar(), /authority/);
   await topics.promote(scope, next.proof, next.fence);
   const avatar = await claimAvatar();
@@ -999,11 +999,11 @@ test('mode changes freeze both authorities, restore only operator access and reu
   const scope = await connect(options, 23);
   const signal = new AbortController().signal;
   const registration = topics.snapshot('100').registrationId;
-  const avatar = await accounts.claimSharedAvatar(scope, registration, false, yes, signal);
+  const avatar = await accounts.profile('100', yes).claimAvatar(signal);
   assert.ok(avatar && avatar.fence());
   await assert.rejects(other.beginMode(other.modeSnapshot('100'), options), /avatar/);
   await avatar.close();
-  assert.equal(await accounts.claimSharedAvatar(scope, registration, true, yes, signal), undefined);
+  assert.equal(await accounts.claimSharedAvatar(scope, registration, yes, signal), undefined);
   const rename = await topics.beginRename(scope, 'Project', 'Manual', false, yes);
   assert.ok(await topics.finishRename(scope, rename, yes));
   await topics.update(scope, { paused: true, uploadsEnabled: true, writesEnabled: false }, yes);

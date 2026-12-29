@@ -837,7 +837,6 @@ export class SessionCoordinator {
       b.telegram.visibilityWarnings = undefined;
       b.telegram.feedbackProblems = undefined;
       b.telegram.unsupported = undefined;
-      b.telegram.contact = undefined;
       b.telegram.verificationPending = false;
     }
     for (const [id] of b.holds) if (b.state?.messages[id]?.source.provider === provider) b.holds.delete(id);
@@ -862,7 +861,7 @@ export class SessionCoordinator {
       if (await editTelegramBinding(b, state => ({ ...state, telegram: { ...state.telegram, active: false } }), signal)) {
         b.telegram.problem = undefined;
         b.ctx.ui.notify(b.state.telegram.config.privateTopicId
-          ? "Messages wait while paused. Another active session can store them locally."
+          ? "Topic paused here. Messages may stage if another session polls; check /bot-status."
           : "Telegram bot paused; reservation and inbox preserved.", "info");
         this.status(b);
       }

@@ -21,6 +21,7 @@ function fixture() {
   const prompts: string[] = [];
   const accounts = {
     list: () => [account, { ...account, botId: "711", username: "other_bot", name: "Other" }], reservations: () => [], staleLocks: () => [{ name: "runtime-710" }],
+    receiverClaimed: (botId: string): boolean => accounts.staleLocks().some(lock => lock.name === "runtime-" + botId),
     retired: () => false, wasRemoved: () => false, credentialChanging: () => false,
     topics: { snapshot: () => snapshot, connectionWrites: () => true },
   };
@@ -76,7 +77,7 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   assert.match(list[0].label, /Example.*@example_bot/);
   assert.match(list[0].value!, /Shared.*1 connected/);
   assert.match(detail.find(row => row.id === "open")!.value!, /Work.*Paused/);
-  assert.match(detail.find(row => row.id === "lifecycle")!.description!, /Messages wait while paused/);
+  assert.match(detail.find(row => row.id === "lifecycle")!.description!, /Messages may wait while paused/);
   assert.ok(!detail.some(row => ["chats", "group-link", "move"].includes(row.id)));
   assert.deepEqual(notices, ["https://t.me/example_bot/101"]);
   assert.match(prompts[0], /only to this topic assignment/);
@@ -349,13 +350,13 @@ test("token verification permits only exact local recovery, never a live connect
   Object.assign(b.coordinator, { claimWriter: () => true, persisted: () => true, serialized: (run: () => void) => run() });
   Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => { prompts.push(message); return true; } });
   const [, local, dormant] = await inspect("710", "disconnect");
-  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "access", "release", "replace", "remove"]);
-  assert.deepEqual(dormant.map(r => r.id), ["sessions", "access", "release", "replace", "remove"]);
+  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "access", "reception-status", "profile", "release", "replace", "remove"]);
+  assert.deepEqual(dormant.map(r => r.id), ["sessions", "access", "reception-status", "profile", "release", "replace", "remove"]);
   snapshot.links.shift();
   Object.assign(snapshot, { attempts: [{ ...session, sessionFile: "other.jsonl", status: "pending", attemptId: "wrong" },
     { ...session, status: "pending", attemptId: "exact" }] });
   const [, pending] = await inspect("710", "abandon");
-  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "access", "release", "replace", "remove"]);
+  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "access", "reception-status", "profile", "release", "replace", "remove"]);
   assert.match(prompts[1], /already exist.*No replacement or replay.*duplicate/);
   assert.deepEqual(notices, []);
   assert.deepEqual(actions, ["disconnect", "exact"]);
@@ -488,36 +489,15 @@ test("switch approval tolerates display updates but not changed authority", asyn
   assert.deepEqual(notices, ["Telegram changed. Review the connection again."]);
 });
 
-function enableAvatar({ b, accounts, here, snapshot }: ReturnType<typeof fixture>) {
-  Object.assign(b, { writer: { fence: () => true }, life: new AbortController() });
-  Object.assign(b.coordinator, { topicScope: () => ({
-    botId: snapshot.botId, generation: snapshot.generation, chatId: snapshot.operator.chatId,
-    operatorRevision: undefined, sessionId: here.sessionId, sessionFile: here.sessionFile, topicId: here.topicId,
-    assignmentId: here.assignment.assignmentId, revision: here.assignment.revision,
-  }) });
-  let claims = 0;
-  Object.assign(accounts, { claimSharedAvatar: () => { claims++; } });
-  return () => claims;
+function enableProfile({ b, accounts, account }: ReturnType<typeof fixture>) {
+  Object.assign(b.ctx, { hasUI: true });
+  Object.assign(b, { life: new AbortController() });
+  Object.assign(accounts, { profile: () => ({ identity: account }) });
 }
-
-test("shared avatar actions require a saved owner and one bot-wide confirmation per replacement", async () => {
-  const f = fixture();
-  const { b, inspect, prompts } = f;
-  assert.ok(!(await inspect("710"))[1].some(row => row.id.includes("avatar")));
-  const claims = enableAvatar(f);
-  await inspect("710", "avatar", "shuffle-avatar");
-  assert.equal(claims(), 0);
-  assert.equal(prompts.length, 2);
-  assert.match(prompts[0], /public picture for the whole bot.*handle-based/);
-  assert.match(prompts[1], /public picture for the whole bot.*random/);
-  b.ctx.ui.confirm = async () => true;
-  await inspect("710", "avatar", "shuffle-avatar");
-  assert.equal(claims(), 2);
-});
 
 test("avatar recovery confirms stopped operation and profile inspection against the observed lock", async () => {
   const f = fixture();
-  enableAvatar(f);
+  enableProfile(f);
   const { accounts, inspect, prompts, b } = f;
   const observed = { name: "avatar-710", pid: 123, nonce: "observed" };
   accounts.staleLocks = () => [{ name: "avatar-711" }, observed];
@@ -614,9 +594,10 @@ test("mode token repair bypasses the broken old token without executing the mode
 
 test("shared setup, connection and paused details remain accessible after resizing a short terminal", async () => {
   const f = modeFixture();
-  enableAvatar(f);
+  enableProfile(f);
   const { b, here, inspect, account, accounts, snapshot } = f;
   const [list, modes] = await inspect("import");
+  accounts.staleLocks = () => [{ name: "runtime-710" }];
   const [, rows] = await inspect("710");
   here.title = "Work" + "界".repeat(124);
   const [, , replacement] = await inspect("710", "repair");
@@ -630,6 +611,7 @@ test("shared setup, connection and paused details remain accessible after resizi
   Reflect.deleteProperty(here, "assignment");
   const [, connect] = await inspect("710");
   account.mode = "dedicated";
+  accounts.staleLocks = () => [];
   account.username = "a".repeat(28) + "_bot";
   const operatorId = "4000000000000000";
   snapshot.operator.chatId = operatorId;
@@ -661,6 +643,10 @@ test("shared setup, connection and paused details remain accessible after resizi
   expected = /RemovefromPiBots.*Allsessions.*Localtokenandsettings/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "remove");
   await selectSettingsAction(b.ctx, signal, "Dedicated", dedicated, "remove");
+  expected = /Reception.*Claimed.*Receptionnotverified.*Lastlocalpoll:notobserved.*Waitingstages:unavailable/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "reception-status");
+  expected = /Profile.*@example_bot.*Example.*Bot710.*Shared/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "profile");
   expected = /SetPiBotsavatar.*Bot-wide.*handle.*coarseenvironment/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "avatar");
   expected = /Shuffleavatar.*Bot-wide.*random.*coarseenvironment/;

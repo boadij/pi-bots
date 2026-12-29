@@ -15,7 +15,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0035: Publication and interaction](0035-publication-and-interaction.md) | Why one send tool and how are outgoing writes and human interactions fenced? |
 | <a name="content-and-model-context"></a>[0036: Content integrity and file exchange](0036-content-integrity-and-file-exchange.md) | How do content, file references and transfer permissions remain trustworthy? |
 | [0037: Model context and conversational participation](0037-model-context-and-conversational-participation.md) | How does an agent gain context without needless inference or authority? |
-| <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, and how do group access and moves work? |
+| <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, including profile controls, group access, moves and reception evidence? |
 | [0039: Discord authority and transport](0039-discord-authority-and-transport.md) | Why a dedicated bot, runtime-local resume and separate Gateway and HTTPS boundaries? |
 | [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
 | [0042: Slack manager profile storage](0042-slack-manager-profile-storage.md) | How is manager authority reused separately from bot credentials, and who protects it at rest? |

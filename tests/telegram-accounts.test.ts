@@ -29,15 +29,19 @@ function fixture(t: TestContext, updates?: Updates) {
   let groups = false;
   let webhook = false;
   let name = 'Fixture';
+  let username = 'PrimaryBot';
   const fetcher: typeof fetch = async (input, init) => {
     const [, credential, method] = new URL(String(input)).pathname.split('/');
     const id = Number(credential.slice(3).split(':')[0]);
     calls.push(method);
     if (method === 'getUpdates' && updates) return Response.json({ ok: true, result: updates(JSON.parse(String(init?.body)).offset) });
     switch (method) {
-      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: name, username: 'PrimaryBot', active_usernames: ['OtherBot'],
+      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: name, username, active_usernames: ['OtherBot'],
         can_join_groups: true, can_read_all_group_messages: groups, can_manage_bots: id === 200 && manage } });
       case 'getWebhookInfo': return Response.json({ ok: true, result: { url: webhook ? 'https://fixture.invalid/' : '' } });
+      case 'setMyProfilePhoto':
+        assert.ok((init!.body as FormData).get('avatar') instanceof File);
+        return Response.json({ ok: true, result: true });
       case 'getManagedBotToken':
         assert.equal(JSON.parse(String(init?.body)).user_id, 100);
         return Response.json({ ok: true, result: managedToken });
@@ -52,7 +56,7 @@ function fixture(t: TestContext, updates?: Updates) {
   };
   return { dir, root: join(dir, 'pi-bots', 'telegram'), accounts: new TelegramAccounts(dir, fetcher), fetcher, calls,
     rotate: () => { managedToken = '100:fixture_rotated'; }, wrongIdentity: () => { managedToken = '101:fixture_wrong'; },
-    activeWebhook: () => { webhook = true; }, rename: (next: string) => { name = next; } };
+    activeWebhook: () => { webhook = true; }, rename: (next: string, handle = username) => { name = next; username = handle; } };
 }
 
 for (const action of ['create', 'import']) for (const mode of ['shared', 'dedicated']) {
@@ -93,6 +97,61 @@ for (const action of ['create', 'import']) for (const mode of ['shared', 'dedica
     assert.equal(menus[action === 'create' ? 3 : 2][0], mode === 'shared' ? 'setup' : 'use');
     assert.deepEqual(prompts, []);
     assert.deepEqual(f.accounts.list(), [registration]);
+  });
+}
+
+for (const mode of ['shared', 'dedicated'] as const) {
+  test(`unconnected ${mode} Profile refreshes and replaces the avatar without communication authority`, async t => {
+    const f = fixture(t);
+    await f.accounts.importToken(token, { mode });
+    const path = join(f.root, 'account-100');
+    const saved = () => JSON.parse(readFileSync(path, 'utf8'));
+    const before = saved();
+    const notices: string[] = [];
+    const prompts: string[] = [];
+    let decide = () => false as boolean | Promise<boolean>;
+    const b = {
+      id: 'unconnected', telegram: {}, life: new AbortController(),
+      coordinator: { registry: () => f.accounts, bound: () => true, agentDir: () => f.dir },
+      ctx: { hasUI: true, ui: { notify: (message: string) => notices.push(message),
+        confirm: (_title: string, disclosure: string) => { prompts.push(disclosure); return decide(); } } },
+    } as unknown as SessionRuntime;
+    let step = 0;
+    f.calls.length = 0;
+    const run = (...actions: string[]) => telegramSettings(async (_ctx, _signal, title, rows) => {
+      if (++step === 2) {
+        assert.match(title, /PrimaryBot/);
+        f.rename('Renamed', 'RenamedBot');
+      }
+      if (step === 3) {
+        assert.match(title, /RenamedBot/);
+        assert.equal(rows.find(row => row.id === 'profile')?.value, '@RenamedBot');
+      }
+      return actions.shift();
+    }, b, b.life.signal);
+    await run('100', 'refresh-profile', 'avatar');
+    assert.deepEqual(f.calls, ['getMe']);
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(saved(), { ...before, name: 'Renamed', username: 'RenamedBot' });
+    decide = () => true;
+    await run('100', 'shuffle-avatar');
+    assert.deepEqual(f.calls, ['getMe', 'getMe', 'setMyProfilePhoto']);
+    assert.match(prompts[1], /public picture for the whole bot.*random.*coarse environment/);
+    const { avatarSetupPending: _pending, ...rest } = before;
+    assert.deepEqual(saved(), { ...rest, name: 'Renamed', username: 'RenamedBot' });
+    assert.equal(b.writer, undefined);
+    assert.equal(b.state, undefined);
+    assert.equal(f.accounts.reservation('100'), undefined);
+    assert.deepEqual(f.accounts.staleLocks(), []);
+    if (mode === 'shared') assert.deepEqual(f.accounts.topics.snapshot('100').links, []);
+
+    decide = async () => {
+      await f.accounts.importToken('100:replacement', { replaceBotId: '100' });
+      return true;
+    };
+    await run('100', 'avatar');
+    assert.equal(f.calls.filter(call => call === 'setMyProfilePhoto').length, 1);
+    assert.match(notices.at(-1)!, /profile authority changed/);
   });
 }
 

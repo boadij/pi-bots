@@ -6061,8 +6061,12 @@ test("Telegram reply authority survives metadata admission while awaiting intent
     assert.match(s.statuses.at(-1) ?? "", /1 send to review/);
     s.selections.push("Details");
     await s.command("bot-status");
-    assert.match(s.notifications.at(-1) ?? "", /Telegram: Listening · 1 send to review/);
-    assert.match(s.notifications.at(-1) ?? "", /Uncertain replies: GitHub 0, Telegram 1/);
+    const details = s.notifications.at(-1) ?? "";
+    assert.match(details, /Telegram: Ready here · 1 send to review\b/);
+    // Admission of message 8 already proves a completed local poll. Assert the
+    // historical sample, not the freshness window at the time status renders.
+    assert.match(details, /^Last local poll contact: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\b/m);
+    assert.match(details, /Uncertain replies: GitHub 0, Telegram 1/);
     const navigationStart = s.selectionTitles.length;
     s.selections.push("Telegram", 0);
     await s.command("bot");

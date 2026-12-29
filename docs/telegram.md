@@ -19,7 +19,7 @@ Generated topic titles show the Pi session name first, then the project director
 
 ### Pause, disconnect or switch
 
-- **Pause this session** or `/bot-stop`: messages wait while paused. Processing, new sends and feedback stop for this assignment. While another session on the bot is receiving, eligible updates for paused or stopped sessions can still be stored locally. Reopen the owning session and choose **Resume this session** if paused. If none are active there may be no receiver; Telegram keeps pending updates for **at most 24 hours**.
+- **Pause this session** or `/bot-stop`: processing, new sends and feedback stop for this assignment. While another session on the bot is receiving, eligible updates for paused or stopped sessions can still be stored locally. Reopen the owning session and choose **Resume this session** if paused. If none are active there may be no receiver; Telegram keeps pending updates for **at most 24 hours**.
 - **Disconnect this session**: stop new storage and communication for this assignment. The topic and Telegram history remain. Returning to the same bot from the exact saved session can reuse its verified topic with a fresh assignment and cutoff, not old keyboards, grants or pending work. Already submitted operations can finish.
 - **Switch bots**: select another bot. For a shared target choose **Switch to this bot**. Pi checks the target before releasing the source. After revocation, interrupted switches require repair, not automatic rollback. This does **not** convert a bot between modes. To keep the same bot, [change its mode](#change-a-bots-mode). To stop using a bot across the profile, [remove it locally](#remove-a-bot-from-pi-bots).
 - **Switch sessions**: [new sessions and forks](behavior.md#session-switches) from an active shared connection can get independent topics automatically once saved. Resuming another session never takes the source topic.
@@ -122,11 +122,13 @@ Cancel/Escape ends waiting without deleting registration or completed assignment
 
 ### Bot profile picture
 
+In either mode, **Profile** shows the bot’s saved name, @handle, numeric ID and mode. **Refresh profile** verifies the current name and handle for that same registration without changing the token, mode or assignment. An owning session can refresh its own profile metadata for configuration notices; this does not reveal other sessions’ destinations. Optional description reads do not delay reception.
+
 Newly created and imported agent bots, shared or dedicated, get one best-effort opportunity at first eligible verified setup to set a generated π-shaped avatar. Pi Bots proceeds only if Telegram confirms there is no photo. The design derives from its handle and the coarse generation-time environment of this device (see [shared avatar behavior](behavior.md#bot-profile-pictures)), so that automatic first picture may publicly expose that characteristic. Existing pictures, older registrations and creation accounts are untouched. Connecting more sessions, `/new`, moves, reloads, renames, token replacement and topic recovery do not renew this opportunity. Changing mode in either direction preserves the picture.
 
-A shared bot has **one public picture for all topics**. Native topic icons and titles stay unchanged. In the bot’s details, choose **Set Pi Bots avatar** for the handle-derived design or **Shuffle avatar** for a fresh random design. On shared bots, look below the topic controls in an assigned saved session. Both actions ask once before replacing the bot’s public picture. Cancel to leave it alone. Pi Bots never shuffles automatically or saves the random seed. Designs may look alike.
+An agent bot has **one public picture**, including across all shared topics. Native topic icons and titles stay unchanged. In either mode, from a trusted local `/bot-telegram` session, choose **Set Pi Bots avatar** for the handle-derived design or **Shuffle avatar** for a fresh random design. You don’t need to connect this session, move an assignment or interrupt the receiver. Both actions ask once before replacing the public picture and disclose the coarse device environment shown by the design. Cancel to leave it alone. Pi Bots never shuffles automatically or saves the random seed. Designs may look alike.
 
-If a shared upload is uncertain, don’t retry blindly. An avatar lock blocks further avatar changes and mode conversion, not communication. Use **Recover avatar lock** in bot details only after independently verifying the operation stopped and inspecting the public profile. Releasing the lock neither confirms the result nor prevents Telegram from applying an earlier upload later.
+If an avatar upload is uncertain, don’t retry blindly. An avatar lock blocks further avatar changes and mode conversion, not communication. Use **Recover avatar lock** in bot details only after independently verifying the operation stopped and inspecting the public profile. Releasing the lock neither confirms the result nor prevents Telegram from applying an earlier upload later.
 
 For offline generation from the package directory: `node extensions/telegram/avatar.ts @example_bot avatar.jpg` (Node.js 24, no credentials; source checkouts need `npm ci` for generation). Communication does not require the JPEG encoder.
 
@@ -347,6 +349,10 @@ For a blocked move or reconnect, finish setup/retry the intended connection. Reg
 Once initialized, the registry is authoritative. Missing/invalid settings block Telegram; restore valid registry data, not a session snapshot or permission reset. After interrupted save, reopen the owning session to apply valid registry policy before communication. Recovery does not activate paused/incomplete assignments; former sessions cannot overwrite new ownership.
 
 ## Status and troubleshooting
+
+**Ready here** describes the local connection, not receiver activity. A shared bot can show **Receiver claimed** while starting, contending or holding a stranded lock; it is not proof of reception. **Recent local poll** means this session observed a successful poll recently and still holds authority. **Last local poll contact** is historical, not a coverage or delivery guarantee; a sibling does not inherit it. If this session cannot verify reception, check the owning session or inspect the lock before attempting any recovery.
+
+**Waiting stages** shows a validated count for this session’s shared assignment, including when paused. It counts staged Telegram updates, not Pi deliveries or Telegram’s pending backlog. **Unavailable** is not zero. No extra poller runs for status.
 
 | Symptom | First action |
 | --- | --- |

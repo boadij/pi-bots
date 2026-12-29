@@ -13,12 +13,13 @@ import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.t
 import { resolveTelegramDestination } from "../extensions/telegram/model.ts";
 import { digest, isTelegramRecord } from "../extensions/core/model.ts";
 import { TelegramMailbox } from "../extensions/telegram/mailbox.ts";
+import { mailboxScope } from "../extensions/telegram/topics.ts";
 import { TopicBudget } from "../extensions/telegram/topic-output.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  telegramFeedback, startTelegram, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, topicAvatarAction, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  telegramFeedback, startTelegram, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -253,6 +254,7 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   const save = (id: string) => writeFileSync(file, JSON.stringify({ type: "session", id }) + "\n");
   save(id);
   let requests = 0;
+  let username = "test_bot";
   const coordinator = new SessionCoordinator({} as ExtensionAPI, () => dir, () => { throw new Error("Unexpected GitHub"); }, async (input, init) => {
     requests++;
     const [, credential, method] = new URL(String(input)).pathname.split("/");
@@ -266,7 +268,7 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
     }
     if (method === "getWebhookInfo") return Response.json({ ok: true, result: { url: "" } });
     if (method !== "getMe") throw new Error("Unexpected Telegram method");
-    return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username: "test_bot",
+    return Response.json({ ok: true, result: { id, first_name: "Bot", is_bot: true, username,
       has_topics_enabled: true, can_join_groups: true, can_read_all_group_messages: false } });
   });
   const b = { id, file, coordinator, ctx: { cwd: dir, hasUI: true, sessionManager: { getSessionName: () => "Work", getSessionId: () => id, getSessionFile: () => file } },
@@ -291,7 +293,8 @@ async function linkedSession(t: TestContext, create: (body: Record<string, unkno
   const scope = await topics.activate(target, transition, link);
   await coordinator.claimWriter(b);
   await coordinator.projectTopic(b, scope);
-  return { b, dir, id, save, coordinator, topics, scope, requests: () => requests };
+  return { b, dir, id, save, coordinator, topics, scope, requests: () => requests,
+    rename: (handle: string) => { username = handle; } };
 }
 
 test("the owning writer cannot connect a history-bearing session after revocation without explicit approval", async t => {
@@ -686,7 +689,7 @@ for (const present of [true, false]) test("shared avatar setup, existing photo: 
   let checks = 0;
   let uploads = 0;
   let uncertain = false;
-  const { b, coordinator, topics, scope, dir, save } = await linkedSession(t, () => assert.fail(), async (method, init) => {
+  const { b, coordinator, topics, scope, dir } = await linkedSession(t, () => assert.fail(), async (method, init) => {
     if (method === "getUserProfilePhotos") {
       checks++;
       lookup.resolve();
@@ -704,7 +707,7 @@ for (const present of [true, false]) test("shared avatar setup, existing photo: 
   await lookup.promise;
   const setup = b.telegram.run!.avatarTask;
   const snapshot = topics.snapshot("710");
-  const action = topicAvatarAction(b, snapshot)!;
+  const action = telegramProfileActions(b, "710").avatar;
   const accounts = coordinator.registry();
   try {
     assert.equal(b.telegram.run!.ready, true);
@@ -717,8 +720,8 @@ for (const present of [true, false]) test("shared avatar setup, existing photo: 
     writeFileSync(sibling.session.sessionFile, JSON.stringify({ type: "session", id: "other" }) + "\n");
     const link = await topics.prepare(snapshot, sibling, "Other", { async verify() {}, async create() { return { topicId: 102 }; } });
     const other = await topics.activate(snapshot, sibling, link);
-    assert.equal(await accounts.claimSharedAvatar(other, snapshot.registrationId, true, sibling.fence, b.life.signal), undefined);
-    await assert.rejects(accounts.claimSharedAvatar(other, snapshot.registrationId, false, sibling.fence, b.life.signal), /progress/);
+    assert.equal(await accounts.claimSharedAvatar(other, snapshot.registrationId, sibling.fence, b.life.signal), undefined);
+    await assert.rejects(accounts.profile("710", sibling.fence).claimAvatar(b.life.signal), /progress/);
   } finally { resume.resolve(); }
   await setup;
   assert.equal(uploads, present ? 0 : 1);
@@ -733,9 +736,9 @@ for (const present of [true, false]) test("shared avatar setup, existing photo: 
   await assert.rejects(action(b.life.signal, false), /unconfirmed/);
   assert.ok(b.telegram.run!.operation!.fence());
   accounts.recoverLock(lock);
-  save("different");
-  await assert.rejects(action(b.life.signal, false));
-  assert.equal(topicAvatarAction(b, snapshot), undefined);
+  const stopped = new AbortController();
+  stopped.abort();
+  await assert.rejects(action(stopped.signal, false));
   assert.equal(uploads, present ? 3 : 4);
   assert.equal(scope.assignmentId, b.topicAuthority!.assignmentId);
 });
@@ -743,7 +746,7 @@ for (const present of [true, false]) test("shared avatar setup, existing photo: 
 test("shared avatar lookup flood evidence defers manual work without holding the avatar lock", { timeout: 15000 }, async t => {
   const started = deferred<void>();
   let photos = 0;
-  const { b, coordinator, dir, topics } = await linkedSession(t, () => assert.fail(), async method => {
+  const { b, coordinator, dir } = await linkedSession(t, () => assert.fail(), async method => {
     photos++;
     assert.equal(method, "getUserProfilePhotos");
     started.resolve();
@@ -756,8 +759,70 @@ test("shared avatar lookup flood evidence defers manual work without holding the
   await assert.rejects(b.telegram.run!.avatarTask!, /rate limit/);
   assert.throws(() => new TopicBudget(dir, "710").check());
   assert.ok(!coordinator.registry().staleLocks().some(l => l.name === "avatar-710"));
-  await assert.rejects(topicAvatarAction(b, topics.snapshot("710"))!(b.life.signal, false), /rate limit/);
+  await assert.rejects(telegramProfileActions(b, "710").avatar(b.life.signal, false), /rate limit/);
   assert.equal(photos, 1);
+});
+
+test("verified profile refresh updates only the current shared projection", async t => {
+  const { b, dir, coordinator, rename, scope, topics } = await linkedSession(t, () => assert.fail());
+  await editTelegramTopic(b, scope, { paused: true }, b.life.signal);
+  const old = (await b.inbox.peekState())!.telegram!;
+  const sibling = { session: { sessionId: "other", sessionFile: join(dir, "other.jsonl") }, fence: () => true };
+  writeFileSync(sibling.session.sessionFile, JSON.stringify({ type: "session", id: "other" }) + "\n");
+  const snapshot = topics.snapshot("710");
+  const link = await topics.prepare(snapshot, sibling, "Other", { async verify() {}, async create() { return { topicId: 102 }; } });
+  await topics.activate(snapshot, sibling, link);
+  rename("new_handle_bot");
+  await telegramProfileActions(b, "710").refresh(b.life.signal);
+  const next = (await b.inbox.peekState())!.telegram!;
+  assert.equal(next.config.metadata?.self?.username, "new_handle_bot");
+  const { metadata: _metadata, ...unchanged } = next.config;
+  assert.deepEqual({ ...next, config: unchanged }, old);
+  assert.equal(coordinator.registry().list().find(account => account.botId === "710")?.username, "new_handle_bot");
+  assert.equal(topics.snapshot("710").generation, snapshot.generation);
+  assert.equal((await new Inbox(dir, sibling.session.sessionId, sibling.session.sessionFile).peekState()), undefined);
+});
+
+test("local readiness, receiver claim, observed contact and paused mailbox stages stay distinct", { timeout: 5000 }, async t => {
+  const started = deferred<void>();
+  const first = deferred<Response>();
+  const second = deferred<void>();
+  let polls = 0;
+  const { b, coordinator, dir, topics, scope } = await linkedSession(t, () => assert.fail(),
+    async () => Response.json({ ok: true, result: { total_count: 1, photos: [[{}]] } }),
+    async (_credential, signal) => {
+      if (++polls === 1) { started.resolve(); return first.promise; }
+      second.resolve();
+      return new Promise<Response>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    });
+  t.after(() => first.resolve(Response.json({ ok: true, result: [] })));
+  coordinator.reconcile = async () => {};
+  coordinator.schedulePump = () => {};
+  const inspect = () => inspectTelegramStatus(b, b.life.signal);
+  startTelegram(b);
+  await started.promise;
+  try {
+    assert.equal(b.telegram.run!.ready, true);
+    assert.deepEqual(await inspect(), { claimed: true, recent: false, waiting: 0, contact: undefined });
+  } finally { first.resolve(Response.json({ ok: true, result: [] })); }
+  await second.promise;
+  const actual = (await inspect())!;
+  assert.ok(actual.claimed && actual.recent && actual.contact);
+
+  await editTelegramTopic(b, scope, { paused: true }, b.life.signal);
+  assert.deepEqual(await inspect(), { claimed: false, recent: false, contact: actual.contact, waiting: 0 });
+  const accounts = coordinator.registry();
+  const snapshot = topics.snapshot("710");
+  const receiver = await accounts.openReceiver("710", snapshot.generation, b.life.signal);
+  try {
+    const address = mailboxScope(snapshot, snapshot.links[0]);
+    const mailbox = new TelegramMailbox(dir);
+    assert.equal(mailbox.stage(address, { update_id: 1, message: { message_id: 1, chat: { id: 42, type: "private" },
+      from: { id: 42, is_bot: false }, is_topic_message: true, message_thread_id: 101, text: "waiting" } }, receiver.fence), "staged");
+    assert.deepEqual(await inspect(), { claimed: true, recent: false, contact: actual.contact, waiting: 1 });
+    writeFileSync(join(mailbox.root, "mailbox-710-" + scope.assignmentId), "corrupted");
+    assert.deepEqual(await inspect(), { claimed: true, recent: false, contact: actual.contact, waiting: "unavailable" });
+  } finally { await receiver.close(); }
 });
 
 test("manual replacement requires UI and current authority; cold repair sees only the committed new route", async t => {

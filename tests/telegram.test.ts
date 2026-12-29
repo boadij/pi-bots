@@ -261,6 +261,7 @@ void test("cancelled creation account retries never degrade the listening agent"
   const accounts = {
     reservation: () => ({ sessionId: "session", assignmentId: "first" }),
     managedBotLink: () => "https://t.me/newbot/CreatorBot",
+    claimDedicatedAvatarSetup: async () => undefined,
     withAuthority: (_operation: unknown, work: (authority: unknown) => Promise<void>) => work({ read: () => ({ policy: { botId: identity.botId }, revision: "current" }) }),
     open(botId: string) {
       const client = botId === manager.botId ? fixture(() => new Response(null, { status: 503 })) : agent;
