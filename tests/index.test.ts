@@ -4450,8 +4450,10 @@ test("shared Telegram destination survives unreadable source and does not displa
 
 test("shared Telegram holds stale switch authority and repairs paused or retired projections on reopen", async t => {
   const creations: string[] = [];
+  let avatarLookups = 0;
   const transport: typeof fetch = async (input, init) => {
     const method = new URL(String(input)).pathname.split("/")[2];
+    if (method === "getUserProfilePhotos" && ++avatarLookups === 1) return telegramOk({ total_count: 1, photos: [[{}]] });
     if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
     if (method === "getWebhookInfo") return telegramOk({ url: "" });
     if (method === "getUpdates") return untilAborted(init!.signal!);
@@ -4486,6 +4488,8 @@ test("shared Telegram holds stale switch authority and repairs paused or retired
   // Simulate exit after registry activation but before the inbox projection.
   await parent.start();
   assert.equal((await parent.observeState())?.telegram?.config.assignmentId, original.assignmentId);
+  // Let the verified parent check its existing avatar before testing stale child authority.
+  await waitFor(() => avatarLookups === 1);
   const child = h.session("child");
   await parent.shutdown({ reason: "new", targetSessionFile: child.file });
   await child.start({ reason: "new", previousSessionFile: parent.file });
