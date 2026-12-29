@@ -383,7 +383,9 @@ export async function deliver(b: SessionRuntime, startup?: StartupTrigger) {
   const unsent: ProviderRecord[] = [];
   const participating = new Set([trigger?.messageId]);
   for (const { record: r, text, bodyStart } of ready) {
-    if (!live(r) || !canSubmit() || (githubContext(r) && (!b.state?.github || !matchesContext(r.source, b.state.github) ||
+    // A verified profile refresh from another process is not session-serialized.
+    if (!live(r) || !canSubmit() || (isTelegramRecord(r) && !run!.topic &&
+        !matchesTelegramDelivery(r, s.telegram!, run!.operation!.identity.usernames)) || (githubContext(r) && (!b.state?.github || !matchesContext(r.source, b.state.github) ||
         !participating.has(requests.get(r.messageId)!))) || (!startup && isPassiveDelivery(r) && !hasPersistedTranscript(b.file))) {
       unsent.push(r);
       continue;

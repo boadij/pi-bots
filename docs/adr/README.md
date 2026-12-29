@@ -15,13 +15,20 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0035: Publication and interaction](0035-publication-and-interaction.md) | Why one send tool and how are outgoing writes and human interactions fenced? |
 | <a name="content-and-model-context"></a>[0036: Content integrity and file exchange](0036-content-integrity-and-file-exchange.md) | How do content, file references and transfer permissions remain trustworthy? |
 | [0037: Model context and conversational participation](0037-model-context-and-conversational-participation.md) | How does an agent gain context without needless inference or authority? |
-| <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, and how do group access and moves work? |
+| <a name="telegram-participation"></a>[0038: Telegram identity, policy and ownership](0038-telegram-identity-policy-and-ownership.md) | What belongs to a bot vs a session, including profile controls, group access, moves and reception evidence? |
 | [0039: Discord authority and transport](0039-discord-authority-and-transport.md) | Why a dedicated bot, runtime-local resume and separate Gateway and HTTPS boundaries? |
 | [0040: Slack provisioning and reception](0040-slack-provisioning-and-reception.md) | Why independent apps, in-process Socket Mode and durable staging before acknowledgment? |
 | [0042: Slack manager profile storage](0042-slack-manager-profile-storage.md) | How is manager authority reused separately from bot credentials, and who protects it at rest? |
 | [0043: Session-switch continuity](0043-session-switch-continuity.md) | How do bots follow deliberate in-process /new, /resume and /fork without moving history? |
 | [0045: Operator-managed bot account storage permissions](0045-bot-account-storage-trust.md) | Who controls access to shared bot credentials at rest: the operator's profile, not registry UID/mode admission? |
 | [0046: GitHub registration and ownership](0046-github-registration-and-ownership.md) | How are saved GitHub identities assigned, switched and recovered? |
+| [0047: Shared Telegram private topics](0047-shared-telegram-topics.md) | How can independent sessions share a bot without sharing topics, grants or inbox writers? |
+| [0048: Fresh Telegram topics](0048-fresh-telegram-topics.md) | How can Telegram supply the first prompt before Pi saves a transcript? |
+| [0049: Telegram mode changes](0049-telegram-mode-changes.md) | How can the same bot change mode without reviving old access? |
+| [0050: Linked Telegram topic replacement](0050-linked-telegram-topic-replacement.md) | How can an owner replace a missing topic without replay or duplicate routes? |
+| [0051: Local Telegram bot removal](0051-local-telegram-bot-removal.md) | How can a profile revoke all assignments without erasing history or requiring a working token? |
+| [0052: Telegram session administration](0052-telegram-session-administration.md) | How does a profile disconnect an exact assignment without acting as its owner? |
+| [0053: Telegram shared operator revocation](0053-telegram-operator-revocation.md) | How does a profile replace the operator without reviving old access or losing the registration? |
 
 <a name="superseded"></a>
 
@@ -75,4 +82,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0045), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0054), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

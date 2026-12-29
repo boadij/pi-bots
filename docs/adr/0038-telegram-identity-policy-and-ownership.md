@@ -1,6 +1,6 @@
 # 0038: Telegram identity, policy and ownership
 
-**Status:** Accepted (consolidation of existing decisions; no runtime change).
+**Status:** Accepted (consolidation of existing decisions; no runtime change). For shared Telegram bots, [0047](0047-shared-telegram-topics.md) takes precedence.
 
 ## Context
 
@@ -19,6 +19,12 @@ The operator obtains and documents applicable consent, notices and withdrawal/de
 Explicit confirmed reassignment is allowed even with an active or abandoned receiver. Recheck exact assignment, observed operation, credential generation and policy revision under registry authority, persist fresh ownership, then fence previous operations. Do not retain registry locks over network calls. The old session keeps execution/history, never reclaims the bot automatically; new cutoffs and keyboard authority apply. Valid policy does not need re-pairing.
 
 For replacing A with B, verify B's identity/webhook first without polling, recheck both claims then release A before assigning B. Apply B's own policy, not A's. Recheck identity at startup. Never roll back revoked ownership.
+
+## Amendment: bot-wide profile and local receiver evidence
+
+Profile refresh and confirmed manual avatar replacement belong to the trusted local registration, in either mode, not the current assignment. Verify identity with `getMe` and fence against registration, generation, mode and lifecycle changes. Refresh changes descriptive fields and replaces Dedicated handle addressing with the complete verified set, without changing numeric identity, sender authority or polling ownership. Only the owning session writes its own session state. Manual replacement uses an independent bot-wide avatar lock, not the receiver or assignment; an uncertain upload retains the lock until verified-stopped recovery and public-profile inspection. Automatic setup retains its existing one-shot, verified-connection and positive photo-absence requirements.
+
+Local readiness, an observed claim, and successful local poll contact are different evidence. Do not infer a healthy receiver from a sibling’s claim, or count stages as deliveries. Inspect the existing mailbox under exact assignment authority on demand; status does not poll Telegram.
 
 ## Consequences
 

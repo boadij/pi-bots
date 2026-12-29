@@ -7,7 +7,7 @@ import { captureWrite, publishGitHub } from "./github/runtime.ts";
 import { validSlackButtons } from "./slack/model.ts";
 import { validDiscordButtons } from "./discord/model.ts";
 import { validTelegramButtons } from "./telegram/model.ts";
-import { observeTelegramMove, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
+import { observeTelegramMove, telegramNameChanged, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { destinationProvider, sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
 import { githubMessageType, telegramMessageType, discordMessageType, slackMessageType, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderDiscordMessage, renderSlackMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
@@ -41,6 +41,10 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const transaction = replyTransaction(coordinator, ctx, toolCallId, provider);
       const { reject } = transaction;
       if (!provider) return reject("invalid_request", "Use an exact supplied conversation destination.");
+      const current = coordinator.current;
+      if (provider === "telegram" && current?.fresh && current.ctx.sessionManager === ctx.sessionManager) {
+        try { await coordinator.promoteTopic(current); } catch { return reject("not_authorized"); }
+      }
       const telegram = provider === "telegram" ? telegramWrite(coordinator, ctx, cancellation) : undefined;
       const authority = provider === "github" ? captureWrite(coordinator, ctx, cancellation) : undefined;
       const discord = provider === "discord" ? coordinator.current?.discord : undefined;
@@ -101,8 +105,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       await coordinator.serialized(() => deliver(b, startup));
     }
     if (!coordinator.bound(b)) return;
-    if (b.state?.telegram && b.telegram.movedAssignment !== b.state.telegram.config.assignmentId &&
-        observeTelegramMove(b, { projection: true })) coordinator.status(b);
+    if (b.state?.telegram && observeTelegramMove(b, { projection: true })) coordinator.status(b);
     return configurationNotice(b, ctx, startup && (r => matchesStartup(r, startup)));
   });
 
@@ -112,9 +115,14 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       reason: event.reason, previousSessionFile: event.previousSessionFile,
       id: ctx.sessionManager.getSessionId(), file: ctx.sessionManager.getSessionFile(),
     });
-    await coordinator.start(ctx, switchTicket);
+    await coordinator.start(ctx, switchTicket, event.reason);
   });
   pi.on("session_shutdown", (event, ctx) => coordinator.shutdown(ctx, event));
+  pi.on("session_info_changed", (_event, ctx) => {
+    const b = coordinator.current;
+    if (b?.state?.telegram?.config.privateTopicId && b.id === ctx.sessionManager.getSessionId() &&
+        b.file === ctx.sessionManager.getSessionFile() && coordinator.persisted(b)) telegramNameChanged(b);
+  });
   const activity = (ctx: ExtensionContext, working: boolean) => {
     const b = coordinator.current;
     if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
@@ -134,8 +142,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.on("session_compact_failed", wakeDelivery);
   pi.on("message_end", (event, ctx) => {
     const b = coordinator.current;
-    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId() ||
-        !["user", "custom"].includes(event.message.role)) return;
+    if (!b || !coordinator.bound(b) || b.id !== ctx.sessionManager.getSessionId()) return;
+    if (["user", "assistant"].includes(event.message.role)) coordinator.materialized(b);
+    if (!["user", "custom"].includes(event.message.role)) return;
     if (Object.values(b.state?.messages ?? {}).some(r => r.status === "dispatching" || r.status === "uncertain")) coordinator.schedulePump(b);
   });
   pi.on("agent_settled", (_event, ctx) => {

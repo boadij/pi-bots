@@ -12,7 +12,7 @@ export type BotLockInfo = { name: string; nonce: string; pid: number };
 
 export const nonce = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value);
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
-class RegistryBusy extends Error {}
+export class RegistryBusy extends Error {}
 export class BotOwnershipError extends Error {}
 export class BotLockCleanupError extends Error {
   constructor() { super('Bot runtime lock cleanup failed; confirm the old operation stopped before explicit local recovery.'); }
@@ -114,12 +114,14 @@ export function sameCredential(current: Credential, expected?: Credential) {
 }
 
 export class BotRegistry {
+  readonly #telegram: boolean;
   readonly #base: string;
   readonly root: string;
   readonly #validId: (id: unknown) => boolean;
   readonly #pathId: (id: string) => boolean;
 
   constructor(agentDir: string, provider: 'telegram' | 'discord' | 'slack' | 'github', validId: (id: unknown) => boolean) {
+    this.#telegram = provider === 'telegram';
     this.#base = join(agentDir, 'pi-bots');
     this.root = join(this.#base, provider);
     this.#validId = validId;
@@ -153,6 +155,13 @@ export class BotRegistry {
       }
       throw storageError();
     }
+  }
+
+  /** Atomically move a validated record to an unused name under registry.lock. */
+  retire(name: string, evidence: string) {
+    if (this.read(evidence)) throw storageError();
+    try { renameSync(join(this.root, name), join(this.root, evidence)); syncDirectory(this.root); }
+    catch { throw storageError(); }
   }
 
   delete(name: string) {
@@ -230,7 +239,8 @@ export class BotRegistry {
   }
 
   #operationName(name: string) {
-    return name === 'management.lock' || (name.startsWith('runtime-') && this.#pathId(name.slice(8)));
+    return (this.#telegram && name.startsWith('avatar-') && this.#validId(name.slice(7))) ||
+      name === 'management.lock' || (name.startsWith('runtime-') && this.#pathId(name.slice(8)));
   }
 
   // These are held locks, not proof of stale processes. Never recover based on PID or age alone.

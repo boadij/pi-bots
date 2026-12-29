@@ -15,7 +15,7 @@ import { TelegramOwnershipError } from "./telegram/accounts.ts";
 import { editSettings, selectSettingsAction, type SettingsDraft } from "./settings.ts";
 import type { BotOperation, SessionRuntime, SessionCoordinator } from "./core/session.ts";
 import { githubState, removeGitHub, githubConfiguration } from "./github/runtime.ts";
-import { telegramError, startTelegram } from "./telegram/runtime.ts";
+import { inspectTelegramStatus, telegramError, startTelegram } from "./telegram/runtime.ts";
 import { patchRecord } from "./core/delivery.ts";
 import { botVersion } from "./version.ts";
 import { slackBotLabel, slackMessageSummary, slackReplyDestination, discordBotLabel, discordMessageSummary, oneLine, operationalStatus, statusDetails, statusSummary, telegramMessageSummary, telegramBotLabel } from "./presentation.ts";
@@ -75,7 +75,11 @@ async function inspectInbox(b: SessionRuntime, ctx: ExtensionContext, signal: Ab
     const summary = "Bot status" + (writable() ? "" : " · Read only") + " · Pi Bots " + botVersion;
     const choice = await ctx.ui.select(summary, [...options, "Details", "Close"], { signal });
     if (!live() || !choice || choice === "Close") return;
-    if (choice === "Details") { ctx.ui.notify(statusDetails(b), "info"); continue; }
+    if (choice === "Details") {
+      const telegram = await inspectTelegramStatus(b, signal);
+      if (live()) ctx.ui.notify(statusDetails(b, telegram), "info");
+      continue;
+    }
     const index = options.indexOf(choice);
     if (index < 0) return;
     const reply = index >= records.length ? replies[index - records.length] : undefined;
@@ -163,7 +167,8 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
       coordinator.status(b);
       const { inbox, unreviewed } = operationalStatus(b);
       if (!ctx.hasUI || b.command || !(inbox.pending || inbox.dispatching || inbox.uncertain || unreviewed)) {
-        ctx.ui.notify(statusDetails(b), "info");
+        const telegram = await inspectTelegramStatus(b, b.life.signal);
+        if (coordinator.bound(b)) ctx.ui.notify(statusDetails(b, telegram), "info");
         return;
       }
     }
@@ -281,9 +286,10 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
           try {
             const accounts = coordinator.registry();
             const account = accounts.list().find(a => a.botId === telegram.config.botId);
-            const name = telegramBotLabel(account ?? { botId: telegram.config.botId });
-            telegramLabel = !coordinator.ownsTelegram(b, accounts, telegram.config.botId) ? name + " · Moved" :
-              !telegram.activatedAt ? name + " · Finish setup" : bindingLabel(name, telegram.active);
+            const name = telegramBotLabel(account ?? { botId: telegram.config.botId }) + (telegram.config.privateTopicId ? " · Private topic" : "");
+            telegramLabel = !coordinator.ownsTelegram(b, accounts, telegram.config.botId) ? name + (telegram.config.privateTopicId ? " · Not connected" : " · Moved") :
+              !telegram.activatedAt ? name + " · Finish setup" : name + " · " +
+              (!telegram.active ? "Paused" : b.telegram.problem ? "Needs attention" : coordinator.telegramLive(b) ? "Ready here" : "Not verified");
           } catch { telegramLabel = "Attention required"; }
         }
         return selectAction(ctx, signal, "Pi Bots settings · " + botVersion, [
@@ -590,9 +596,9 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
   }
   register("bot", "menu", "Manage bots");
   register("bot-status", "status", "Show bot status, inspect messages and review uncertain sends");
-  register("bot-stop", "stop", "Pause all configured bots");
+  register("bot-stop", "stop", "Pause configured bots here; shared Telegram work may still stage via another receiver");
   register("bot-github", "menu", "Set up or manage GitHub bots", "github");
-  register("bot-telegram", "menu", "Set up or manage Telegram bots", "telegram");
+  register("bot-telegram", "menu", "Manage Telegram bots, public profiles and session connections", "telegram");
   if (discord) register("bot-discord", "menu", "Set up or manage Discord bots", "discord");
   register("bot-slack", "menu", "Set up or manage Slack bots", "slack");
 }

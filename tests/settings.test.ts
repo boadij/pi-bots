@@ -316,7 +316,7 @@ function telegramAccess(chats: Record<string, string> = {}, senders: Record<stri
     list: () => [{ botId: config.botId, username: "Review_bot", role: "agent" }],
     reservations: () => [{ botId: config.botId, reservation: owner }], reservation: () => owner, staleLocks: () => [],
     lockBinding: () => ({ fence: () => true, close() {} }),
-    previewBinding: snapshot, bindingSnapshot: snapshot, removalSnapshot: snapshot,
+    previewBinding: snapshot, bindingSnapshot: snapshot, removalSnapshot: snapshot, retired: () => false, wasRemoved: () => false, credentialChanging: () => false,
     withAuthority: (_authority: unknown, work: (authority: object) => unknown) => work({ read,
       save: (_expected: string, policy: TelegramBotPolicy) => {
         revision = crypto.randomUUID();

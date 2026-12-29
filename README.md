@@ -48,9 +48,13 @@ Use [the GitHub guide](docs/github.md) to address agents with labels and reactio
 
 ### Telegram
 
-1. Open a saved Pi session and run `/bot-telegram`.
-2. Create, select or import a bot and connect it.
-3. If prompted, open the pairing link in Telegram, press Start and confirm the chat and sender in Pi. Send the bot a message.
+1. Run `/bot-telegram` in a saved Pi session or, for a shared bot, a [fresh disk-backed session](docs/telegram.md#before-the-first-message).
+2. Select a saved bot or choose **Create bot** or **Import bot**, then **Dedicated** for one session including groups, or **Shared** for [one private topic per session](docs/telegram.md#shared-private-topics) with one Telegram account. Review the Telegram Stars purchase fee before enabling topics.
+3. If prompted, open the pairing link in Telegram, press Start and confirm the chat and sender in Pi. Message a dedicated bot directly. For a shared bot choose **Connect this session** and message it in that topic, not General. Your first prompt can come from Telegram or Pi.
+
+Missing a linked topic? Open the original saved session and [review replacement options](docs/telegram.md#topic-recovery-and-limits) in the shared bot’s details.
+
+To keep the same bot and [change its mode](docs/telegram.md#change-a-bots-mode), select the bot → **Mode**. This changes Telegram settings for everyone. Only the paired private user keeps access; group access must be set up again in Dedicated mode.
 
 Use [the Telegram guide](docs/telegram.md) for groups, forwards, files and inline choices. Ordinary group messages require covered chats/topics and followed allowed senders. [Review disclosures before adding the bot to a group](docs/telegram.md#disclosure-and-individual-consent).
 
@@ -68,7 +72,7 @@ See the [Discord guide](docs/discord.md) for installation, DMs, threads and the 
 2. In a saved Pi session, open `/bot-slack` to create or import a bot. Review the operator and DM, then confirm the connection to activate it.
 3. Message the bot in Slack. To use a channel, [select and authorize it in Pi](docs/slack.md#who-can-reach-pi). Invite the bot to private channels first.
 
-Keep Pi running; terminated sessions cannot receive requests. All connections to the same session share model context, not separate privacy boundaries.
+Keep Pi running; stopped sessions cannot process requests. Another active session on a shared Telegram bot can queue messages locally for them. All connections to the same session share model context, not separate privacy boundaries.
 
 ## Multiple bots
 
@@ -80,7 +84,7 @@ Give independent Pi sessions their own identities, instructions and models:
 | `@reviewer` | `@reviewer Check the patch for edge cases.` |
 | `@release` | `@release Draft the release notes.` |
 
-Use a separate bot per session on Telegram, Discord and Slack. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
+Use separate bots on Discord and Slack. On Telegram, use separate bots or separate private topics on one shared bot. Work with Pi Bots on its own or alongside [Pi Herdsman](https://github.com/boadij/pi-herdsman). No orchestration framework or shell access is required for the agent's publication tool.
 
 ## Controls
 
@@ -88,7 +92,7 @@ Use a separate bot per session on Telegram, Discord and Slack. Work with Pi Bots
 | :--- | :--- |
 | `/bot` | Manage connections, permissions and accounts; choose **Connect** or **Resume** explicitly |
 | `/bot-github`, `/bot-telegram`, `/bot-discord`, `/bot-slack` | Open provider settings directly, even before setup, without connecting or resuming |
-| `/bot-status` | Check listeners and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
+| `/bot-status` | Check reception evidence and [inspect pending or uncertain work](docs/behavior.md#inbox-and-recovery) |
 | `/bot-stop` | Pause communication without losing accepted history |
 
 `/bot` replaces `/bot-config` and no longer takes a handle or resumes bots when opened.

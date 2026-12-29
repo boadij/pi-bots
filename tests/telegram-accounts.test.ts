@@ -4,8 +4,9 @@ import timers from 'node:timers/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createTelegramPairing, isTelegramPairingControl, TelegramAccounts } from '../extensions/telegram/accounts.ts';
+import { createTelegramPairing, isTelegramPairingControl, TelegramAlreadyRegistered, TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { Github } from '../extensions/github/github.ts';
+import { BotRegistry } from '../extensions/core/bot-ownership.ts';
 import { Inbox } from '../extensions/core/inbox.ts';
 import { projectTelegramConfig, validTelegramBotConfiguration } from '../extensions/telegram/model.ts';
 import { SessionCoordinator, type SessionRuntime } from '../extensions/core/session.ts';
@@ -28,15 +29,19 @@ function fixture(t: TestContext, updates?: Updates) {
   let groups = false;
   let webhook = false;
   let name = 'Fixture';
+  let username = 'PrimaryBot';
   const fetcher: typeof fetch = async (input, init) => {
     const [, credential, method] = new URL(String(input)).pathname.split('/');
     const id = Number(credential.slice(3).split(':')[0]);
     calls.push(method);
     if (method === 'getUpdates' && updates) return Response.json({ ok: true, result: updates(JSON.parse(String(init?.body)).offset) });
     switch (method) {
-      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: name, username: 'PrimaryBot', active_usernames: ['OtherBot'],
+      case 'getMe': return Response.json({ ok: true, result: { id, is_bot: true, first_name: name, username, active_usernames: ['OtherBot'],
         can_join_groups: true, can_read_all_group_messages: groups, can_manage_bots: id === 200 && manage } });
       case 'getWebhookInfo': return Response.json({ ok: true, result: { url: webhook ? 'https://fixture.invalid/' : '' } });
+      case 'setMyProfilePhoto':
+        assert.ok((init!.body as FormData).get('avatar') instanceof File);
+        return Response.json({ ok: true, result: true });
       case 'getManagedBotToken':
         assert.equal(JSON.parse(String(init?.body)).user_id, 100);
         return Response.json({ ok: true, result: managedToken });
@@ -51,7 +56,105 @@ function fixture(t: TestContext, updates?: Updates) {
   };
   return { dir, root: join(dir, 'pi-bots', 'telegram'), accounts: new TelegramAccounts(dir, fetcher), fetcher, calls,
     rotate: () => { managedToken = '100:fixture_rotated'; }, wrongIdentity: () => { managedToken = '101:fixture_wrong'; },
-    activeWebhook: () => { webhook = true; }, rename: (next: string) => { name = next; } };
+    activeWebhook: () => { webhook = true; }, rename: (next: string, handle = username) => { name = next; username = handle; } };
+}
+
+for (const action of ['create', 'import']) for (const mode of ['shared', 'dedicated']) {
+  test(`Telegram ${action} keeps ${mode} through token entry and redirects a duplicate to details`, async t => {
+    const f = fixture(t);
+    const prompts: string[] = [];
+    const b = {
+      id: 'session', file: 'session.jsonl', telegram: {},
+      coordinator: { registry: () => f.accounts, bound: () => true, agentDir: () => f.dir },
+      ctx: { ui: {
+        notify() {},
+        confirm(title: string) { prompts.push(title); return false; },
+        custom(build: (tui: unknown, theme: unknown, keys: unknown, done: (value: boolean) => void) => { handleInput(data: string): void }) {
+          let accepted = false;
+          const component = build({ terminal: { rows: 15 }, requestRender() {} }, { fg: (_: string, text: string) => text },
+            { matches: () => false }, (value: boolean) => { accepted = value; });
+          component.handleInput('\x1b[200~' + token + '\x1b[201~');
+          component.handleInput('\n');
+          return accepted;
+        },
+      } },
+    } as unknown as SessionRuntime;
+    const run = async (choice: string) => {
+      const choices = [action, choice, ...(action === 'create' ? ['manual'] : [])];
+      const menus: string[][] = [];
+      await telegramSettings(async (_ctx, _signal, _title, rows) => {
+        menus.push(rows.map(row => row.id));
+        return choices.shift();
+      }, b, new AbortController().signal);
+      return menus;
+    };
+    await run(mode);
+    const registration = f.accounts.list()[0];
+    assert.equal(registration.mode, mode);
+    assert.match(prompts[0], /PrimaryBot/);
+    prompts.length = 0;
+    const menus = await run(mode === 'shared' ? 'dedicated' : 'shared');
+    assert.equal(menus[action === 'create' ? 3 : 2][0], mode === 'shared' ? 'setup' : 'use');
+    assert.deepEqual(prompts, []);
+    assert.deepEqual(f.accounts.list(), [registration]);
+  });
+}
+
+for (const mode of ['shared', 'dedicated'] as const) {
+  test(`unconnected ${mode} Profile refreshes and replaces the avatar without communication authority`, async t => {
+    const f = fixture(t);
+    await f.accounts.importToken(token, { mode });
+    const path = join(f.root, 'account-100');
+    const saved = () => JSON.parse(readFileSync(path, 'utf8'));
+    const before = saved();
+    const notices: string[] = [];
+    const prompts: string[] = [];
+    let decide = () => false as boolean | Promise<boolean>;
+    const b = {
+      id: 'unconnected', telegram: {}, life: new AbortController(),
+      coordinator: { registry: () => f.accounts, bound: () => true, agentDir: () => f.dir },
+      ctx: { hasUI: true, ui: { notify: (message: string) => notices.push(message),
+        confirm: (_title: string, disclosure: string) => { prompts.push(disclosure); return decide(); } } },
+    } as unknown as SessionRuntime;
+    let step = 0;
+    f.calls.length = 0;
+    const run = (...actions: string[]) => telegramSettings(async (_ctx, _signal, title, rows) => {
+      if (++step === 2) {
+        assert.match(title, /PrimaryBot/);
+        f.rename('Renamed', 'RenamedBot');
+      }
+      if (step === 3) {
+        assert.match(title, /RenamedBot/);
+        assert.equal(rows.find(row => row.id === 'profile')?.value, '@RenamedBot');
+      }
+      return actions.shift();
+    }, b, b.life.signal);
+    await run('100', 'refresh-profile', 'avatar');
+    assert.deepEqual(f.calls, ['getMe']);
+    assert.equal(prompts.length, 1);
+    const refreshed = { name: 'Renamed', username: 'RenamedBot',
+      ...(mode === 'dedicated' && { usernames: ['renamedbot', 'otherbot'] }) };
+    assert.deepEqual(saved(), { ...before, ...refreshed });
+    decide = () => true;
+    await run('100', 'shuffle-avatar');
+    assert.deepEqual(f.calls, ['getMe', 'getMe', 'setMyProfilePhoto']);
+    assert.match(prompts[1], /public picture for the whole bot.*random.*coarse environment/);
+    const { avatarSetupPending: _pending, ...rest } = before;
+    assert.deepEqual(saved(), { ...rest, ...refreshed });
+    assert.equal(b.writer, undefined);
+    assert.equal(b.state, undefined);
+    assert.equal(f.accounts.reservation('100'), undefined);
+    assert.deepEqual(f.accounts.staleLocks(), []);
+    if (mode === 'shared') assert.deepEqual(f.accounts.topics.snapshot('100').links, []);
+
+    decide = async () => {
+      await f.accounts.importToken('100:replacement', { replaceBotId: '100' });
+      return true;
+    };
+    await run('100', 'avatar');
+    assert.equal(f.calls.filter(call => call === 'setMyProfilePhoto').length, 1);
+    assert.match(notices.at(-1)!, /profile authority changed/);
+  });
 }
 
 test('managed creation offers a fallback on failure but not when permission is declined', async t => {
@@ -68,9 +171,10 @@ test('managed creation offers a fallback on failure but not when permission is d
     const menus: string[][] = [];
     await telegramSettings(async (_ctx, _signal, _title, rows) => {
       menus.push(rows.map(row => row.id));
-      return menus.length === 1 ? 'create' : undefined;
+      return menus.length === 1 ? 'create' : menus.length === 2 ? 'dedicated' : undefined;
     }, b, new AbortController().signal);
-    return menus[1];
+    assert.deepEqual(menus[1], ['dedicated', 'shared']);
+    return menus[2];
   };
   assert.ok((await create()).includes('create'));
   f.activeWebhook();
@@ -112,7 +216,13 @@ test('credentials are protected, redacted, verified, and replace only the same u
     rmSync(file);
     await f.accounts.importToken(token);
   }
-  await assert.rejects(f.accounts.importToken(token), /already registered/);
+  const before = f.accounts.list();
+  await assert.rejects(f.accounts.importToken('100:fixture_other', { mode: 'shared' }), error => {
+    assert.ok(error instanceof TelegramAlreadyRegistered);
+    assert.deepEqual(error.account, before.find(account => account.botId === '100'));
+    return true;
+  });
+  assert.deepEqual(f.accounts.list(), before);
   await assert.rejects(f.accounts.importToken(managerToken, { replaceBotId: '100' }), /same Telegram account/);
   assert.match(readFileSync(file, 'utf8'), /fixture_agent/);
 });
@@ -318,7 +428,19 @@ test('managed registration is creator-gated, idempotent and fences the old crede
   assert.equal((await f.accounts.registerManaged(manager, { ...update, updateId: 7, creatorId: '22' }))?.needsAttention, true);
   assert.equal(f.calls.length, count);
   assert.equal(revalidated.fence(), false);
+  const preview = f.accounts.removalSnapshot('100');
+  assert.equal(preview.count, 1);
+  await f.accounts.retireRegistration('100', preview);
+  assert.equal(await f.accounts.registerManaged(manager, update), undefined);
+  assert.equal(f.calls.length, count);
   await revalidated.close();
+  await f.accounts.importToken(token);
+  const fresh = f.accounts.bindingSnapshot('100');
+  assert.deepEqual(fresh.configuration.policy, { botId: '100', writesEnabled: true, assignmentFenced: true, senders: {}, chats: {} });
+  assert.equal(fresh.reservation, undefined);
+  assert.throws(() => f.accounts.reserve('100', owner), /removed/);
+  await assert.rejects(f.accounts.claimBinding('100', owner, fresh, undefined, undefined, undefined, owner.assignmentId), /removed/);
+  await assert.rejects(f.accounts.retireRegistration('100', preview), /changed/);
   await manager.close();
 });
 
@@ -339,6 +461,51 @@ test('brief independent registry contention does not strand a runtime lock', asy
   await reopened.close();
 });
 
+
+test('dedicated token replacement preserves saved pause and exact-owner policy without rewriting its inbox', async t => {
+  const { dir, root, accounts } = fixture(t);
+  await accounts.importToken(token);
+  const sessionFile = join(dir, 'session.jsonl');
+  writeFileSync(sessionFile, JSON.stringify({ type: 'session', id: owner.sessionId }) + '\n');
+  const saved = { ...owner, sessionFile };
+  accounts.reserve('100', saved);
+  const binding = accounts.bindingSnapshot('100');
+  const policy = { ...binding.configuration.policy, writesEnabled: false,
+    uploadGrant: { scope: 'assignment' as const, assignmentId: saved.assignmentId } };
+  // Existing assignment-scoped grants can come from the legacy migration.
+  const configuration = { revision: binding.configuration.revision, policy };
+  new BotRegistry(dir, 'telegram', id => id === '100').write('config-100', configuration, true);
+  const inbox = new Inbox(dir, saved.sessionId, sessionFile);
+  await inbox.saveState({ version: 6, sessionId: saved.sessionId, sessionFile, messages: {}, replies: {}, reactionTargets: {},
+    telegram: { active: false, activatedAt: new Date().toISOString(), policyRevision: configuration.revision,
+      config: projectTelegramConfig(configuration, saved.assignmentId) } });
+  const stateBefore = await inbox.peekState();
+  const scope = await accounts.tokenSnapshot('100');
+  assert.equal(scope.paused, 1);
+  assert.equal(scope.eligible, 1);
+  assert.equal((await accounts.replaceToken(scope, '100:fixture_new')).pending, false);
+  const fresh = accounts.bindingSnapshot('100');
+  assert.equal(fresh.reservation?.sessionFile, sessionFile);
+  assert.notEqual(fresh.reservation?.assignmentId, saved.assignmentId);
+  assert.notEqual(fresh.generation, binding.generation);
+  assert.deepEqual(fresh.tokenActivation?.source, saved);
+  assert.equal(fresh.tokenActivation?.paused, true);
+  assert.equal(fresh.configuration.policy.writesEnabled, false);
+  assert.equal(fresh.configuration.policy.assignmentFenced, true);
+  assert.equal(fresh.configuration.policy.uploadGrant, undefined);
+  assert.equal(accounts.retired('100', saved.assignmentId), true);
+  await assert.rejects(accounts.open('100', saved), /moved or disconnected/);
+  assert.deepEqual(await inbox.peekState(), stateBefore);
+  assert.equal(JSON.parse(readFileSync(join(root, 'account-100'), 'utf8')).token, '100:fixture_new');
+  const second = await accounts.tokenSnapshot('100');
+  assert.equal(second.paused, 1);
+  assert.equal(second.eligible, 1);
+  await accounts.replaceToken(second, '100:fixture_next');
+  const newest = accounts.bindingSnapshot('100');
+  assert.equal(newest.tokenActivation?.source.assignmentId, fresh.reservation?.assignmentId);
+  assert.equal(newest.tokenActivation?.projectionAssignmentId, saved.assignmentId);
+  assert.deepEqual(await inbox.peekState(), stateBefore);
+});
 
 test('only the exact legacy owner seeds policy; interrupted initialization resumes without reimport', async t => {
   const { dir, root, accounts } = await reserved(t);
@@ -416,13 +583,14 @@ test('configuration is protected, validated and retained across token replacemen
   assert.equal(projectTelegramConfig(changed, owner.assignmentId).uploadsEnabled, true);
   await assert.rejects(accounts.claimBinding('100', owner, snapshot), /settings changed/);
   await assert.rejects(accounts.saveUnassigned('100', snapshot, initial.policy), /settings changed/);
+  await assert.rejects(accounts.saveUnassigned('100', accounts.bindingSnapshot('100'), initial.policy), /before enabling/);
   await accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
   assert.deepEqual(accounts.bindingSnapshot('100').configuration, changed);
   accounts.remove('100');
   assert.throws(() => statSync(file), { code: 'ENOENT' });
   writeFileSync(file, JSON.stringify(changed), { mode: 0o600 }); // interrupted deletion
   await accounts.importToken(token);
-  assert.deepEqual(accounts.bindingSnapshot('100').configuration.policy, initial.policy);
+  assert.deepEqual(accounts.bindingSnapshot('100').configuration.policy, { ...initial.policy, assignmentFenced: true });
 });
 
 test('assigned policy writes require current scoped authority, preserving revision for metadata only', async t => {
@@ -551,34 +719,78 @@ test('replacement validates both assignments before fencing either live receiver
   await claim.close();
 });
 
-test('removal rejects credential changes, active locks and reassignment before detaching', async t => {
+test('profile disconnect retires the exact dedicated owner without touching the runtime lock or registration', async t => {
+  const { dir, accounts } = await reserved(t);
+  const admin = new TelegramAccounts(dir, async () => assert.fail('disconnect must stay offline'));
+  const exact = { ...owner, sessionFile: join(dir, 'saved.jsonl') };
+  accounts.reserve('100', exact);
+  const observed = admin.dedicatedSession('100')!;
+  const lock = await accounts.lockBinding('100', exact);
+  await assert.rejects(admin.disconnectDedicated('100', observed, () => false));
+  assert.ok(lock.fence());
+  await admin.disconnectDedicated('100', observed, () => true);
+  assert.equal(lock.fence(), false);
+  assert.ok(accounts.staleLocks().some(entry => entry.name === 'runtime-100'));
+  assert.equal(accounts.retired('100', owner.assignmentId), true);
+  assert.equal(accounts.reservation('100'), undefined);
+  assert.equal(accounts.list()[0].botId, '100');
+  await lock.close();
+  assert.throws(() => accounts.reserve('100', owner), /removed/);
+  assert.throws(() => accounts.bindingSnapshot('100'), /finish disconnecting/);
+  assert.ok((await accounts.previewBinding('100')).configuration.policy.assignmentFenced);
+  accounts.reserve('100', otherOwner);
+  await assert.rejects(admin.disconnectDedicated('100', observed, () => true));
+  assert.deepEqual(accounts.reservation('100'), otherOwner);
+});
+
+test('removal rejects stale scope and cancellation, and revokes an active operation without stealing its lock', async t => {
   const f = fixture(t);
   await f.accounts.importToken(token);
   const old = f.accounts.removalSnapshot('100');
   await f.accounts.importToken('100:fixture_rotated', { replaceBotId: '100' });
-  await assert.rejects(f.accounts.removeRegistration('100', old, async () => assert.fail('must not remove a replacement token')), /changed/);
+  await assert.rejects(f.accounts.retireRegistration('100', old), /changed/);
   f.accounts.reserve('100', owner);
   const observed = f.accounts.removalSnapshot('100');
-  const lock = await f.accounts.lockBinding('100', owner);
-  try {
-    await assert.rejects(f.accounts.removeRegistration('100', observed, async () => assert.fail('must not detach a locked bot')), /holds this bot/);
-  } finally { await lock.close(); }
   f.accounts.unreserve('100', owner);
   f.accounts.reserve('100', otherOwner);
-  await assert.rejects(f.accounts.removeRegistration('100', observed, async () => assert.fail('must not detach a changed assignment')), /changed/);
+  await assert.rejects(f.accounts.retireRegistration('100', observed), /changed/);
   const current = f.accounts.removalSnapshot('100');
-  assert.equal(await f.accounts.removeRegistration('100', current, async () => false), false);
+  await assert.rejects(f.accounts.retireRegistration('100', current, AbortSignal.abort()), /abort/);
   assert.deepEqual(f.accounts.reservation('100'), otherOwner);
-  assert.equal(await f.accounts.removeRegistration('100', current, async () => true), true);
+  const lock = await f.accounts.lockBinding('100', otherOwner);
+  await f.accounts.retireRegistration('100', current);
+  assert.equal(lock.fence(), false);
+  assert.ok(f.accounts.staleLocks().some(l => l.name === 'runtime-100'));
+  await lock.close();
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
+});
+
+test('the first durable removal write alone revokes authority even with the original owner still on disk', async t => {
+  const f = await reserved(t);
+  const local = new TelegramAccounts(f.dir, async () => assert.fail('removal must stay offline'));
+  const operation = await f.accounts.lockBinding('100', owner);
+  const write = BotRegistry.prototype.write;
+  const fail = t.mock.method(BotRegistry.prototype, 'write', function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+    write.call(this, name, value, replace);
+    if (name === 'account-100') throw new Error('interrupted');
+  });
+  await assert.rejects(local.retireRegistration('100', local.removalSnapshot('100')), /interrupted/);
+  fail.mock.restore();
+  assert.deepEqual(local.reservation('100'), owner);
+  assert.equal(operation.fence(), false);
+  assert.ok(local.retired('100', owner.assignmentId));
+  assert.throws(() => local.bindingSnapshot('100'), /finish local removal/);
+  assert.deepEqual(f.accounts.list(), []);
+  assert.equal(local.reservation('100'), undefined);
+  await operation.close();
 });
 
 test('interrupted assignment removal needs no credential', async t => {
   const f = await reserved(t);
   rmSync(join(f.root, 'account-100'));
   const incomplete = f.accounts.removalSnapshot('100');
-  assert.equal(await f.accounts.removeRegistration('100', incomplete, async () => true), true);
+  await f.accounts.retireRegistration('100', incomplete);
   assert.equal(f.accounts.reservation('100'), undefined);
   assert.deepEqual(f.accounts.list(), []);
 });

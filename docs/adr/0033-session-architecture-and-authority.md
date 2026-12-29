@@ -1,6 +1,6 @@
 # 0033: Session architecture and authority
 
-**Status:** Accepted (consolidation of existing decisions; no runtime change).
+**Status:** Accepted (consolidation of existing decisions; no runtime change). For shared Telegram bots, [0047](0047-shared-telegram-topics.md) takes precedence.
 
 ## Context
 

@@ -1,3 +1,4 @@
+import type { TopicScope } from "../telegram/topics.ts";
 import { resolve } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -10,11 +11,14 @@ import { createHash } from "node:crypto";
 // writers and the provider registries before moving anything.
 export type SwitchTicket = {
   profile: string;
-  reason: "new" | "resume" | "fork";
+  reason: "new" | "resume" | "fork" | "reload";
   sourceId: string;
   sourceFile: string;
   sourceCwd: string;
   targetFile: string;
+  // Repeated /new before Pi writes the transcript retains the original
+  // parent, not the intervening unsaved session. Revalidated at creation.
+  topicParent?: TopicScope;
   // Provider -> fingerprint of the settled binding (config, active state,
   // policy/activation revisions and, for native providers, the registry
   // reservation). Plain hashes only; never credentials or inbox contents.
@@ -61,13 +65,13 @@ export type SwitchDestination = {
 /** Synchronously consume an exact match once. Ambiguous matches are discarded, never guessed. */
 export function consumeSwitchTicket(profileRoot: string, destination: SwitchDestination): SwitchTicket | undefined {
   const { reason, previousSessionFile, id, file } = destination;
-  if (reason !== "new" && reason !== "resume" && reason !== "fork") return undefined;
-  if (!file || !previousSessionFile) return undefined;
+  if (reason !== "reload" && reason !== "new" && reason !== "resume" && reason !== "fork") return undefined;
+  if (!file || (reason !== "reload" && !previousSessionFile)) return undefined;
   const profile = resolve(profileRoot);
   const { tickets } = slot();
   const matching = tickets.filter(ticket =>
     ticket.profile === profile && ticket.reason === reason &&
-    ticket.sourceFile === previousSessionFile && ticket.targetFile === file);
+    ticket.sourceFile === (reason === "reload" ? file : previousSessionFile) && ticket.targetFile === file);
   if (!matching.length) return undefined;
   if (matching.length > 1) {
     // Ambiguous matches are discarded, never guessed: drop every ticket
@@ -77,6 +81,7 @@ export function consumeSwitchTicket(profileRoot: string, destination: SwitchDest
   }
   const ticket = matching[0];
   tickets.splice(tickets.indexOf(ticket), 1);
+  if (reason === "reload") return ticket.sourceId === id && ticket.topicParent ? ticket : undefined;
   // Same-session resume and same-path/different-ID anomalies are not moves.
   if (ticket.sourceId === id || ticket.sourceFile === ticket.targetFile) return undefined;
   return ticket;
