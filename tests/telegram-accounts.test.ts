@@ -612,6 +612,30 @@ test('replacement validates both assignments before fencing either live receiver
   await claim.close();
 });
 
+test('profile disconnect retires the exact dedicated owner without touching the runtime lock or registration', async t => {
+  const { dir, accounts } = await reserved(t);
+  const admin = new TelegramAccounts(dir, async () => assert.fail('disconnect must stay offline'));
+  const exact = { ...owner, sessionFile: join(dir, 'saved.jsonl') };
+  accounts.reserve('100', exact);
+  const observed = admin.dedicatedSession('100')!;
+  const lock = await accounts.lockBinding('100', exact);
+  await assert.rejects(admin.disconnectDedicated('100', observed, () => false));
+  assert.ok(lock.fence());
+  await admin.disconnectDedicated('100', observed, () => true);
+  assert.equal(lock.fence(), false);
+  assert.ok(accounts.staleLocks().some(entry => entry.name === 'runtime-100'));
+  assert.equal(accounts.retired('100', owner.assignmentId), true);
+  assert.equal(accounts.reservation('100'), undefined);
+  assert.equal(accounts.list()[0].botId, '100');
+  await lock.close();
+  assert.throws(() => accounts.reserve('100', owner), /removed/);
+  assert.throws(() => accounts.bindingSnapshot('100'), /finish disconnecting/);
+  assert.ok((await accounts.previewBinding('100')).configuration.policy.assignmentFenced);
+  accounts.reserve('100', otherOwner);
+  await assert.rejects(admin.disconnectDedicated('100', observed, () => true));
+  assert.deepEqual(accounts.reservation('100'), otherOwner);
+});
+
 test('removal rejects stale scope and cancellation, and revokes an active operation without stealing its lock', async t => {
   const f = fixture(t);
   await f.accounts.importToken(token);

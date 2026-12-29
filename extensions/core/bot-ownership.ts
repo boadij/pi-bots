@@ -157,6 +157,13 @@ export class BotRegistry {
     }
   }
 
+  /** Atomically move a validated record to an unused name under registry.lock. */
+  retire(name: string, evidence: string) {
+    if (this.read(evidence)) throw storageError();
+    try { renameSync(join(this.root, name), join(this.root, evidence)); syncDirectory(this.root); }
+    catch { throw storageError(); }
+  }
+
   delete(name: string) {
     try { unlinkSync(join(this.root, name)); syncDirectory(this.root); } catch { throw storageError(); }
   }

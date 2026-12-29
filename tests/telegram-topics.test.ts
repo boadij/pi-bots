@@ -204,9 +204,9 @@ test('only fresh managed registration offers creator access; replay and ownershi
   await topics.disconnect(paused, yes);
   await assert.rejects(rotate(), /pending/);
   const attempt = local.attempts.at(-1)!;
-  await assert.rejects(topics.abandon(local, a.session, attempt.attemptId, yes));
-  await assert.rejects(topics.abandon(local, b.session, attempt.attemptId, () => false));
-  await topics.abandon(local, b.session, attempt.attemptId, yes);
+  await assert.rejects(topics.abandonInitial(local, { ...attempt, ...a.session }, yes));
+  await assert.rejects(topics.abandonInitial(local, attempt, () => false));
+  await topics.abandonInitial(local, attempt, yes);
   await rotate();
   const verified = topics.snapshot('201');
   assert.notEqual(verified.generation, target.generation);
@@ -250,6 +250,68 @@ test('removal fences a sibling receiver, counts paused but not dormant links, an
   await assert.rejects(accounts.retireRegistration('100', current), /changed/);
 });
 
+test('profile topic disconnect leaves the receiver and sibling authority intact and rejects a stale scope', async t => {
+  const { topics, other, accounts, target, connect } = await fixture(t);
+  const receiver = await other.openReceiver('100', target.generation);
+  t.after(() => receiver.close());
+  const first = await connect(a, 42);
+  const sibling = await connect(b, 43);
+  const exact = await topics.update(first, { paused: true, writesEnabled: false }, yes);
+  await assert.rejects(other.topics.disconnect(first, yes, true));
+  const before = topics.snapshot('100').links[1];
+  await other.topics.disconnect(exact, yes, true);
+  assert.equal(accounts.retired('100', exact.assignmentId), true);
+  assert.deepEqual(topics.snapshot('100').links[1], before);
+  assert.ok(receiver.fence());
+  const next = await connect(a, 999);
+  assert.equal(next.topicId, exact.topicId);
+  assert.equal(topics.current(next).writesEnabled, false);
+  await assert.rejects(other.topics.disconnect(exact, yes, true));
+  assert.ok(topics.current(sibling));
+});
+
+test('abandoning an initial attempt fences a submitted create and preserves its late result', async t => {
+  const { topics, other, target } = await fixture(t);
+  let entered!: () => void;
+  let finish!: (result: { topicId: number }) => void;
+  const submitted = new Promise<void>(resolve => { entered = resolve; });
+  const result = new Promise<{ topicId: number }>(resolve => { finish = resolve; });
+  const creating = topics.prepare(target, a, 'Pending', {
+    async verify() {},
+    create() { entered(); return result; },
+  });
+  const settled = assert.rejects(creating, /authority changed/);
+  await submitted;
+  const snapshot = other.topics.snapshot('100');
+  const expected = snapshot.attempts[0];
+  await assert.rejects(other.topics.abandonInitial(snapshot, expected, () => false));
+  await other.topics.abandonInitial(snapshot, expected, yes);
+  finish({ topicId: 42 });
+  await settled;
+  const actual = topics.snapshot('100');
+  assert.equal(actual.links.length, 0);
+  assert.equal(actual.attempts[0].status, 'replaced');
+  assert.equal(actual.attempts[0].result, 42);
+  await assert.rejects(other.topics.abandonInitial(snapshot, expected, yes));
+});
+
+test('automatic title opt-in checks the observed manual edit and supports a same-title local commit', async t => {
+  const { topics, connect } = await fixture(t);
+  const scope = await connect(a, 42);
+  const manual = await topics.beginRename(scope, 'Project', 'Manual', false, yes);
+  await topics.finishRename(scope, manual, yes);
+  const observed = topics.snapshot('100').links[0];
+  const next = await topics.beginRename(scope, 'Manual', 'Suggested', true, yes, observed);
+  await assert.rejects(topics.reclaimTitle(scope, observed, yes));
+  assert.ok(await topics.finishRename(scope, next, yes));
+  const manualAgain = await topics.beginRename(scope, 'Suggested', 'Manual again', false, yes);
+  await topics.finishRename(scope, manualAgain, yes);
+  const latest = topics.snapshot('100').links[0];
+  await assert.rejects(topics.reclaimTitle(scope, observed, yes));
+  assert.ok(await topics.reclaimTitle(scope, latest, yes));
+  assert.equal(topics.snapshot('100').links[0].managed, true);
+});
+
 test('one receiver survives independent claims, pause, disconnect, replacement and dormant reuse', async t => {
   const { accounts, topics, other, target, register, connect } = await fixture(t);
   const receiver = await other.openReceiver('100', target.generation);
@@ -276,7 +338,7 @@ test('one receiver survives independent claims, pause, disconnect, replacement a
   assert.equal(topics.current(back).uploadsEnabled, false);
   assert.equal(topics.current(back).typingEnabled, false);
   assert.equal(topics.current(back).paused, false);
-  assert.equal(topics.current(back).writesEnabled, true);
+  assert.equal(topics.current(back).writesEnabled, false);
   assert.deepEqual(topicScope(topics.snapshot('100'), topics.snapshot('100').links[1]), sibling);
   assert.ok(receiver.fence());
   await receiver.close();

@@ -128,6 +128,18 @@ test('only definitive unavailable evidence from a current submission annotates t
   assert.equal(topics.current(scope).paused, false);
 });
 
+test('explicit automatic naming sends one verified edit for the observed manual title', async t => {
+  const { output, topics, scope, requests } = await fixture(t);
+  const rename = await topics.beginRename(scope, 'Work', 'Manual', false, yes);
+  assert.ok(await topics.finishRename(scope, rename, yes));
+  const observed = topics.snapshot('100').links[0];
+  assert.ok(await output.rename('Manual', 'Suggested', true, undefined, observed));
+  assert.equal(requests.filter(method => method === 'editForumTopic').length, 1);
+  const link = topics.snapshot('100').links[0];
+  assert.equal(link.title, 'Suggested');
+  assert.equal(link.managed, true);
+});
+
 test('revocation after rename submission leaves title ownership suspended', async t => {
   const { output, topics, state } = await fixture(t);
   state.after = method => { if (method === 'editForumTopic') state.writer = false; };

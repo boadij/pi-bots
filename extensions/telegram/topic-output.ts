@@ -4,7 +4,7 @@ import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { BotRegistry, RegistryBusy, storageError } from '../core/bot-ownership.ts';
 import type { TelegramAccounts } from './accounts.ts';
-import type { TopicScope } from './topics.ts';
+import type { TopicLink, TopicScope } from './topics.ts';
 import { type TelegramClient, TelegramError, telegramTopicColors } from './telegram.ts';
 
 const segments = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -145,12 +145,12 @@ export class TopicOutput {
     } catch { return false; }
   }
 
-  async rename(expectedTitle: string, title: string, managed: boolean, signal?: AbortSignal) {
+  async rename(expectedTitle: string, title: string, managed: boolean, signal?: AbortSignal, reclaim?: TopicLink) {
     if (expectedTitle === title) return false;
     const scope = this.#scope;
     const { topics } = this.#accounts;
     return this.run('rename', async (_client, fence) => {
-      const attempt = await topics.beginRename(scope, expectedTitle, title, managed, fence);
+      const attempt = await topics.beginRename(scope, expectedTitle, title, managed, fence, reclaim);
       const client = this.#accounts.sharedClient(scope.botId, scope.generation, () => {
         this.#budget.check();
         return fence() && topics.renameCurrent(scope, attempt);

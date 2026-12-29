@@ -59,7 +59,7 @@ function checkSource(source: Source, options: Omit<TelegramModeOptions, 'fence'>
   const owner = reservation ?? active[0];
   if (reservation) ownerOf(reservation);
   requireMode(owner ? session && session.sessionId === owner.sessionId && session.sessionFile === owner.sessionFile &&
-    !!session.sessionFile : !session, 'Only the current saved Telegram owner can change mode. Check Linked sessions.');
+    !!session.sessionFile : !session, 'Only the current saved Telegram owner can change mode. Check Sessions.');
   if (active.length) {
     requireMode(!active[0].assignment!.provisional, 'Save or disconnect the unfinished Telegram session before changing mode.');
     requireMode(paused === active[0].assignment!.paused);

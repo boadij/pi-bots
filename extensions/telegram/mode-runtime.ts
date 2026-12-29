@@ -4,8 +4,8 @@ import { peerLabel } from "../presentation.ts";
 import { waitForTelegram } from "../settings.ts";
 import { createTelegramPairing, type TelegramAccounts, type TelegramModeSnapshot } from "./accounts.ts";
 import { projectTelegramConfig } from "./model.ts";
-import { readOwnedTelegram, settleTelegram, startTelegram, telegramTopicTitle, topicProvisioner } from "./runtime.ts";
-import { authoredTelegramControl, decodeTelegramUpdate, pollTelegram, TelegramError, waitTelegramRetry } from "./telegram.ts";
+import { inspectTelegramPairingPrefix, readOwnedTelegram, settleTelegram, startTelegram, telegramTopicTitle, topicProvisioner } from "./runtime.ts";
+import { authoredTelegramControl, pollTelegram, TelegramError, waitTelegramRetry } from "./telegram.ts";
 import { TopicBudget } from "./topic-output.ts";
 
 type Operation = Awaited<ReturnType<TelegramAccounts["beginMode"]>>;
@@ -22,14 +22,14 @@ export type TelegramModePreview = {
 function source(b: SessionRuntime, snapshot: TelegramModeSnapshot) {
   const { botId, configuration, reservation, topics, pending } = snapshot;
   const active = topics?.links.filter(link => link.assignment) ?? [];
-  if (active.length > 1) throw new ConfigError("Disconnect other sessions, including paused sessions, in Linked sessions first.");
-  if (topics?.attempts.some(a => a.status === "pending")) throw new ConfigError("Resolve the pending creation in Linked sessions first.");
+  if (active.length > 1) throw new ConfigError("Disconnect other sessions, including paused sessions, in Sessions first.");
+  if (topics?.attempts.some(a => a.status === "pending")) throw new ConfigError("Resolve the pending creation in Sessions first.");
   const owner = reservation ?? active[0];
   const binding = b.state?.telegram;
   const assignment = active[0]?.assignment;
   if (owner) {
     if (owner.sessionId !== b.id || owner.sessionFile !== b.file || !b.coordinator.persisted(b) || assignment?.provisional) {
-      throw new ConfigError("Open the saved owner session or disconnect it first. Check Linked sessions.");
+      throw new ConfigError("Open the saved owner session or disconnect it first. Check Sessions.");
     }
     const config = binding?.config;
     if (!binding || config?.botId !== botId || config.assignmentId !== (reservation?.assignmentId ?? assignment?.assignmentId) ||
@@ -90,22 +90,13 @@ async function pair(b: SessionRuntime, preview: TelegramModePreview, signal: Abo
     let operator: string | undefined;
     const expired = await waitForTelegram(b.ctx, signal, "Pair one private account\n" + pairing.url +
       "\nOpen in Telegram and press Start.", async (waiting, cancel) => {
-      while (!waiting.aborted && !operator) {
-        if (!live() || !operation.fence()) throw new TelegramError("conflict");
-        const batch = await operation.client.getUpdates(["message", "message_reaction", "my_chat_member", "callback_query"], undefined, waiting)
-          .catch(error => { waiting.throwIfAborted(); throw error; });
-        for (const raw of batch) {
-          if (waiting.aborted || operator) break;
-          await pairing.handle(decodeTelegramUpdate(raw.value), async ({ senderId, context }, fence) => {
-            if (!await b.ctx.ui.confirm("Pair this Telegram account?", peerLabel(context?.sender, senderId, "Sender") +
-              "\nOnly this private account will have access after the mode change.", { signal: waiting })) return cancel();
-            if (!live() || waiting.aborted || !fence()) throw new TelegramError("conflict");
-            operator = senderId;
-          }, () => {});
-        }
-        if (!operator && batch.length === 20) throw new ConfigError("Process the waiting Telegram updates before pairing.");
-        if (!operator && batch.length) await waitTelegramRetry(waiting, 2);
-      }
+      await inspectTelegramPairingPrefix(operation, waiting, live, () => !!operator, update =>
+        pairing.handle(update, async ({ senderId, context }, fence) => {
+          if (!await b.ctx.ui.confirm("Pair this Telegram account?", peerLabel(context?.sender, senderId, "Sender") +
+            "\nOnly this private account will have access after the mode change.", { signal: waiting })) return cancel();
+          if (!live() || waiting.aborted || !fence()) throw new TelegramError("conflict");
+          operator = senderId;
+        }, () => {}));
     });
     if (expired) throw new ConfigError("Telegram pairing expired. Open the bot to try again.");
     return operator;

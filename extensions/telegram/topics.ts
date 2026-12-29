@@ -35,6 +35,8 @@ const attempt = record({
 const link = record({
   ...session, topicId: thread, attemptId: key, title, managed: Type.Boolean(), assignment: Type.Optional(assignment),
   nextAssignmentId: key, retired: Type.Array(key),
+  disconnected: Type.Optional(Type.Array(key)),
+  writesBlocked: Type.Optional(Type.Literal(true)),
   unavailable: Type.Optional(Type.Literal(true)),
   observedEdit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   rename: Type.Optional(record({ attemptId: key, generation: key, assignmentId: key, revision: key, title, managed: Type.Boolean() })),
@@ -99,7 +101,9 @@ export function validateTopics(value: unknown, botId: string): asserts value is 
     owners.set(entry.sessionId, entry.sessionFile);
   }
   for (const l of links) {
-    if (l.assignment?.savedObserved && !l.assignment.provisional) throw storageError();
+    if ((l.assignment?.savedObserved && !l.assignment.provisional) ||
+        (l.disconnected && (new Set(l.disconnected).size !== l.disconnected.length ||
+          l.disconnected.some(id => !l.retired.includes(id))))) throw storageError();
     if (l.rename && (l.managed || !l.rename.title.trim() || /[\uD800-\uDFFF]/u.test(l.rename.title) ||
         (l.rename.assignmentId !== l.assignment?.assignmentId && !l.retired.includes(l.rename.assignmentId)))) throw storageError();
   }
@@ -192,6 +196,13 @@ export class TelegramTopics {
 
   /** For verified local revocation only. Never grants authority to use a credential. */
   disconnectSnapshot(botId: string) { return this.#snapshot(botId, true); }
+
+  retired(botId: string, assignmentId: string) {
+    const state = this.#store.read('topics-' + botId, true);
+    if (!state) return false;
+    validateTopics(state, botId);
+    return [...state.links, ...(state.retiredLinks ?? [])].some(link => link.disconnected?.includes(assignmentId));
+  }
 
   #snapshot(botId: string, localOnly: boolean): TopicSnapshot {
     this.#store.ensure();
@@ -319,7 +330,10 @@ export class TelegramTopics {
       }
       requireAuthority(sessionTranscript(entry.sessionFile, entry.sessionId) === 'missing' && fence());
       if (link) {
-        link.retired.push(link.assignment!.assignmentId);
+        const assignment = link.assignment!;
+        link.writesBlocked = assignment.writesEnabled ? undefined : true;
+        (link.disconnected ??= []).push(assignment.assignmentId);
+        link.retired.push(assignment.assignmentId);
         delete link.assignment;
         this.#save(state);
       } else this.#abandon(state, attempt!);
@@ -379,12 +393,29 @@ export class TelegramTopics {
     });
   }
 
-  /** Suspend automation durably before submission. Only an explicit manual edit may supersede uncertainty. */
-  beginRename(scope: TopicScope, expectedTitle: string, title: string, managed: boolean, fence: () => boolean) {
+  #canReclaim(link: TopicLink, expected: TopicLink) {
+    return !link.managed && !link.rename && !link.unavailable &&
+      link.title === expected.title && link.observedEdit === expected.observedEdit;
+  }
+
+  reclaimTitle(scope: TopicScope, expected: TopicLink, fence: () => boolean) {
     return this.#store.mutateRuntime(() => {
       const { state, link, assignment } = this.#scoped(scope);
+      requireAuthority(!assignment.provisional && this.#canReclaim(link, expected) && fence());
+      link.managed = true;
+      this.#save(state);
+      return true;
+    });
+  }
+
+  /** Suspend automation durably before submission. Only an explicit manual edit may supersede uncertainty. */
+  beginRename(scope: TopicScope, expectedTitle: string, title: string, managed: boolean, fence: () => boolean, reclaim?: TopicLink) {
+    return this.#store.mutateRuntime(() => {
+      const { state, link, assignment } = this.#scoped(scope);
+      const naming = reclaim ? this.#canReclaim(link, reclaim) &&
+        !state.links.some(other => other !== link && other.title.toLowerCase() === title.toLowerCase()) : !managed || link.managed;
       requireAuthority(!assignment.provisional && !assignment.paused && assignment.writesEnabled && link.title === expectedTitle &&
-        title !== expectedTitle && (!managed || link.managed) && fence());
+        title !== expectedTitle && naming && fence());
       const attemptId = randomUUID();
       link.managed = false;
       link.rename = { attemptId, generation: scope.generation, assignmentId: scope.assignmentId, revision: scope.revision, title, managed };
@@ -420,10 +451,12 @@ export class TelegramTopics {
     });
   }
 
-  disconnect(scope: TopicScope, fence: () => boolean) {
+  disconnect(scope: TopicScope, fence: () => boolean, administrative = false) {
     return this.#store.mutateRuntime(() => {
-      const { state, link } = this.#scoped(scope, true);
-      requireAuthority(fence());
+      const { state, link, assignment } = this.#scoped(scope, true);
+      requireAuthority(fence() && (!administrative || !assignment.provisional));
+      link.writesBlocked = assignment.writesEnabled ? undefined : true;
+      if (administrative) (link.disconnected ??= []).push(scope.assignmentId);
       link.retired.push(scope.assignmentId);
       delete link.assignment;
       this.#save(state);
@@ -441,6 +474,7 @@ export class TelegramTopics {
     requireAuthority(active.length === 1 && session.sessionFile && sameSession(replace, { ...session, sessionFile: session.sessionFile }));
     const { state, link } = this.#scoped(replace);
     return () => {
+      link.writesBlocked = link.assignment!.writesEnabled ? undefined : true;
       link.retired.push(replace.assignmentId);
       delete link.assignment;
       this.#save(state);
@@ -620,6 +654,7 @@ export class TelegramTopics {
       this.#save(state);
     }
     link.managed &&= old.managed;
+    link.writesBlocked = old.writesBlocked;
     const index = state.links.findIndex(l => l.attemptId === old.attemptId);
     const retired = state.links[index];
     if (retired.assignment) {
@@ -660,7 +695,7 @@ export class TelegramTopics {
         target.botId !== transition.replace?.botId);
       this.#checkStart(state, transition);
       const release = this.#transition(transition);
-      const writesEnabled = this.connectionWrites(target);
+      const writesEnabled = !link.writesBlocked && this.connectionWrites(target);
       const assignmentId = link.nextAssignmentId;
       // Consume the prepared ID before publishing its immutable cursor. If interrupted,
       // a fresh projection can retry without reusing a cursor with a different cutoff.
@@ -694,13 +729,16 @@ export class TelegramTopics {
     this.#save(state);
   }
 
-  /** Explicit local abandonment never creates, adopts, or activates a replacement. */
-  abandon(target: Target, session: TopicSession, attemptId: string, fence: () => boolean) {
+  abandonInitial(target: TopicSnapshot, expected: TopicSnapshot['attempts'][number], fence: () => boolean) {
     return this.#store.mutateRuntime(() => {
       const state = this.#current(target, true);
-      const a = state.attempts.find(item => item.attemptId === attemptId);
-      requireAuthority(a?.status === 'pending' && sameSession(a, session) && fence());
-      this.#abandon(state, a);
+      const current = state.attempts.find(a => a.attemptId === expected.attemptId);
+      requireAuthority(state.registrationId === target.registrationId && current?.status === 'pending' &&
+        !current.replaceAttemptId && !current.provisional && isDeepStrictEqual(current, expected) &&
+        !state.links.some(link => sameSession(link, expected)) && fence());
+      // Revoking this nonce prevents submission/activation. A call already sent
+      // can still return; prepare records that result without adopting it.
+      this.#abandon(state, current);
     });
   }
 

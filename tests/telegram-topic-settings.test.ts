@@ -59,7 +59,7 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   const { b, notices, inspect, prompts } = fixture();
   const [list, detail] = await inspect("710", "open", "uploads");
   assert.match(list[0].label, /Example.*@example_bot/);
-  assert.match(list[0].value!, /Shared.*2 topics/);
+  assert.match(list[0].value!, /Shared.*1 connected/);
   assert.match(detail.find(row => row.id === "open")!.value!, /Work.*Paused/);
   assert.match(detail.find(row => row.id === "lifecycle")!.description!, /Messages wait while paused/);
   assert.ok(!detail.some(row => ["chats", "group-link", "move"].includes(row.id)));
@@ -149,7 +149,28 @@ test("dormant-only removal clears the list on reopen without synthesizing a stal
   assert.deepEqual((await inspect())[0], list);
 });
 
-test("Linked sessions requires independent stopped-writer confirmation for exact unfinished entries", async () => {
+test("Sessions displays a paused sibling and confirms only that exact assignment", async () => {
+  const { b, accounts, here, snapshot, inspect, prompts } = fixture();
+  const foreign = snapshot.links[1];
+  Object.assign(foreign, { assignment: { ...here.assignment, assignmentId: "foreign", writesEnabled: false } });
+  const calls: unknown[] = [];
+  Object.assign(accounts.topics, { disconnect(scope: unknown, fence: () => boolean, administrative: boolean) {
+    assert.ok(administrative && fence());
+    calls.push(scope);
+  } });
+  const [, details, sessions] = await inspect("710", "sessions", "202");
+  assert.match(details.find(row => row.id === "sessions")!.value!, /2 connected/);
+  assert.match(sessions.find(row => row.id === "202")!.value!, /Paused/);
+  assert.match(sessions.find(row => row.id === "202")!.description!, /Blocked/i);
+  assert.match(prompts[0], /Session b.*Submitted requests may finish/s);
+  assert.deepEqual(calls, []);
+  b.ctx.ui.confirm = async () => true;
+  await inspect("710", "sessions", "202");
+  assert.equal((calls[0] as { assignmentId: string }).assignmentId, "foreign");
+  assert.equal(b.state?.telegram?.config.assignmentId, here.assignment.assignmentId);
+});
+
+test("Sessions requires independent stopped-writer confirmation for exact unfinished entries", async () => {
   const { b, accounts, snapshot, inspect, prompts } = fixture();
   const provisional = { pid: 123, nonce: "writer" };
   const sibling = snapshot.links[1];
@@ -193,11 +214,11 @@ test("token verification permits only exact local recovery, never a live connect
       actions.push("disconnect");
       Reflect.deleteProperty(here, "assignment");
     },
-    abandon: (target: unknown, owner: unknown, attempt: string, fence: () => boolean) => {
+    abandonInitial: (target: unknown, attempt: { attemptId: string; sessionFile: string }, fence: () => boolean) => {
       assert.equal(target, snapshot);
-      assert.deepEqual(owner, session);
+      assert.equal(attempt.sessionFile, session.sessionFile);
       assert.ok(fence());
-      actions.push(attempt);
+      actions.push(attempt.attemptId);
     },
   });
   Object.assign(b, { inbox: { peekState: () => undefined }, writer: {} });
@@ -422,7 +443,7 @@ test("Mode previews only the opposite mode, returns to Mode on Back and reports 
   assert.deepEqual(prompts, []);
   Object.assign(snapshot.links[1], { assignment: here.assignment });
   await inspect("710", "mode");
-  assert.match(notices[0], /Disconnect other sessions.*Linked sessions/);
+  assert.match(notices[0], /Disconnect other sessions.*Sessions/);
 });
 
 test("interrupted mode changes allow local removal before verification or ambiguous creation recovery", async () => {
@@ -482,10 +503,12 @@ test("shared setup, connection and paused details remain accessible after resizi
     }
   } });
   const signal = new AbortController().signal;
-  expected = /Shared.*Here.*2topics/;
+  expected = /Shared.*Herepaused.*1connected/;
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
+  expected = /Sessions.*1connected.*Inspectassignments/;
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "sessions");
   expected = /RemovefromPiBots.*Allsessions.*Localtokenandsettings/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "remove");
   await selectSettingsAction(b.ctx, signal, "Dedicated", dedicated, "remove");

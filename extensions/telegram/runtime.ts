@@ -23,7 +23,7 @@ import {
 import {
   TelegramError, normalizeTelegramMessage, telegramLegacyConversationControl, telegramMessageSource,
   documentLimit, photoLimit, validateTelegramUpload, type TelegramUpload, type TelegramAcquisition,
-  pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
+  decodeTelegramUpdate, pollTelegram, selectTelegramPublication, waitTelegramRetry, type TelegramUpdate,
 } from "./telegram.ts";
 import { waitForTelegram } from "../settings.ts";
 import { generateAvatar } from "./avatar.ts";
@@ -390,7 +390,7 @@ export function observeTelegramMove(b: SessionRuntime, { projection = false } = 
       b.telegram.movedAssignment = assignmentId;
       if (!b.blocked && b.writer && b.telegram.removing?.assignmentId !== assignmentId) {
         void reconcileRemovedTelegram(b).catch(() => false).then(ok => {
-          if (!ok && b.coordinator.bound(b)) b.ctx.ui.notify("Reopen this session to finish disconnecting the removed Telegram bot.", "warning");
+          if (!ok && b.coordinator.bound(b)) b.ctx.ui.notify("Reopen this session to clear the retired Telegram connection.", "warning");
         });
       }
       return true;
@@ -1305,7 +1305,7 @@ async function applyRegisteredPolicy(b: SessionRuntime, state: BoundTelegramStat
   return state;
 }
 
-function suggestedTitle(b: SessionRuntime, snapshot: Pick<TopicSnapshot, "links">) {
+export function suggestedTitle(b: SessionRuntime, snapshot: Pick<TopicSnapshot, "links">) {
   return topicTitle(b.ctx.cwd, b.ctx.sessionManager.getSessionName(),
     snapshot.links.filter(l => l.sessionId !== b.id).map(l => l.title));
 }
@@ -1385,6 +1385,23 @@ export async function renameTelegramTopic(b: SessionRuntime, scope: TopicScope, 
       AbortSignal.any([signal, run.controller.signal])))) throw new ConfigError("Review the current topic name in Telegram.");
 }
 
+export async function reclaimTelegramTopicTitle(b: SessionRuntime, scope: TopicScope, expected: TopicLink, title: string, signal: AbortSignal) {
+  const { coordinator } = b;
+  const topics = coordinator.registry().topics;
+  const current = () => !signal.aborted && coordinator.bound(b) && !b.blocked &&
+    samePersistedValue(scope, coordinator.topicScope(b));
+  if (!current()) throw new TelegramError("conflict");
+  if (title === expected.title) {
+    await topics.reclaimTitle(scope, expected, current);
+    return;
+  }
+  const run = b.telegram.run;
+  if (!run?.topic || !samePersistedValue(scope, run.topic.scope) || !telegramLive(b, run)) throw new TelegramError("conflict");
+  run.rename?.cancel();
+  if (!await trackTelegram(run, run.topic.output.rename(expected.title, title, true,
+      AbortSignal.any([signal, run.controller.signal]), expected))) throw new ConfigError("Review the current topic name in Telegram.");
+}
+
 export function telegramNameChanged(b: SessionRuntime) {
   const run = b.telegram.run;
   if (!run?.topic || !telegramLive(b, run) || !run.topic.output.fence("rename")) return;
@@ -1452,13 +1469,6 @@ async function localTopicRecovery(b: SessionRuntime, botId: string, signal: Abor
   const stored = await b.inbox.peekState();
   if (!fence() || !samePersistedValue({ stored }, { stored: b.state })) throw new ConfigError("Session or Telegram registration changed.");
   return { topics: accounts.topics, session, fence, ownsSession };
-}
-
-export function abandonTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, attemptId: string, signal: AbortSignal) {
-  return b.coordinator.serialized(async () => {
-    const { topics, session, fence } = await localTopicRecovery(b, snapshot.botId, signal);
-    await topics.abandon(snapshot, session, attemptId, fence);
-  });
 }
 
 export async function disconnectLocalTelegramTopic(b: SessionRuntime, scope: TopicScope, signal: AbortSignal) {
@@ -1858,12 +1868,9 @@ export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredT
       const expired = await waitForTelegram(b.ctx, signal, "Pair one private Telegram account\n" + pair.url +
         "\nOpen in Telegram and press Start.", async (signal, cancel) => {
         const current = () => live() && !signal.aborted && operation.fence();
-        await pollTelegram(operation.client, {
-          signal, allowedUpdates: ["message"], shouldStop: () => saved,
-          fence() {
-            if (!current() || (!saved && accounts.topics.snapshot(botId).operator)) throw new TelegramError("conflict");
-          },
-          handle: update => pair.handle(update, async ({ senderId, context }, fence) => {
+        await inspectTelegramPairingPrefix(operation, signal,
+          () => current() && !accounts.topics.snapshot(botId).operator, () => saved,
+          update => pair.handle(update, async ({ senderId, context }, fence) => {
             if (!await b.ctx.ui.confirm("Pair this Telegram account?", peerLabel(context?.sender, senderId, "Sender") +
                 "\n\nOnly this private account can communicate across the shared bot’s session topics.", { signal })) {
               cancel();
@@ -1871,14 +1878,31 @@ export async function setupTelegramTopic(b: SessionRuntime, account: RegisteredT
             }
             await accounts.topics.pair(snapshot, senderId, () => current() && fence());
             saved = true;
-          }, () => {}),
-        });
+          }, () => {}));
       });
       if (expired && !saved) throw new ConfigError("Telegram pairing expired. Open the bot to try again.");
       if (!saved) return;
     } finally { await operation.close(); }
   }
   return accounts.topics.snapshot(botId);
+}
+
+/** Pair without acknowledging any prefix; its current mode owns reception. */
+export async function inspectTelegramPairingPrefix(operation: TelegramOperation, waiting: AbortSignal,
+  live: () => boolean, done: () => boolean, handle: (update: TelegramUpdate) => Promise<unknown>) {
+  while (!waiting.aborted && !done()) {
+    if (!live() || !operation.fence()) throw new TelegramError("conflict");
+    const batch = await operation.client.getUpdates(["message", "message_reaction", "my_chat_member", "callback_query"], undefined, waiting)
+      .catch(error => { waiting.throwIfAborted(); throw error; });
+    for (const raw of batch) {
+      if (waiting.aborted || done()) break;
+      if (!live() || !operation.fence()) throw new TelegramError("conflict");
+      await handle(decodeTelegramUpdate(raw.value));
+    }
+    if (!done() && batch.length === 20) throw new ConfigError(
+      "Pairing is behind waiting Telegram updates. Process them with the current mode’s listener before retrying. Pi did not discard updates.");
+    if (!done() && batch.length) await waitTelegramRetry(waiting, 2);
+  }
 }
 
 export async function registerManaged(b: SessionRuntime, manager: TelegramAccount, commandSignal: AbortSignal, mode: "dedicated" | "shared" = "dedicated") {
@@ -1976,6 +2000,18 @@ export async function reconcileRemovedTelegram(b: SessionRuntime): Promise<boole
   b.telegram.removing = { assignmentId: config.assignmentId, done };
   try { return await done; }
   finally { if (b.telegram.removing?.done === done) b.telegram.removing = undefined; }
+}
+
+/** The administrator never claims or writes the target's inbox. */
+export async function disconnectTelegramSession(b: SessionRuntime, botId: string,
+  expected: TopicScope | NonNullable<ReturnType<TelegramAccounts["dedicatedSession"]>>, signal: AbortSignal) {
+  const accounts = b.coordinator.registry();
+  const current = () => !signal.aborted && b.coordinator.bound(b) && !b.blocked;
+  const id = "topicId" in expected ? expected.assignmentId : expected.owner.assignmentId;
+  if ("topicId" in expected) await accounts.topics.disconnect(expected, current, true);
+  else await accounts.disconnectDedicated(botId, expected, current, AbortSignal.any([signal, b.life.signal]));
+  if (b.state?.telegram?.config.botId === botId && b.state.telegram.config.assignmentId === id &&
+      !await reconcileRemovedTelegram(b)) throw new ConfigError("Disconnected. Reopen this session to clear its old connection.");
 }
 
 export async function removeTelegram(b: SessionRuntime, botId: string, observed: ReturnType<TelegramAccounts["removalSnapshot"]>, signal: AbortSignal) {

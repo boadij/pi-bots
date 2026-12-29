@@ -1739,7 +1739,7 @@ export class SessionCoordinator {
         });
       }
     } catch {
-      b.ctx.ui.notify("Check the unfinished Telegram connection in Linked sessions.", "warning");
+      b.ctx.ui.notify("Check the unfinished Telegram connection in Sessions.", "warning");
     }
   }
 
@@ -1779,7 +1779,7 @@ export class SessionCoordinator {
   }
 
   async repairTopic(b: SessionRuntime) {
-    if (!await detachRemovedTelegram(b)) throw new ConfigError("Reopen to finish disconnecting the removed Telegram bot.");
+    if (!await detachRemovedTelegram(b)) throw new ConfigError("Reopen to clear the retired Telegram connection.");
     if (!b.file || (!b.state?.telegram?.config.privateTopicId && !existsSync(b.file))) return;
     const accounts = this.registry();
     const session = { sessionId: b.id, sessionFile: b.file };
@@ -1793,7 +1793,7 @@ export class SessionCoordinator {
         b.state = await b.inbox.loadState();
       }
       if (accounts.topics.current(scope).provisional) {
-        if (!this.persisted(b)) throw new ConfigError("Check this unfinished connection in Linked sessions.");
+        if (!this.persisted(b)) throw new ConfigError("Check this unfinished connection in Sessions.");
         await accounts.topics.promote(scope, b.writer!.proof, () => this.persisted(b));
       }
       await this.projectTopic(b, scope);

@@ -27,6 +27,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0049: Telegram mode changes](0049-telegram-mode-changes.md) | How can the same bot change mode without reviving old access? |
 | [0050: Linked Telegram topic replacement](0050-linked-telegram-topic-replacement.md) | How can an owner replace a missing topic without replay or duplicate routes? |
 | [0051: Local Telegram bot removal](0051-local-telegram-bot-removal.md) | How can a profile revoke all assignments without erasing history or requiring a working token? |
+| [0052: Telegram session administration](0052-telegram-session-administration.md) | How does a profile disconnect an exact assignment without acting as its owner? |
 
 <a name="superseded"></a>
 

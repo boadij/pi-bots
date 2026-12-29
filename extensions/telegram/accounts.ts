@@ -310,7 +310,7 @@ export class TelegramAccounts {
     if (transition && !inspect) throw new TelegramOwnershipError('Finish the Telegram mode change first.');
     if (transition) {
       if (mode === 'shared' ? transition.source.topics?.registrationId !== registrationId :
-          !policyInitialized || !!transition.source.configuration?.policy.assignmentFenced !== (!!value.conversion || this.wasRemoved(botId))) throw storageError();
+          !policyInitialized || !!transition.source.configuration?.policy.assignmentFenced !== (!!value.conversion || this.wasRemoved(botId) || this.#hasDisconnectedOwner(botId))) throw storageError();
       remainingWrites(this.#store, transition);
     }
     const marker = value.conversion;
@@ -338,7 +338,10 @@ export class TelegramAccounts {
   #configuration(account: Credential): TelegramBotConfiguration | undefined {
     const value = this.#store.read('config-' + account.botId, true);
     if (!value && !account.policyInitialized) return undefined;
-    if (!validTelegramBotConfiguration(value) || value.policy.botId !== account.botId || !!value.policy.assignmentFenced !== (!!account.conversion || this.wasRemoved(account.botId))) throw storageError();
+    if (!validTelegramBotConfiguration(value) || value.policy.botId !== account.botId) throw storageError();
+    const required = !!account.conversion || this.wasRemoved(account.botId);
+    if ((!value.policy.assignmentFenced && required) ||
+        (value.policy.assignmentFenced && !required && !this.#hasDisconnectedOwner(account.botId))) throw storageError();
     return value;
   }
 
@@ -472,6 +475,9 @@ export class TelegramAccounts {
         throw new TelegramOwnershipError('This session already has another bot assignment.');
       }
       const actual = this.reservation(botId);
+      if (!actual && this.#hasDisconnectedOwner(botId) && !this.#configuration(this.#agent(botId))?.policy.assignmentFenced) {
+        throw new TelegramOwnershipError('Reopen Telegram settings to finish disconnecting the old assignment.');
+      }
       const name = 'owner-' + botId;
       if (!actual) {
         if (existingOnly) throw new TelegramOwnershipError('Telegram reservation owner changed.');
@@ -504,6 +510,9 @@ export class TelegramAccounts {
     if (!account.policyInitialized) throw storageError();
     const configuration = this.#configuration(account);
     if (!configuration) throw storageError();
+    if (!configuration.policy.assignmentFenced && this.#hasDisconnectedOwner(botId)) {
+      throw new TelegramOwnershipError('Reopen Telegram settings to finish disconnecting the old assignment.');
+    }
     return this.#snapshot(account, configuration);
   }
 
@@ -528,6 +537,13 @@ export class TelegramAccounts {
         }
         if (!validTelegramBotConfiguration(configuration) || configuration.policy.assignmentFenced) throw storageError();
         this.#store.write('config-' + botId, configuration);
+      }
+      if (!configuration.policy.assignmentFenced && this.#hasDisconnectedOwner(botId)) {
+        if (this.reservation(botId)) throw storageError();
+        // The atomic owner retirement is already authoritative. Until this
+        // repair completes, no new owner can claim the unfenced legacy policy.
+        configuration = { revision: randomUUID(), policy: { ...configuration.policy, assignmentFenced: true } };
+        this.#store.write('config-' + botId, configuration, true);
       }
       if (!account.policyInitialized) this.#store.write('account-' + botId, { ...account, policyInitialized: true }, true);
       return this.#snapshot(account, configuration);
@@ -619,7 +635,8 @@ export class TelegramAccounts {
         throw new TelegramOwnershipError('Telegram registration changed. Select the bot again.');
       }
       const configuration = this.#configuration(account);
-      if (!account.policyInitialized || !configuration || configuration.revision !== snapshot.configuration.revision) {
+      if (!account.policyInitialized || !configuration || configuration.revision !== snapshot.configuration.revision ||
+          (!configuration.policy.assignmentFenced && this.#hasDisconnectedOwner(botId))) {
         throw new TelegramOwnershipError('Telegram settings changed. Select the bot again.');
       }
       // Only local snapshot validation under the session writer and registry lock.
@@ -661,6 +678,38 @@ export class TelegramAccounts {
     }, signal);
   }
 
+  #hasDisconnectedOwner(botId: string) {
+    return readdirSync(this.#store.root).some(name => {
+      const prefix = 'disconnected-' + botId + '-';
+      if (!name.startsWith(prefix)) return false;
+      const row = this.#store.read(name);
+      const owner = row && ownerOf(row);
+      if (owner?.assignmentId !== name.slice(prefix.length) || !owner.sessionFile) throw storageError();
+      return true;
+    });
+  }
+
+  dedicatedSession(botId: string) {
+    const account = this.#credential(botId);
+    if (account?.role !== 'agent' || account.mode !== 'dedicated') return;
+    const owner = this.reservation(botId);
+    if (!owner) return;
+    const configuration = this.#configuration(account);
+    return { generation: account.generation, owner, revision: configuration?.revision, policy: configuration?.policy };
+  }
+
+  disconnectDedicated(botId: string, expected: NonNullable<ReturnType<TelegramAccounts['dedicatedSession']>>,
+    fence: () => boolean, signal?: AbortSignal) {
+    return this.#store.mutateRuntime(() => {
+      const current = this.dedicatedSession(botId);
+      if (!current || current.generation !== expected.generation || current.revision !== expected.revision ||
+          !sameAssignment(current.owner, expected.owner) || !current.owner.sessionFile || !fence()) {
+        throw new TelegramOwnershipError('Cannot verify this exact saved assignment. Inspect Sessions again.');
+      }
+      this.#store.retire('owner-' + botId, 'disconnected-' + botId + '-' + current.owner.assignmentId);
+    }, signal);
+  }
+
   wasRemoved(botId: string) {
     if (!positiveId(botId)) throw storageError();
     this.#store.ensure();
@@ -670,7 +719,9 @@ export class TelegramAccounts {
   retired(botId: string, assignmentId: string) {
     if (!positiveId(botId) || !nonce(assignmentId)) throw storageError();
     this.#store.ensure();
-    return retiredAssignment(this.#store, botId, assignmentId);
+    const owner = this.#store.read('disconnected-' + botId + '-' + assignmentId);
+    if (owner && ownerOf(owner).assignmentId !== assignmentId) throw storageError();
+    return !!owner || this.topics.retired(botId, assignmentId) || retiredAssignment(this.#store, botId, assignmentId);
   }
 
   #previewRemoval(botId: string) {

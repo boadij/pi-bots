@@ -14,7 +14,7 @@ One Pi session can have independent GitHub, Telegram, Discord and Slack connecti
 | Resume the exact saved active session | Its eligible listeners resume. |
 | Switch session in-process (/new, /resume another session, /fork) | Eligible connections follow once; shared Telegram topics stay with their own sessions; history stays in the source session. See [session switches](#session-switches). |
 | Pause with `/bot-stop` | Processing and sending stop; backlog remains. Shared Telegram messages can still queue locally. |
-| Disconnect a provider | Its binding is removed; other providers are unaffected. |
+| Disconnect a provider | Its binding is removed; other providers are unaffected. Telegram can also [revoke an exact assignment from this profile](telegram.md#pause-disconnect-or-switch); the owning session alone clears its projection. |
 | Close or terminate Pi | This session stops processing. Pi Bots cannot restart the process or recover unsaved sessions. |
 
 Independent sessions may use the same working directory. Opening the same transcript in multiple processes is unsupported. An exclusive, profile-local session writer protects inbox operations. A competing runtime cannot recover, admit, deliver or publish. Shared storage failure fences all providers; individual provider failures need not.
@@ -181,7 +181,7 @@ When retiring data, stop affected writers. Plan deletion across inboxes, archive
 
 ## Upgrades and incompatible state
 
-Stop all older runtimes before upgrading; do not mix versions in one profile. Only inbox v6 is accepted. Shared Telegram registrations require topic-aware runtimes throughout the profile; older dedicated readers cannot use them. Older/unknown formats fail closed without modifying saved data. Existing v6 uncertain sends lacking review timestamps start unreviewed. **Do not downgrade**, even within v6 (older readers may reject reviewed sends or records from Discord or Slack). Check [release notes](https://github.com/boadij/pi-bots/releases) and [Telegram settings migration](telegram.md#settings-upgrade-and-recovery).
+Stop all older runtimes before upgrading; do not mix versions in one profile. Only inbox v6 is accepted. Shared Telegram registrations require topic-aware runtimes throughout the profile; older dedicated readers cannot use them. Do not mix versions around Telegram session administration: older writers do not recognize dedicated disconnection evidence or retained shared write restrictions. Older/unknown formats fail closed without modifying saved data. Existing v6 uncertain sends lacking review timestamps start unreviewed. **Do not downgrade**, even within v6 (older readers may reject reviewed sends or records from Discord or Slack). Check [release notes](https://github.com/boadij/pi-bots/releases) and [Telegram settings migration](telegram.md#settings-upgrade-and-recovery).
 
 If upgrading from `bot_reply`, change callers and tool allowlists (including Code Mode/Herdsman) to `bot_send`: `thread` becomes `destination`, `reference` replaces `url`/`contentId`. There is no alias.
 
