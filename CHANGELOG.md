@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.19.0](https://github.com/boadij/pi-bots/compare/v0.18.0...v0.19.0) (2026-12-29)
+
+
+### Features
+
+* open provider settings from native Pi commands ([#210](https://github.com/boadij/pi-bots/issues/210)) ([b3f95d9](https://github.com/boadij/pi-bots/commit/b3f95d9c4640cb223f7c9e6e35444997fa6841d4))
+* **telegram:** connect shared bots through private session topics ([#213](https://github.com/boadij/pi-bots/issues/213)) ([22d44b4](https://github.com/boadij/pi-bots/commit/22d44b43798546cbc02f03b252d64ec61661f0b8))
+* **telegram:** show session activity in opted-in private topics ([#214](https://github.com/boadij/pi-bots/issues/214)) ([0901871](https://github.com/boadij/pi-bots/commit/09018714d0525702b97e84155b5c7e8fc330f73e))
+
+
+### Other Changes
+
+* **deps:** update dependency oxlint to v1.100.0 ([#209](https://github.com/boadij/pi-bots/issues/209)) ([5ccc40e](https://github.com/boadij/pi-bots/commit/5ccc40e10870013577f078e789fb1d816d5bab16))
+
 ## [0.18.0](https://github.com/boadij/pi-bots/compare/v0.17.0...v0.18.0) (2026-12-27)
 
 
