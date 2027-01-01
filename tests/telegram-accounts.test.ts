@@ -117,26 +117,27 @@ for (const mode of ['shared', 'dedicated'] as const) {
         confirm: (_title: string, disclosure: string) => { prompts.push(disclosure); return decide(); } } },
     } as unknown as SessionRuntime;
     let step = 0;
+    const manage = mode === 'shared' ? ['manage'] : [];
     f.calls.length = 0;
     const run = (...actions: string[]) => telegramSettings(async (_ctx, _signal, title, rows) => {
-      if (++step === 2) {
+      if (++step === 2 + manage.length) {
         assert.match(title, /PrimaryBot/);
         f.rename('Renamed', 'RenamedBot');
       }
-      if (step === 3) {
+      if (step === 3 + manage.length) {
         assert.match(title, /RenamedBot/);
         assert.equal(rows.find(row => row.id === 'profile')?.value, '@RenamedBot');
       }
       return actions.shift();
     }, b, b.life.signal);
-    await run('100', 'refresh-profile', 'avatar');
+    await run('100', ...manage, 'refresh-profile', 'avatar');
     assert.deepEqual(f.calls, ['getMe']);
     assert.equal(prompts.length, 1);
     const refreshed = { name: 'Renamed', username: 'RenamedBot',
       ...(mode === 'dedicated' && { usernames: ['renamedbot', 'otherbot'] }) };
     assert.deepEqual(saved(), { ...before, ...refreshed });
     decide = () => true;
-    await run('100', 'shuffle-avatar');
+    await run('100', ...manage, 'shuffle-avatar');
     assert.deepEqual(f.calls, ['getMe', 'getMe', 'setMyProfilePhoto']);
     assert.match(prompts[1], /public picture for the whole bot.*random.*coarse environment/);
     const { avatarSetupPending: _pending, ...rest } = before;
@@ -151,7 +152,7 @@ for (const mode of ['shared', 'dedicated'] as const) {
       await f.accounts.importToken('100:replacement', { replaceBotId: '100' });
       return true;
     };
-    await run('100', 'avatar');
+    await run('100', ...manage, 'avatar');
     assert.equal(f.calls.filter(call => call === 'setMyProfilePhoto').length, 1);
     assert.match(notices.at(-1)!, /profile authority changed/);
   });

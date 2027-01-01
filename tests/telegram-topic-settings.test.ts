@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { ExtensionSelectorComponent, initTheme, type Theme } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import { visibleWidth, type Component } from "@earendil-works/pi-tui";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { configurationNotice } from "../extensions/presentation.ts";
 import { selectSettingsAction, type SettingsRow } from "../extensions/settings.ts";
@@ -15,7 +15,7 @@ function fixture() {
   const account = { botId: "710", username: "example_bot", name: "Example", role: "agent", mode: "shared" };
   const assignment = { assignmentId: "current", revision: "revision", paused: true, writesEnabled: true, uploadsEnabled: false, typingEnabled: false };
   const here = { sessionId: "a", sessionFile: "a.jsonl", topicId: 101, attemptId: "old", title: "Work", assignment };
-  const sibling = { sessionId: "b", sessionFile: "b.jsonl", topicId: 202, title: "Sibling" };
+  const sibling = { retired: ["prior"], sessionId: "b", sessionFile: "b.jsonl", topicId: 202, title: "Sibling" };
   const snapshot = { botId: account.botId, generation: "generation", operator: { chatId: "42" }, links: [here, sibling], attempts: [] };
   const notices: string[] = [];
   const prompts: string[] = [];
@@ -23,11 +23,11 @@ function fixture() {
     list: () => [account, { ...account, botId: "711", username: "other_bot", name: "Other" }], reservations: () => [], staleLocks: () => [{ name: "runtime-710" }],
     receiverClaimed: (botId: string): boolean => accounts.staleLocks().some(lock => lock.name === "runtime-" + botId),
     retired: () => false, wasRemoved: () => false, credentialChanging: () => false,
-    topics: { snapshot: () => snapshot, connectionWrites: () => true },
+    topics: { selection: () => undefined, selected: () => undefined, snapshot: () => snapshot, connectionWrites: () => true },
   };
   const b = {
     id: here.sessionId, file: here.sessionFile, telegram: {},
-    coordinator: { registry: () => accounts, bound: () => true, agentDir: () => "unused" },
+    coordinator: { telegramTopicTypingAvailable: () => false, registry: () => accounts, bound: () => true, agentDir: () => "unused" },
     ctx: { sessionManager: { buildSessionProjection: () => ({ messages: [] }) },
       ui: { notify: (message: string) => notices.push(message),
         confirm: (_title: string, message: string) => { prompts.push(message); return false; } } },
@@ -36,15 +36,17 @@ function fixture() {
       chats: { "42": "now" }, senders: { "42": "now" }, writesEnabled: true,
     } } },
   } as unknown as SessionRuntime;
+  const headings = new Map<readonly SettingsRow[], string>();
   const inspect = async (...choices: string[]) => {
     const views: (readonly SettingsRow[])[] = [];
     await telegramSettings(async (_ctx, _signal, _title, rows) => {
       views.push(rows);
+      headings.set(rows, _title);
       return choices.shift();
     }, b, new AbortController().signal);
     return views;
   };
-  return { b, here, snapshot, notices, prompts, inspect, account, accounts };
+  return { b, here, snapshot, notices, prompts, inspect, account, accounts, headings };
 }
 
 test("Connect displays the effective converted write restriction", async () => {
@@ -73,85 +75,82 @@ test("read-only is an optional direct Connect action", async () => {
 
 test("shared receiver contention does not hide topic controls or expose sibling routes to the model", async () => {
   const { b, notices, inspect, prompts } = fixture();
-  const [list, detail] = await inspect("710", "open", "uploads");
+  const [list, detail] = await inspect("710", "open", "session", "uploads");
   assert.match(list[0].label, /Example.*@example_bot/);
   assert.match(list[0].value!, /Shared.*1 connected/);
   assert.match(detail.find(row => row.id === "open")!.value!, /Work.*Paused/);
   assert.match(detail.find(row => row.id === "lifecycle")!.description!, /Messages may wait while paused/);
   assert.ok(!detail.some(row => ["chats", "group-link", "move"].includes(row.id)));
   assert.deepEqual(notices, ["https://t.me/example_bot/101"]);
-  assert.match(prompts[0], /only to this topic assignment/);
+  assert.deepEqual(prompts, []);
   const notice = configurationNotice(b, b.ctx)!.message.content;
   assert.match(notice, /telegram:710:42:101"/);
   assert.doesNotMatch(notice, /Sibling|:202|:0"|b\.jsonl/);
 });
-
-test("shared typing discloses the exact topic and paired recipient, and Back or stale confirmation cannot opt in", async () => {
-  const { b, here, inspect, notices } = fixture();
-  const assignment = here.assignment;
-  assignment.paused = false;
-  Object.assign(b.coordinator, { telegramLive: () => true, topicScope: () => assert.fail("Stale settings reached the writer"),
-    telegramTopicTypingAvailable: () => assignment.writesEnabled && !assignment.paused });
-  let confirmation: readonly SettingsRow[] | undefined;
-  let title = "";
-  const [, details, , back] = await inspect("710", "typing");
-  assert.equal(details.find(row => row.id === "typing")?.value, "Off");
-  assert.deepEqual(back, details);
-  assert.deepEqual(notices, []);
-  const signal = new AbortController().signal;
-  await telegramSettings(async (_ctx, _signal, heading, rows) => {
-    if (heading.startsWith("Typing in topic")) {
-      title = heading;
-      confirmation = rows;
-      assignment.revision = "changed";
-      return "enable";
+test("Shared Bot settings disclose scope and preserve narrow permissions on Back", async () => {
+  const { here, inspect, prompts } = fixture();
+  here.assignment.typingEnabled = true;
+  const [, home, policy, review, back] = await inspect("710", "policy", "typing");
+  assert.deepEqual(home.map(r => r.id), ["open", "lifecycle", "session", "sessions", "policy", "manage"]);
+  assert.deepEqual(policy.map(r => r.id), ["startup", "typing", "files", "cleanup"]);
+  assert.equal(policy[1].value, "Some topics only");
+  assert.deepEqual(review.map(r => r.id), ["off", "on"]);
+  assert.match(review[1].description!, /example_bot.*User 42.*All current and future sessions.*work started elsewhere.*main chat/);
+  assert.deepEqual(back, policy);
+  assert.deepEqual(prompts, []);
+  const [, , session] = await inspect("710", "session");
+  assert.equal(session.find(r => r.id === "typing")?.value, "Inactive");
+});
+test("Shared reviews keep exact identity and consequences reachable through width and height changes", async () => {
+  const { b, here, snapshot, inspect, headings } = fixture();
+  snapshot.operator.chatId = "4000000000000000";
+  const sibling = snapshot.links[1];
+  here.title = sibling.title = "Work 界".repeat(18);
+  const screens: [string, readonly SettingsRow[], string, RegExp][] = [];
+  for (const [action, expected] of [
+    ["startup", /project\/sessiontitles.*Read-onlyblocks/],
+    ["typing", /all session work.*main chat/],
+    ["files", /not a sandbox.*Each disclosure/],
+    ["cleanup", /entire Telegram topic.*No undo/],
+  ] as const) {
+    const [, home, policy, decision] = await inspect("710", "policy", action);
+    if (!screens.length) {
+      screens.push(["Shared", home, "open", /example_bot\/101/], ["Bot settings", policy, "startup", /Auto-connect/]);
+      const [, , session] = await inspect("710", "session");
+      screens.push(["This session", session, "writes", /Send messages/]);
     }
-    if (!confirmation) return heading.startsWith("Pi Bots settings") ? "710" : "typing";
-  }, b, signal);
-  assert.ok(confirmation);
-  let expected = /Typingintopic#101.*Enablesessiontyping.*Pairedaccount42.*working.*workstartedelsewhere.*typinginthemainchat/;
-  let rendered = 0;
-  Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: () => void) => Component) {
-    const theme = { fg: (_token: string, value: string) => value } as Theme;
-    const component = factory({ terminal: { rows: 15 } }, theme, {}, () => {});
-    for (const width of [80, 32, 46, 80]) {
-      const lines = component.render(width);
-      assert.ok(lines.length <= 15, lines.join("\n"));
-      assert.match(stripVTControlCharacters(lines.join("")).replace(/\s/g, ""), expected);
-    }
-    rendered++;
-  } });
-  await selectSettingsAction(b.ctx, signal, title, confirmation);
-  assert.equal(rendered, 1);
-  assert.equal(assignment.typingEnabled, false);
-  assert.match(notices[0], /Topic settings changed/);
-
-  assignment.typingEnabled = true;
-  const [, enabled, sessions] = await inspect("710", "sessions");
-  assert.equal(enabled.find(row => row.id === "typing")?.value, "Entire session");
-  assert.match(sessions.find(row => row.id === "101")!.description!, /Typing entire session/);
-  assignment.paused = true;
-  const [, paused] = await inspect("710");
-  assert.equal(paused.find(row => row.id === "typing")?.value, "Inactive");
-  assignment.paused = false;
-  assignment.writesEnabled = false;
-  assignment.uploadsEnabled = true;
-  const [, blocked, writes] = await inspect("710", "writes");
-  expected = /Writesintopic#101.*Allowmessages&feedback.*Filesresume.*Savedtypingresumeswhenready.*allsessionwork.*mainchat/;
-  await selectSettingsAction(b.ctx, signal, "Writes in topic #101", writes);
-  assert.equal(rendered, 2);
-  assert.equal(blocked.find(row => row.id === "typing")?.value, "Inactive");
-  assert.equal(assignment.writesEnabled, false);
-
-  assignment.typingEnabled = false;
-  Object.assign(assignment, { provisional: { nonce: "writer", pid: 123 } });
-  const [, , afterProvisional] = await inspect("710", "typing");
-  assert.ok(afterProvisional.some(row => row.id === "typing"));
-  assert.match(notices.at(-1)!, /verify this topic before enabling typing/);
-  Reflect.deleteProperty(assignment, "provisional");
-  Object.assign(b.state!.telegram!.config, { privateTopicId: 202 });
-  await inspect("710", "typing");
-  assert.match(notices.at(-1)!, /verify this topic before enabling typing/);
+    screens.push([action, decision, "on", expected]);
+  }
+  const [, , sessions, review] = await inspect("710", "sessions", "202");
+  screens.push(["Sessions", sessions, "202", /example_bot\/202/],
+    ["Delete Telegram topic?", review, "delete", /Topic 202.*b.jsonl.*No undo/]);
+  for (const [title, rows, selected, expected] of screens) {
+    Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: () => void) => Component) {
+      const terminal = { rows: 15 };
+      const component = factory({ terminal, requestRender() {} }, { fg: (_: string, value: string) => value } as Theme, {},
+        () => assert.fail("Paging must not confirm"));
+      for (const [width, height] of [[80, 15], [32, 12], [46, 18], [80, 15]]) {
+        terminal.rows = height;
+        component.invalidate();
+        let screen = "";
+        for (let page = 0; page < 10; page++) {
+          const lines = component.render(width).map(stripVTControlCharacters);
+          assert.ok(lines.length <= height && lines.every(line => visibleWidth(line) <= width), lines.join("\n"));
+          screen += lines.join("\n") + "\n";
+          if (!lines.at(-1)?.includes("PgDn")) break;
+          component.handleInput?.("\x1b[6~");
+        }
+        const compact = screen.replace(/\s/g, "");
+        assert.match(compact, new RegExp(expected.source.replace(/ /g, "")), title + "\n" + screen);
+        if (selected === "on" || selected === "delete") assert.match(compact, /4000000000000000/);
+        if (component.render(width).at(-1)?.includes("PgUp")) {
+          component.handleInput?.("\x1b[5~");
+          assert.match(component.render(width).at(-1)!, /PgDn/);
+        }
+      }
+    } });
+    await selectSettingsAction(b.ctx, new AbortController().signal, headings.get(rows)!, rows, selected);
+  }
 });
 
 test("an open shared menu reads the latest verified handle when opening and redrawing a topic", async () => {
@@ -196,11 +195,11 @@ test("one removal preview includes offline owners, handles Back and rejects a ch
     }
     return ++confirmations > 1;
   };
-  const [, details, back] = await inspect("710", "remove");
+  const [, , details, back] = await inspect("710", "manage", "remove");
   assert.equal(details.at(-1)?.id, "remove");
   assert.deepEqual(back, details);
   assert.deepEqual(attempts, []);
-  await inspect("710", "remove");
+  await inspect("710", "manage", "remove");
   assert.equal(confirmations, 2);
   assert.deepEqual(attempts, [preview]);
   assert.match(notices[0], /Assignment changed/);
@@ -249,10 +248,10 @@ test("replacement previews exact scope once, masks entry, and resumes only after
     return ++confirmations > 1;
   };
   enterCandidate(b, candidate, () => { entries++; });
-  await inspect("710", "replace");
+  await inspect("710", "manage", "replace");
   assert.equal(entries, 0);
   assert.deepEqual(calls, []);
-  const [, , recovery] = await inspect("710", "replace");
+  const [, , , recovery] = await inspect("710", "manage", "replace");
   for (const { lines, width } of screens) {
     assert.ok(lines.length <= (width < 80 ? 24 : 16), width + ": " + stripVTControlCharacters(lines.join("\n")));
     assert.match(stripVTControlCharacters(lines.join("")).replace(/\s/g, ""),
@@ -287,7 +286,7 @@ test("Access presents one informed revoke decision; Back leaves the namespace un
   };
   let revocations = 0;
   Object.assign(accounts.topics, { revokeAccess() { revocations++; } });
-  const [, details, access] = await inspect("710", "access", "change");
+  const [, , details, access] = await inspect("710", "manage", "access", "change");
   assert.equal(details.find(row => row.id === "access")?.value, "1 operator ›");
   assert.deepEqual(access.map(row => row.label), ["Revoke access", "Change operator"]);
   assert.equal(prompts.length, 1);
@@ -318,7 +317,7 @@ test("connecting prior Pi history to a freshly paired operator requires informed
 test("unverifiable removal reports the registry recovery step without confirming", async () => {
   const { accounts, inspect, notices, prompts } = fixture();
   Object.assign(accounts, { removalSnapshot: () => { throw new TelegramOwnershipError("Restore the matching protected registry files."); } });
-  await inspect("710", "remove");
+  await inspect("710", "manage", "remove");
   assert.deepEqual(prompts, []);
   assert.deepEqual(notices, ["Restore the matching protected registry files."]);
 });
@@ -335,7 +334,7 @@ test("dormant-only removal clears the list on reopen without synthesizing a stal
   });
   let count = 0;
   b.ctx.ui.confirm = async (_title, message) => { count++; assert.match(message, /Disconnect 0 sessions/); return true; };
-  const [, , list] = await inspect("710", "remove");
+  const [, , , list] = await inspect("710", "manage", "remove");
   assert.equal(count, 1);
   assert.match(notices[0], /Removed @example_bot/);
   assert.ok(!list.some(row => row.id === "710"));
@@ -414,19 +413,19 @@ test("token verification permits only exact local recovery, never a live connect
       actions.push(attempt.attemptId);
     },
   });
-  Object.assign(b, { inbox: { peekState: () => undefined }, writer: {} });
+  Object.assign(b, { inbox: { peekState: () => undefined }, writer: { fence: () => true } });
   Object.assign(b.coordinator, { claimWriter: () => true, persisted: () => true, serialized: (run: () => void) => run() });
   Object.assign(b.ctx.ui, { confirm: (_title: string, message: string) => { prompts.push(message); return true; } });
   const [, local, dormant] = await inspect("710", "disconnect");
-  assert.deepEqual(local.map(r => r.id), ["disconnect", "sessions", "access", "reception-status", "profile", "release", "replace", "remove"]);
-  assert.deepEqual(dormant.map(r => r.id), ["sessions", "access", "reception-status", "profile", "release", "replace", "remove"]);
+  assert.deepEqual(local.map(r => r.id), ["disconnect", "replace", "sessions", "manage"]);
+  assert.deepEqual(dormant.map(r => r.id), ["replace", "sessions", "manage"]);
   snapshot.links.shift();
   Object.assign(snapshot, { attempts: [{ ...session, sessionFile: "other.jsonl", status: "pending", attemptId: "wrong" },
     { ...session, status: "pending", attemptId: "exact" }] });
   const [, pending] = await inspect("710", "abandon");
-  assert.deepEqual(pending.map(r => r.id), ["abandon", "sessions", "access", "reception-status", "profile", "release", "replace", "remove"]);
+  assert.deepEqual(pending.map(r => r.id), ["abandon", "replace", "sessions", "manage"]);
   assert.match(prompts[1], /already exist.*No replacement or replay.*duplicate/);
-  assert.deepEqual(notices, []);
+  assert.match(notices[0], /preserved.*Sessions/);
   assert.deepEqual(actions, ["disconnect", "exact"]);
 });
 
@@ -477,7 +476,7 @@ test("only the exact linked session can preview and replace, without a second pr
   const { b, here, inspect, prompts, notices } = fixture();
   const calls: unknown[][] = [];
   Object.assign(b.coordinator, { connectTopic: (...args: unknown[]) => calls.push(args) });
-  const [, detail, preview] = await inspect("710", "repair");
+  const [, , detail, preview] = await inspect("710", "session", "repair");
   assert.equal(detail.find(row => row.id === "repair")?.label, "Topic missing?");
   assert.equal(preview[0].label, "Create replacement topic");
   assert.match(preview[0].description!, /Work.*Original kept.*Deleted messages.*Waiting work/);
@@ -485,7 +484,7 @@ test("only the exact linked session can preview and replace, without a second pr
   Object.assign(here, { unavailable: true });
   const [, warning] = await inspect("710", "repair", "create");
   assert.equal(warning[0].label, "Topic unavailable");
-  assert.ok(warning.some(row => row.id === "disconnect"));
+  assert.ok(warning.some(row => row.id === "session"));
   assert.deepEqual(calls.map(args => args[6]), [{ old: here, resumeAttemptId: undefined }]);
   assert.deepEqual(prompts, []);
   assert.deepEqual(notices, []);
@@ -571,7 +570,7 @@ test("avatar recovery confirms stopped operation and profile inspection against 
   accounts.staleLocks = () => [{ name: "avatar-711" }, observed];
   const released: unknown[] = [];
   Object.assign(accounts, { recoverLock: (lock: unknown) => released.push(lock) });
-  const [, rows] = await inspect("710", "recover-avatar");
+  const [, , rows] = await inspect("710", "manage", "recover-avatar");
   assert.ok(!rows.some(row => row.id === "avatar" || row.id === "shuffle-avatar"));
   assert.deepEqual(released, []);
   assert.match(prompts[0], /verified the update stopped.*123.*inspected the public profile.*may still apply/);
@@ -579,7 +578,7 @@ test("avatar recovery confirms stopped operation and profile inspection against 
     accounts.staleLocks = () => [{ ...observed, nonce: "new" }];
     return true;
   };
-  await inspect("710", "recover-avatar");
+  await inspect("710", "manage", "recover-avatar");
   assert.deepEqual(released, [observed]);
 });
 
@@ -599,7 +598,7 @@ function modeFixture() {
 test("Mode previews only the opposite mode, returns to Mode on Back and reports actual blockers", async () => {
   const { b, here, snapshot, notices, prompts, inspect } = modeFixture();
   here.assignment.writesEnabled = b.state!.telegram!.config.writesEnabled = false;
-  const choices = ["710", "mode"];
+  const choices = ["710", "manage", "mode"];
   let returned = false;
   await telegramSettings(async (_ctx, _signal, title, rows, selected) => {
     if (rows[0].id === "change") {
@@ -614,7 +613,7 @@ test("Mode previews only the opposite mode, returns to Mode on Back and reports 
   assert.ok(returned);
   assert.deepEqual(prompts, []);
   Object.assign(snapshot.links[1], { assignment: here.assignment });
-  await inspect("710", "mode");
+  await inspect("710", "manage", "mode");
   assert.match(notices[0], /Disconnect other sessions.*Sessions/);
 });
 
@@ -666,9 +665,10 @@ test("shared setup, connection and paused details remain accessible after resizi
   const { b, here, inspect, account, accounts, snapshot } = f;
   const [list, modes] = await inspect("import");
   accounts.staleLocks = () => [{ name: "runtime-710" }];
-  const [, rows] = await inspect("710");
+  const [, rows, session] = await inspect("710", "session");
+  const [, , manage] = await inspect("710", "manage");
   here.title = "Work" + "界".repeat(124);
-  const [, , replacement] = await inspect("710", "repair");
+  const [, , , replacement] = await inspect("710", "session", "repair");
   Object.assign(snapshot, { attempts: [{ ...here, status: "pending", generation: snapshot.generation,
     attemptId: "new", replaceAttemptId: "old", result: 303 }] });
   account.username = "a".repeat(28) + "_bot";
@@ -693,10 +693,12 @@ test("shared setup, connection and paused details remain accessible after resizi
   let expected: RegExp;
   Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: () => void) => Component) {
     const theme = { fg: (_token: string, value: string) => value } as Theme;
-    const component = factory({ terminal: { rows: 15 } }, theme, {}, () => {});
-    for (const width of [80, 32, 46, 80]) {
+    const terminal = { rows: 15 };
+    const component = factory({ terminal }, theme, {}, () => {});
+    for (const [width, height] of [[80, 15], [32, 20], [46, 16], [80, 15]]) {
+      terminal.rows = height;
       const lines = component.render(width);
-      assert.ok(lines.length <= 15, stripVTControlCharacters(lines.join("\n")));
+      assert.ok(lines.length <= height, stripVTControlCharacters(lines.join("\n")));
       const screen = stripVTControlCharacters(lines.join("")).replace(/\s/g, "");
       assert.match(screen, expected);
     }
@@ -707,20 +709,20 @@ test("shared setup, connection and paused details remain accessible after resizi
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
   expected = /Typingindicator.*Off.*workstartedelsewhere.*Requiresoutgoingmessages&feedback/;
-  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "typing");
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", session, "typing");
   expected = /Sessions.*1connected.*Inspectassignments/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "sessions");
   expected = /RemovefromPiBots.*Allsessions.*Localtokenandsettings/;
-  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "remove");
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", manage, "remove");
   await selectSettingsAction(b.ctx, signal, "Dedicated", dedicated, "remove");
   expected = /Reception.*Claimed.*Receptionnotverified.*Lastlocalpoll:notobserved.*Waitingstages:unavailable/;
-  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "reception-status");
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", manage, "reception-status");
   expected = /Profile.*@example_bot.*Example.*Bot710.*Shared/;
-  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "profile");
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", manage, "profile");
   expected = /SetPiBotsavatar.*Bot-wide.*handle.*coarseenvironment/;
-  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "avatar");
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", manage, "avatar");
   expected = /Shuffleavatar.*Bot-wide.*random.*coarseenvironment/;
-  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "shuffle-avatar");
+  await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", manage, "shuffle-avatar");
   expected = /@a{28}_bot.*Createreplacementtopic.*Work.*Originalkept.*Deletedmessages.*Waitingworkwon’tmove/;
   await selectSettingsAction(b.ctx, signal, "@" + account.username, replacement);
   expected = /Finishreplacement#303.*Work.*Waitingworkwon’tmove/;

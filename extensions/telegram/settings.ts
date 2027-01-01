@@ -18,14 +18,14 @@ import { TelegramMailbox } from "./mailbox.ts";
 import { runSharedReceiver, waitingTelegramTopics } from "./receiver.ts";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { topicLink } from "./topic-output.ts";
-import { mailboxScope, topicScope, type TopicLink, type TopicSnapshot } from "./topics.ts";
+import { effectiveTopic, mailboxScope, topicScope, type TopicLink, type TopicSnapshot } from "./topics.ts";
 import { promptSecret, promptText, waitForTelegram, selectSettingsAction, type SettingsRow } from "../settings.ts";
 import type { SessionRuntime } from "../core/session.ts";
 import {
   telegramOwner, telegramLive, startTelegram, editTelegramPolicy, telegramReady, assignedTelegram,
   linkTelegram, telegramDisclosure, telegramReceptionDisclosure, pairTelegram, registerManaged, unbindTelegram, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess,
   activateTelegram, inspectTelegramStatus, telegramProfileActions, connectTelegramTopic, replaceTelegramTopic, telegramTopicTitle, setupTelegramTopic,
-  editTelegramTopic, disconnectTelegramTopic, disconnectLocalTelegramTopic, renameTelegramTopic, reclaimTelegramTopicTitle, suggestedTitle, disconnectTelegramSession,
+  refreshTopicPolicy, deleteTelegramTopic, editTelegramTopic, disconnectTelegramTopic, disconnectLocalTelegramTopic, renameTelegramTopic, reclaimTelegramTopicTitle, suggestedTitle, disconnectTelegramSession,
 } from "./runtime.ts";
 import {
   oneLine, peerLabel, receptionLabel, followedSendersLabel, telegramScopeLabel, telegramChatLabel,
@@ -138,9 +138,9 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       "). For the registry lock, stop all profile writers first. PID or age alone is not proof.")) accounts.recoverLock(lock);
   };
   type Snapshot = ReturnType<TelegramAccounts["bindingSnapshot"]>;
-  const allowUploads = (name: string, moving = false, topic = false) => confirm("Enable sending local files for " + name + "?",
+  const allowUploads = (name: string, moving = false) => confirm("Enable sending local files for " + name + "?",
     (moving ? "Decline to continue without file sending. " : "") +
-    (topic ? "This permission applies only to this topic assignment. " : "This permission follows the bot to other sessions in this trusted Pi profile. ") +
+    "This permission follows the bot to other sessions in this trusted Pi profile. " +
     "Allow bot_send to read local files with process permissions and send raw bytes to Telegram, including files outside the workspace. " +
     "Pi profile and session data are excluded except for verified attachments received in the sending session.\n" +
     "Restrictions on Pi’s read tool do not apply. Enable only if host policy explicitly permits these reads and uploads.");
@@ -576,10 +576,24 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     "Session " + oneLine(owner.sessionId) + (owner.sessionFile ? "\n" + oneLine(owner.sessionFile) : "\nSession file unavailable");
   const disconnectOne = async (name: string, botId: string, owner: Pick<TelegramOwner, "sessionId" | "sessionFile">,
     expected: Parameters<typeof disconnectTelegramSession>[2], evidence = "") => {
+    if ("topicId" in expected && sameSession(owner) && b.writer?.fence() && b.topicAuthority &&
+        isDeepStrictEqual(expected, b.topicAuthority) && !accounts.list().find(a => a.botId === botId)?.needsAttention) {
+      const snapshot = accounts.topics.snapshot(botId);
+      const link = snapshot.links.find(sameSession);
+      const cleanup = link?.cleanup && link.cleanup === snapshot.cleanup && !link.retired.length &&
+        link.assignment?.writesEnabled && !link.assignment.paused ? link.cleanup : undefined;
+      if (cleanup) {
+        if (!await choose("Disconnect and retire?", [{ id: "retire", review: true, label: "Disconnect and delete if settled",
+          description: name + " · User " + expected.chatId + " · Topic " + expected.topicId + "\n" + sessionIdentity(owner) +
+            "\nPermanently delete the Telegram topic and all messages if settled. Unreceived messages may have no copy. Keep Pi history." }])) return;
+        return disconnectTelegramTopic(b, expected, signal, cleanup);
+      }
+    }
     if (await confirm("Disconnect " + name + " from this session?",
       sessionIdentity(owner) + (evidence ? "\n" + evidence : "") +
       "\nKeep the bot, Telegram messages and Pi history. Waiting work won’t transfer. Submitted requests may finish.")) {
       await disconnectTelegramSession(b, botId, expected, signal);
+      if ("topicId" in expected) ctx.ui.notify("Topic preserved. Review dormant topics individually in Sessions.", "info");
       return true;
     }
   };
@@ -616,25 +630,30 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     const box = mailbox();
     const rows: SettingsRow[] = [];
     const pending = snapshot.attempts.filter(a => a.status === "pending");
-    for (const link of snapshot.links) {
+    const rank = (l: TopicLink) => l.assignment ? 0 : l.deletion || !l.retired?.length ? 1 : 2;
+    let dormant = 0;
+    for (const link of [...snapshot.links].sort((a, b) => rank(a) - rank(b))) {
       guard();
-      const a = link.assignment;
-      let status = a ? a.paused ? "Paused" : "Assigned" : "Dormant";
+      if (link.deletion?.status === "deleted") continue;
+      const a = link.assignment && effectiveTopic(snapshot, link.assignment);
+      let status = a ? a.paused ? "Paused" : "Assigned" : link.retired?.length ? "Dormant" : "Awaiting connection";
+      if (rank(link) === 2) dormant++;
       if (a) {
         try {
           const waiting = await waitingTelegramTopics(accounts, box, snapshot, link, signal);
           status += " · " + waiting + " waiting";
         } catch { status += " · Queue unavailable"; }
       }
+      if (link.deletion) status = link.deletion.status === "rejected" ? "Delete failed · Review" : "Delete uncertain · Check Telegram";
       if (a?.provisional) status += " · Unfinished";
       if (link.rename || link.unavailable || account.needsAttention) status += " · Attention";
       rows.push({ id: String(link.topicId), label: oneLine(link.title), value: (sameSession(link) ? "Here · " : "") + status,
         description: sessionIdentity(link) + "\n" + topicLink(account.username, link.topicId) +
           (a ? "\nMessages & feedback " + outgoingPermissionLabel(a.writesEnabled) + " · Files " +
-          (a.uploadsEnabled && a.writesEnabled ? "allowed" : "not allowed") + " · Typing " +
+          (a.uploadsEnabled ? a.writesEnabled && !a.paused && !a.provisional && !account.needsAttention ? "allowed" : "inactive" : "not allowed") + " · Typing " +
           topicTypingLabel(a.typingEnabled, a.writesEnabled && !a.paused && !a.provisional && !account.needsAttention).toLowerCase() : "") });
     }
-    for (const attempt of pending) rows.push({ id: attempt.attemptId, label: oneLine(attempt.title),
+    for (const attempt of pending) rows.splice(rows.length - dormant, 0, { id: attempt.attemptId, label: oneLine(attempt.title),
       value: (sameSession(attempt) ? "Here · " : "") + (attempt.replaceAttemptId ? "Pending replacement" : "Pending creation"),
       description: sessionIdentity(attempt) });
     let selected: string | undefined;
@@ -653,11 +672,23 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           "\nConfirm you independently verified this exact session and its original writer (PID " + proof.pid +
           ") stopped. A missing file, absent lock or PID alone is not proof. Telegram may already contain the topic. No lock removal or deletion.")) {
           await accounts.topics.retireProvisional(snapshot, entry, administrationCurrent);
+          if (linked) ctx.ui.notify("Topic preserved. Review it separately in Sessions.", "info");
           return;
         }
       } else if (linked && entry.assignment && !proof) {
         if (await disconnectOne("@" + current.username, snapshot.botId, entry, topicScope(snapshot, entry),
           rows.find(row => row.id === selected)?.value)) return;
+      } else if (linked && !entry.assignment && entry.retired.length && !entry.rename &&
+          !pending.some(a => a.sessionId === entry.sessionId) && !account.needsAttention &&
+          (!entry.deletion || entry.deletion.status === "rejected") && accounts.topics.connectionWrites(snapshot, entry)) {
+        const description = "@" + current.username + " · User " + snapshot.operator!.chatId + "\n" +
+          oneLine(entry.title) + " · Topic " + entry.topicId + "\n" + topicLink(current.username, entry.topicId) +
+          "\n" + sessionIdentity(entry) + "\nPermanently erase this entire Telegram topic and all messages, not Pi history. Unreceived messages may have no copy. No undo.";
+        if (await choose("Delete Telegram topic?", [{ id: "delete", review: true, label: "Delete entire topic forever", description }])) {
+          await deleteTelegramTopic(b, snapshot, entry, signal);
+          ctx.ui.notify("Telegram topic deleted. Pi history retained.", "info");
+          return;
+        }
       } else if (!linked && !entry.replaceAttemptId && !proof) {
         if (await abandonInitial(snapshot, entry)) return;
       } else {
@@ -820,6 +851,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
   const sharedMenu = async (account: RegisteredTelegramAccount, added = false) => {
     const { botId } = account;
     let selected: string | undefined;
+    let page = "";
+    let returnToSession: string | undefined;
     for (;;) {
       guard();
       const current = accounts.list().find(a => a.botId === botId);
@@ -832,17 +865,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const link = snapshot.links.find(sameSession);
       const pending = snapshot.attempts.find(a => sameSession(a) && a.status === "pending");
       const replacing = pending?.replaceAttemptId !== undefined;
-      const assignment = link?.assignment;
+      const assignment = link?.assignment && effectiveTopic(snapshot, link.assignment);
       const repairable = !local && snapshot.operator && link && b.file && link.sessionFile === b.file &&
         !assignment?.provisional && (!pending || (replacing && pending.replaceAttemptId === link.attemptId));
       const scope = assignment ? topicScope(snapshot, link) : undefined;
       const operator = snapshot.operator;
-      const typingReady = () => {
-        const config = b.state?.telegram?.config;
-        return !!scope && !assignment?.provisional && !assignment?.paused && config?.assignmentId === scope.assignmentId &&
-          config.botId === scope.botId && config.privateTopicId === scope.topicId && config.operatorId === scope.chatId &&
-          !b.telegram.problem && b.coordinator.telegramLive(b);
-      };
       const source = () => {
         const binding = b.state?.telegram;
         return binding && { ...binding, config: { ...binding.config, metadata: undefined } };
@@ -858,7 +885,9 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const effects = (enabled: boolean) => (switching ?
         "Disconnect " + telegramBotLabel(accounts.list().find(a => a.botId === prior.config.botId) ?? prior.config, true) +
         " here. Keep history and any topic link. Waiting work won’t transfer. Submitted requests may finish. " : "") +
-        "Operator " + operator?.chatId + " · Messages and feedback " + (enabled ? "on" : "off") + ". Files and typing off.";
+        "Operator " + operator?.chatId + " · Messages and feedback " + (enabled ? "on" : "off") + (enabled && (snapshot.files?.enabled || snapshot.typing?.enabled) ?
+          ". Files " + (snapshot.files?.enabled ? "on" : "off") + "; typing " + (snapshot.typing?.enabled ? "on" : "off") : ". Files and typing off.") +
+          (snapshot.cleanup && !link ? " Delete on retirement applies." : "");
       const rows: SettingsRow[] = [];
       const locks = accounts.staleLocks();
       const lock = locks.find(l => l.name === "runtime-" + botId);
@@ -874,7 +903,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       } else if (link && assignment && scope) {
         const url = topicLink(current.username, link.topicId);
         const status = prior?.config.assignmentId !== assignment.assignmentId || b.telegram.problem ? "Needs attention" : assignment.paused ? "Paused" :
-          b.coordinator.telegramLive(b) ? "Ready here" : "Not verified";
+          b.coordinator.telegramLive(b) ? Date.now() < Math.ceil(Date.parse(assignment.since) / 1000) * 1000 ? "Starting" : "Ready here" : "Not verified";
         rows.push({ id: "open", label: "Open topic", value: oneLine(link.title) + " · " + status,
           description: url + " · Paired account " + operator?.chatId + " only." },
           { id: "lifecycle", label: assignment.paused ? "Resume this session" : "Pause this session",
@@ -886,15 +915,15 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             description: "This assignment only. Blocking retains saved typing and file permissions." },
           { id: "typing", label: "Typing indicator",
             value: topicTypingLabel(assignment.typingEnabled, assignment.typingEnabled && b.coordinator.telegramTopicTypingAvailable(b, scope)),
-            description: "Shows when this session works, including work started elsewhere. Requires outgoing messages & feedback." },
-          { id: "uploads", label: "Send local files", value: assignment.uploadsEnabled ? assignment.writesEnabled ? "Allowed" : "Inactive" : "Not allowed",
-            description: "This assignment only. Requires outgoing messages & feedback." },
-          { id: "disconnect", label: "Disconnect this session", description: "Stop new storage and communication. Keep the topic and history." });
+            description: "Change in Bot settings. Shows work started elsewhere. Requires outgoing messages & feedback." },
+          { id: "uploads", label: "Send local files", value: assignment.uploadsEnabled ? assignment.writesEnabled && !assignment.paused && !assignment.provisional && b.coordinator.telegramLive(b) ? "Allowed" : "Inactive" : "Not allowed",
+            description: "Change in Bot settings. Requires saved, unpaused session and outgoing messages & feedback." },
+          { id: "disconnect", label: "Disconnect this session", description: "Stop new storage and communication. Review retirement before disconnecting." });
         if (!assignment.paused && !b.telegram.run) rows.push({ id: "retry", label: "Retry connection" });
       } else if (!replacing && pending && (!pending.result || pending.challenge || pending.generation !== snapshot.generation)) {
         rows.push({ id: "recover", label: "Connect an existing topic", description: "Creation may have succeeded. Verify the topic from the paired account." },
           { id: "replacement", label: "Create a replacement", description: "May leave a duplicate in Telegram." });
-      } else if (!replacing) {
+      } else if (!replacing && !link?.deletion) {
         const destination = (link ? "Reuse " : "Create ") + oneLine(pending?.title ?? telegramTopicTitle(b, snapshot));
         rows.push({ id: "connect", label: switching ? "Switch to this bot" : "Connect this session",
           description: destination + (link ? "\n" + topicLink(current.username, link.topicId) : "") +
@@ -913,11 +942,12 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (repairable) {
         const repair = { id: "repair", label: replacing ? "Recover replacement" : link.unavailable ? "Topic unavailable" : "Topic missing?",
           description: replacing ? "Check the pending replacement. The old link is still in place." : "Create replacement topic ›" };
-        if (link.unavailable || replacing) rows.unshift(repair);
+        if (link.deletion) repair.label = "Create distinct replacement";
+        if (link.unavailable || replacing || link.deletion) rows.unshift(repair);
         else rows.push(repair);
       }
       const unresolved = snapshot.attempts.some(a => a.status === "pending");
-      if (snapshot.links.length || unresolved) rows.push(sessionsRow(snapshot.links.filter(l => l.assignment).length));
+      if (snapshot.links.some(l => l.deletion?.status !== "deleted") || unresolved) rows.push(sessionsRow(snapshot.links.filter(l => l.assignment).length));
       if (operator) rows.push({ id: "access", label: "Access", value: "1 operator ›",
         description: "User " + operator.chatId + " · Revoke access or change operator." });
       rows.push(await receptionRow(!!lock, !!assignment && prior?.config.assignmentId === assignment.assignmentId, true));
@@ -926,11 +956,69 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (lock) rows.push({ id: "release", label: "Recover receiver lock", description: "Bot-wide. Only if the receiver has stopped." });
       rows.push(replaceRow);
       rows.push(removeRow);
-      const action = added && !local && !operator && !snapshot.accessRevision ? "setup" : await choose("Telegram › " + telegramBotLabel(current, true) + " · Shared" + (local ? " · Verify token" : ""), rows, selected);
+      const choice = accounts.topics.selection();
+      const auto = accounts.topics.selected(snapshot, choice);
+      const permission = (kind: "typing" | "files") => snapshot[kind] ? snapshot[kind].enabled ? "All topics" : "Off" :
+        snapshot.links.some(l => l.assignment?.[kind === "typing" ? "typingEnabled" : "uploadsEnabled"]) ? "Some topics only" : "Off";
+      const policy = [
+        { id: "startup", label: "Auto-connect", value: auto ? auto.readOnly ? "Read-only" : "New sessions" : "Off" },
+        { id: "typing", label: "Typing indicator", value: permission("typing") },
+        { id: "files", label: "Send local files", value: permission("files") },
+        { id: "cleanup", label: "Delete on retirement", value: snapshot.cleanup ? "On" : "Off" },
+      ];
+      const sessionIds = ["writes", "rename", "automatic-title", "typing", "uploads", "disconnect", "repair"];
+      const direct = ["open", "lifecycle", "retry", "setup", "recover", "replacement", "connect", "connect-read-only", "abandon"];
+      if (replacing || link?.unavailable || link?.deletion || !assignment) direct.push("repair");
+      if (local) direct.push("replace", "disconnect");
+      const home = rows.filter(r => direct.includes(r.id));
+      if (assignment && !local) home.push({ id: "session", label: "This session", value: assignment.writesEnabled ? "Sends on ›" : "Read-only ›" });
+      const sessions = rows.find(r => r.id === "sessions");
+      const attention = unresolved || snapshot.links.some(l => l.assignment?.provisional || (l.deletion && l.deletion.status !== "deleted"));
+      if (sessions) home.push({ ...sessions, value: (attention ? "Check · " : "") + snapshot.links.filter(l => l.assignment).length + " connected · " +
+        snapshot.links.filter(l => !l.assignment && l.retired?.length && !l.deletion).length + " dormant ›" });
+      if (operator && !local) home.push({ id: "policy", label: "Bot settings", value: auto ? "Auto-connect on ›" : "All sessions ›" });
+      home.push({ id: "manage", label: "Manage bot", value: "Profile, access, token ›" });
+      const visible = page === "policy" ? policy : page === "session" ? rows.filter(r => sessionIds.includes(r.id)) :
+        page === "manage" ? rows.filter(r => !sessionIds.includes(r.id) && !direct.includes(r.id) && r.id !== "sessions") : home;
+      const heading = page === "policy" ? "Bot settings › " + name + " · All sessions" : page === "session" ?
+        "This session › " + name : page === "manage" ? "Manage bot › " + name : "Telegram › " + name + " · Shared" + (local ? " · Verify token" : "");
+      const action = added && !local && !operator && !snapshot.accessRevision ? "setup" : await choose(heading, visible, selected);
       added = false;
-      if (!action) return;
+      if (!action) {
+        if (!page) return;
+        selected = returnToSession ?? page;
+        page = returnToSession ? "session" : "";
+        returnToSession = undefined;
+        continue;
+      }
       selected = action;
       try {
+        if (["session", "manage", "policy"].includes(action)) { page = action; selected = undefined; continue; }
+        if (page === "session" && (action === "typing" || action === "uploads")) {
+          returnToSession = action;
+          page = "policy"; selected = action === "uploads" ? "files" : action; continue;
+        }
+        if (page === "policy" && operator && (action === "startup" || action === "files" || action === "typing" || action === "cleanup")) {
+          const scopeText = name + " · User " + operator.chatId + " · All current and future sessions. " +
+            "Auto-connect " + policy[0].value + "; typing " + permission("typing") + "; files " + permission("files") + "; cleanup " + policy[3].value + ". ";
+          const detail = action === "startup" ? "All eligible new Pi TUI projects in this profile. Operator can prompt Pi and see project/session titles. Connect permits outgoing messages unless blocked. Read-only blocks sends, files and typing. " +
+            (choice && !auto ? "Replaces " + telegramBotLabel(accounts.list().find(a => a.botId === choice.botId) ?? choice, true) + " (bot " + choice.botId + ")." : "") :
+            action === "typing" ? "Shows activity for all session work, including work started elsewhere. Telegram may show typing in the main chat." :
+            action === "files" ? "Allows process-readable files even outside the workspace. Host must allow raw reads; Pi read-tool rules are not a sandbox. Profile and session files excluded except verified same-session receipts. Each disclosure still needs authorization." :
+            "Only new Pi-created topics under continuous opt-in. On eligible disconnect or empty unsaved quit permanently delete the entire Telegram topic and all messages, not Pi history. Unreceived messages may have no copy. No undo. Other owners require manual deletion.";
+          const options: SettingsRow[] = [];
+          if (action !== "startup" && action !== "cleanup" ? permission(action) !== "Off" : action === "startup" ? auto : snapshot.cleanup)
+            options.push({ id: "off", label: "Turn off", description: scopeText + "No recall of submitted requests or existing connections." });
+          if (action === "startup" || !options.length || (action !== "cleanup" && permission(action) === "Some topics only"))
+            options.push({ id: "on", review: true, label: action === "startup" ? "Connect new sessions" : action === "cleanup" ? "Delete eligible topics forever" : "Enable for all topics", description: scopeText + detail });
+          if (action === "startup") options.push({ id: "read", review: true, label: "Connect read-only", description: scopeText + detail });
+          const decision = await choose(policy.find(p => p.id === action)!.label + " › " + name, options);
+          if (decision) {
+            await accounts.topics.configure(snapshot, choice, action, decision !== "off", administrationCurrent, decision === "read");
+            if (scope) await refreshTopicPolicy(b);
+          }
+          continue;
+        }
         if (action === "setup") {
           if (!snapshot.accessRevision && !await confirm("Enable private topics for " + name + "?",
             "Telegram withholds 15% of Stars purchases while enabled, not a message fee. " +
@@ -1021,31 +1109,14 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         }]))) {
           await edit({ writesEnabled: !assignment.writesEnabled });
         }
-        if (action === "typing") {
-          if (assignment.typingEnabled) await edit({ typingEnabled: false });
-          else {
-            if (replacing || link.unavailable || !typingReady()) {
-              throw new ConfigError("Connect and verify this topic before enabling typing.");
-            }
-            if (!await choose("Typing in topic #" + link.topicId, [{
-              id: "enable", label: "Enable session typing",
-              description: "Paired account " + scope.chatId + ". Show when this Pi session is working, including work started elsewhere. " +
-                "Telegram may also show typing in the main chat.",
-            }])) continue;
-            const latest = accounts.topics.snapshot(botId);
-            const currentLink = latest.links.find(sameSession);
-            if (!latest.operator || !currentLink?.assignment || !isDeepStrictEqual(scope, topicScope(latest, currentLink)) ||
-                currentLink.assignment.provisional || currentLink.unavailable || latest.attempts.some(a => a.status === "pending" && a.replaceAttemptId === currentLink.attemptId) ||
-                !typingReady()) throw new ConfigError("Topic settings changed. Review the connection again.");
-            await edit({ typingEnabled: true });
-          }
-        }
-        if (action === "uploads" && (assignment.uploadsEnabled || await allowUploads(name, false, true))) {
-          await edit({ uploadsEnabled: !assignment.uploadsEnabled });
-        }
         if (action === "disconnect") {
           if (!assignment.provisional) await disconnectOne(name, botId, link, scope);
-          else if (await confirm("Disconnect this unfinished session?",
+          else if (!local && link.cleanup && link.cleanup === snapshot.cleanup && !link.retired.length && assignment.writesEnabled && !assignment.paused) {
+            if (await choose("Disconnect unfinished session?", [{ id: "delete", review: true, label: "Disconnect and delete if settled",
+              description: name + " · User " + scope.chatId + " · Topic " + link.topicId + "\n" + sessionIdentity(link) +
+                "\nPermanently delete this topic and all messages if settled. Unreceived messages may have no copy. Keep Pi history." }]))
+              await disconnectTelegramTopic(b, scope, signal, link.cleanup);
+          } else if (await confirm("Disconnect this unfinished session?",
               "Keep the topic and history. Waiting work won’t transfer. Submitted requests may finish.")) {
             const disconnect = local ? disconnectLocalTelegramTopic : disconnectTelegramTopic;
             if (!await disconnect(b, scope, signal)) throw new ConfigError("Check the topic connection. Reopen this session.");
@@ -1236,10 +1307,11 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           const here = b.state?.telegram?.config.botId === botId;
           let value = "Attention required";
           try {
-            const links = (account.needsAttention ? accounts.topics.disconnectSnapshot(botId) : accounts.topics.snapshot(botId)).links;
+            const target = account.needsAttention ? accounts.topics.disconnectSnapshot(botId) : accounts.topics.snapshot(botId);
+            const links = target.links;
             const connected = links.filter(link => link.assignment);
             const assignment = connected.find(sameSession)?.assignment;
-            value = (account.needsAttention ? "Verify token · " : "") +
+            value = (accounts.topics.selected(target) ? "Auto-connect · " : "") + (account.needsAttention ? "Verify token · " : "") +
               (assignment ? assignment.paused ? "Here paused · " : "Here · " : "") + connected.length + " connected";
           } catch { /* Keep token repair available. */ }
           return { id: botId, rank: here ? 0 : 1, label: telegramBotLabel(account, true), value: "Shared · " + value + " ›" };

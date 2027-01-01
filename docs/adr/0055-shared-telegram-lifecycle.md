@@ -1,0 +1,11 @@
+# 0055: Shared Telegram lifecycle
+
+Accepted. Supersedes only the explicit-startup, assignment-only permission and always-retain-topic rules of 0047, 0048, 0050, 0052 and 0054. The conversion, removal and operator boundaries of 0049, 0051 and 0053 remain in force.
+
+A single protected profile selection pins bot, registration, generation, operator, outgoing choice and nonce. Under the existing registry lock, reserve only a proven independent prospective TUI startup with no conflicting claims or history. Keep the create result pending until activation initializes the mailbox. Telegram dates have second precision: never admit pre-cutoff work just because a new title is visible. Preserve writer challenges and promotion in place. Failure is local recovery, not another automatic create.
+
+Explicit typing and file choices override legacy bits; absence alone permits narrow fallback. Separate revisions invalidate pending operations without changing routing. Watch hints and reconciliation update projections; live authority, not projection freshness, gates dispatch. Same-operator token rotation preserves explicit grants but invalidates automation; mode changes, revocation and removal invalidate all four choices.
+
+Telegram has no private archive, reliable deletion notification or idempotency key. Only direct creation under a continuous cleanup epoch can qualify for automatic deletion. Retire locally before best-effort network work. The exact owner may prove settlement or an empty unsaved orderly quit. A sibling administrator or stopped-writer recovery cannot: a drained mailbox does not prove delivery or settlement of publication intents. Keep those topics for independent, one-at-a-time dormant review without accessing another inbox or writer.
+
+Pin the exact dormant incarnation under registry serialization before one destructive request. Retain the link and operation as a non-routable marker even after interruption. Only literal true confirms deletion. Definite rejection permits a new manual decision; ambiguity bars replay. Preserve chat-scoped exclusions across reimport and access changes. Distinct replacement preserves restrictions, not authority or queued work. Telegram history may be lost even for messages Pi never received. Pi history is not deleted.

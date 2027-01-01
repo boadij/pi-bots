@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, visibleWidth, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, truncateToWidth, visibleWidth, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { parseConversationRoot } from "./github/github.ts";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type GlobalSettings } from "./github/model.ts";
 
@@ -59,6 +59,7 @@ function botValues({ botDirty: _bot, globalDirty: _global, defaults: _defaults, 
 // Close the current component before starting async work or opening another view.
 async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string,
   build: (theme: Theme, finish: (value?: T) => void, rows: number, keys: KeybindingsManager) => Component,
+  pageDetails: false | "browse" | "review" = false,
 ): Promise<T | undefined> {
   signal.throwIfAborted();
   let detach: (() => void) | undefined;
@@ -75,19 +76,43 @@ async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string
       detach = () => signal.removeEventListener("abort", abort);
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
-      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 14)), keys);
+      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - (pageDetails ? 9 : 14))), keys);
       const frame = new Container();
       frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
       frame.addChild(component);
       frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
+      // Keep native list focus across resizes. Long disclosures must remain
+      // reachable even when the terminal is shorter than one wrapped detail.
+      let offset = 0;
+      let remaining = 0;
+      let step = 1;
+      let previousWidth = 0;
       return {
         capturesViewportInput: component.capturesViewportInput,
-        render: width => frame.render(width),
+        render: width => {
+          const lines = frame.render(width);
+          if (!pageDetails || lines.length <= tui.terminal.rows) {
+            offset = remaining = 0;
+            return lines;
+          }
+          if (previousWidth !== width || step !== tui.terminal.rows - 2) offset = 0;
+          previousWidth = width;
+          step = Math.max(1, tui.terminal.rows - 2);
+          offset = Math.min(offset, Math.floor((lines.length - 1) / step) * step);
+          remaining = Math.max(0, lines.length - offset - step - 1);
+          const hint = remaining ? "PgDn more · PgUp back" : "PgUp back · Enter select";
+          return [...lines.slice(offset, offset + step + 1), theme.fg("dim", truncateToWidth(hint, width))];
+        },
         invalidate: () => frame.invalidate(),
-        handleMouse: event => !closed && !signal.aborted ? frame.handleMouse(event) : undefined,
+        handleMouse: event => !closed && !signal.aborted && !offset && !remaining ? frame.handleMouse(event) : undefined,
         handleInput: data => {
           if (closed || signal.aborted) return;
-          component.handleInput?.(data);
+          if (remaining && (data === "\x1b[6~" || (pageDetails === "review" && (data === "\r" || data === " ")))) offset += step;
+          else if (offset && data === "\x1b[5~") offset = Math.max(0, offset - step);
+          else {
+            offset = 0;
+            component.handleInput?.(data);
+          }
           tui.requestRender();
         },
         get focused() { return "focused" in component && component.focused === true; },
@@ -139,7 +164,7 @@ export async function waitForPairing(ctx: ExtensionContext, parent: AbortSignal,
   }
 }
 
-export type SettingsRow = { id: string; label: string; value?: string; description?: string };
+export type SettingsRow = { id: string; label: string; value?: string; description?: string; review?: boolean };
 // Native SettingsList reserves a fixed label column. Keep values inline and
 // expose the complete selected row if it does not fit the current width.
 function actionList(items: SettingItem[], height: number, close: () => void) {
@@ -168,7 +193,7 @@ export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortS
     })), height, () => finish());
     if (selected) list.selectItem(selected);
     return panel(theme, display(title), list, "");
-  });
+  }, rows.some(row => row.review) ? "review" : "browse");
 }
 
 export function promptText(ctx: ExtensionContext, signal: AbortSignal, title: string, value: string, submit = "Accept") {
