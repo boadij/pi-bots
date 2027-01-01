@@ -195,6 +195,10 @@ export function registerCommands(pi: ExtensionAPI, coordinator: SessionCoordinat
     const settled = new Promise<void>(resolve => { settle = resolve; });
     const command: NonNullable<SessionRuntime["command"]> = Object.assign(new AbortController(), { settled, operation: op });
     b.command = command;
+    if (b.startupTopic && (op === "stop" || (op === "menu" && (!initialProvider || initialProvider === "telegram")))) {
+      b.startupTopic.controller.abort();
+      await b.startupTopic.done;
+    }
     const { signal } = command;
     const live = () => coordinator.bound(b) && b.command === command && !signal.aborted;
     const guard = () => {

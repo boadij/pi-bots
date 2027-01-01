@@ -306,7 +306,7 @@ export function operationalStatus(b: SessionRuntime) {
     !b.github.poll || b.github.poll.signal.aborted || b.github.verification === "unverified" ? "not verified" : "listening";
   const tgReadiness = !tg ? "not configured" : tgMoved ? tg.config.privateTopicId ? "not connected" : "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
     b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
-    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : tg.config.privateTopicId ? "topic ready here" : "ready here";
+    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : tg.config.privateTopicId ? Date.now() < Math.ceil(Date.parse(tg.activatedAt) / 1000) * 1000 ? "topic starting" : "topic ready here" : "ready here";
   const visibility = b.telegram.visibilityWarnings;
   const limited = visibility && visibility.assignmentId === tg?.config.assignmentId && (visibility.group || visibility.peer);
   const provider = (name: ProviderId, readiness: string, problem: SessionRuntime["telegram"]["problem"], fallback?: string) => {
@@ -368,6 +368,17 @@ function historyDetails({ inbox, replies, uncertainReplies, unreviewed }: Return
 export function telegramReceptionLabel(evidence: { recent: boolean; claimed: boolean } | undefined, shared: boolean) {
   return evidence?.recent ? "Recent local poll" : evidence?.claimed ? (shared ? "Receiver claimed" : "Bot operation claimed") + " · Reception not verified" :
     "Reception not verified";
+}
+
+function topicPermissions(b: SessionRuntime, config: TelegramConfig): TelegramConfig {
+  if (!config.privateTopicId || !b.topicAuthority) return config;
+  try {
+    const scope = b.topicAuthority;
+    const a = b.coordinator.registry().topics.current(scope);
+    if (a.assignmentId === config.assignmentId && scope.botId === config.botId && scope.topicId === config.privateTopicId)
+      return { ...config, uploadsEnabled: a.uploadsEnabled || undefined, activityChatId: a.typingEnabled ? scope.chatId : undefined };
+  } catch { /* Do not project a stale grant while authority is unavailable. */ }
+  return { ...config, uploadsEnabled: undefined, activityChatId: undefined };
 }
 
 export function statusDetails(b: SessionRuntime, telegramEvidence?: { recent: boolean; claimed: boolean; contact?: string; waiting?: number | "unavailable" }): string {
@@ -436,9 +447,9 @@ export function statusDetails(b: SessionRuntime, telegramEvidence?: { recent: bo
           (b.telegram.run?.peerObservation?.get(id) ? "\nLast peer update: " + b.telegram.run.peerObservation.get(id) : "");
       }).join("") +
       "\nOutgoing messages & feedback: " + outgoingPermissionLabel(state.telegram.config.writesEnabled) +
-      "\nTyping indicator scope: " + typingScopeLabel(state.telegram.config, state.telegram.config.privateTopicId !== undefined &&
+      "\nTyping indicator scope: " + typingScopeLabel(topicPermissions(b, state.telegram.config), state.telegram.config.privateTopicId !== undefined &&
         b.coordinator.telegramTopicTypingAvailable(b)) +
-      "\nSend local files: " + fileSendingLabel(state.telegram.config) + "\nLast local poll contact: " + (telegramEvidence?.contact ?? "not observed") +
+      "\nSend local files: " + fileSendingLabel(topicPermissions(b, state.telegram.config)) + "\nLast local poll contact: " + (telegramEvidence?.contact ?? "not observed") +
       ". Telegram retains unconfirmed updates for up to 24h; this is not proof of coverage." +
       (b.telegram.run?.groupVisibility ? "\nGroup visibility: " + b.telegram.run.groupVisibility : "") +
       (Object.keys(state.telegram.config.chats).some(id => id.startsWith("-")) ? "\nPeer visibility: " + (b.telegram.run?.peerVisibility ?? "not verified") : "") +
@@ -668,7 +679,7 @@ export function configurationNotice(b: SessionRuntime, ctx: ExtensionContext, ma
         peerContext: telegramPeerSince(tg.config, chatId) === undefined ? false : "passive",
       })),
       receptionConfigured: tg.active, publishingConfigured: tg.config.writesEnabled && (!tg.config.privateTopicId || tg.active),
-      uploadGrantConfigured: tg.config.uploadsEnabled === true,
+      uploadGrantConfigured: topicPermissions(b, tg.config).uploadsEnabled === true,
     }] : []),
     ...(dc ? [{
       platform: "Discord", botId: dc.config.botId, operatorId: dc.config.operatorId, authorizedSenders: dc.config.senderIds,

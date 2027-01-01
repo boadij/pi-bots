@@ -53,7 +53,7 @@ export function semanticStem(body: string, lastResort: string, handle?: string, 
 }
 
 export const errorCode = (error: unknown, code: string): boolean => object(error) && error.code === code;
-export async function readRegular(path: string, expected?: BigIntStats, maxBytes?: number): Promise<{ bytes: Buffer; stat: BigIntStats }> {
+export async function readRegular(path: string, expected?: BigIntStats, maxBytes?: number, beforeRead?: () => void): Promise<{ bytes: Buffer; stat: BigIntStats }> {
   // Windows lacks atomic O_NOFOLLOW. Only use a trusted, private profile;
   // entry/handle checks detect substitutions but cannot replace that boundary.
   const entry = process.platform === "win32" ? await lstat(path, { bigint: true }) : undefined;
@@ -64,6 +64,7 @@ export async function readRegular(path: string, expected?: BigIntStats, maxBytes
     const stat = await file.stat({ bigint: true });
     if (!stat.isFile()) throw new Error("Inbox entry is not a regular file");
     if ((expected !== undefined && !sameFile(expected, stat)) || (entry && !sameFile(entry, stat))) throw new Error("Inbox artifact conflict");
+    beforeRead?.();
     let bytes: Buffer;
     if (maxBytes === undefined) bytes = await file.readFile();
     else {
@@ -111,7 +112,7 @@ export function resolveUploadPath(path: string, cwd: string): string {
 }
 
 // Portable path checks cannot sandbox a hostile directory writer.
-export async function readLocalUpload(path: string, excluded: readonly string[], maxBytes: number): Promise<Buffer> {
+export async function readLocalUpload(path: string, excluded: readonly string[], maxBytes: number, beforeRead?: () => void): Promise<Buffer> {
   const unsafe = new Error("Unverified local file");
   checkUploadPath(path);
   if (!isAbsolute(path)) throw unsafe;
@@ -133,7 +134,7 @@ export async function readLocalUpload(path: string, excluded: readonly string[],
       if (dirname(component) === component) return file;
     }
   }
-  const source = await readRegular(target, await verify(), maxBytes);
+  const source = await readRegular(target, await verify(), maxBytes, beforeRead);
   if (source.stat.nlink !== 1n || await realpath(path) !== target || !sameFile(source.stat, await verify())) throw unsafe;
   return source.bytes;
 }
