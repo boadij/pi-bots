@@ -649,6 +649,9 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
       await runtime.newSession();
     }
     if (first === "reload") await runtime.session.reload();
+    // Auto-connect publishes the assignment before projecting it into the owner's inbox.
+    if (first === "both") await waitFor(async () =>
+      (await inbox.peekState())?.telegram?.config.assignmentId === assignment.assignmentId);
     if (first === "exit" || retire) await runtime.dispose();
     assert.equal(existsSync(file), false);
     assert.deepEqual(topics.snapshot("710").links[0].retired, [assignment.assignmentId]);
