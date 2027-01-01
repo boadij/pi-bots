@@ -719,10 +719,11 @@ export class TelegramTopics {
   }
 
   /** Reserve once, mutate remotely without a lock, and record a verified result before activation. */
-  async prepare(target: Target, transition: TopicTransition, name: string, transport: TopicProvisioner) {
+  async prepare(target: Target, transition: TopicTransition, title: string | ((used: string[]) => string), transport: TopicProvisioner) {
     transition = await this.#writerTransition(transition);
     const { session, replaceLink } = transition;
-    requireAuthority(!replaceLink || name === replaceLink.title);
+    requireAuthority(!replaceLink || title === replaceLink.title);
+    let name: string;
     const fence = () => {
       try { this.#available(target, transition); return true; } catch { return false; }
     };
@@ -751,10 +752,9 @@ export class TelegramTopics {
         throw new BotOwnershipError('Topic creation may have succeeded. Recover the topic before continuing.');
       }
       const attemptId = transition.automatic?.attemptId ?? randomUUID();
-      if (transition.automatic) {
-        requireAuthority(target.botId === transition.automatic.choice.botId);
-        name = topicTitle(name, undefined, [...state.links, ...state.attempts.filter(a => a.status === 'pending')].map(a => a.title));
-      }
+      if (transition.automatic) requireAuthority(target.botId === transition.automatic.choice.botId);
+      const used = [...state.links, ...state.attempts.filter(a => a.status === 'pending')].map(a => a.title);
+      name = typeof title === 'function' ? title(used) : transition.automatic ? topicTitle(title, undefined, used) : title;
       state.attempts.push({ sessionId: session.sessionId, sessionFile: session.sessionFile, generation: target.generation,
         replaceAttemptId: replaceLink?.attemptId,
         writesBlocked: !replaceLink && !writes ? true : undefined,
@@ -765,7 +765,7 @@ export class TelegramTopics {
     if (typeof prepared !== 'string') return prepared;
     const live = () => fence() && this.snapshot(target.botId).attempts.some(a =>
       a.attemptId === prepared && a.status === 'pending' && !a.challenge);
-    const result = live() ? await transport.create(target.operator!.chatId, name, live) :
+    const result = live() ? await transport.create(target.operator!.chatId, name!, live) :
       { rejected: 'Topic creation was cancelled before submission.' };
     return this.#store.mutateRuntime(() => {
       // Record evidence even after rotation or explicit replacement. Stale results never authorize a link.

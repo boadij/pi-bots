@@ -62,6 +62,7 @@ type TelegramRun = {
   operation?: TelegramOperation;
   topic?: { scope: TopicScope; output: TopicOutput };
   rename?: TopicRenamer;
+  nameChanged?: boolean;
   ownerFile?: string;
   task?: Promise<void>;
   typingTask?: Promise<void>;
@@ -913,6 +914,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   b.coordinator.status(b);
   b.coordinator.schedulePump(b);
   reconcileTelegramActivity(b);
+  reconcileTelegramName(b);
 
   const mailbox = new TelegramMailbox(b.coordinator.agentDir());
   const participant = { accounts, mailbox, signal, fence: live, onError(error: unknown) {
@@ -1473,7 +1475,7 @@ export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot,
   const accounts = b.coordinator.registry();
   const { botId, generation } = snapshot;
   const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
-  return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), transport, signal, source, undefined, permissions);
+  return b.coordinator.connectTopic(b, snapshot, undefined, transport, signal, source, undefined, permissions);
 }
 
 export function replaceTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink, signal: AbortSignal,
@@ -1531,6 +1533,7 @@ export async function reclaimTelegramTopicTitle(b: SessionRuntime, scope: TopicS
     samePersistedValue(scope, coordinator.topicScope(b));
   if (!current()) throw new TelegramError("conflict");
   if (title === expected.title) {
+    b.telegram.run?.rename?.cancel();
     await topics.reclaimTitle(scope, expected, current);
     return;
   }
@@ -1543,12 +1546,25 @@ export async function reclaimTelegramTopicTitle(b: SessionRuntime, scope: TopicS
 
 export function telegramNameChanged(b: SessionRuntime) {
   const run = b.telegram.run;
-  if (!run?.topic || !telegramLive(b, run) || !run.topic.output.fence("rename")) return;
+  if (!run || run.controller.signal.aborted) return;
+  run.nameChanged = true;
+  reconcileTelegramName(b);
+}
+
+export function reconcileTelegramName(b: SessionRuntime) {
+  const run = b.telegram.run;
+  if (!run?.nameChanged || !run.topic || !run.ready || (b.fresh && !run.topic.output.fence("rename"))) return;
+  run.nameChanged = false;
   const { scope, output } = run.topic;
-  const snapshot = b.coordinator.registry().topics.snapshot(scope.botId);
-  const link = snapshot.links.find(l => l.topicId === scope.topicId);
-  if (!link?.managed) return;
-  (run.rename ??= new TopicRenamer()).schedule(output, link.title, suggestedTitle(b, snapshot), () => {
+  if (!telegramLive(b, run) || !output.fence("rename")) return;
+  (run.rename ??= new TopicRenamer()).schedule(async current => {
+    if (!telegramLive(b, run) || !output.fence("rename")) return;
+    const snapshot = b.coordinator.registry().topics.snapshot(scope.botId);
+    const link = snapshot.links.find(l => l.topicId === scope.topicId);
+    if (!link?.managed || link.unavailable) return;
+    const title = suggestedTitle(b, snapshot);
+    if (title !== link.title) await trackTelegram(run, output.rename(link.title, title, true, run.controller.signal, undefined, current));
+  }, () => {
     if (telegramLive(b, run)) b.ctx.ui.notify("Telegram topic name not confirmed. Check it in /bot.", "warning");
   });
 }

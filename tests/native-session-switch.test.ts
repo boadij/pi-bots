@@ -14,7 +14,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { InMemoryCredentialStore, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
@@ -467,6 +467,9 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
   if (first === "named reconnect") manager.appendSessionInfo("Work");
   const readOnly = first === "read-only";
   const remote = readOnly || ["automatic", "Telegram", "reload before", "first load", "explicit path", "named reconnect"].includes(first);
+  let extension: ExtensionAPI | undefined;
+  let createdTitle: string | undefined;
+  const edits: unknown[] = [];
   let ready = first !== "named reconnect";
   let replaced = false;
   let creations = 0;
@@ -483,10 +486,16 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
     is_topic_message: true, date: Math.ceil(Date.now() / 1000) + 10, text: "First request" };
   const transport: typeof fetch = async (input, init) => {
     const method = String(input).split("/").at(-1)!;
+    if (method === "getMe" && extension) {
+      if (first === "automatic" && !creations) extension.setSessionName("Before creation");
+      if (first === "local" && creations && !manager.getSessionName()) extension.setSessionName("Verifying");
+    }
     if (method === "getMe") return telegramOk({ ...telegramBot, has_topics_enabled: true });
     if (method === "getWebhookInfo") return telegramOk({ url: "" });
     if (method === "createForumTopic") {
       creations++;
+      createdTitle = JSON.parse(String(init?.body)).name;
+      if (first === "automatic") extension!.setSessionName("During creation");
       return telegramOk({ ...JSON.parse(String(init?.body)), message_thread_id: 101 });
     }
     if (method === "getUpdates") {
@@ -509,6 +518,10 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
       return telegramOk(true);
     }
     if (!existsSync(file) || topics.snapshot("710").links[0].assignment?.provisional) premature.push(method);
+    if (method === "editForumTopic") {
+      edits.push(JSON.parse(String(init?.body)));
+      return telegramOk(true);
+    }
     if (method === "sendRichMessage") {
       sent.push(JSON.parse(String(init?.body)));
       return telegramOk({ ...message, message_id: replaced ? 31 : 28, from: telegramBot, reply_to_message: message, rich_message: { blocks: [] } });
@@ -537,6 +550,7 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
   ]);
   let enabled = first !== "first load";
   let runtime = await productionRuntime(dir, agentDir, manager, pi => {
+    extension = pi;
     if (enabled) registerBot(pi, () => agentDir, () => fakeGithub as never, undefined, transport, async () => choices.shift());
   }, { notify: (text: string) => notices.push(text), setStatus() {}, theme: { fg: (_: string, value: string) => value } } as unknown as ExtensionUIContext, faux, automatic ? "tui" : "rpc");
   t.after(async () => { release.signal(); if (first !== "exit" && !retire) await runtime.dispose(); await cleanup(); });
@@ -555,6 +569,7 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
     await runtime.session.reload();
     assert.deepEqual(topics.snapshot("710").links[0].retired, [old.assignmentId]);
     assert.equal(topics.snapshot("710").links[0].assignment, undefined);
+    runtime.session.setSessionName("Changed while disconnected");
     ready = true;
     choices.push("710", "connect");
     await runtime.session.prompt("/bot-telegram");
@@ -567,6 +582,15 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
   const assignment = topics.snapshot("710").links[0]?.assignment;
   assert.ok(assignment?.provisional, notices.join("; "));
   assert.equal(existsSync(file), false);
+  if (first === "automatic") {
+    assert.equal(createdTitle, "Before creation · " + basename(dir));
+    assert.equal(topics.snapshot("710").attempts[0].title, createdTitle);
+  }
+  if (first === "local" || readOnly) {
+    if (first === "local") await waitFor(async () => manager.getSessionName() === "Verifying");
+    runtime.session.setSessionName("Draft");
+    runtime.session.setSessionName("Final");
+  }
   if (first === "local" || remote) {
     if (first === "local") await prompt(runtime);
     else if (readOnly) {
@@ -606,6 +630,23 @@ for (const first of ["automatic", "cleanup", "both", "Telegram", "read-only", "r
     assert.equal(current.assignmentId, assignment.assignmentId);
     assert.equal(current.revision, assignment.revision);
     assert.equal(current.since, assignment.since);
+    if (first === "local" || first === "automatic") {
+      const confirmed = async (name: string) => {
+        const title = name + " · " + basename(dir);
+        await waitFor(async () => topics.snapshot("710").links[0].title === title);
+        assert.deepEqual(edits.at(-1), { chat_id: 42, message_thread_id: 101, name: title });
+      };
+      await confirmed(first === "automatic" ? "During creation" : "Final");
+      assert.equal(edits.length, 1);
+      if (first === "local") {
+        runtime.session.setSessionName("Saved correction");
+        await confirmed("Saved correction");
+        assert.equal(edits.length, 2);
+      }
+    } else {
+      assert.deepEqual(edits, []);
+      if (first === "named reconnect") assert.equal(topics.snapshot("710").links[0].title, createdTitle);
+    }
     if (first === "Telegram") {
       // Model interruption between registry commit and inbox projection. The
       // next native runtime must ignore the old route, including new traffic.

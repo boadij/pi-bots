@@ -252,11 +252,74 @@ test('coalesced managed rename commits once and leaves assignment authority unch
     completed = rename(...args);
     return completed;
   });
-  renamer.schedule(output, 'Work', 'Old', () => assert.fail());
-  renamer.schedule(output, 'Work', 'Latest', () => assert.fail());
+  renamer.schedule(() => output.rename('Work', 'Old', true), () => assert.fail());
+  renamer.schedule(() => output.rename('Work', 'Latest', true), () => assert.fail());
   t.mock.timers.tick(4000);
   assert.ok(await completed);
   assert.equal(requests.filter(method => method === 'editForumTopic').length, 1);
   assert.equal(topics.snapshot('100').links[0].title, 'Latest');
   assert.ok(output.fence('send'));
+});
+
+test('a change during a confirmed edit uses its result and cannot supersede a manual title', async t => {
+  const { output, topics, state, scope, requests } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const renamer = new TopicRenamer();
+  let completed: Promise<boolean> | undefined;
+  const schedule = (title: string) => renamer.schedule(() => {
+    const link = topics.snapshot('100').links[0];
+    return completed = output.rename(link.title, title, true);
+  }, () => assert.fail());
+  state.after = method => {
+    if (method === 'editForumTopic') {
+      state.after = () => {};
+      schedule('Latest');
+    }
+  };
+  schedule('First');
+  t.mock.timers.tick(4000);
+  assert.ok(await completed);
+  t.mock.timers.tick(4000);
+  assert.ok(await completed);
+  assert.equal(topics.snapshot('100').links[0].title, 'Latest');
+  const manual = await topics.beginRename(scope, 'Latest', 'Manual', false, yes);
+  assert.ok(await topics.finishRename(scope, manual, yes));
+  t.mock.timers.tick(4000);
+  await assert.rejects(output.rename('Manual', 'Unwanted', true));
+  assert.equal(topics.snapshot('100').links[0].title, 'Manual');
+  assert.equal(requests.filter(method => method === 'editForumTopic').length, 2);
+});
+
+for (const outcome of ['latest', 'cancel', 'uncertain']) test('sibling defers managed name: ' + outcome, async t => {
+  const { dir, output, topics, requests, state } = await fixture(t);
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const renamer = new TopicRenamer();
+  let title = 'Old';
+  let completed: Promise<boolean> | undefined;
+  const errors: unknown[] = [];
+  renamer.schedule(() => completed = output.rename('Work', title, true), error => errors.push(error));
+  t.mock.timers.tick(3000);
+  await new TopicBudget(dir, '100').reserve('send', yes);
+  t.mock.timers.tick(1000);
+  await assert.rejects(completed!, TopicDeferred);
+  assert.deepEqual(requests, []);
+  title = 'Latest';
+  if (outcome === 'cancel') renamer.cancel();
+  if (outcome === 'uncertain') state.after = method => { if (method === 'editForumTopic') state.writer = false; };
+  t.mock.timers.tick(2999);
+  assert.deepEqual(requests, []);
+  t.mock.timers.tick(1);
+  if (outcome === 'latest') {
+    assert.ok(await completed);
+    assert.equal(topics.snapshot('100').links[0].title, title);
+  } else if (outcome === 'uncertain') {
+    await assert.rejects(completed!, { definitive: false });
+    assert.ok(topics.snapshot('100').links[0].rename);
+    state.writer = true;
+  }
+  const count = requests.length;
+  t.mock.timers.tick(60_000);
+  assert.equal(requests.length, count);
+  assert.equal(errors.length, outcome === 'uncertain' ? 1 : 0);
+  assert.equal(requests.filter(method => method === 'editForumTopic').length, outcome === 'cancel' ? 0 : 1);
 });

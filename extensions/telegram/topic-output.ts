@@ -146,12 +146,12 @@ export class TopicOutput {
     } catch { return false; }
   }
 
-  async rename(expectedTitle: string, title: string, managed: boolean, signal?: AbortSignal, reclaim?: TopicLink) {
+  async rename(expectedTitle: string, title: string, managed: boolean, signal?: AbortSignal, reclaim?: TopicLink, current = () => true) {
     if (expectedTitle === title) return false;
     const scope = this.#scope;
     const { topics } = this.#accounts;
     return this.run('rename', async (_client, fence) => {
-      const attempt = await topics.beginRename(scope, expectedTitle, title, managed, fence, reclaim);
+      const attempt = await topics.beginRename(scope, expectedTitle, title, managed, () => current() && fence(), reclaim);
       const client = this.#accounts.sharedClient(scope.botId, scope.generation, () => {
         this.#budget.check();
         return fence() && topics.renameCurrent(scope, attempt);
@@ -240,22 +240,40 @@ export class TopicOutput {
   }
 }
 
-/** Per session; only schedule from explicit session-name changes, never activation. */
+/** One participant, one timer. Let an in-flight intent settle before reading the next title. */
 export class TopicRenamer {
   #timer?: ReturnType<typeof setTimeout>;
+  #next?: () => void;
+  #busy = false;
+  #revision = 0;
 
   cancel() {
+    this.#revision++;
     clearTimeout(this.#timer);
-    this.#timer = undefined;
+    this.#next = undefined;
   }
 
-  schedule(output: TopicOutput, expectedTitle: string, title: string, onError: (error: unknown) => void) {
+  schedule(edit: (current: () => boolean) => Promise<unknown>, onError: (error: unknown) => void) {
     this.cancel();
-    if (expectedTitle === title) return;
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      void output.rename(expectedTitle, title, true).catch(onError);
-    }, 4000);
-    this.#timer.unref();
+    const revision = this.#revision;
+    const current = () => revision === this.#revision;
+    const arm = (ms = 4000) => {
+      this.#timer = setTimeout(async () => {
+        this.#busy = true;
+        try { await edit(current); }
+        catch (error) {
+          if (current() && error instanceof TopicDeferred) {
+            arm(Math.min(2_147_483_647, Math.max(1, error.retryAfter ?? 1) * 1000));
+          } else if (current()) onError(error);
+        } finally {
+          this.#busy = false;
+          this.#next?.();
+          this.#next = undefined;
+        }
+      }, ms);
+      this.#timer.unref();
+    };
+    if (this.#busy) this.#next = arm;
+    else arm();
   }
 }

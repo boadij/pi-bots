@@ -17,8 +17,9 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, telegramTopicTypingAvailable, stopTelegram, settleTelegram, telegramError,
-  reconcileTelegramActivity, deleteTelegramTopic, connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, watchTelegramBinding, detachRemovedTelegram, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
+  reconcileTelegramName, telegramNameChanged, reconcileTelegramActivity, deleteTelegramTopic, connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, watchTelegramBinding, detachRemovedTelegram, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
+import { topicTitle } from "../telegram/topic-output.ts";
 import { effectiveTopic, topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
 import { projectTelegramConfig, type TelegramBinding } from "../telegram/model.ts";
 import { canonicalRepositoryIds, githubPolicy, newContextGrant, receptionWindow, type GitHubMoveMarker } from "../github/model.ts";
@@ -227,6 +228,7 @@ export class SessionCoordinator {
       if (!assignment.provisional || !this.topicInput(b, assignment)) return;
       await topics.promote(scope, b.writer!.proof, () => this.persisted(b) && this.freshWriter(b));
       b.fresh = undefined;
+      reconcileTelegramName(b);
       reconcileTelegramActivity(b);
       this.schedulePump(b);
       initialTopicAvatar(b);
@@ -336,7 +338,7 @@ export class SessionCoordinator {
     return !!accessRevision && hasConversation(b.ctx);
   }
 
-  async connectTopic(b: SessionRuntime, snapshot: TopicSnapshot, title: string, transport: TopicProvisioner,
+  async connectTopic(b: SessionRuntime, snapshot: TopicSnapshot, title: string | undefined, transport: TopicProvisioner,
     signal: AbortSignal, source?: TopicScope, replacement?: { old: TopicLink; resumeAttemptId?: string },
     permissions?: Pick<TopicTransition, "readOnly" | "expectedWrites" | "automatic"> & { allowHistory?: boolean }) {
     const checkHistory = () => {
@@ -352,7 +354,12 @@ export class SessionCoordinator {
       ? this.replacementTransition(b, snapshot, replacement.old, signal, replacement.resumeAttemptId)
       : this.topicTransition(b, signal, prior, source, !!permissions?.automatic)), ...permissions };
     if (permissions?.automatic && (!transition.provisional || b.state || b.topicParent || b.working || hasConversation(b.ctx))) return;
-    const prepared = await topics.prepare(snapshot, transition, title, transport);
+    // Only a new reservation samples metadata. Reuse and recovery keep the recorded title.
+    let sampled: { name?: string } | undefined;
+    const prepared = await topics.prepare(snapshot, transition, title ?? (used => {
+      sampled = { name: b.ctx.sessionManager.getSessionName() };
+      return topicTitle(b.ctx.cwd, sampled.name, used);
+    }), transport);
     if (replacement && !replacement.old.assignment) {
       return this.serialized(() => topics.activateDormant(snapshot, transition, prepared));
     }
@@ -371,6 +378,7 @@ export class SessionCoordinator {
       await this.projectTopic(b, scope);
       this.clearProviderDiagnostics(b, "telegram");
       startTelegram(b);
+      if (sampled && sampled.name !== b.ctx.sessionManager.getSessionName()) telegramNameChanged(b);
     });
     await this.promoteTopic(b);
   }
