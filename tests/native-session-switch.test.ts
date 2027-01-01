@@ -526,8 +526,13 @@ test("saved shared topic: " + scenario, { timeout: 45_000 }, async t => {
     const current = link(m.getSessionId());
     const saved = await new Inbox(agentDir, m.getSessionId(), m.getSessionFile()).peekState();
     const assignment = current?.assignment;
+    // The footer shows "connecting…" for both an unverified topic and one still
+    // in its starting window, so either would prove too little here. Only the
+    // label-free ready form for this single Telegram provider (a pending count
+    // may still be shown) proves verification finished and the window passed.
+    const footerReady = new RegExp(`^● TG@${topic}(?: · \\d+ pending)? Fixture$`).test(status ?? "");
     return current?.topicId === topic && current.sessionFile === m.getSessionFile() && assignment && !assignment.provisional &&
-      saved?.telegram?.config.assignmentId === assignment.assignmentId && /topic (starting|ready here)/.test(status ?? "")
+      saved?.telegram?.config.assignmentId === assignment.assignmentId && footerReady
       ? assignment : undefined;
   });
   runtime = await open(manager);
