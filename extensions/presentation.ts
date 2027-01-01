@@ -304,9 +304,11 @@ export function operationalStatus(b: SessionRuntime) {
   const ghReadiness = b.github.activation && !b.github.activation.signal.aborted ? "connecting…" :
     !gh ? "not configured" : !gh.active ? "paused" : b.github.initialVerificationPending ? "connecting…" :
     !b.github.poll || b.github.poll.signal.aborted || b.github.verification === "unverified" ? "not verified" : "listening";
+  const topicReadyAt = tg?.config.privateTopicId && tg.activatedAt ? Math.ceil(Date.parse(tg.activatedAt) / 1000) * 1000 : undefined;
   const tgReadiness = !tg ? "not configured" : tgMoved ? tg.config.privateTopicId ? "not connected" : "moved to another session" : !tg.activatedAt ? "finish setup" : !tg.active ? "paused" :
     b.telegram.verificationPending ? "connecting…" : !b.coordinator.telegramLive(b) ? "not verified" :
-    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" : tg.config.privateTopicId ? Date.now() < Math.ceil(Date.parse(tg.activatedAt) / 1000) * 1000 ? "topic starting" : "topic ready here" : "ready here";
+    !Object.keys(tg.config.chats).length ? "no chats" : !Object.keys(tg.config.senders).length ? "no senders" :
+    topicReadyAt === undefined ? "ready here" : Date.now() < topicReadyAt ? "topic starting" : "topic ready here";
   const visibility = b.telegram.visibilityWarnings;
   const limited = visibility && visibility.assignmentId === tg?.config.assignmentId && (visibility.group || visibility.peer);
   const provider = (name: ProviderId, readiness: string, problem: SessionRuntime["telegram"]["problem"], fallback?: string) => {
@@ -316,7 +318,8 @@ export function operationalStatus(b: SessionRuntime) {
     const review = [deliveries[name] && deliveries[name] + (deliveries[name] === 1 ? " delivery" : " deliveries"),
       sends[name] && sends[name] + (sends[name] === 1 ? " send" : " sends")].filter(Boolean).join(", ");
     const history = review ? review + " to review" : undefined;
-    const indicator = readiness === "listening" || readiness === "ready here" ? undefined : readiness;
+    const indicator = readiness === "listening" || readiness === "ready here" || readiness === "topic ready here" ?
+      undefined : readiness === "topic starting" ? "connecting…" : readiness;
     const label = [indicator, condition, history || (!indicator && !condition && pending[name] && pending[name] + " pending")]
       .filter(Boolean).join(" · ") || undefined;
     return { readiness, condition, history, label };
@@ -337,7 +340,7 @@ export function operationalStatus(b: SessionRuntime) {
     github, telegram, discord, gateway, slack, socket,
     sharedBlocked: !!b.problem || (tgMoved && b.telegram.problem?.kind === "blocked"),
     sharedHistory: [!gh && github.history, (!tg || tgMoved) && telegram.history, !dc && discord.history, !sl && slack.history].filter(Boolean).join(" · "),
-    tgMoved,
+    tgMoved, topicReadyAt,
     inbox, replies, uncertainReplies, unreviewed, feedback,
   };
 }
@@ -509,10 +512,19 @@ export function statusDetails(b: SessionRuntime, telegramEvidence?: { recent: bo
   return [statusSummary(b, operational), ...parts].join("\n");
 }
 
+const topicRefresh = new WeakMap<SessionRuntime, NodeJS.Timeout>();
+
 export function renderStatus(b: SessionRuntime) {
   if (!b.coordinator.bound(b)) return;
   const s = b.state;
   const operational = operationalStatus(b);
+  // The whole-second cutoff can pass without another receiver or UI event.
+  clearTimeout(topicRefresh.get(b));
+  topicRefresh.delete(b);
+  if (operational.telegram.readiness === "topic starting" && operational.topicReadyAt !== undefined) {
+    const delay = Math.min(operational.topicReadyAt - Date.now(), 2_000_000_000);
+    topicRefresh.set(b, setTimeout(() => renderStatus(b), delay).unref());
+  }
   const fg = (color: Parameters<ExtensionContext["ui"]["theme"]["fg"]>[0], value: string) =>
     b.ctx.mode === "tui" ? b.ctx.ui.theme.fg(color, value) : value;
   const render = (provider: string, handle: string | undefined, { label, readiness }: Pick<typeof operational.github, "label" | "readiness">) => {

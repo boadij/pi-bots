@@ -303,6 +303,79 @@ test("A live Discord assignment is not listening until READY; reconnection does 
   assert.match(statusDetails(b), /Message Content restricted.*Missed requests possible/s);
 });
 
+function telegramFooter(t: TestContext, starting = false) {
+  const activatedAt = "2030-01-01T00:00:00.900Z";
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.parse(activatedAt) + (starting ? 0 : 100) });
+  const assignmentId = crypto.randomUUID();
+  const config: TelegramConfig = {
+    botId: "710", assignmentId, writesEnabled: true, operatorId: "42",
+    chats: { "42": activatedAt }, senders: { "99": activatedAt },
+    metadata: { self: { name: "Shared Bot", username: "Shared_bot", usernames: ["Shared_bot"] }, senders: {}, chats: {} },
+    privateTopicId: 42,
+  };
+  const state: {
+    telegram: { active: boolean; activatedAt: string; config: TelegramConfig };
+    messages: Record<string, unknown>; replies: Record<string, unknown>; discord?: unknown;
+  } = { telegram: { active: true, activatedAt, config }, messages: {}, replies: {} };
+  const telegramRuntime: { visibilityWarnings?: unknown } = {};
+  const calls: (string | undefined)[] = [];
+  const b = {
+    github: {}, telegram: telegramRuntime, holds: new Map(),
+    coordinator: {
+      bound: () => true, telegramLive: () => true, telegramTopicTypingAvailable: () => false, ownsTelegram: () => true,
+      registry: () => ({ list: () => [{ botId: "710", username: "Shared_bot", name: "Shared Bot" }] }),
+      githubAccounts: () => ({ registryLock: () => false }),
+    },
+    ctx: {
+      mode: "tui",
+      ui: {
+        theme: { fg: (token: string, value: string) => value === "●" || value === "○" ? token + ":" + value : value },
+        setStatus: (_key: string, value?: string) => { calls.push(value); },
+      },
+      sessionManager: { buildSessionProjection: () => ({ messages: [] }) },
+    },
+    state,
+  } as unknown as SessionRuntime;
+  const footer = () => { renderStatus(b); return calls.at(-1); };
+  return { b, state, config, telegramRuntime, calls, footer };
+}
+
+test("Shared Telegram footer refreshes at the topic cutoff without another UI event", t => {
+  const { b, calls, footer } = telegramFooter(t, true);
+  assert.equal(footer(), "muted:● TG · connecting… Shared Bot");
+  assert.match(statusDetails(b), /Telegram: topic starting · Shared Bot/);
+  t.mock.timers.tick(99);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(calls.at(-1), "success:● TG Shared Bot");
+  assert.match(statusDetails(b), /Telegram: topic ready here · Shared Bot/);
+});
+
+test("Shared Telegram footer preserves pending, review, warning and paused states", t => {
+  const { state, config, telegramRuntime, footer } = telegramFooter(t);
+  state.messages = { m: { status: "pending", source: { provider: "telegram" } } };
+  assert.equal(footer(), "success:● TG · 1 pending Shared Bot");
+  state.messages = { m: { status: "uncertain", source: { provider: "telegram" } } };
+  state.replies = { r: { provider: "telegram", status: "uncertain" } };
+  assert.equal(footer(), "warning:● TG · 1 delivery, 1 send to review Shared Bot");
+  state.messages = {};
+  state.replies = {};
+  telegramRuntime.visibilityWarnings = { assignmentId: config.assignmentId, group: true };
+  assert.equal(footer(), "warning:● TG · limited visibility Shared Bot");
+  telegramRuntime.visibilityWarnings = undefined;
+  state.telegram.active = false;
+  assert.equal(footer(), "dim:○ TG · paused Shared Bot");
+});
+
+test("Shared Telegram and Discord fit a compact footer without identities", t => {
+  const { b, state, footer, config, telegramRuntime } = telegramFooter(t);
+  state.discord = { active: true, config: { botId: "900", channels: [{ channelId: "902" }] } };
+  Object.assign(b, { discord: { live: () => true, status: () => ({ ready: true }) } });
+  assert.equal(footer(), "success:● TG │ success:● DC");
+  telegramRuntime.visibilityWarnings = { assignmentId: config.assignmentId, group: true };
+  assert.equal(footer(), "warning:● TG · limited visibility │ success:● DC");
+});
+
 function telegramAccess(chats: Record<string, string> = {}, senders: Record<string, string> = {}) {
   const owner = { sessionId: "session", assignmentId: crypto.randomUUID() };
   const config: TelegramConfig = { botId: "710", assignmentId: owner.assignmentId, writesEnabled: false, chats, senders };
