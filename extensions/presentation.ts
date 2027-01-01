@@ -544,7 +544,7 @@ export function renderStatus(b: SessionRuntime) {
     label: [operational.sharedBlocked && "attention required", operational.sharedHistory].filter(Boolean).join(" · ") }));
   if (github) parts.push(render("GH", compact ? undefined : s?.github?.config.handle, operational.github));
   if (s?.telegram && !operational.tgMoved) {
-    const botId = s.telegram.config.botId;
+    const { botId, privateTopicId } = s.telegram.config;
     let name: string | undefined;
     if (!compact) {
       const profile = s.telegram.config.metadata?.self;
@@ -557,7 +557,7 @@ export function renderStatus(b: SessionRuntime) {
       }
       name ??= "#" + botId;
     }
-    parts.push(render("TG", name, operational.telegram));
+    parts.push(render(privateTopicId ? "TG@" + privateTopicId : "TG", name, operational.telegram));
   }
   if (s?.discord) parts.push(render("DC", compact ? undefined : discordBotLabel(b, s.discord.config.botId, operational.gateway), operational.discord));
   if (s?.slack) parts.push(render("Slack", compact ? undefined : slackBotLabel(b, s.slack.config), operational.slack));

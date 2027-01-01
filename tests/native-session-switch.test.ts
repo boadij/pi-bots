@@ -530,7 +530,7 @@ test("saved shared topic: " + scenario, { timeout: 45_000 }, async t => {
     // in its starting window, so either would prove too little here. Only the
     // label-free ready form for this single Telegram provider (a pending count
     // may still be shown) proves verification finished and the window passed.
-    const footerReady = /^● TG(?: · \d+ pending)? Fixture$/.test(status ?? "");
+    const footerReady = new RegExp(`^● TG@${topic}(?: · \\d+ pending)? Fixture$`).test(status ?? "");
     return current?.topicId === topic && current.sessionFile === m.getSessionFile() && assignment && !assignment.provisional &&
       saved?.telegram?.config.assignmentId === assignment.assignmentId && footerReady
       ? assignment : undefined;

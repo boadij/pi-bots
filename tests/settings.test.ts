@@ -342,38 +342,44 @@ function telegramFooter(t: TestContext, starting = false) {
 
 test("Shared Telegram footer refreshes at the topic cutoff without another UI event", t => {
   const { b, calls, footer } = telegramFooter(t, true);
-  assert.equal(footer(), "muted:● TG · connecting… Shared Bot");
+  assert.equal(footer(), "muted:● TG@42 · connecting… Shared Bot");
   assert.match(statusDetails(b), /Telegram: topic starting · Shared Bot/);
   t.mock.timers.tick(99);
   assert.equal(calls.length, 1);
   t.mock.timers.tick(1);
-  assert.equal(calls.at(-1), "success:● TG Shared Bot");
+  assert.equal(calls.at(-1), "success:● TG@42 Shared Bot");
   assert.match(statusDetails(b), /Telegram: topic ready here · Shared Bot/);
 });
 
 test("Shared Telegram footer preserves pending, review, warning and paused states", t => {
   const { state, config, telegramRuntime, footer } = telegramFooter(t);
   state.messages = { m: { status: "pending", source: { provider: "telegram" } } };
-  assert.equal(footer(), "success:● TG · 1 pending Shared Bot");
+  assert.equal(footer(), "success:● TG@42 · 1 pending Shared Bot");
   state.messages = { m: { status: "uncertain", source: { provider: "telegram" } } };
   state.replies = { r: { provider: "telegram", status: "uncertain" } };
-  assert.equal(footer(), "warning:● TG · 1 delivery, 1 send to review Shared Bot");
+  assert.equal(footer(), "warning:● TG@42 · 1 delivery, 1 send to review Shared Bot");
   state.messages = {};
   state.replies = {};
   telegramRuntime.visibilityWarnings = { assignmentId: config.assignmentId, group: true };
-  assert.equal(footer(), "warning:● TG · limited visibility Shared Bot");
+  assert.equal(footer(), "warning:● TG@42 · limited visibility Shared Bot");
   telegramRuntime.visibilityWarnings = undefined;
   state.telegram.active = false;
-  assert.equal(footer(), "dim:○ TG · paused Shared Bot");
+  assert.equal(footer(), "dim:○ TG@42 · paused Shared Bot");
 });
 
 test("Shared Telegram and Discord fit a compact footer without identities", t => {
   const { b, state, footer, config, telegramRuntime } = telegramFooter(t);
   state.discord = { active: true, config: { botId: "900", channels: [{ channelId: "902" }] } };
   Object.assign(b, { discord: { live: () => true, status: () => ({ ready: true }) } });
-  assert.equal(footer(), "success:● TG │ success:● DC");
+  assert.equal(footer(), "success:● TG@42 │ success:● DC");
   telegramRuntime.visibilityWarnings = { assignmentId: config.assignmentId, group: true };
-  assert.equal(footer(), "warning:● TG · limited visibility │ success:● DC");
+  assert.equal(footer(), "warning:● TG@42 · limited visibility │ success:● DC");
+});
+
+test("Dedicated Telegram footer remains TG without a topic suffix", t => {
+  const { config, footer } = telegramFooter(t);
+  delete config.privateTopicId;
+  assert.equal(footer(), "success:● TG Shared Bot");
 });
 
 function telegramAccess(chats: Record<string, string> = {}, senders: Record<string, string> = {}) {
