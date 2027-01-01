@@ -647,7 +647,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (link.deletion) status = link.deletion.status === "rejected" ? "Delete failed · Review" : "Delete uncertain · Check Telegram";
       if (a?.provisional) status += " · Unfinished";
       if (link.rename || link.unavailable || account.needsAttention) status += " · Attention";
-      rows.push({ id: String(link.topicId), label: oneLine(link.title), value: (sameSession(link) ? "Here · " : "") + status,
+      rows.push({ id: String(link.topicId), label: "#" + link.topicId + " · " + oneLine(link.title), value: (sameSession(link) ? "Here · " : "") + status,
         description: sessionIdentity(link) + "\n" + topicLink(account.username, link.topicId) +
           (a ? "\nMessages & feedback " + outgoingPermissionLabel(a.writesEnabled) + " · Files " +
           (a.uploadsEnabled ? a.writesEnabled && !a.paused && !a.provisional && !account.needsAttention ? "allowed" : "inactive" : "not allowed") + " · Typing " +

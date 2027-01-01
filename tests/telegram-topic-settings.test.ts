@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
 import { ExtensionSelectorComponent, initTheme, type Theme } from "@earendil-works/pi-coding-agent";
-import { visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { getKeybindings, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import type { SessionRuntime } from "../extensions/core/session.ts";
 import { configurationNotice } from "../extensions/presentation.ts";
 import { selectSettingsAction, type SettingsRow } from "../extensions/settings.ts";
@@ -101,6 +101,112 @@ test("Shared Bot settings disclose scope and preserve narrow permissions on Back
   const [, , session] = await inspect("710", "session");
   assert.equal(session.find(r => r.id === "typing")?.value, "Inactive");
 });
+async function exerciseActions(rows: readonly SettingsRow[], selected: string, exercise: (
+  input: (data: string) => void, render: (width?: number, height?: number) => string, component: Component,
+) => void) {
+  const { b } = fixture();
+  const results: (string | undefined)[] = [];
+  Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: (id?: string) => void) => Component) {
+    const terminal = { rows: 30 };
+    const component = factory({ terminal, requestRender() {} }, { fg: (_: string, value: string) => value } as Theme,
+      getKeybindings(), id => results.push(id));
+    exercise(data => component.handleInput!(data), (width = 32, height = 12) => {
+      assert.deepEqual(results, [], "Action completed before review");
+      terminal.rows = height;
+      const lines = component.render(width).map(stripVTControlCharacters);
+      assert.ok(lines.length <= height && lines.every(line => visibleWidth(line) <= width));
+      return lines.join("\n");
+    }, component);
+  } });
+  await selectSettingsAction(b.ctx, new AbortController().signal, "Review", rows, selected);
+  return results;
+}
+
+test("Native confirm encodings and Space require a painted final deletion page", async () => {
+  const { snapshot, inspect } = fixture();
+  snapshot.links[1].title = "Work 界".repeat(18);
+  const [, , , review] = await inspect("710", "sessions", "202");
+  for (const key of ["\r", "\n", "\x1b[13u", "\x1b[13;1u", " "]) {
+    const result = await exerciseActions(review, "delete", (input, render) => {
+      let page = render();
+      assert.match(page, /PgDn/);
+      assert.doesNotMatch(page, /No undo/);
+      let seen = page;
+      while (page.includes("PgDn")) {
+        input(key);
+        input(key);
+        const next = render();
+        assert.notEqual(next, page);
+        page = next;
+        seen += page;
+      }
+      assert.match(seen.replace(/\s/g, ""), /Topic202.*b.jsonl.*Noundo/);
+      input(key);
+    });
+    assert.deepEqual(result, ["delete"]);
+  }
+});
+
+test("Remapped native paging, selection changes before redraw and cancellation keep reviews safe", async t => {
+  const kb = getKeybindings();
+  const bindings = kb.getUserBindings();
+  t.after(() => kb.setUserBindings(bindings));
+  kb.setUserBindings({ "tui.select.confirm": "ctrl+y", "tui.select.pageDown": "ctrl+n", "tui.select.pageUp": "ctrl+p" });
+  const rows = ["keep", "delete"].map(id => ({ id, label: id, review: true, description: "Details ".repeat(30) }));
+  assert.deepEqual(await exerciseActions(rows, "keep", (input, render) => {
+    const first = render();
+    input("\x0e");
+    assert.notEqual(render(), first);
+    input("\x10");
+    assert.equal(render(), first);
+    input("\x19");
+    input("\x1b[B");
+    input("\x19");
+    assert.match(render(), /→ delete.*PgDn/s);
+    input("\x19");
+    assert.match(render(), /PgUp back · Enter select/);
+    input("\x1b[A");
+    input("\x19");
+    assert.equal(render(), first);
+    input("\x1b");
+  }), [undefined]);
+});
+
+test("Mouse clicks cannot confirm clipped or newly selected reviews", async () => {
+  const rows = ["keep", "delete"].map(id => ({ id, label: id, review: true, description: "Details ".repeat(30) }));
+  assert.deepEqual(await exerciseActions(rows, "keep", (_input, render, component) => {
+    const click = (width: number, height: number) => {
+      const y = render(width, height).split("\n").findIndex(line => line.includes("delete"));
+      assert.ok(y >= 0);
+      component.handleMouse!({ type: "click", button: "left", x: 3, y, screenX: 3, screenY: y,
+        width, height, shift: false, alt: false, ctrl: false });
+    };
+    click(32, 12);
+    assert.match(render(), /→ keep/);
+    click(80, 30);
+    assert.match(render(80, 30), /→ delete/);
+    click(80, 30);
+  }), ["delete"]);
+});
+
+test("Sessions keep duplicate long titles identifiable through rapid navigation and shrink", async () => {
+  const { snapshot, inspect } = fixture();
+  for (let topicId = 203; topicId <= 214; topicId++) {
+    snapshot.links.push({ retired: [], sessionId: String(topicId), sessionFile: topicId + ".jsonl", topicId, title: "Work 界".repeat(18) });
+  }
+  const [, , sessions] = await inspect("710", "sessions");
+  const last = sessions.at(-1)!.id;
+  assert.deepEqual(await exerciseActions(sessions, last, (input, render) => {
+    assert.ok(render(80, 30).includes("→ #" + last + " ·"));
+    assert.ok(render().includes("→ #" + last + " ·"));
+    input("\x1b[A");
+    input("\x1b[A");
+    const selected = sessions.at(-3)!.id;
+    assert.ok(render().includes("→ #" + selected + " ·"));
+    input("\x1b");
+  }), [undefined]);
+});
+
 test("Shared reviews keep exact identity and consequences reachable through width and height changes", async () => {
   const { b, here, snapshot, inspect, headings } = fixture();
   snapshot.operator.chatId = "4000000000000000";

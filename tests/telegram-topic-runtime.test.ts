@@ -371,7 +371,11 @@ test("shared typing settings reproject the active owner and persist across pause
   assert.equal(current().writesEnabled, false);
 });
 
-test("Shared activity serializes each topic independently through cancellation and sibling flood cooldown", async t => {
+test("Shared activity serializes each topic independently through cancellation and sibling flood cooldown", { timeout: 30_000 }, async t => {
+  const progress = new EventEmitter();
+  const observed = async (check: () => boolean) => {
+    while (!check()) await once(progress, "change");
+  };
   const calls: { topic: number; signal: AbortSignal }[] = [];
   const firstPulse = deferred<Response>();
   const ok = () => Response.json({ ok: true, result: true });
@@ -380,6 +384,7 @@ test("Shared activity serializes each topic independently through cancellation a
       const body = JSON.parse(String(init.body));
       assert.deepEqual(body, { chat_id: 42, message_thread_id: body.message_thread_id, action: "typing" });
       calls.push({ topic: body.message_thread_id, signal: init.signal! });
+      progress.emit("change");
       if (body.message_thread_id === 101 && calls.filter(call => call.topic === 101).length === 1) return firstPulse.promise;
       if (body.message_thread_id === 102 && calls.filter(call => call.topic === 102).length === 2) {
         return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }, { status: 429 });
@@ -422,15 +427,9 @@ test("Shared activity serializes each topic independently through cancellation a
         signal.removeEventListener("abort", cancel);
         resolve();
       } });
+      progress.emit("change");
     });
   });
-  const observed = async (check: () => boolean) => {
-    for (let turn = 0; turn < 2_000; turn++) {
-      if (check()) return;
-      await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    assert.fail("Expected activity transition was not observed");
-  };
   const scheduled = (count: number) => observed(() => timersPending.length >= count);
   const advance = (ms: number) => {
     now += ms;
@@ -438,7 +437,7 @@ test("Shared activity serializes each topic independently through cancellation a
   };
   for (const runtime of [b, sibling]) {
     runtime.working = true;
-    runtime.coordinator.reconcile = async () => {};
+    runtime.coordinator.reconcile = async () => { progress.emit("change"); };
     runtime.coordinator.status = () => {};
     runtime.coordinator.schedulePump = () => {};
     startTelegram(runtime);
