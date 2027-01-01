@@ -124,7 +124,7 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
   pi.on("session_info_changed", (_event, ctx) => {
     const b = coordinator.current;
     if (b?.state?.telegram?.config.privateTopicId && b.id === ctx.sessionManager.getSessionId() &&
-        b.file === ctx.sessionManager.getSessionFile() && coordinator.persisted(b)) telegramNameChanged(b);
+        b.file === ctx.sessionManager.getSessionFile() && coordinator.bound(b)) telegramNameChanged(b);
   });
   const activity = (ctx: ExtensionContext, working: boolean) => {
     const b = coordinator.current;

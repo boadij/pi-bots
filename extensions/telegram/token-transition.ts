@@ -86,6 +86,7 @@ export function tokenTarget(journal: TokenJournal) {
   }
   if (files.topics && journal.mode === 'shared') {
     delete files.topics.cleanup;
+    delete files.topics.cleanupSaved;
     for (const link of files.topics.links) {
       const assignment = link.assignment;
       if (!assignment) continue;

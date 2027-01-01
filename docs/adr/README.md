@@ -30,6 +30,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0052: Telegram session administration](0052-telegram-session-administration.md) | How does a profile disconnect an exact assignment without acting as its owner? |
 | [0053: Telegram shared operator revocation](0053-telegram-operator-revocation.md) | How does a profile replace the operator without reviving old access or losing the registration? |
 | [0055: Shared Telegram lifecycle](0055-shared-telegram-lifecycle.md) | How can a paired bot connect fresh sessions, authorize capabilities and retire topics without transferring authority? |
+| [0056: Shared Telegram saved quit and reopen](0056-shared-telegram-saved-quit.md) | When can quitting delete a saved session’s topic and reopening create another? |
 | [0054: Telegram shared topic typing](0054-telegram-shared-topic-typing.md) | How can operators opt in to session activity for one exact topic without starving sibling indicators? |
 
 <a name="superseded"></a>
@@ -84,4 +85,4 @@ Original ADRs retain their original status, rationale, amendments, links and pro
 
 ## Maintaining decisions
 
-Record a consequential new decision with the next numeric ID (0055), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.
+Record a consequential new decision with the next numeric ID (0057), a descriptive filename, status (Proposed, Accepted, Rejected or Superseded), context, decision, consequences and evidence. Routine fixes need no ADR. Update the effective map and link superseding records; consolidate amendment chains when needed rather than making readers reconstruct current architecture. Preserve original rationale, rejected alternatives and attribution. Do not edit historical decisions to pretend later choices were known at the time.

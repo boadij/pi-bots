@@ -133,6 +133,7 @@ export function modeTarget({ source, pending, commit }: ModeJournal) {
   delete topics.files;
   delete topics.typing;
   delete topics.cleanup;
+  delete topics.cleanupSaved;
   const link = topics.links.find(l => l.assignment);
   if (link?.assignment) {
     if (commit.writesEnabled !== undefined) link.writesBlocked = link.assignment.writesEnabled ? undefined : true;

@@ -8,7 +8,7 @@ import { BotRegistry } from '../extensions/core/bot-ownership.ts';
 import { Inbox, sessionTranscript } from '../extensions/core/inbox.ts';
 import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { TelegramMailbox } from '../extensions/telegram/mailbox.ts';
-import { mailboxScope, topicScope, type TopicProvisioner, type TopicTransition } from '../extensions/telegram/topics.ts';
+import { mailboxScope, topicScope, validateTopics, type TopicProvisioner, type TopicTransition } from '../extensions/telegram/topics.ts';
 
 const yes = () => true;
 const session = (sessionId: string): TopicTransition => ({ session: { sessionId, sessionFile: join(tmpdir(), sessionId + '.jsonl') }, fence: yes });
@@ -1014,6 +1014,158 @@ function saved(dir: string, sessionId = 'owner') {
   writeFileSync(session.sessionFile, JSON.stringify({ type: 'session', id: session.sessionId }) + '\n');
   return { session, fence: yes, paused: true, operatorId: '20' };
 }
+
+async function quitFixture(t: TestContext) {
+  const { dir, topics, target, register, mailbox } = await fixture(t);
+  const owner = saved(dir);
+  const snapshot = () => topics.snapshot('100');
+  await topics.configure(target, undefined, 'cleanup', 'saved', yes);
+  await topics.configure(snapshot(), undefined, 'startup', true, yes);
+  const choice = topics.selection()!;
+  const before = snapshot();
+  const link = await topics.prepare(before, owner, 'Project', provision(42));
+  const scope = await topics.activate(before, owner, link);
+  const quit = async (active = scope) => {
+    const candidate = await topics.disconnect(active, yes, false, before.cleanup, true);
+    assert.ok(candidate);
+    const intent = await topics.beginDelete(candidate.snapshot, candidate.link, yes, true);
+    assert.equal(intent.deletion?.savedQuit?.assignmentId, active.assignmentId);
+    assert.equal(topics.resumeLink(snapshot(), owner.session), undefined);
+    await topics.finishDelete(candidate.snapshot, intent, 'deleted');
+    const replaceLink = topics.resumeLink(snapshot(), owner.session);
+    assert.ok(replaceLink);
+    return { ...owner, replaceLink, resume: { choice, attemptId: randomUUID() } };
+  };
+  return { owner, scope, snapshot, topics, quit, choice, register, mailbox };
+}
+
+test('only rejected replacements after saved quit consume the reopening opportunity', async t => {
+  const { owner, topics, snapshot, quit } = await quitFixture(t);
+  const rejectReplacement = async () => {
+    const replaceLink = snapshot().links[0];
+    await assert.rejects(topics.prepare(snapshot(), { ...owner, replaceLink }, replaceLink.title, {
+      ...provision(43), async create() { return { rejected: 'Replacement rejected' }; },
+    }), /Replacement rejected/);
+  };
+  await rejectReplacement();
+  const resume = await quit();
+  await rejectReplacement();
+  assert.equal(topics.resumeLink(snapshot(), owner.session), undefined);
+  await assert.rejects(topics.prepare(snapshot(), resume, () => 'Retry', provision(44)));
+});
+
+test('saved quit confirmation authorizes one new assignment per cycle, preserving manual naming and exact proof', async t => {
+  const { owner, scope, snapshot, topics, quit } = await quitFixture(t);
+  const first = await quit();
+  const { generation: _generation, ...tampered } = snapshot();
+  tampered.links[0].deletion!.savedQuit!.assignmentId = randomUUID();
+  assert.throws(() => validateTopics(tampered, '100'));
+  assert.equal(topics.resumeLink(snapshot(), { ...owner.session, sessionFile: 'other' }), undefined);
+  const prepared = await topics.prepare(snapshot(), first, used => {
+    assert.ok(!used.includes(first.replaceLink.title));
+    return 'Current';
+  }, provision(43));
+  assert.equal(prepared.title, 'Current');
+  assert.equal(topics.resumeLink(snapshot(), owner.session), undefined);
+  await assert.rejects(topics.activateDormant(snapshot(), first, prepared));
+  const next = await topics.activate(snapshot(), first, prepared);
+  assert.notEqual(next.assignmentId, scope.assignmentId);
+  assert.equal(next.topicId, 43);
+  await assert.rejects(topics.activate(snapshot(), first, prepared));
+  const rename = await topics.beginRename(next, 'Current', 'Manual', false, yes);
+  assert.ok(await topics.finishRename(next, rename, yes));
+  const second = await quit(next);
+  const { generation: _current, ...invalid } = snapshot();
+  const proof = invalid.links[0].deletion!.savedQuit!;
+  proof.lastAttemptId = first.replaceLink.attemptId;
+  assert.throws(() => validateTopics(invalid, '100'));
+  const sibling = { ...invalid.attempts[0], ...b.session, status: 'rejected' as const, attemptId: randomUUID() };
+  delete sibling.result;
+  invalid.attempts.push(sibling);
+  proof.lastAttemptId = second.replaceLink.attemptId;
+  validateTopics(invalid, '100');
+  proof.lastAttemptId = sibling.attemptId;
+  assert.throws(() => validateTopics(invalid, '100'));
+  await assert.rejects(topics.prepare(snapshot(), second, () => 'Changed', provision(44)));
+  await topics.configure(snapshot(), second.resume.choice, 'startup', true, yes, true);
+  second.resume.choice = topics.selection()!;
+  const last = await topics.prepare(snapshot(), second, 'Manual', provision(44));
+  const readOnly = await topics.activate(snapshot(), second, last);
+  assert.equal(topics.current(readOnly).writesEnabled, false);
+  assert.equal(snapshot().links[0].managed, false);
+  assert.equal(snapshot().links[0].cleanup, snapshot().cleanup);
+  assert.deepEqual(snapshot().retiredLinks?.map(l => l.topicId), [42, 43]);
+});
+
+test('legacy cleanup never covers saved quit, including after a scope upgrade', async t => {
+  const { dir, topics, target } = await fixture(t);
+  const owner = saved(dir);
+  const snapshot = () => topics.snapshot('100');
+  await topics.configure(target, undefined, 'cleanup', true, yes);
+  const legacy = snapshot();
+  const link = await topics.prepare(legacy, owner, 'Project', provision(42));
+  const scope = await topics.activate(legacy, owner, link);
+  assert.equal(await topics.disconnect(scope, yes, false, legacy.cleanup, true), undefined);
+  await topics.configure(snapshot(), undefined, 'cleanup', 'saved', yes);
+  assert.notEqual(snapshot().cleanup, legacy.cleanup);
+  assert.equal(await topics.disconnect(scope, yes, false, snapshot().cleanup, true), undefined);
+  assert.deepEqual(topics.forSession(owner.session), scope);
+  await topics.disconnect(scope, yes);
+  await assert.rejects(topics.beginDelete(snapshot(), snapshot().links[0], yes, true));
+});
+
+test('saved quit preserves paused, read-only and backlogged assignments', async t => {
+  const { scope, topics, snapshot, mailbox } = await quitFixture(t);
+  let current = scope;
+  const preserved = async () => {
+    assert.equal(await topics.disconnect(current, yes, false, snapshot().cleanup, true), undefined);
+    assert.deepEqual(topics.forSession(scope), current);
+  };
+  current = await topics.update(current, { paused: true }, yes);
+  await preserved();
+  current = await topics.update(current, { paused: false, writesEnabled: false }, yes);
+  await preserved();
+  current = await topics.update(current, { writesEnabled: true }, yes);
+  const address = mailboxScope(snapshot(), snapshot().links[0]);
+  assert.equal(mailbox.stage(address, { update_id: 1, message: { message_id: 1, chat: { id: 20, type: 'private' },
+    from: { id: 20, is_bot: false }, is_topic_message: true, message_thread_id: 42, text: 'Waiting' } }, yes), 'staged');
+  await preserved();
+});
+
+test('rejected quit followed by manual deletion never authorizes reopening', async t => {
+  const { scope, owner, topics, snapshot } = await quitFixture(t);
+  const candidate = await topics.disconnect(scope, yes, false, snapshot().cleanup, true);
+  assert.ok(candidate);
+  const intent = await topics.beginDelete(candidate.snapshot, candidate.link, yes, true);
+  await topics.finishDelete(candidate.snapshot, intent, 'rejected');
+  await assert.rejects(topics.beginDelete(snapshot(), snapshot().links[0], yes, true));
+  const manual = await topics.beginDelete(snapshot(), snapshot().links[0], yes);
+  await topics.finishDelete(snapshot(), manual, 'deleted');
+  assert.equal(topics.resumeLink(snapshot(), owner.session), undefined);
+});
+
+test('a later connection and disconnect on another bot permanently supersede saved quit authority', async t => {
+  const { owner, topics, snapshot, quit, register } = await quitFixture(t);
+  const resume = await quit();
+  const other = await register('101');
+  const prepared = await topics.prepare(other, owner, 'New', provision(50));
+  await topics.disconnect(await topics.activate(other, owner, prepared), yes);
+  assert.equal(topics.resumeLink(snapshot(), owner.session), undefined);
+  await assert.rejects(topics.prepare(snapshot(), resume, () => 'Old', provision(51)));
+});
+
+test('selection ABA and manual abandonment fence a prepared successor without recreating it', async t => {
+  const { owner, topics, snapshot, quit, choice } = await quitFixture(t);
+  const resume = await quit();
+  const prepared = await topics.prepare(snapshot(), resume, () => 'Current', provision(43));
+  await topics.configure(snapshot(), choice, 'startup', false, yes);
+  await topics.configure(snapshot(), undefined, 'startup', true, yes);
+  await assert.rejects(topics.activate(snapshot(), resume, prepared));
+  await topics.recover(snapshot(), { ...owner, replaceLink: resume.replaceLink }, prepared.attemptId, 'replace');
+  assert.equal(topics.resumeLink(snapshot(), owner.session), undefined);
+  await assert.rejects(topics.prepare(snapshot(), { ...resume, resume: { choice: topics.selection()!, attemptId: randomUUID() } },
+    () => 'Retry', provision(44)));
+});
 
 test('linked replacement commits once after mailbox setup, preserving manual policy, restrictions and retired evidence', async t => {
   const { dir, topics, other, target, root, mailbox, connect, accounts } = await fixture(t);

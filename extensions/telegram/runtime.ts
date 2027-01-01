@@ -62,6 +62,7 @@ type TelegramRun = {
   operation?: TelegramOperation;
   topic?: { scope: TopicScope; output: TopicOutput };
   rename?: TopicRenamer;
+  nameChanged?: boolean;
   ownerFile?: string;
   task?: Promise<void>;
   typingTask?: Promise<void>;
@@ -913,6 +914,7 @@ async function participateInTopic(b: SessionRuntime, run: TelegramRun, accounts:
   b.coordinator.status(b);
   b.coordinator.schedulePump(b);
   reconcileTelegramActivity(b);
+  reconcileTelegramName(b);
 
   const mailbox = new TelegramMailbox(b.coordinator.agentDir());
   const participant = { accounts, mailbox, signal, fence: live, onError(error: unknown) {
@@ -1469,11 +1471,12 @@ function topicCreationFailure(error: unknown, submitted: boolean, username?: str
 }
 
 export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal, source?: TopicScope,
-  permissions?: { automatic?: import("./topics.ts").TopicTransition["automatic"]; readOnly?: boolean; expectedWrites?: boolean; allowHistory?: boolean }) {
+  permissions?: { automatic?: import("./topics.ts").TopicTransition["automatic"]; resume?: import("./topics.ts").TopicTransition["resume"]; readOnly?: boolean; expectedWrites?: boolean; allowHistory?: boolean }, predecessor?: TopicLink) {
   const accounts = b.coordinator.registry();
   const { botId, generation } = snapshot;
   const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
-  return b.coordinator.connectTopic(b, snapshot, telegramTopicTitle(b, snapshot), transport, signal, source, undefined, permissions);
+  return b.coordinator.connectTopic(b, snapshot, predecessor && !predecessor.managed ? predecessor.title : undefined,
+    transport, signal, source, predecessor && { old: predecessor }, permissions);
 }
 
 export function replaceTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink, signal: AbortSignal,
@@ -1531,6 +1534,7 @@ export async function reclaimTelegramTopicTitle(b: SessionRuntime, scope: TopicS
     samePersistedValue(scope, coordinator.topicScope(b));
   if (!current()) throw new TelegramError("conflict");
   if (title === expected.title) {
+    b.telegram.run?.rename?.cancel();
     await topics.reclaimTitle(scope, expected, current);
     return;
   }
@@ -1543,12 +1547,25 @@ export async function reclaimTelegramTopicTitle(b: SessionRuntime, scope: TopicS
 
 export function telegramNameChanged(b: SessionRuntime) {
   const run = b.telegram.run;
-  if (!run?.topic || !telegramLive(b, run) || !run.topic.output.fence("rename")) return;
+  if (!run || run.controller.signal.aborted) return;
+  run.nameChanged = true;
+  reconcileTelegramName(b);
+}
+
+export function reconcileTelegramName(b: SessionRuntime) {
+  const run = b.telegram.run;
+  if (!run?.nameChanged || !run.topic || !run.ready || (b.fresh && !run.topic.output.fence("rename"))) return;
+  run.nameChanged = false;
   const { scope, output } = run.topic;
-  const snapshot = b.coordinator.registry().topics.snapshot(scope.botId);
-  const link = snapshot.links.find(l => l.topicId === scope.topicId);
-  if (!link?.managed) return;
-  (run.rename ??= new TopicRenamer()).schedule(output, link.title, suggestedTitle(b, snapshot), () => {
+  if (!telegramLive(b, run) || !output.fence("rename")) return;
+  (run.rename ??= new TopicRenamer()).schedule(async current => {
+    if (!telegramLive(b, run) || !output.fence("rename")) return;
+    const snapshot = b.coordinator.registry().topics.snapshot(scope.botId);
+    const link = snapshot.links.find(l => l.topicId === scope.topicId);
+    if (!link?.managed || link.unavailable) return;
+    const title = suggestedTitle(b, snapshot);
+    if (title !== link.title) await trackTelegram(run, output.rename(link.title, title, true, run.controller.signal, undefined, current));
+  }, () => {
     if (telegramLive(b, run)) b.ctx.ui.notify("Telegram topic name not confirmed. Check it in /bot.", "warning");
   });
 }
@@ -1556,7 +1573,7 @@ export function telegramNameChanged(b: SessionRuntime) {
 type TopicChanges = Partial<Pick<TopicAssignment, "paused" | "writesEnabled" | "uploadsEnabled" | "typingEnabled">>;
 
 export async function deleteTelegramTopic(b: SessionRuntime, target: TopicSnapshot, link: TopicLink, signal: AbortSignal,
-  current = () => b.coordinator.bound(b) && !b.blocked) {
+  current = () => b.coordinator.bound(b) && !b.blocked, savedQuit = false) {
   const accounts = b.coordinator.registry();
   const { topics } = accounts;
   const budget = new TopicBudget(b.coordinator.agentDir(), target.botId);
@@ -1571,7 +1588,7 @@ export async function deleteTelegramTopic(b: SessionRuntime, target: TopicSnapsh
     });
     await verifyTopicClient(client, target.botId, signal);
     await budget.reserve("send", fence, signal);
-    intent = await topics.beginDelete(target, link, fence);
+    intent = await topics.beginDelete(target, link, fence, savedQuit);
     if (!fence()) throw new TelegramError("conflict", true);
     submitted = true;
     await client.deleteForumTopic(target.operator!.chatId, link.topicId, signal);
@@ -1582,6 +1599,16 @@ export async function deleteTelegramTopic(b: SessionRuntime, target: TopicSnapsh
     throw error;
   }
   await topics.finishDelete(target, intent, "deleted");
+}
+
+export function topicCleanupSettled(b: SessionRuntime, state: ProviderState, savedQuit = false) {
+  return b.writer?.fence() && !b.working && !b.stopFailures?.size &&
+    Object.values(state.messages).every(m => {
+      if (m.status !== "delivered" && m.status !== "discarded") return false;
+      if (!m.feedback || (!savedQuit && !isTelegramRecord(m))) return true;
+      return "eyes" in m.feedback ? m.feedback.eyes.status === "applied" && (!m.feedback.label || m.feedback.label.status === "applied")
+        : m.feedback.status === "applied";
+    }) && Object.values(state.replies).every(r => r.status === "published" || r.status === "failed");
 }
 
 async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes: TopicChanges | undefined, signal: AbortSignal, cleanup?: string) {
@@ -1603,10 +1630,7 @@ async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes
           current() && (typingEnabled !== true || !topics.current(scope).provisional));
         await coordinator.projectTopic(b, next);
       } else {
-        const settled = b.writer?.fence() && !b.working && !b.stopFailures?.size &&
-          Object.values(state.messages).every(m => (m.status === "delivered" || m.status === "discarded") &&
-            (!isTelegramRecord(m) || !m.feedback || m.feedback.status === "applied")) &&
-          Object.values(state.replies).every(r => r.status === "published" || r.status === "failed");
+        const settled = topicCleanupSettled(b, state);
         candidate = await topics.disconnect(scope, current, false, settled ? cleanup : undefined);
         if (!await coordinator.commit(b, { ...state, telegram: undefined })) return false;
       }

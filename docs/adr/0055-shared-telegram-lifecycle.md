@@ -1,6 +1,6 @@
 # 0055: Shared Telegram lifecycle
 
-Accepted. Supersedes only the explicit-startup, assignment-only permission and always-retain-topic rules of 0047, 0048, 0050, 0052 and 0054. The conversion, removal and operator boundaries of 0049, 0051 and 0053 remain in force.
+Accepted. [0056](0056-shared-telegram-saved-quit.md) amends saved quit and startup eligibility. Supersedes only the explicit-startup, assignment-only permission and always-retain-topic rules of 0047, 0048, 0050, 0052 and 0054. The conversion, removal and operator boundaries of 0049, 0051 and 0053 remain in force.
 
 A single protected profile selection pins bot, registration, generation, operator, outgoing choice and nonce. Under the existing registry lock, reserve only a proven independent prospective TUI startup with no conflicting claims or history. Keep the create result pending until activation initializes the mailbox. Telegram dates have second precision: never admit pre-cutoff work just because a new title is visible. Preserve writer challenges and promotion in place. Failure is local recovery, not another automatic create.
 
