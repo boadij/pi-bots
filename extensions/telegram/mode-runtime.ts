@@ -24,6 +24,8 @@ function source(b: SessionRuntime, snapshot: TelegramModeSnapshot) {
   const active = topics?.links.filter(link => link.assignment) ?? [];
   if (active.length > 1) throw new ConfigError("Disconnect other sessions, including paused sessions, in Sessions first.");
   if (topics?.attempts.some(a => a.status === "pending")) throw new ConfigError("Resolve the pending creation in Sessions first.");
+  if (reservation && topics?.links.some(l => l.sessionId === reservation.sessionId && l.deletion))
+    throw new ConfigError("Disconnect the dedicated owner first. Return to Shared without an owner, then create a distinct replacement.");
   const owner = reservation ?? active[0];
   const binding = b.state?.telegram;
   const assignment = active[0]?.assignment;

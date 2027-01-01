@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
-import { BotOwnershipError, BotRegistry, nonce, type BotOwner } from '../core/bot-ownership.ts';
+import { BotOwnershipError, BotRegistry, nonce, ownerOf, type BotOwner } from '../core/bot-ownership.ts';
 import { object, onlyKeys, samePersistedValue, sha256 } from '../core/model.ts';
 import { fingerprint, type ModeJournal } from './mode.ts';
 import type { TopicState } from './topics.ts';
@@ -21,8 +21,9 @@ function history(state: TopicState) {
   const links = [...state.links, ...(state.retiredLinks ?? [])];
   return {
     registrationId: state.registrationId,
-    links: links.map(({ sessionId, sessionFile, topicId, attemptId, assignment, nextAssignmentId, retired, rename, unavailable }) =>
-      ({ sessionId, sessionFile, topicId, attemptId, nextAssignmentId, assignmentId: assignment?.assignmentId, retired, rename, unavailable })),
+    links: links.map(({ sessionId, sessionFile, topicId, attemptId, assignment, nextAssignmentId, retired, rename, unavailable, deletion }) =>
+      ({ sessionId, sessionFile, topicId, attemptId, nextAssignmentId, assignmentId: assignment?.assignmentId, retired, rename, unavailable, deletion,
+        deletionChat: deletion && state.operator?.chatId })),
     attempts: state.attempts.map(({ attemptId, sessionId, sessionFile, generation, startedAt, status, result,
       replaceAttemptId, abandonedCandidate, challenge, prepared }) => ({ attemptId, sessionId, sessionFile, generation, startedAt,
       status, result, replaceAttemptId, abandonedCandidate, candidate: challenge?.candidate, nextAssignmentId: prepared?.nextAssignmentId })),
@@ -65,9 +66,12 @@ function revokedAccess(store: BotRegistry, botId: string, active?: TopicState['o
 }
 
 export function revokedTopic(store: BotRegistry, state: TopicState, topicId: number) {
-  if (!state.accessRevision || !state.operator) return false;
+  if (!state.operator) return false;
+  const excluded = (topics?: ReturnType<typeof history>) =>
+    topics?.links.some(l => l.topicId === topicId && l.deletionChat === state.operator?.chatId && l.deletion);
+  if (archives(store, state.botId).some(r => excluded(r.topics) || excluded(r.transition?.prepared))) return true;
   return revokedAccess(store, state.botId, state.operator).some(({ operator, topics }) =>
-    topics.registrationId === state.registrationId && operator.chatId === state.operator?.chatId &&
+    excluded(topics) || !!state.accessRevision && topics.registrationId === state.registrationId && operator.chatId === state.operator?.chatId &&
     (topics.links.some(l => l.topicId === topicId) ||
       topics.attempts.some(a => a.result === topicId || a.candidate === topicId || a.abandonedCandidate === topicId)));
 }
@@ -99,7 +103,7 @@ export function previewRemoval(store: BotRegistry, botId: string, account: {
   const active = topics?.links.filter(l => l.assignment) ?? [];
   const count = active.length + Number(!!reservation);
   const uncertain = !!pending || !!topics?.attempts.some(a => a.status === 'pending') ||
-    !!topics?.links.some(l => l.rename || l.assignment?.provisional);
+    !!topics?.links.some(l => l.rename || l.assignment?.provisional || l.deletion?.status === 'intent' || l.deletion?.status === 'uncertain');
   const hashes = inventory(store, botId);
   const snapshot = { botId, generation: account?.generation, username: account?.username, role: account?.role,
     mode: account?.mode, reservation, count, uncertain, scope: fingerprint({ account, hashes }) };
@@ -128,6 +132,26 @@ export function archives(store: BotRegistry, botId: string) {
     if (name !== prefix + record.id) throw removalStorageError();
     return record;
   });
+}
+
+/** Absence of a live claim is not proof of an independent fresh session. */
+export function hasRetiredSession(store: BotRegistry, session: { sessionId: string; sessionFile: string }) {
+  const match = (entry: { sessionId: string; sessionFile?: string }) =>
+    entry.sessionId === session.sessionId || entry.sessionFile === session.sessionFile;
+  for (const name of readdirSync(store.root)) {
+    if (name.startsWith('disconnected-')) {
+      const row = store.read(name);
+      if (!row || match(ownerOf(row))) return true;
+    } else if (name.startsWith('retired-')) {
+      const record = checked(store.read(name, true), name.split('-')[1]);
+      if ((record.reservation && match(record.reservation)) || record.topics?.attempts.some(match) ||
+          record.transition?.prepared?.attempts.some(match)) return true;
+    } else if (name.startsWith('revoked-access-')) {
+      const [, , botId, ...revision] = name.split('-');
+      if (accessArchive(store, botId, revision.join('-'))?.topics.attempts.some(match)) return true;
+    }
+  }
+  return false;
 }
 
 export function retiredAssignment(store: BotRegistry, botId: string, assignmentId: string) {

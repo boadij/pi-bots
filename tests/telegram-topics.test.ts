@@ -12,6 +12,105 @@ import { mailboxScope, topicScope, type TopicProvisioner, type TopicTransition }
 
 const yes = () => true;
 const session = (sessionId: string): TopicTransition => ({ session: { sessionId, sessionFile: join(tmpdir(), sessionId + '.jsonl') }, fence: yes });
+test('explicit shared grants override narrow bits without changing route or another bot; revisions fence ABA', async t => {
+  const { topics, other, connect, register } = await fixture(t);
+  const scope = await topics.update(await connect(a, 42), { uploadsEnabled: true }, yes);
+  const sibling = await connect(b, 43);
+  const snapshot = () => topics.snapshot('100');
+  const stale = snapshot();
+  const configure = (kind: 'typing' | 'files', enabled: boolean) => topics.configure(snapshot(), undefined, kind, enabled, yes);
+  assert.equal(topics.current(sibling).uploadsEnabled, false);
+  await configure('files', true);
+  await assert.rejects(topics.configure(stale, undefined, 'files', false, yes));
+  const first = topics.consent(scope, 'files');
+  assert.ok(first);
+  assert.equal(other.topics.consent(sibling, 'files'), first);
+  await configure('typing', true);
+  assert.equal(topics.consent(scope, 'files'), first);
+  const typing = topics.consent(sibling, 'typing');
+  await configure('files', false);
+  assert.equal(topics.current(scope).uploadsEnabled, false);
+  assert.equal(topics.consent(sibling, 'typing'), typing);
+  assert.equal(snapshot().links[0].assignment!.uploadsEnabled, true);
+  await configure('files', true);
+  assert.notEqual(topics.consent(scope, 'files'), first);
+  assert.equal(snapshot().links[1].assignment!.typingEnabled, false);
+  assert.equal((await register('101')).files, undefined);
+  const reset = await topics.revokeAccess(snapshot(), yes);
+  assert.equal(reset.files, undefined);
+  assert.equal(reset.typing, undefined);
+});
+
+test('one fresh target; concurrent reservations distinguish titles; opt-out preserves late results without activation', async t => {
+  const { dir, topics, target } = await fixture(t);
+  const snapshot = () => topics.snapshot('100');
+  await topics.configure(target, undefined, 'startup', true, yes, true);
+  const choice = topics.selection()!;
+  const fresh = async (id: string) => {
+    const session = { sessionId: id, sessionFile: join(dir, id + '.jsonl') };
+    const writer = await new Inbox(dir, id, session.sessionFile).claimWriter();
+    t.after(() => writer.close());
+    return { session, provisional: writer.enableProof(), automatic: { choice, attemptId: randomUUID() }, fence: writer.fence };
+  };
+  const one = await fresh('one');
+  const two = await fresh('two');
+  const first = await topics.prepare(target, one, 'Project', provision(42));
+  assert.equal(snapshot().links.length, 0);
+  assert.equal(snapshot().attempts[0].result, 42);
+  const second = await topics.prepare(target, two, 'Project', provision(43));
+  assert.notEqual(first.title, second.title);
+  const scope = await topics.activate(target, one, first);
+  assert.equal(topics.current(scope).writesEnabled, false);
+  await topics.configure(snapshot(), choice, 'startup', false, yes);
+  await assert.rejects(topics.activate(target, two, second));
+  assert.equal(snapshot().attempts[1].status, 'pending');
+  assert.equal(snapshot().links.length, 1);
+  assert.equal(topics.selection(), undefined);
+});
+
+test('continuous cleanup, exact dormant incarnation, irreversible intent and removed-chat exclusion', async t => {
+  const { topics, accounts, target, register } = await fixture(t);
+  const snapshot = () => topics.snapshot('100');
+  await topics.configure(target, undefined, 'cleanup', true, yes);
+  const before = snapshot();
+  const link = await topics.prepare(before, a, 'Project', provision(42));
+  const scope = await topics.activate(before, a, link);
+  assert.equal(link.cleanup, before.cleanup);
+  await assert.rejects(topics.beginDelete(snapshot(), link, yes));
+  const dormant = await topics.disconnect(scope, yes, false, before.cleanup);
+  assert.ok(dormant);
+  const next = await topics.activate(snapshot(), a, dormant.link);
+  await assert.rejects(topics.beginDelete(dormant.snapshot, dormant.link, yes));
+  assert.equal(await topics.disconnect(next, yes, false, before.cleanup), undefined);
+  const review = snapshot();
+  const intent = await topics.beginDelete(review, review.links[0], yes);
+  assert.ok(topics.deleting(review, intent));
+  await assert.rejects(topics.activate(review, a, review.links[0]));
+  await assert.rejects(topics.prepare(snapshot(), a, 'Project', provision(43)));
+  await assert.rejects(topics.beginDelete(snapshot(), intent, yes));
+  await topics.finishDelete(review, intent, 'uncertain');
+  await assert.rejects(topics.finishDelete(review, intent, 'deleted'));
+  await accounts.retireRegistration('100', accounts.removalSnapshot('100'));
+  const again = await register('100');
+  assert.ok(topics.wasRevokedTopic(again, 42));
+  await assert.rejects(topics.prepare(again, b, 'Other', provision(42)));
+});
+
+test('cleanup is not retroactive and a new epoch cannot sweep existing links', async t => {
+  const { topics, target, connect } = await fixture(t);
+  const old = await connect(a, 42);
+  const snapshot = () => topics.snapshot(target.botId);
+  const cleanup = (enabled: boolean) => topics.configure(snapshot(), undefined, 'cleanup', enabled, yes);
+  await cleanup(true);
+  assert.equal(await topics.disconnect(old, yes, false, snapshot().cleanup), undefined);
+  const before = snapshot();
+  const active = await topics.activate(before, b, await topics.prepare(before, b, 'Other', provision(43)));
+  await cleanup(false);
+  await cleanup(true);
+  assert.notEqual(snapshot().cleanup, before.cleanup);
+  assert.equal(await topics.disconnect(active, yes, false, before.cleanup), undefined);
+});
+
 const a = session('a');
 const b = session('b');
 const provision = (topicId: number): TopicProvisioner => ({
@@ -133,6 +232,8 @@ test('late creation evidence stays in the revoked operator archive through a mod
   await assert.rejects(topics.observeRecovery(pending, { chatId: '20', senderId: '20', topicId: 77, code: String(code) }, yes));
 
   await topics.pair(unpaired, '21', yes);
+  for (const setting of ['typing', 'files', 'cleanup', 'startup'] as const)
+    await topics.configure(topics.snapshot('100'), undefined, setting, true, yes);
   const options = { paused: false, operatorId: '21', fence: yes };
   for (const mode of ['shared', 'dedicated']) {
     const source = accounts.modeSnapshot('100');
@@ -142,6 +243,10 @@ test('late creation evidence stays in the revoked operator archive through a mod
     finally { await change.close(); }
   }
   const clean = topics.snapshot('100');
+  assert.equal(topics.selected(clean), undefined);
+  assert.equal(clean.files, undefined);
+  assert.equal(clean.typing, undefined);
+  assert.equal(clean.cleanup, undefined);
   assert.equal(clean.accessRevision, unpaired.accessRevision);
   assert.equal(clean.operator?.chatId, '21');
   assert.deepEqual(clean.links, []);
@@ -702,6 +807,7 @@ test('pending creation blocks rotation until deliberate recovery; no evidence or
 test('rotation requires all assignments disconnected; reconnect keeps dormant links but never inherits the old mailbox', async t => {
   const { connect, accounts, topics, mailbox, other, root } = await fixture(t);
   const rotate = () => other.importToken('100:rotated', { replaceBotId: '100' });
+  await topics.configure(topics.snapshot('100'), undefined, 'cleanup', true, yes);
   const first = await connect(a, 42);
   await assert.rejects(rotate(), /Disconnect/);
   const sibling = await connect(b, 43);
@@ -718,6 +824,7 @@ test('rotation requires all assignments disconnected; reconnect keeps dormant li
   const fresh = topics.snapshot('100');
   assert.equal(JSON.parse(readFileSync(join(root, 'account-100'), 'utf8')).avatarSetupPending, undefined);
   assert.notEqual(fresh.generation, paused.generation);
+  assert.equal(fresh.cleanup, undefined);
   assert.deepEqual(fresh.operator, before.operator);
   assert.equal(fresh.links.length, 2);
   assert.throws(() => accounts.sharedClient('100', paused.generation, yes));
@@ -742,6 +849,8 @@ test('rotation requires all assignments disconnected; reconnect keeps dormant li
 
 test('verified replacement fences the receiver, keeps exact saved topics and resumes from installed credential', async t => {
   const { dir, root, accounts, other, topics, connect, mailbox, target } = await fixture(t);
+  for (const setting of ['typing', 'files', 'cleanup', 'startup'] as const)
+    await topics.configure(topics.snapshot('100'), undefined, setting, true, yes);
   const owners = ['active', 'paused', 'offline'].map(id => saved(dir, id));
   const first = await connect(owners[0], 41);
   const second = await connect(owners[1], 42);
@@ -797,14 +906,20 @@ test('verified replacement fences the receiver, keeps exact saved topics and res
   assert.notEqual(fresh.generation, before.generation);
   assert.equal(fresh.registrationId, before.registrationId);
   assert.deepEqual(fresh.operator, before.operator);
+  assert.deepEqual(fresh.typing, before.typing);
+  assert.deepEqual(fresh.files, before.files);
+  assert.equal(fresh.cleanup, undefined);
+  assert.equal(topics.selected(fresh), undefined);
   for (const [i, owner] of owners.entries()) {
     const current = topics.forSession(owner.session)!;
     assert.equal(current.topicId, 41 + i);
     assert.notEqual(current.assignmentId, before.links[i].assignment?.assignmentId);
     assert.equal(topics.current(current).paused, i === 1);
     assert.equal(topics.current(current).writesEnabled, i !== 1);
-    assert.equal(topics.current(current).uploadsEnabled, false);
-    assert.equal(topics.current(current).typingEnabled, false);
+    assert.equal(fresh.links[i].assignment!.uploadsEnabled, false);
+    assert.equal(fresh.links[i].assignment!.typingEnabled, false);
+    assert.equal(topics.current(current).uploadsEnabled, true);
+    assert.equal(topics.current(current).typingEnabled, true);
     assert.equal(mailbox.count(mailboxScope(fresh, fresh.links[i])), 0);
   }
   assert.throws(() => topics.current(paused));

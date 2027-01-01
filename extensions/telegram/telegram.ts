@@ -164,7 +164,7 @@ async function download(response: Response, expected: number | undefined, signal
   return { bytes: bytes.subarray(0, size) };
 }
 
-type Method = "createForumTopic" | "editForumTopic" | "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
+type Method = "deleteForumTopic" | "createForumTopic" | "editForumTopic" | "answerCallbackQuery" | "sendChatAction" | "getFile" | "sendPhoto" | "getMe" | "getWebhookInfo" | "getUpdates" | "setMySettings" | "getManagedBotToken" |
   "sendRichMessage" | "sendDocument" | "editMessageReplyMarkup" | "setMessageReaction" | "getChat" | "getChatMemberCount" | "getChatMember" | "getChatAdministrators" | "getMyDescription" | "getMyShortDescription" | "getUserProfilePhotos" | "setMyProfilePhoto";
 export type TelegramUpload = { bytes: Buffer; fileName: string; presentation: "document" | "photo" };
 export function validateTelegramUpload(body: string, { bytes, presentation, fileName }: TelegramUpload): string {
@@ -460,6 +460,12 @@ export class TelegramClient {
     const topic = object(await this.#call("createForumTopic", { chat_id: Number(chatId), name, icon_color: iconColor }, signal));
     if (topic.name !== name || topic.icon_color !== iconColor) invalid();
     return integer(topic.message_thread_id, 2);
+  }
+
+  async deleteForumTopic(chatId: string, topicId: number, signal?: AbortSignal): Promise<void> {
+    if (!/^[1-9]\d*$/.test(chatId) || Number(chatId) >= 2 ** 52 || !Number.isSafeInteger(topicId) || topicId <= 1)
+      throw new TelegramError("invalid_request", true);
+    if (await this.#call("deleteForumTopic", { chat_id: Number(chatId), message_thread_id: topicId }, signal) !== true) invalid();
   }
 
   async editForumTopic(chatId: string, topicId: number, name: string, signal?: AbortSignal): Promise<void> {

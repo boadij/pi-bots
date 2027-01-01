@@ -5,7 +5,7 @@ import { discordFiles, discordReference } from "../discord/model.ts";
 import { CONFIG_DIR_NAME, getAgentDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type, type Static } from "typebox";
 import { sameReplyRequest } from "./inbox.ts";
-import { digest, safeFileName, isTelegramRecord, isDiscordRecord, isSlackRecord, type GitHubState, type ProviderId, type ProviderReply } from "./model.ts";
+import { ConfigError, digest, safeFileName, isTelegramRecord, isDiscordRecord, isSlackRecord, type GitHubState, type ProviderId, type ProviderReply } from "./model.ts";
 import { authorizedSlackIntent, isSlackFileId, slackFiles, slackReference, validSlackReply,
   type SlackFileTarget, type SlackMessageTarget, type SlackReply } from "../slack/model.ts";
 import { telegramReference } from "../telegram/model.ts";
@@ -56,7 +56,7 @@ export class WritePreparationError extends Error {
   }
 }
 
-export async function prepareLocalFile(b: SessionRuntime, ctx: ExtensionContext, cwd: string, input: string, max: number) {
+export async function prepareLocalFile(b: SessionRuntime, ctx: ExtensionContext, cwd: string, input: string, max: number, beforeRead?: () => void) {
   let path: string;
   try { path = resolveUploadPath(input, cwd); }
   catch { throw new WritePreparationError("attachment_rejected"); }
@@ -82,7 +82,7 @@ export async function prepareLocalFile(b: SessionRuntime, ctx: ExtensionContext,
     if (directory) excluded.push(resolve(directory));
     if (parent) excluded.push(resolve(parent), dirname(resolve(parent)));
   }
-  const bytes = await readLocalUpload(path, excluded, max).catch(() => { throw new WritePreparationError("attachment_rejected"); });
+  const bytes = await readLocalUpload(path, excluded, max, beforeRead).catch(() => { throw new WritePreparationError("attachment_rejected"); });
   return { bytes, fileName: safeFileName(path) };
 }
 
@@ -227,7 +227,13 @@ export function replyTransaction(coordinator: SessionCoordinator, ctx: Extension
       try { assertLive(); }
       catch (error) { return withoutFingerprint(failure(error)); }
     }
-    if (!await b.coordinator.commit(b, { ...state, replies: { ...state.replies, [intent.id]: intent } })) return failed("storage_failed");
+    const fence = intent.provider === "telegram" && artifact && state.telegram?.config.privateTopicId ? () => {
+      try { assertLive(); } catch { throw new ConfigError("Shared upload authority changed."); }
+    } : undefined;
+    if (!await b.coordinator.commit(b, { ...state, replies: { ...state.replies, [intent.id]: intent } }, fence)) {
+      if (fence && !b.blocked) return withoutFingerprint("authority_changed");
+      return failed("storage_failed");
+    }
   });
   async function submit<T>(b: SessionRuntime, intent: Exclude<ProviderReply, { status: "published" }>, sameSession: () => boolean,
     check: () => void | Promise<void>, send: () => Promise<T>, classify: (error: unknown, submitting: boolean) => SubmissionFailure | Promise<SubmissionFailure>,

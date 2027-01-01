@@ -591,12 +591,19 @@ export class TelegramAccounts {
       // they never rebind existing mailbox cursors to a new credential generation.
       if (account.needsAttention) account.generation = current.generation;
       else {
-        const { links, attempts } = this.topics.registration(botId, current.registrationId);
+        const state = this.topics.registration(botId, current.registrationId);
+        const { links, attempts } = state;
         if (links.some(link => link.assignment)) {
           throw new TelegramOwnershipError('Disconnect every shared session, including paused sessions, before replacing this token.');
         }
         if (attempts.some(attempt => attempt.status === 'pending')) {
           throw new TelegramOwnershipError('Recover or explicitly abandon pending topic creation before replacing this token.');
+        }
+        // The idle import path has no rotation journal. Revoke destructive
+        // automation before publishing the new credential, never afterwards.
+        if (state.cleanup) {
+          delete state.cleanup;
+          this.#store.write('topics-' + botId, state, true);
         }
       }
       account.registrationId = current.registrationId;

@@ -175,7 +175,14 @@ export class TopicOutput {
   async #run<T>(kind: Kind, submit: (client: TelegramClient, fence: () => boolean) => Promise<T>,
     signal?: AbortSignal, activityCurrent?: () => boolean) {
     let open = true;
+    const capability = kind === 'upload' ? 'files' : kind === 'typing' ? 'typing' : undefined;
+    const grant = () => {
+      try { return capability && this.#accounts.topics.consent(this.#scope, capability); }
+      catch { return; }
+    };
+    const revision = grant();
     const fence = () => open && !signal?.aborted && this.fence(kind) &&
+      (!capability || (!!revision && revision === grant())) &&
       (kind !== 'typing' || activityCurrent?.() === true);
     const { botId, generation } = this.#scope;
     let submitted = false;

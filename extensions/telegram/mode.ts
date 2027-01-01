@@ -58,7 +58,11 @@ function checkSource(source: Source, options: Omit<TelegramModeOptions, 'fence'>
   requireMode(active.length <= 1 && (!active.length || mode === 'shared'),
     'Disconnect the other linked sessions, including paused sessions, before changing mode.');
   const owner = reservation ?? active[0];
-  if (reservation) ownerOf(reservation);
+  if (reservation) {
+    ownerOf(reservation);
+    requireMode(!topics?.links.some(l => l.sessionId === reservation.sessionId && l.deletion),
+      'Disconnect the dedicated owner before returning to Shared. Create a distinct replacement from its saved session.');
+  }
   requireMode(owner ? session && session.sessionId === owner.sessionId && session.sessionFile === owner.sessionFile &&
     !!session.sessionFile : !session, 'Only the current saved Telegram owner can change mode. Check Sessions.');
   if (active.length) {
@@ -116,7 +120,7 @@ export function modeTarget({ source, pending, commit }: ModeJournal) {
     const topics = topicState(structuredClone(pending.prepared!));
     if (session && assignmentId) {
       const link = topics.links.find(l => l.sessionId === session.sessionId && l.sessionFile === session.sessionFile);
-      requireMode(link && !link.assignment, 'Finish creating or recovering the private topic first.');
+      requireMode(link && !link.deletion && !link.assignment, 'Finish creating or recovering the private topic first.');
       const attempt = topics.attempts.find(a => a.attemptId === link.attemptId)!;
       delete attempt.provisional;
       link.assignment = { assignmentId, revision, since, paused, writesEnabled, uploadsEnabled: false, typingEnabled: false };
@@ -126,6 +130,9 @@ export function modeTarget({ source, pending, commit }: ModeJournal) {
       conversion: { registrationId: topics.registrationId, dormant: fingerprint(configuration!) } };
   }
   const topics = topicState(structuredClone(source.topics!));
+  delete topics.files;
+  delete topics.typing;
+  delete topics.cleanup;
   const link = topics.links.find(l => l.assignment);
   if (link?.assignment) {
     if (commit.writesEnabled !== undefined) link.writesBlocked = link.assignment.writesEnabled ? undefined : true;

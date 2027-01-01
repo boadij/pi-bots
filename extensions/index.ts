@@ -7,7 +7,7 @@ import { captureWrite, publishGitHub } from "./github/runtime.ts";
 import { validSlackButtons } from "./slack/model.ts";
 import { validDiscordButtons } from "./discord/model.ts";
 import { validTelegramButtons } from "./telegram/model.ts";
-import { observeTelegramMove, telegramNameChanged, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
+import { refreshTopicPolicy, observeTelegramMove, telegramNameChanged, reconcileTelegramActivity, telegramWrite, publishTelegram } from "./telegram/runtime.ts";
 import { destinationProvider, sendParameters, sendOutput, replyTransaction } from "./core/publication.ts";
 import { githubMessageType, telegramMessageType, discordMessageType, slackMessageType, isPassiveDelivery, matchesStartup, deliver } from "./core/delivery.ts";
 import { configMessageType, renderGithubMessage, renderDiscordMessage, renderSlackMessage, renderConfigurationNotice, renderTelegramMessage, configurationNotice } from "./presentation.ts";
@@ -44,6 +44,9 @@ export function registerBot(pi: ExtensionAPI, agentDir: () => string, createGith
       const current = coordinator.current;
       if (provider === "telegram" && current?.fresh && current.ctx.sessionManager === ctx.sessionManager) {
         try { await coordinator.promoteTopic(current); } catch { return reject("not_authorized"); }
+      }
+      if (provider === "telegram" && current?.topicAuthority) {
+        try { await refreshTopicPolicy(current); } catch { return reject("not_authorized"); }
       }
       const telegram = provider === "telegram" ? telegramWrite(coordinator, ctx, cancellation) : undefined;
       const authority = provider === "github" ? captureWrite(coordinator, ctx, cancellation) : undefined;

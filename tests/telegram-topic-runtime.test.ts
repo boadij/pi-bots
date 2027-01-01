@@ -21,7 +21,7 @@ import { Inbox } from "../extensions/core/inbox.ts";
 import { replyTransaction } from "../extensions/core/publication.ts";
 import { SessionCoordinator, type SessionRuntime } from "../extensions/core/session.ts";
 import {
-  telegramError, telegramFeedback, startTelegram, reconcileTelegramActivity, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
+  deleteTelegramTopic, refreshTopicPolicy, telegramError, telegramFeedback, startTelegram, reconcileTelegramActivity, observeTelegramMove, watchTelegramBinding, disconnectTelegramSession, reconcileRemovedTelegram, removeTelegram, revokeTelegramAccess, detachRemovedTelegram, telegramProfileActions, inspectTelegramStatus, replaceTelegramTopic, disconnectLocalTelegramTopic, connectTelegramTopic, disconnectTelegramTopic, editTelegramTopic, publishTelegram, setupTelegramTopic, settleTelegram, telegramWrite,
 } from "../extensions/telegram/runtime.ts";
 
 function deferred<T>() {
@@ -338,7 +338,7 @@ async function readyOutput(t: TestContext) {
   return fixture;
 }
 
-test("shared typing settings persist only on the exact assignment and disable without confirmation", async t => {
+test("shared typing settings reproject the active owner and persist across pause", async t => {
   const { b, coordinator, topics, scope } = await readyOutput(t);
   const notices: string[] = [];
   Object.assign(b.ctx.ui ??= {} as typeof b.ctx.ui, { notify: (message: string) => notices.push(message) });
@@ -347,7 +347,7 @@ test("shared typing settings persist only on the exact assignment and disable wi
   const binding = () => b.state!.telegram!;
   const current = () => topics.current(coordinator.topicScope(b));
   assert.equal(typingScopeLabel(binding().config, true), "Off");
-  await settings("710", "typing", "enable");
+  await settings("710", "policy", "typing", "on");
   assert.deepEqual(notices, []);
   assert.equal(current().typingEnabled, true);
   assert.equal(typingScopeLabel(binding().config, true), "Entire session");
@@ -364,14 +364,18 @@ test("shared typing settings persist only on the exact assignment and disable wi
   assert.equal(typingScopeLabel(binding().config, false), "Inactive");
   assert.equal(current().writesEnabled, false);
   await assert.rejects(editTelegramTopic(b, scope, { typingEnabled: false }, b.life.signal));
-  await settings("710", "typing");
+  await settings("710", "policy", "typing", "off");
   assert.deepEqual(notices, []);
   assert.equal(current().typingEnabled, false);
   assert.equal(binding().config.activityChatId, undefined);
   assert.equal(current().writesEnabled, false);
 });
 
-test("Shared activity serializes each topic independently through cancellation and sibling flood cooldown", async t => {
+test("Shared activity serializes each topic independently through cancellation and sibling flood cooldown", { timeout: 30_000 }, async t => {
+  const progress = new EventEmitter();
+  const observed = async (check: () => boolean) => {
+    while (!check()) await once(progress, "change");
+  };
   const calls: { topic: number; signal: AbortSignal }[] = [];
   const firstPulse = deferred<Response>();
   const ok = () => Response.json({ ok: true, result: true });
@@ -380,6 +384,7 @@ test("Shared activity serializes each topic independently through cancellation a
       const body = JSON.parse(String(init.body));
       assert.deepEqual(body, { chat_id: 42, message_thread_id: body.message_thread_id, action: "typing" });
       calls.push({ topic: body.message_thread_id, signal: init.signal! });
+      progress.emit("change");
       if (body.message_thread_id === 101 && calls.filter(call => call.topic === 101).length === 1) return firstPulse.promise;
       if (body.message_thread_id === 102 && calls.filter(call => call.topic === 102).length === 2) {
         return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 7 } }, { status: 429 });
@@ -422,15 +427,9 @@ test("Shared activity serializes each topic independently through cancellation a
         signal.removeEventListener("abort", cancel);
         resolve();
       } });
+      progress.emit("change");
     });
   });
-  const observed = async (check: () => boolean) => {
-    for (let turn = 0; turn < 2_000; turn++) {
-      if (check()) return;
-      await new Promise<void>(resolve => setImmediate(resolve));
-    }
-    assert.fail("Expected activity transition was not observed");
-  };
   const scheduled = (count: number) => observed(() => timersPending.length >= count);
   const advance = (ms: number) => {
     now += ms;
@@ -438,7 +437,7 @@ test("Shared activity serializes each topic independently through cancellation a
   };
   for (const runtime of [b, sibling]) {
     runtime.working = true;
-    runtime.coordinator.reconcile = async () => {};
+    runtime.coordinator.reconcile = async () => { progress.emit("change"); };
     runtime.coordinator.status = () => {};
     runtime.coordinator.schedulePump = () => {};
     startTelegram(runtime);
@@ -463,7 +462,7 @@ test("Shared activity serializes each topic independently through cancellation a
     assert.ok(calls.find(call => call.topic === 101)?.signal.aborted);
     verifyTypingStatus();
     let typing: string | undefined;
-    const choices = ["710"];
+    const choices = ["710", "session"];
     Object.assign(b.ctx.ui ??= {} as typeof b.ctx.ui, { notify: (message: string) => assert.fail(message) });
     await telegramSettings(async (_ctx, _signal, _title, rows) => {
       typing ??= rows.find(row => row.id === "typing")?.value;
@@ -501,16 +500,103 @@ test("Shared activity serializes each topic independently through cancellation a
     await observed(() => !!sibling.telegram.run?.ready);
     assert.equal(sibling.telegram.activity, undefined);
     const staleTask = b.telegram.run!.typingTask;
-    await topics.update(coordinator.topicScope(b), { typingEnabled: false }, () => true);
+    // Miss both hints: the effective boolean returns to true, but the
+    // previously scheduled pulse must not survive consent revocation.
+    for (const enabled of [false, true])
+      await topics.configure(topics.snapshot("710"), undefined, "typing", enabled, () => true);
     advance(4000);
     await staleTask;
     assert.equal(b.telegram.activity, undefined);
     assert.equal(calls.length, 5, "a stale opt-in projection cannot dispatch");
+    await topics.configure(topics.snapshot("710"), undefined, "files", true, () => true);
+    await Promise.all([refreshTopicPolicy(b), refreshTopicPolicy(sibling)]);
+    assert.equal(b.state!.telegram!.config.uploadsEnabled, true);
+    assert.equal(sibling.state!.telegram!.config.uploadsEnabled, true);
+    assert.equal(sibling.state!.telegram!.config.writesEnabled, false);
+    assert.ok(b.telegram.activity);
+    assert.equal(sibling.telegram.activity, undefined);
   } finally {
     firstPulse.resolve(ok());
     await Promise.all([settleTelegram(b), settleTelegram(sibling)]);
     await sibling.writer?.close();
   }
+});
+
+test("Shared file consent is pinned before asynchronous file preparation, including off/on", async t => {
+  const { b, coordinator, topics } = await readyOutput(t);
+  const grant = (enabled: boolean) => topics.configure(topics.snapshot("710"), undefined, "files", enabled, () => true);
+  await grant(true);
+  await refreshTopicPolicy(b);
+  const path = mkdtempSync(join(tmpdir(), "shared-upload-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  const file = join(path, "example.txt");
+  writeFileSync(file, "example");
+  const started = deferred<void>();
+  const resume = deferred<void>();
+  const realpath = fs.promises.realpath;
+  const mock = t.mock.method(fs.promises, "realpath", async (input: string) => {
+    if (input === file) { started.resolve(); await resume.promise; }
+    return realpath(input);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  const result = publishTelegram(telegramWrite(coordinator, b.ctx)!, "file",
+    { destination: "telegram:710:42:101", body: "Example" }, replyTransaction(coordinator, b.ctx, "file", "telegram"), { path: file });
+  await started.promise;
+  await grant(false);
+  await grant(true);
+  resume.resolve();
+  assert.deepEqual((await result).structuredContent, { status: "failed", reason: "authority_changed" });
+  assert.equal(b.state!.replies.file, undefined);
+});
+
+for (const waiting of [false, true]) test("owner disconnect commits locally before cleanup; waiting=" + waiting, async t => {
+  const { b, topics, coordinator, scope, dir } = await linkedSession(t, () => assert.fail());
+  const notices: string[] = [];
+  Object.assign(b.ctx, { ui: { notify: (message: string) => notices.push(message) } });
+  assert.ok(await disconnectTelegramTopic(b, scope, b.life.signal));
+  await topics.configure(topics.snapshot("711"), undefined, "cleanup", true, () => true);
+  const target = topics.snapshot("711");
+  const transition = { session: { sessionId: b.id, sessionFile: b.file! }, fence: () => true };
+  const link = await topics.prepare(target, transition, "Work", { async verify() {}, async create() { return { topicId: 102 }; } });
+  const next = await topics.activate(target, transition, link);
+  await coordinator.projectTopic(b, next);
+  if (waiting) {
+    const current = topics.snapshot("711");
+    const box = new TelegramMailbox(dir);
+    box.stage(mailboxScope(current, current.links[0]), { update_id: 1, message: { message_id: 20,
+      chat: { id: 42, type: "private" }, from: { id: 42, is_bot: false }, is_topic_message: true,
+      message_thread_id: 102, text: "waiting" } }, () => true);
+  }
+  const remove = t.mock.method(TelegramClient.prototype, "deleteForumTopic", async () => {
+    assert.equal(b.state!.telegram, undefined);
+    assert.equal(topics.snapshot("711").links[0].assignment, undefined);
+    assert.equal(topics.snapshot("711").links[0].deletion?.status, "intent");
+  });
+  assert.ok(await disconnectTelegramTopic(b, next, b.life.signal, link.cleanup));
+  assert.equal(remove.mock.callCount(), waiting ? 0 : 1);
+  assert.equal(topics.snapshot("711").links[0].deletion?.status, waiting ? undefined : "deleted");
+  if (waiting) assert.match(notices.join(" "), /preserved/);
+});
+
+for (const outcome of ["rejected", "uncertain", "deleted"] as const) test("dormant topic deletion: " + outcome, async t => {
+  const { b, topics, scope, dir } = await linkedSession(t, () => assert.fail());
+  await topics.disconnect(scope, () => true, true);
+  const target = topics.snapshot("710");
+  const request = t.mock.method(TelegramClient.prototype, "deleteForumTopic", async (chat: string, topic: number) => {
+    assert.equal(chat, "42");
+    assert.equal(topic, 101);
+    assert.equal(topics.snapshot("710").links[0].deletion?.status, "intent");
+    if (outcome === "rejected") throw new TelegramError("rate_limited", true, 37);
+    if (outcome === "uncertain") throw new TelegramError("invalid_response");
+  });
+  const remove = () => deleteTelegramTopic(b, target, target.links[0], b.life.signal);
+  if (outcome === "deleted") await remove();
+  else await assert.rejects(remove());
+  assert.equal(topics.snapshot("710").links[0].deletion?.status, outcome);
+  if (outcome === "rejected") assert.throws(() => new TopicBudget(dir, "710").check());
+  await assert.rejects(topics.beginDelete(target, target.links[0], () => true));
+  assert.equal(request.mock.callCount(), 1);
 });
 
 test("shared publication distinguishes preflight, local cooldown and native outcomes without retry", { timeout: 15000 }, async t => {

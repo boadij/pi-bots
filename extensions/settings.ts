@@ -1,6 +1,6 @@
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import { DynamicBorder, getSelectListTheme, getSettingsListTheme, type ExtensionContext, type KeybindingsManager, type Theme } from "@earendil-works/pi-coding-agent";
-import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, renderFakeCursor, visibleWidth, type Component, type SettingItem } from "@earendil-works/pi-tui";
+import { CURSOR_MARKER, Container, Input, SelectList, SettingsList, Text, decodePrintableKey, getKeybindings, renderFakeCursor, truncateToWidth, visibleWidth, type Component, type SettingItem } from "@earendil-works/pi-tui";
 import { parseConversationRoot } from "./github/github.ts";
 import { RECEIPT_PREFIX, SOURCE_KINDS, type BotConfig, type GlobalSettings } from "./github/model.ts";
 
@@ -56,17 +56,32 @@ function botValues({ botDirty: _bot, globalDirty: _global, defaults: _defaults, 
   return structuredClone(values);
 }
 
+type ActionPages = { review: boolean; selected?: string };
+
 // Close the current component before starting async work or opening another view.
 async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string,
   build: (theme: Theme, finish: (value?: T) => void, rows: number, keys: KeybindingsManager) => Component,
+  pages?: ActionPages,
 ): Promise<T | undefined> {
   signal.throwIfAborted();
   let detach: (() => void) | undefined;
   try {
     const result = await ctx.ui.custom<T | undefined>((tui, theme, keys, done) => {
       let closed = false;
+      let offset = 0;
+      let remaining = 0;
+      let step = 1;
+      let previousWidth = 0;
+      let painted = false;
+      let clipped = false;
       const finish = (value?: T) => {
         if (closed) return;
+        // SettingsList resolves native confirm bindings, Space and mouse clicks.
+        // Gate the resulting action, not a subset of terminal key encodings.
+        if (value !== undefined && pages?.review) {
+          if (!painted || value !== pages.selected || step !== Math.max(1, tui.terminal.rows - 2)) return;
+          if (remaining) { offset += step; return; }
+        }
         closed = true;
         detach?.();
         done(value);
@@ -75,19 +90,67 @@ async function view<T>(ctx: ExtensionContext, signal: AbortSignal, title: string
       detach = () => signal.removeEventListener("abort", abort);
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
-      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - 14)), keys);
+      const component = build(theme, finish, Math.max(1, Math.min(10, tui.terminal.rows - (pages ? 9 : 14))), keys);
       const frame = new Container();
       frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
       frame.addChild(component);
       frame.addChild(new DynamicBorder(line => theme.fg("border", line)));
+      const cursor = pages && getSettingsListTheme().cursor;
       return {
         capturesViewportInput: component.capturesViewportInput,
-        render: width => frame.render(width),
-        invalidate: () => frame.invalidate(),
-        handleMouse: event => !closed && !signal.aborted ? frame.handleMouse(event) : undefined,
+        render: width => {
+          const previousSelection = pages?.selected;
+          if (pages) pages.selected = undefined;
+          const lines = frame.render(width);
+          if (!pages) return lines;
+          const height = tui.terminal.rows;
+          if (previousSelection !== pages.selected || previousWidth !== width || step !== height - 2) offset = 0;
+          previousWidth = width;
+          step = Math.max(1, height - 2);
+          painted = true;
+          clipped = lines.length > height;
+          if (!clipped) {
+            offset = remaining = 0;
+            return lines;
+          }
+          // Keep the native list (including search and selection) intact.
+          // Center the selected row when shrinking, and pin it on detail pages.
+          const focus = lines.findIndex(line => line.startsWith(cursor!));
+          const start = Math.min(lines.length - height, Math.max(0, focus - Math.floor(step / 2)));
+          const body = lines.slice(start);
+          if (body.length <= height) {
+            offset = remaining = 0;
+            return body;
+          }
+          const page = offset && focus >= 0 ? [lines[focus], ...body.slice(offset + 1, offset + step + 1)] :
+            body.slice(offset, offset + step + 1);
+          remaining = Math.max(0, body.length - offset - step - 1);
+          const hint = remaining ? "PgDn more · PgUp back" : "PgUp back · Enter select";
+          return [...page, theme.fg("dim", truncateToWidth(hint, width))];
+        },
+        invalidate: () => { painted = false; frame.invalidate(); },
+        handleMouse: event => {
+          if (closed || signal.aborted || clipped) return;
+          const result = frame.handleMouse(event);
+          if (result?.handled && !closed) {
+            painted = false;
+            offset = 0;
+            return { ...result, render: true };
+          }
+          return result;
+        },
         handleInput: data => {
           if (closed || signal.aborted) return;
-          component.handleInput?.(data);
+          const kb = getKeybindings();
+          if (remaining && kb.matches(data, "tui.select.pageDown")) {
+            if (painted) offset += step;
+          } else if (offset && kb.matches(data, "tui.select.pageUp")) offset = Math.max(0, offset - step);
+          else {
+            const previous = offset;
+            component.handleInput?.(data);
+            if (previous === offset && painted) offset = 0;
+          }
+          painted = false;
           tui.requestRender();
         },
         get focused() { return "focused" in component && component.focused === true; },
@@ -139,21 +202,23 @@ export async function waitForPairing(ctx: ExtensionContext, parent: AbortSignal,
   }
 }
 
-export type SettingsRow = { id: string; label: string; value?: string; description?: string };
+export type SettingsRow = { id: string; label: string; value?: string; description?: string; review?: boolean };
 // Native SettingsList reserves a fixed label column. Keep values inline and
 // expose the complete selected row if it does not fit the current width.
-function actionList(items: SettingItem[], height: number, close: () => void) {
+function actionList(items: SettingItem[], height: number, close: () => void, pages?: ActionPages, choose?: (id: string) => void) {
   let width = Infinity;
   const list = new SettingsList(items.map(item => {
     const label = display(item.label + (item.currentValue ? " · " + item.currentValue : ""));
     return {
       ...item, label, currentValue: "",
       get description() {
+        // Native SettingsList requests a description only for the selected item.
+        if (pages) pages.selected = item.id;
         return [visibleWidth(label) > width - 2 ? label : undefined, item.description && display(item.description)]
           .filter(Boolean).join("\n") || undefined;
       },
     };
-  }), height, getSettingsListTheme(), () => {}, close, { enableSearch: true });
+  }), height, getSettingsListTheme(), choose ?? (() => {}), close, { enableSearch: true });
   const render = list.render.bind(list);
   return Object.assign(list, { render(columns: number) { width = columns; return render(columns); } });
 }
@@ -161,14 +226,17 @@ function actionList(items: SettingItem[], height: number, close: () => void) {
 // Use the same native list for immediate operations and draft submenus.
 export async function selectSettingsAction(ctx: ExtensionContext, signal: AbortSignal, title: string, rows: readonly SettingsRow[], selected?: string): Promise<string | undefined> {
   if (!rows.length) return undefined;
+  const pages = { review: rows.some(row => row.review) };
   return view<string>(ctx, signal, title, (theme, finish, height) => {
     const list = actionList(rows.map(row => ({
       id: row.id, label: display(row.label), currentValue: display(row.value ?? ""), description: row.description,
-      submenu: () => { finish(row.id); return new Container(); },
-    })), height, () => finish());
+      // A one-value action dispatches through native onChange without opening
+      // an empty submenu when review advances a page instead of finishing.
+      values: [""],
+    })), height, () => finish(), pages, finish);
     if (selected) list.selectItem(selected);
     return panel(theme, display(title), list, "");
-  });
+  }, pages);
 }
 
 export function promptText(ctx: ExtensionContext, signal: AbortSignal, title: string, value: string, submit = "Accept") {

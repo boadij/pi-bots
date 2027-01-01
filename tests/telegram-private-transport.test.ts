@@ -33,6 +33,15 @@ function fixture(response: unknown, calls: unknown[] = []) {
 }
 const ambiguous = { kind: "invalid_response", definitive: false };
 
+test("delete only the exact private topic, accepting only literal true", async () => {
+  const calls: unknown[] = [];
+  for (const chatId of ["-42", "0", "042", "4503599627370496"]) await assert.rejects(fixture(true, calls).deleteForumTopic(chatId, 101));
+  for (const topic of [0, 1, 1.5, Number.MAX_SAFE_INTEGER + 1]) await assert.rejects(fixture(true, calls).deleteForumTopic("42", topic));
+  await fixture(true, calls).deleteForumTopic("42", 101);
+  assert.deepEqual(calls, [["deleteForumTopic", { chat_id: 42, message_thread_id: 101 }]]);
+  await assert.rejects(fixture("true").deleteForumTopic("42", 101), ambiguous);
+});
+
 test("private topic edits distinguish operator, bot echo and incomplete actor evidence", () => {
   for (const from of [human, bot, { id: human.id, first_name: human.first_name }, undefined]) {
     const update = decodeTelegramUpdate({ update_id: 29, message: { ...message, from, forum_topic_edited: { name: "New" } } });

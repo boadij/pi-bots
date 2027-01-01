@@ -29,6 +29,7 @@ Records 0033–0038 consolidate the effective decisions from 0001–0032 as of t
 | [0051: Local Telegram bot removal](0051-local-telegram-bot-removal.md) | How can a profile revoke all assignments without erasing history or requiring a working token? |
 | [0052: Telegram session administration](0052-telegram-session-administration.md) | How does a profile disconnect an exact assignment without acting as its owner? |
 | [0053: Telegram shared operator revocation](0053-telegram-operator-revocation.md) | How does a profile replace the operator without reviving old access or losing the registration? |
+| [0055: Shared Telegram lifecycle](0055-shared-telegram-lifecycle.md) | How can a paired bot connect fresh sessions, authorize capabilities and retire topics without transferring authority? |
 | [0054: Telegram shared topic typing](0054-telegram-shared-topic-typing.md) | How can operators opt in to session activity for one exact topic without starving sibling indicators? |
 
 <a name="superseded"></a>
