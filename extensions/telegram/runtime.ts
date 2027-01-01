@@ -1471,11 +1471,12 @@ function topicCreationFailure(error: unknown, submitted: boolean, username?: str
 }
 
 export function connectTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, signal: AbortSignal, source?: TopicScope,
-  permissions?: { automatic?: import("./topics.ts").TopicTransition["automatic"]; readOnly?: boolean; expectedWrites?: boolean; allowHistory?: boolean }) {
+  permissions?: { automatic?: import("./topics.ts").TopicTransition["automatic"]; resume?: import("./topics.ts").TopicTransition["resume"]; readOnly?: boolean; expectedWrites?: boolean; allowHistory?: boolean }, predecessor?: TopicLink) {
   const accounts = b.coordinator.registry();
   const { botId, generation } = snapshot;
   const transport = topicProvisioner(b, botId, signal, fence => accounts.sharedClient(botId, generation, fence));
-  return b.coordinator.connectTopic(b, snapshot, undefined, transport, signal, source, undefined, permissions);
+  return b.coordinator.connectTopic(b, snapshot, predecessor && !predecessor.managed ? predecessor.title : undefined,
+    transport, signal, source, predecessor && { old: predecessor }, permissions);
 }
 
 export function replaceTelegramTopic(b: SessionRuntime, snapshot: TopicSnapshot, old: TopicLink, signal: AbortSignal,
@@ -1572,7 +1573,7 @@ export function reconcileTelegramName(b: SessionRuntime) {
 type TopicChanges = Partial<Pick<TopicAssignment, "paused" | "writesEnabled" | "uploadsEnabled" | "typingEnabled">>;
 
 export async function deleteTelegramTopic(b: SessionRuntime, target: TopicSnapshot, link: TopicLink, signal: AbortSignal,
-  current = () => b.coordinator.bound(b) && !b.blocked) {
+  current = () => b.coordinator.bound(b) && !b.blocked, savedQuit = false) {
   const accounts = b.coordinator.registry();
   const { topics } = accounts;
   const budget = new TopicBudget(b.coordinator.agentDir(), target.botId);
@@ -1587,7 +1588,7 @@ export async function deleteTelegramTopic(b: SessionRuntime, target: TopicSnapsh
     });
     await verifyTopicClient(client, target.botId, signal);
     await budget.reserve("send", fence, signal);
-    intent = await topics.beginDelete(target, link, fence);
+    intent = await topics.beginDelete(target, link, fence, savedQuit);
     if (!fence()) throw new TelegramError("conflict", true);
     submitted = true;
     await client.deleteForumTopic(target.operator!.chatId, link.topicId, signal);
@@ -1598,6 +1599,16 @@ export async function deleteTelegramTopic(b: SessionRuntime, target: TopicSnapsh
     throw error;
   }
   await topics.finishDelete(target, intent, "deleted");
+}
+
+export function topicCleanupSettled(b: SessionRuntime, state: ProviderState, savedQuit = false) {
+  return b.writer?.fence() && !b.working && !b.stopFailures?.size &&
+    Object.values(state.messages).every(m => {
+      if (m.status !== "delivered" && m.status !== "discarded") return false;
+      if (!m.feedback || (!savedQuit && !isTelegramRecord(m))) return true;
+      return "eyes" in m.feedback ? m.feedback.eyes.status === "applied" && (!m.feedback.label || m.feedback.label.status === "applied")
+        : m.feedback.status === "applied";
+    }) && Object.values(state.replies).every(r => r.status === "published" || r.status === "failed");
 }
 
 async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes: TopicChanges | undefined, signal: AbortSignal, cleanup?: string) {
@@ -1619,10 +1630,7 @@ async function changeTelegramTopic(b: SessionRuntime, scope: TopicScope, changes
           current() && (typingEnabled !== true || !topics.current(scope).provisional));
         await coordinator.projectTopic(b, next);
       } else {
-        const settled = b.writer?.fence() && !b.working && !b.stopFailures?.size &&
-          Object.values(state.messages).every(m => (m.status === "delivered" || m.status === "discarded") &&
-            (!isTelegramRecord(m) || !m.feedback || m.feedback.status === "applied")) &&
-          Object.values(state.replies).every(r => r.status === "published" || r.status === "failed");
+        const settled = topicCleanupSettled(b, state);
         candidate = await topics.disconnect(scope, current, false, settled ? cleanup : undefined);
         if (!await coordinator.commit(b, { ...state, telegram: undefined })) return false;
       }

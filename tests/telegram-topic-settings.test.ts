@@ -207,6 +207,30 @@ test("Sessions keep duplicate long titles identifiable through rapid navigation 
   }), [undefined]);
 });
 
+test("Shared cleanup upgrades only by explicit review and allows downgrade or opt-out", async () => {
+  const { accounts, inspect, snapshot } = fixture();
+  const choice = { botId: "710" };
+  const calls: unknown[][] = [];
+  Object.assign(accounts.topics, { selection: () => choice, configure: (...args: unknown[]) => calls.push(args.slice(0, 4)) });
+  const [, , off, initial] = await inspect("710", "policy", "cleanup", "on");
+  assert.equal(off.at(-1)?.value, "Off");
+  assert.deepEqual(initial.map(r => r.id), ["on", "saved"]);
+  assert.deepEqual(calls.pop(), [snapshot, choice, "cleanup", true]);
+  Object.assign(snapshot, { cleanup: "legacy" });
+  const [, , legacy, upgrade] = await inspect("710", "policy", "cleanup");
+  assert.equal(legacy.at(-1)?.value, "Retirement only");
+  assert.deepEqual(upgrade.map(r => r.id), ["off", "saved"]);
+  assert.equal(upgrade[1].review, true);
+  assert.deepEqual(calls, []);
+  await inspect("710", "policy", "cleanup", "saved");
+  assert.deepEqual(calls.pop(), [snapshot, choice, "cleanup", "saved"]);
+  Object.assign(snapshot, { cleanup: "expanded", cleanupSaved: true });
+  const [, , expanded, downgrade] = await inspect("710", "policy", "cleanup", "off");
+  assert.equal(expanded.at(-1)?.value, "Include saved quits");
+  assert.deepEqual(downgrade.map(r => r.id), ["off", "on"]);
+  assert.deepEqual(calls.pop(), [snapshot, choice, "cleanup", false]);
+});
+
 test("Shared reviews keep exact identity and consequences reachable through width and height changes", async () => {
   const { b, here, snapshot, inspect, headings } = fixture();
   snapshot.operator.chatId = "4000000000000000";
@@ -214,7 +238,7 @@ test("Shared reviews keep exact identity and consequences reachable through widt
   here.title = sibling.title = "Work 界".repeat(18);
   const screens: [string, readonly SettingsRow[], string, RegExp][] = [];
   for (const [action, expected] of [
-    ["startup", /project\/sessiontitles.*Read-onlyblocks/],
+    ["startup", /confirmedsaved-quitdeletion.*reopening.*operatorcanpromptPi.*project\/sessiontitles.*Read-onlyblocks/],
     ["typing", /all session work.*main chat/],
     ["files", /not a sandbox.*Each disclosure/],
     ["cleanup", /entire Telegram topic.*No undo/],
@@ -225,11 +249,21 @@ test("Shared reviews keep exact identity and consequences reachable through widt
       const [, , session] = await inspect("710", "session");
       screens.push(["This session", session, "writes", /Send messages/]);
     }
+    if (action === "cleanup") screens.push([action, decision, "saved",
+      /example_bot.*Bot710.*continuousopt-in.*allmessages.*solecopies.*SavedPihistoryremains.*Noundo.*orderlyquit.*SIGHUP.*SIGTERM.*newtopic.*Auto-connect.*thisbotandoperator.*project\/sessiontitles/]);
     screens.push([action, decision, "on", expected]);
   }
+  Object.assign(sibling, { quitCandidate: { assignmentId: "prior" } });
   const [, , sessions, review] = await inspect("710", "sessions", "202");
-  screens.push(["Sessions", sessions, "202", /example_bot\/202/],
-    ["Delete Telegram topic?", review, "delete", /Topic 202.*b.jsonl.*No undo/]);
+  screens.push(["Sessions", sessions, "202", /Dormant.*Quit cleanup skipped.*example_bot\/202/],
+    ["Delete Telegram topic?", review, "delete", /Topic 202.*b.jsonl.*No undo.*Manual deletion does not enable Auto-connect.*resumes/]);
+  delete b.state!.telegram;
+  snapshot.links.pop();
+  Reflect.deleteProperty(here, "assignment");
+  Object.assign(here, { retired: ["prior"], deletion: { status: "deleted" } });
+  const [, deleted, replacement] = await inspect("710", "repair");
+  screens.push(["Deleted", deleted, "repair", /#101 deleted.*connect separately/],
+    ["Replacement", replacement, "create", /#101.*Deleted messages stay lost.*Waiting work won’t move/]);
   for (const [title, rows, selected, expected] of screens) {
     Object.assign(b.ctx.ui, { custom(factory: (tui: unknown, theme: Theme, keys: unknown, done: () => void) => Component) {
       const terminal = { rows: 15 };
@@ -242,13 +276,13 @@ test("Shared reviews keep exact identity and consequences reachable through widt
         for (let page = 0; page < 10; page++) {
           const lines = component.render(width).map(stripVTControlCharacters);
           assert.ok(lines.length <= height && lines.every(line => visibleWidth(line) <= width), lines.join("\n"));
-          screen += lines.join("\n") + "\n";
+          screen += lines.slice(page ? 1 : 0, lines.at(-1)?.includes("PgDn") ? -1 : undefined).join("\n") + "\n";
           if (!lines.at(-1)?.includes("PgDn")) break;
           component.handleInput?.("\x1b[6~");
         }
         const compact = screen.replace(/\s/g, "");
         assert.match(compact, new RegExp(expected.source.replace(/ /g, "")), title + "\n" + screen);
-        if (selected === "on" || selected === "delete") assert.match(compact, /4000000000000000/);
+        if (selected === "on" || selected === "saved" || selected === "delete") assert.match(compact, /4000000000000000/);
         if (component.render(width).at(-1)?.includes("PgUp")) {
           component.handleInput?.("\x1b[5~");
           assert.match(component.render(width).at(-1)!, /PgDn/);
@@ -597,6 +631,32 @@ test("only the exact linked session can preview and replace, without a second pr
   here.sessionFile = "elsewhere.jsonl";
   const [, other] = await inspect("710");
   assert.ok(!other.some(row => row.id === "repair"));
+});
+
+test("A lone deleted link allows distinct replacement, never reuse; failed deletes retain review", async () => {
+  const { b, here, snapshot, inspect } = fixture();
+  delete b.state!.telegram;
+  snapshot.links.pop();
+  Reflect.deleteProperty(here, "assignment");
+  const calls: unknown[][] = [];
+  Object.assign(b.coordinator, { connectTopic: (...args: unknown[]) => calls.push(args) });
+  for (const status of ["uncertain", "rejected", "deleted"]) {
+    Object.assign(here, { retired: ["prior"], deletion: { status } });
+    const [, home, sessions, review] = await inspect("710", "sessions", "101");
+    assert.ok(!home.some(r => r.id === "connect"));
+    const repair = home.find(r => r.id === "repair")!;
+    assert.equal(repair.label, "Create distinct replacement");
+    if (status === "deleted") {
+      assert.match(repair.description!, /#101 deleted.*connect separately/);
+      assert.ok(!home.some(r => r.id === "sessions"));
+    } else {
+      assert.match(sessions[0].value!, status === "rejected" ? /Delete failed/ : /Delete uncertain/);
+      assert.equal(review[0]?.id === "delete", status === "rejected");
+    }
+  }
+  await inspect("710", "repair", "create");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][6], { old: here, resumeAttemptId: undefined });
 });
 
 test("dormant replacement recovery binds the old link and pending attempt, never initial Connect", async () => {

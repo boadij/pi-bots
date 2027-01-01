@@ -603,6 +603,7 @@ export class TelegramAccounts {
         // automation before publishing the new credential, never afterwards.
         if (state.cleanup) {
           delete state.cleanup;
+          delete state.cleanupSaved;
           this.#store.write('topics-' + botId, state, true);
         }
       }

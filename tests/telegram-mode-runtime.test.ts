@@ -137,6 +137,9 @@ test("same bot round trip preserves pause and writes off, strips prior grants an
   assert.equal(shared.config.privateTopicId, 101);
   assert.equal(shared.config.writesEnabled, false);
   assert.notEqual(shared.config.assignmentId, original);
+  const { topics } = f.accounts;
+  await topics.configure(topics.snapshot("710"), undefined, "cleanup", "saved", () => true);
+  assert.ok(topics.snapshot("710").cleanupSaved);
   assert.equal(await f.convert(), true);
   const dedicated = f.b.state!.telegram!;
   assert.equal(dedicated.active, false);
@@ -154,6 +157,8 @@ test("same bot round trip preserves pause and writes off, strips prior grants an
   assert.equal(await f.convert(), true);
   assert.equal(f.api.creates, 1);
   assert.equal(f.api.confirms, 0);
+  assert.equal(topics.snapshot("710").cleanup, undefined);
+  assert.equal(topics.snapshot("710").cleanupSaved, undefined);
   assert.notEqual(f.b.state!.telegram!.config.assignmentId, shared.config.assignmentId);
 });
 
@@ -200,6 +205,28 @@ test("already threaded callback setup is not repeated after response loss", asyn
   assert.equal(await f.convert(), true);
   assert.deepEqual(f.api.settings, [{ callback_query_mode: "default" }]);
   assert.ok(f.api.notices.some(message => message.includes("default, not inline")));
+});
+
+test("idle import and journaled token replacement both revoke saved quit consent", async t => {
+  const { accounts, api } = await fixture(t);
+  api.threaded = true;
+  await accounts.importToken("711:fixture", { mode: "shared" });
+  const { topics } = accounts;
+  const snapshot = () => topics.snapshot("711");
+  await topics.pair(snapshot(), "42", () => true);
+  for (const replace of [
+    () => accounts.importToken("711:second", { replaceBotId: "711" }),
+    async () => accounts.replaceToken(await accounts.tokenSnapshot("711"), "711:third"),
+  ]) {
+    await topics.configure(snapshot(), undefined, "cleanup", "saved", () => true);
+    const before = snapshot();
+    assert.ok(before.cleanup && before.cleanupSaved);
+    await replace();
+    const after = snapshot();
+    assert.notEqual(after.generation, before.generation);
+    assert.equal(after.cleanup, undefined);
+    assert.equal(after.cleanupSaved, undefined);
+  }
 });
 
 test("cold Dedicated owner restores an exact skipped token projection with its group policy", async t => {

@@ -635,6 +635,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (link.deletion?.status === "deleted") continue;
       const a = link.assignment && effectiveTopic(snapshot, link.assignment);
       let status = a ? a.paused ? "Paused" : "Assigned" : link.retired?.length ? "Dormant" : "Awaiting connection";
+      if (link.quitCandidate) status = "Dormant · Quit cleanup skipped";
       if (rank(link) === 2) dormant++;
       if (a) {
         try {
@@ -681,7 +682,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           (!entry.deletion || entry.deletion.status === "rejected") && accounts.topics.connectionWrites(snapshot, entry)) {
         const description = "@" + current.username + " · User " + snapshot.operator!.chatId + "\n" +
           oneLine(entry.title) + " · Topic " + entry.topicId + "\n" + topicLink(current.username, entry.topicId) +
-          "\n" + sessionIdentity(entry) + "\nPermanently erase this entire Telegram topic and all messages, not Pi history. Unreceived messages may have no copy. No undo.";
+          "\n" + sessionIdentity(entry) + "\nPermanently erase this entire Telegram topic and all messages, not Pi history. Unreceived messages may have no copy. No undo." +
+          "\nManual deletion does not enable Auto-connect when this saved session resumes.";
         if (await choose("Delete Telegram topic?", [{ id: "delete", review: true, label: "Delete entire topic forever", description }])) {
           await deleteTelegramTopic(b, snapshot, entry, signal);
           ctx.ui.notify("Telegram topic deleted. Pi history retained.", "info");
@@ -885,7 +887,7 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         " here. Keep history and any topic link. Waiting work won’t transfer. Submitted requests may finish. " : "") +
         "Operator " + operator?.chatId + " · Messages and feedback " + (enabled ? "on" : "off") + (enabled && (snapshot.files?.enabled || snapshot.typing?.enabled) ?
           ". Files " + (snapshot.files?.enabled ? "on" : "off") + "; typing " + (snapshot.typing?.enabled ? "on" : "off") : ". Files and typing off.") +
-          (snapshot.cleanup && !link ? " Delete on retirement applies." : "");
+          (snapshot.cleanup && !link ? snapshot.cleanupSaved ? " Eligible topics may be deleted on disconnect or quit, even after saving." : " Delete on retirement applies." : "");
       const rows: SettingsRow[] = [];
       const locks = accounts.staleLocks();
       const lock = locks.find(l => l.name === "runtime-" + botId);
@@ -940,7 +942,12 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (repairable) {
         const repair = { id: "repair", label: replacing ? "Recover replacement" : link.unavailable ? "Topic unavailable" : "Topic missing?",
           description: replacing ? "Check the pending replacement. The old link is still in place." : "Create replacement topic ›" };
-        if (link.deletion) repair.label = "Create distinct replacement";
+        if (link.deletion && !replacing) {
+          repair.label = "Create distinct replacement";
+          repair.description = "Topic #" + link.topicId + (link.deletion.status === "deleted" ? " deleted." :
+            link.deletion.status === "rejected" ? " deletion failed. Review in Sessions." : " deletion uncertain. Check Telegram; no automatic retry.") +
+            " Create a new topic, then connect separately.";
+        }
         if (link.unavailable || replacing || link.deletion) rows.unshift(repair);
         else rows.push(repair);
       }
@@ -958,17 +965,20 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       const permission = (kind: "typing" | "files") => snapshot[kind] ? snapshot[kind].enabled ? "All topics" : "Off" :
         snapshot.links.some(l => l.assignment?.[kind === "typing" ? "typingEnabled" : "uploadsEnabled"]) ? "Some topics only" : "Off";
       const policy = [
-        { id: "startup", label: "Auto-connect", value: auto ? auto.readOnly ? "Read-only" : "New sessions" : "Off" },
+        { id: "startup", label: "Auto-connect", value: auto ? auto.readOnly ? "Read-only" : "On" : "Off" },
         { id: "typing", label: "Typing indicator", value: permission("typing") },
         { id: "files", label: "Send local files", value: permission("files") },
-        { id: "cleanup", label: "Delete on retirement", value: snapshot.cleanup ? "On" : "Off" },
+        { id: "cleanup", label: "Topic cleanup", value: snapshot.cleanupSaved ? "Include saved quits" : snapshot.cleanup ? "Retirement only" : "Off" },
       ];
       const sessionIds = ["writes", "rename", "automatic-title", "typing", "uploads", "disconnect", "repair"];
       const direct = ["open", "lifecycle", "retry", "setup", "recover", "replacement", "connect", "connect-read-only", "abandon"];
       if (replacing || link?.unavailable || link?.deletion || !assignment) direct.push("repair");
       if (local) direct.push("replace", "disconnect");
       const home = rows.filter(r => direct.includes(r.id));
-      if (assignment && !local) home.push({ id: "session", label: "This session", value: assignment.writesEnabled ? "Sends on ›" : "Read-only ›" });
+      if (assignment && !local) home.push({ id: "session", label: "This session", value: assignment.writesEnabled ? "Sends on ›" : "Read-only ›",
+        description: (snapshot.cleanupSaved && link.cleanup === snapshot.cleanup ?
+          "Saved quit may delete this topic if settled, writable and not paused. Otherwise it stays assigned." :
+          "Saved quit keeps this assignment.") + " Disconnect ends it without automatic reconnection." });
       if (snapshot.links.some(l => l.deletion?.status !== "deleted") || unresolved) {
         const attention = unresolved || snapshot.links.some(l => l.assignment?.provisional || (l.deletion && l.deletion.status !== "deleted"));
         const assigned = snapshot.links.filter(l => l.assignment).length;
@@ -999,22 +1009,34 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           page = "policy"; selected = action === "uploads" ? "files" : action; continue;
         }
         if (page === "policy" && operator && (action === "startup" || action === "files" || action === "typing" || action === "cleanup")) {
-          const scopeText = name + " · User " + operator.chatId + " · All current and future sessions. " +
+          const scopeText = name + " · Bot " + botId + " · User " + operator.chatId + " · All current and future sessions. " +
             "Auto-connect " + policy[0].value + "; typing " + permission("typing") + "; files " + permission("files") + "; cleanup " + policy[3].value + ". ";
-          const detail = action === "startup" ? "All eligible new Pi TUI projects in this profile. Operator can prompt Pi and see project/session titles. Connect permits outgoing messages unless blocked. Read-only blocks sends, files and typing. " +
+          const resume = "After confirmed saved-quit deletion under Include saved quits, reopening that saved session may create a new topic and reconnect it only if Auto-connect selects this bot and operator. Disconnect never requests reconnection. ";
+          const access = "The operator can prompt Pi and see project/session titles. ";
+          const detail = action === "startup" ? "All eligible new Pi TUI projects in this profile. " + resume + access +
+            "Connect permits outgoing messages unless blocked. Read-only blocks sends, files and typing. " +
             (choice && !auto ? "Replaces " + telegramBotLabel(accounts.list().find(a => a.botId === choice.botId) ?? choice, true) + " (bot " + choice.botId + ")." : "") :
             action === "typing" ? "Shows activity for all session work, including work started elsewhere. Telegram may show typing in the main chat." :
             action === "files" ? "Allows process-readable files even outside the workspace. Host must allow raw reads; Pi read-tool rules are not a sandbox. Profile and session files excluded except verified same-session receipts. Each disclosure still needs authorization." :
-            "Only new Pi-created topics under continuous opt-in. On eligible disconnect or empty unsaved quit permanently delete the entire Telegram topic and all messages, not Pi history. Unreceived messages may have no copy. No undo. Other owners require manual deletion.";
+            "Only eligible new Pi-created topics under continuous opt-in. Changing scope excludes earlier topics. On owner disconnect or empty unsaved quit, permanently delete the entire Telegram topic and all messages, including possible sole copies. Saved Pi history remains. No undo. Other owners require manual deletion. ";
           const options: SettingsRow[] = [];
           if (action !== "startup" && action !== "cleanup" ? permission(action) !== "Off" : action === "startup" ? auto : snapshot.cleanup)
             options.push({ id: "off", label: "Turn off", description: scopeText + "No recall of submitted requests or existing connections." });
-          if (action === "startup" || !options.length || (action !== "cleanup" && permission(action) === "Some topics only"))
-            options.push({ id: "on", review: true, label: action === "startup" ? "Connect new sessions" : action === "cleanup" ? "Delete eligible topics forever" : "Enable for all topics", description: scopeText + detail });
-          if (action === "startup") options.push({ id: "read", review: true, label: "Connect read-only", description: scopeText + detail });
+          if (action === "cleanup") {
+            if (!snapshot.cleanup || snapshot.cleanupSaved)
+              options.push({ id: "on", review: true, label: "Retirement only", description: scopeText + detail + "Saved quits keep the assignment." });
+            if (!snapshot.cleanupSaved)
+              options.push({ id: "saved", review: true, label: "Include saved quits", description: scopeText + detail +
+                "Also delete on orderly quit of a saved session, even after use. Pi may treat handled terminal closure, SIGHUP or SIGTERM as quit. " + resume + access });
+          } else if (action === "startup") {
+            options.push({ id: "on", review: true, label: "Connect", description: scopeText + detail },
+              { id: "read", review: true, label: "Connect read-only", description: scopeText + detail });
+          } else if (permission(action) !== "All topics") {
+            options.push({ id: "on", review: true, label: "Enable for all topics", description: scopeText + detail });
+          }
           const decision = await choose(policy.find(p => p.id === action)!.label + " › " + name, options);
           if (decision) {
-            await accounts.topics.configure(snapshot, choice, action, decision !== "off", administrationCurrent, decision === "read");
+            await accounts.topics.configure(snapshot, choice, action, action === "cleanup" && decision === "saved" ? "saved" : decision !== "off", administrationCurrent, decision === "read");
             if (scope) await refreshTopicPolicy(b);
           }
           continue;

@@ -15,6 +15,7 @@ import { TelegramClient, TelegramError } from "../extensions/telegram/telegram.t
 import { resolveTelegramDestination } from "../extensions/telegram/model.ts";
 import { digest, isTelegramRecord } from "../extensions/core/model.ts";
 import { TelegramMailbox } from "../extensions/telegram/mailbox.ts";
+import { BotRegistry } from "../extensions/core/bot-ownership.ts";
 import { mailboxScope } from "../extensions/telegram/topics.ts";
 import { TopicBudget } from "../extensions/telegram/topic-output.ts";
 import { Inbox } from "../extensions/core/inbox.ts";
@@ -550,12 +551,17 @@ test("Shared file consent is pinned before asynchronous file preparation, includ
   assert.equal(b.state!.replies.file, undefined);
 });
 
-for (const waiting of [false, true]) test("owner disconnect commits locally before cleanup; waiting=" + waiting, async t => {
-  const { b, topics, coordinator, scope, dir } = await linkedSession(t, () => assert.fail());
+for (const scenario of ["disconnect", "disconnect waiting", "quit", "quit waiting", "legacy", "hold", "writer lost",
+  "working", "publishing", "feedback", "paused", "read-only", "reload", "preflight", "interrupted finishDelete"]) test("owner topic cleanup: " + scenario, async t => {
+  const waiting = scenario.endsWith("waiting");
+  const disconnect = scenario.startsWith("disconnect");
+  const { b, topics, coordinator, scope, dir } = scenario === "feedback" ? await readyOutput(t)
+    : await linkedSession(t, () => assert.fail());
   const notices: string[] = [];
-  Object.assign(b.ctx, { ui: { notify: (message: string) => notices.push(message) } });
+  Object.assign(b.ctx, { ui: { setStatus() {}, notify: (message: string) => notices.push(message) } });
+  Object.assign(b, { github: { feedbackReservations: new Map() } });
   assert.ok(await disconnectTelegramTopic(b, scope, b.life.signal));
-  await topics.configure(topics.snapshot("711"), undefined, "cleanup", true, () => true);
+  await topics.configure(topics.snapshot("711"), undefined, "cleanup", scenario === "legacy" ? true : "saved", () => true);
   const target = topics.snapshot("711");
   const transition = { session: { sessionId: b.id, sessionFile: b.file! }, fence: () => true };
   const link = await topics.prepare(target, transition, "Work", { async verify() {}, async create() { return { topicId: 102 }; } });
@@ -573,10 +579,57 @@ for (const waiting of [false, true]) test("owner disconnect commits locally befo
     assert.equal(topics.snapshot("711").links[0].assignment, undefined);
     assert.equal(topics.snapshot("711").links[0].deletion?.status, "intent");
   });
-  assert.ok(await disconnectTelegramTopic(b, next, b.life.signal, link.cleanup));
-  assert.equal(remove.mock.callCount(), waiting ? 0 : 1);
-  assert.equal(topics.snapshot("711").links[0].deletion?.status, waiting ? undefined : "deleted");
-  if (waiting) assert.match(notices.join(" "), /preserved/);
+  const interrupted = scenario === "interrupted finishDelete";
+  let failedWrites = 0;
+  if (interrupted) {
+    const write = BotRegistry.prototype.write;
+    t.mock.method(BotRegistry.prototype, "write", function (this: BotRegistry, name: string, value: object, replace?: boolean) {
+      if (name === "topics-711" && (value as typeof target).links[0].deletion?.status === "deleted") {
+        failedWrites++;
+        throw new Error("Cannot persist confirmed deletion");
+      }
+      return write.call(this, name, value, replace);
+    });
+  }
+  if (disconnect) {
+    assert.ok(await disconnectTelegramTopic(b, next, b.life.signal, link.cleanup));
+    if (waiting) assert.match(notices.join(" "), /preserved/);
+  } else {
+    if (scenario === "paused" || scenario === "read-only") {
+      const updated = await topics.update(next, scenario === "paused" ? { paused: true } : { writesEnabled: false }, () => true);
+      await coordinator.projectTopic(b, updated);
+    }
+    if (scenario === "hold") b.holds.set("held", "pending");
+    if (scenario === "writer lost") await b.writer!.close();
+    if (scenario === "working") b.working = true;
+    if (scenario === "publishing") {
+      b.state!.replies.intent = { provider: "telegram", id: "intent", status: "publishing", assignmentId: next.assignmentId,
+        target: { botId: "711", chatId: "42", topicId: 102 }, startedAt: new Date().toISOString(), bodyDigest: digest("test") };
+      await b.inbox.saveState(b.state!);
+    }
+    if (scenario === "feedback") {
+      const record = Object.values(b.state!.messages)[0];
+      assert.ok(isTelegramRecord(record));
+      const now = new Date().toISOString();
+      assert.ok(await coordinator.patchRecord(b, { ...record, status: "delivered", dispatchedAt: now,
+        deliveredAt: now, envelopeDigest: digest("confirmed"), feedback: { status: "queued" } }));
+    }
+    if (scenario === "preflight") t.mock.method(TelegramClient.prototype, "getMe", async () => { throw new Error("offline"); });
+    await coordinator.shutdown(b.ctx, { reason: scenario === "reload" ? "reload" : "quit" });
+  }
+  const deleted = scenario === "quit" || scenario === "disconnect";
+  const retained = !disconnect && !deleted && !interrupted && scenario !== "preflight";
+  const snapshot = topics.snapshot("711");
+  assert.equal(remove.mock.callCount(), deleted || interrupted ? 1 : 0);
+  assert.equal(snapshot.links[0].deletion?.status, deleted ? "deleted" : interrupted ? "intent" : undefined);
+  if (interrupted) {
+    assert.equal(failedWrites, 1);
+    assert.equal(snapshot.links[0].deletion?.savedQuit?.assignmentId, next.assignmentId);
+    await assert.rejects(topics.beginDelete(snapshot, snapshot.links[0], () => true));
+  }
+  assert.equal(!!snapshot.links[0].assignment, retained);
+  assert.equal(!!(await b.inbox.peekState())?.telegram, retained);
+  assert.equal(!!topics.resumeLink(snapshot, transition.session), scenario === "quit");
 });
 
 for (const outcome of ["rejected", "uncertain", "deleted"] as const) test("dormant topic deletion: " + outcome, async t => {

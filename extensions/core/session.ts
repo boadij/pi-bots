@@ -17,7 +17,7 @@ import { TelegramAccounts, matchesTelegramOwner } from "../telegram/accounts.ts"
 import { type GitHubRuntime, githubRuntime, settleGitHubReservations, stopPoll, startPoll } from "../github/runtime.ts";
 import {
   type TelegramRuntime, refreshTelegramGroup, telegramOwner, telegramLive, telegramTopicTypingAvailable, stopTelegram, settleTelegram, telegramError,
-  reconcileTelegramName, telegramNameChanged, reconcileTelegramActivity, deleteTelegramTopic, connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, watchTelegramBinding, detachRemovedTelegram, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
+  reconcileTelegramName, telegramNameChanged, reconcileTelegramActivity, topicCleanupSettled, deleteTelegramTopic, connectTelegramTopic, initialTopicAvatar, startTelegram, editTelegramBinding, observeTelegramMove, watchTelegramBinding, detachRemovedTelegram, restoreTelegram, interruptedTelegramSetup, freshTelegramScope,
 } from "../telegram/runtime.ts";
 import { topicTitle } from "../telegram/topic-output.ts";
 import { effectiveTopic, topicScope, type TopicAssignment, type TopicLink, type TopicScope, type TopicSnapshot, type TopicProvisioner, type TopicTransition } from "../telegram/topics.ts";
@@ -340,7 +340,7 @@ export class SessionCoordinator {
 
   async connectTopic(b: SessionRuntime, snapshot: TopicSnapshot, title: string | undefined, transport: TopicProvisioner,
     signal: AbortSignal, source?: TopicScope, replacement?: { old: TopicLink; resumeAttemptId?: string },
-    permissions?: Pick<TopicTransition, "readOnly" | "expectedWrites" | "automatic"> & { allowHistory?: boolean }) {
+    permissions?: Pick<TopicTransition, "readOnly" | "expectedWrites" | "automatic" | "resume"> & { allowHistory?: boolean }) {
     const checkHistory = () => {
       if (!replacement && !permissions?.allowHistory && this.telegramHistoryNeedsConsent(b, snapshot.accessRevision)) {
         throw new ConfigError("Connect this history-bearing session explicitly in Telegram settings before sharing it with the operator.");
@@ -354,13 +354,17 @@ export class SessionCoordinator {
       ? this.replacementTransition(b, snapshot, replacement.old, signal, replacement.resumeAttemptId)
       : this.topicTransition(b, signal, prior, source, !!permissions?.automatic)), ...permissions };
     if (permissions?.automatic && (!transition.provisional || b.state || b.topicParent || b.working || hasConversation(b.ctx))) return;
+    if (permissions?.resume) {
+      const current = transition.fence;
+      transition.fence = () => current() && this.canResumeTopic(b);
+    }
     // Only a new reservation samples metadata. Reuse and recovery keep the recorded title.
     let sampled: { name?: string } | undefined;
     const prepared = await topics.prepare(snapshot, transition, title ?? (used => {
       sampled = { name: b.ctx.sessionManager.getSessionName() };
       return topicTitle(b.ctx.cwd, sampled.name, used);
     }), transport);
-    if (replacement && !replacement.old.assignment) {
+    if (replacement && !replacement.old.assignment && !permissions?.resume) {
       return this.serialized(() => topics.activateDormant(snapshot, transition, prepared));
     }
     // A provisional create stays pending until activation; saved owners have
@@ -1783,6 +1787,41 @@ export class SessionCoordinator {
     }
   }
 
+  private async finishSaved(b: SessionRuntime, writer: SessionWriter, scope: TopicScope) {
+    const state = b.state;
+    if (!state?.telegram?.active || !state.telegram.config.writesEnabled || state.sessionFile !== scope.sessionFile ||
+        state.sessionId !== scope.sessionId || b.blocked || b.holds.size || b.problem || b.telegram.problem ||
+        b.github.problem?.label === "registry hold" || Object.keys(state.slackStages ?? {}).length ||
+        !topicCleanupSettled(b, state, true)) return;
+    const owner = () => b.writer === writer && writer.fence() && b.id === scope.sessionId && b.file === scope.sessionFile &&
+      b.ctx.sessionManager.getSessionId() === b.id && b.ctx.sessionManager.getSessionFile() === b.file &&
+      (b.fresh ? observeTranscript(b) === "saved" : savedSession(scope.sessionFile, scope.sessionId));
+    try {
+      if (!owner() || b.topicAuthority !== scope || !samePersistedValue(scope, this.projectedTopic(state))) return;
+      const topics = this.registry().topics;
+      const target = topics.snapshot(scope.botId);
+      if (!target.cleanupSaved || topics.current(scope).provisional ||
+          !samePersistedValue({ state }, { state: await b.inbox.peekState() })) return;
+      const candidate = await topics.disconnect(scope, owner, false, target.cleanup, true);
+      if (!candidate) return;
+      // The ordinary lifecycle is closed. Retire only this projection before dispatch.
+      const next = { ...state, telegram: undefined };
+      await b.inbox.saveState(next, () => {
+        if (!owner()) throw new ConfigError("Session changed.");
+      });
+      b.state = next;
+      b.topicAuthority = undefined;
+      await deleteTelegramTopic(b, candidate.snapshot, candidate.link, AbortSignal.timeout(2500), owner, true);
+    } catch {
+      b.ctx.ui.notify("Check Telegram cleanup in Sessions. No automatic retry.", "warning");
+    }
+  }
+
+  private canResumeTopic(b: SessionRuntime) {
+    return !!b.state && !b.state.telegram && !b.topicAuthority && !b.topicParent && !b.holds.size &&
+      !b.problem && !b.telegram.problem && !b.working && !b.command && this.persisted(b);
+  }
+
   async start(ctx: ExtensionContext, switchTicket?: SwitchTicket, reason = "startup") {
     const id = ctx.sessionManager.getSessionId();
     const file = ctx.sessionManager.getSessionFile();
@@ -1817,9 +1856,11 @@ export class SessionCoordinator {
     this.current = b;
     await this.serialized(() => this.restore(b, switchTicket));
     this.materialized(b);
-    if (reason !== "startup" || ctx.mode !== "tui" || switchTicket || b.topicParent || !fresh || !file ||
+    if (ctx.mode !== "tui" || !file) return;
+    const resume = !fresh && (reason === "startup" || reason === "resume") && ctx.hasUI && this.canResumeTopic(b);
+    if (!resume && (reason !== "startup" || switchTicket || b.topicParent || !fresh ||
         ctx.sessionManager.getHeader()?.parentSession || b.state || b.blocked || b.writerBusy || b.holds.size || b.telegram.problem || b.working ||
-        !this.bound(b) || hasConversation(ctx) || b.command) return;
+        !this.bound(b) || hasConversation(ctx) || b.command)) return;
     const warn = () => {
       if (this.bound(b)) ctx.ui.notify("Telegram auto-connect stopped. Check Sessions before connecting manually.", "warning");
     };
@@ -1828,12 +1869,15 @@ export class SessionCoordinator {
       const choice = topics.selection();
       if (!choice) return;
       const snapshot = topics.snapshot(choice.botId);
+      const predecessor = resume ? topics.resumeLink(snapshot, { sessionId: id, sessionFile: file }) : undefined;
+      if (resume && !predecessor) return;
       if (!topics.selected(snapshot, choice)) return warn();
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, b.life.signal]);
+      const attempt = { choice, attemptId: randomUUID() };
       const done = Promise.resolve().then(() => connectTelegramTopic(b, snapshot, signal, undefined, {
-        automatic: { choice, attemptId: randomUUID() }, readOnly: choice.readOnly,
-      })).catch(warn).finally(() => { b.startupTopic = undefined; });
+        ...(predecessor ? { resume: attempt } : { automatic: attempt }), readOnly: choice.readOnly,
+      }, predecessor)).catch(warn).finally(() => { b.startupTopic = undefined; });
       b.startupTopic = { controller, done };
     } catch { warn(); }
   }
@@ -1982,6 +2026,8 @@ export class SessionCoordinator {
   async shutdown(ctx: ExtensionContext, event?: { reason?: string; targetSessionFile?: string }) {
     const b = this.current;
     if (!b || b.id !== ctx.sessionManager.getSessionId()) return;
+    const quitOwner = event?.reason === "quit" && b.writer && b.topicAuthority && this.bound(b) &&
+      ctx.sessionManager.getSessionFile() === b.file ? { writer: b.writer, scope: b.topicAuthority } : undefined;
     const stopped = this.stopAll(b);
     if (b.slack) {
       b.command?.abort();
@@ -2004,6 +2050,7 @@ export class SessionCoordinator {
     }
     if (b.fresh) observeTranscript(b);
     if (telegramSettled) await this.finishFresh(b, event?.reason === "quit");
+    if (telegramSettled && quitOwner) await this.finishSaved(b, quitOwner.writer, quitOwner.scope);
     // Publish correlation only after retirement settled, while the source
     // writer is still ours, and never for a provider whose stop failed.
     const reason = event?.reason;
