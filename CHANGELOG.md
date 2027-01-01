@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.20.0](https://github.com/boadij/pi-bots/compare/v0.19.0...v0.20.0) (2027-01-01)
+
+
+### Features
+
+* **telegram:** automate shared sessions and manage topic permissions and cleanup ([#218](https://github.com/boadij/pi-bots/issues/218)) ([f9e14d3](https://github.com/boadij/pi-bots/commit/f9e14d3668359b4e1b03c1fa8b369fea0021ae8a))
+* **telegram:** sync topic names and support opt-in cleanup on quit ([#220](https://github.com/boadij/pi-bots/issues/220)) ([0a9bdac](https://github.com/boadij/pi-bots/commit/0a9bdacdae75cf8d3366379fbd849c33a428e50f))
+
+
+### Fixes
+
+* **telegram:** align shared topic status with other providers ([#221](https://github.com/boadij/pi-bots/issues/221)) ([fde7166](https://github.com/boadij/pi-bots/commit/fde7166939dd4188cc6d5b0156463177500ccfe6))
+
 ## [0.19.0](https://github.com/boadij/pi-bots/compare/v0.18.0...v0.19.0) (2026-12-29)
 
 
