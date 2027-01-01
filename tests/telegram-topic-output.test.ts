@@ -9,6 +9,21 @@ import { TopicBudget, TopicDeferred, TopicOutput, TopicPreflightError, TopicRena
 import { TelegramError, telegramTopicColors } from '../extensions/telegram/telegram.ts';
 
 const yes = () => true;
+
+test('off/on while upload is queued invalidates only the pinned file consent', async t => {
+  const { topics, output, requests } = await fixture(t);
+  const files = (enabled: boolean) => topics.configure(topics.snapshot('100'), undefined, 'files', enabled, yes);
+  await files(true);
+  await assert.rejects(output.run('upload', async (_client, fence) => {
+    assert.ok(fence());
+    await files(false);
+    await files(true);
+    assert.ok(output.fence('send'));
+    assert.equal(fence(), false);
+    throw new TelegramError('conflict', true);
+  }));
+  assert.ok(!requests.includes('sendDocument'));
+});
 async function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'topic-output-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

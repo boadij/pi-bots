@@ -5,6 +5,8 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { randomUUID } from 'node:crypto';
+import { Inbox } from '../extensions/core/inbox.ts';
 import { RegistryBusy } from '../extensions/core/bot-ownership.ts';
 import { TelegramAccounts } from '../extensions/telegram/accounts.ts';
 import { TelegramMailbox } from '../extensions/telegram/mailbox.ts';
@@ -236,6 +238,35 @@ test('unsupported requests stage warnings only for the current operator and exac
   });
   assert.deepEqual(seen, [5]);
   assert.equal(await f.count(42), 1);
+});
+
+test('sibling receiver preserves the prefix between successful create and ready assignment', async t => {
+  const offsets: (number | undefined)[] = [];
+  const f = await fixture(t, offset => {
+    offsets.push(offset);
+    if (offsets.length === 1) return [event(1, 11), event(2, 12), event(3, 11)];
+    f.controller.abort();
+    return [];
+  });
+  await f.connect(11);
+  const session = { sessionId: 'new', sessionFile: join(f.dir, 'new.jsonl') };
+  const writer = await new Inbox(f.dir, session.sessionId, session.sessionFile).claimWriter();
+  t.after(() => writer.close());
+  await f.topics.configure(f.snapshot(), undefined, 'startup', true, yes);
+  const transition = { session, provisional: writer.enableProof(), fence: writer.fence,
+    automatic: { choice: f.topics.selection()!, attemptId: randomUUID() } };
+  const target = f.snapshot();
+  const prepared = await f.topics.prepare(target, transition, 'Work', {
+    async verify() {}, async create() { return { topicId: 12 }; },
+  });
+  const held: unknown[] = [];
+  await runSharedReceiver({ ...f.options, onError: error => held.push(error) });
+  assert.equal(held.length, 1);
+  assert.deepEqual(offsets, [undefined, 2]);
+  assert.equal(await f.count(11), 1);
+  const scope = await f.topics.activate(target, transition, prepared);
+  assert.equal(scope.topicId, 12);
+  assert.equal(await f.count(12), 0);
 });
 
 test('failed staging acknowledges only the durable prefix and holds later topics', async t => {

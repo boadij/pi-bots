@@ -85,6 +85,7 @@ export function tokenTarget(journal: TokenJournal) {
       ...(uploadGrant?.scope === 'profile' && { uploadGrant }) } };
   }
   if (files.topics && journal.mode === 'shared') {
+    delete files.topics.cleanup;
     for (const link of files.topics.links) {
       const assignment = link.assignment;
       if (!assignment) continue;

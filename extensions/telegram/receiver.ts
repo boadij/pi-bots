@@ -44,7 +44,7 @@ function bindingWakeups(root: string) {
   let watcher: FSWatcher | undefined;
 
   const queue = (path?: string | null) => {
-    for (const [check, account] of subscribers) if (!path || path === account) pending.add(check);
+    for (const [check, account] of subscribers) if (!path || path === account || path === account.replace('account-', 'topics-')) pending.add(check);
     if (!pending.size || flush) return;
     flush = setImmediate(() => {
       flush = undefined;
