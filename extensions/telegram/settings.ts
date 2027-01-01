@@ -570,8 +570,6 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
     const unpaired = await revokeTelegramAccess(b, snapshot, signal);
     if (change) await setupTelegramTopic(b, current, signal, unpaired);
   };
-  const sessionsRow = (count: number): SettingsRow => ({ id: "sessions", label: "Sessions", value: count + " connected ›",
-    description: "Inspect assignments and disconnect individual sessions." });
   const sessionIdentity = (owner: Pick<TelegramOwner, "sessionId" | "sessionFile">) =>
     "Session " + oneLine(owner.sessionId) + (owner.sessionFile ? "\n" + oneLine(owner.sessionFile) : "\nSession file unavailable");
   const disconnectOne = async (name: string, botId: string, owner: Pick<TelegramOwner, "sessionId" | "sessionFile">,
@@ -947,7 +945,6 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
         else rows.push(repair);
       }
       const unresolved = snapshot.attempts.some(a => a.status === "pending");
-      if (snapshot.links.some(l => l.deletion?.status !== "deleted") || unresolved) rows.push(sessionsRow(snapshot.links.filter(l => l.assignment).length));
       if (operator) rows.push({ id: "access", label: "Access", value: "1 operator ›",
         description: "User " + operator.chatId + " · Revoke access or change operator." });
       rows.push(await receptionRow(!!lock, !!assignment && prior?.config.assignmentId === assignment.assignmentId, true));
@@ -972,14 +969,17 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
       if (local) direct.push("replace", "disconnect");
       const home = rows.filter(r => direct.includes(r.id));
       if (assignment && !local) home.push({ id: "session", label: "This session", value: assignment.writesEnabled ? "Sends on ›" : "Read-only ›" });
-      const sessions = rows.find(r => r.id === "sessions");
-      const attention = unresolved || snapshot.links.some(l => l.assignment?.provisional || (l.deletion && l.deletion.status !== "deleted"));
-      if (sessions) home.push({ ...sessions, value: (attention ? "Check · " : "") + snapshot.links.filter(l => l.assignment).length + " connected · " +
-        snapshot.links.filter(l => !l.assignment && l.retired?.length && !l.deletion).length + " dormant ›" });
+      if (snapshot.links.some(l => l.deletion?.status !== "deleted") || unresolved) {
+        const attention = unresolved || snapshot.links.some(l => l.assignment?.provisional || (l.deletion && l.deletion.status !== "deleted"));
+        const assigned = snapshot.links.filter(l => l.assignment).length;
+        const dormant = snapshot.links.filter(l => !l.assignment && l.retired?.length && !l.deletion).length;
+        home.push({ id: "sessions", label: "Sessions", value: (attention ? "Check · " : "") + assigned + " assigned · " + dormant + " dormant ›",
+          description: "Assigned includes offline sessions. Inspect assignments and disconnect individual sessions." });
+      }
       if (operator && !local) home.push({ id: "policy", label: "Bot settings", value: auto ? "Auto-connect on ›" : "All sessions ›" });
       home.push({ id: "manage", label: "Manage bot", value: "Profile, access, token ›" });
       const visible = page === "policy" ? policy : page === "session" ? rows.filter(r => sessionIds.includes(r.id)) :
-        page === "manage" ? rows.filter(r => !sessionIds.includes(r.id) && !direct.includes(r.id) && r.id !== "sessions") : home;
+        page === "manage" ? rows.filter(r => !sessionIds.includes(r.id) && !direct.includes(r.id)) : home;
       const heading = page === "policy" ? "Bot settings › " + name + " · All sessions" : page === "session" ?
         "This session › " + name : page === "manage" ? "Manage bot › " + name : "Telegram › " + name + " · Shared" + (local ? " · Verify token" : "");
       const action = added && !local && !operator && !snapshot.accessRevision ? "setup" : await choose(heading, visible, selected);
@@ -1201,7 +1201,8 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
             description: "Manage messages, delivery reactions, typing and local file permissions." });
       }
       if (!outgoing && snapshot && !state) rows.push({ id: "inspect", label: "View settings", description: reservation ? "Move here to edit." : "Inspect saved access and permissions." });
-      if (!outgoing && account && reservation) rows.push(sessionsRow(1));
+      if (!outgoing && account && reservation) rows.push({ id: "sessions", label: "Sessions", value: "1 connected ›",
+        description: "Inspect assignments and disconnect individual sessions." });
       if (!outgoing && account && !account.needsAttention) rows.push(modeRow("dedicated"));
       if (!outgoing && account) rows.push(await receptionRow(!!lock, !!state, false));
       const profile = !outgoing && account ? profileRows(rows, account, locks) : undefined;
@@ -1309,10 +1310,10 @@ export async function telegramSettings(selectAction: typeof selectSettingsAction
           try {
             const target = account.needsAttention ? accounts.topics.disconnectSnapshot(botId) : accounts.topics.snapshot(botId);
             const links = target.links;
-            const connected = links.filter(link => link.assignment);
-            const assignment = connected.find(sameSession)?.assignment;
+            const assigned = links.filter(link => link.assignment);
+            const assignment = assigned.find(sameSession)?.assignment;
             value = (accounts.topics.selected(target) ? "Auto-connect · " : "") + (account.needsAttention ? "Verify token · " : "") +
-              (assignment ? assignment.paused ? "Here paused · " : "Here · " : "") + connected.length + " connected";
+              (assignment ? assignment.paused ? "Here paused · " : "Here · " : "") + assigned.length + " assigned";
           } catch { /* Keep token repair available. */ }
           return { id: botId, rank: here ? 0 : 1, label: telegramBotLabel(account, true), value: "Shared · " + value + " ›" };
         }

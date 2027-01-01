@@ -77,7 +77,7 @@ test("shared receiver contention does not hide topic controls or expose sibling 
   const { b, notices, inspect, prompts } = fixture();
   const [list, detail] = await inspect("710", "open", "session", "uploads");
   assert.match(list[0].label, /Example.*@example_bot/);
-  assert.match(list[0].value!, /Shared.*1 connected/);
+  assert.match(list[0].value!, /Shared.*1 assigned/);
   assert.match(detail.find(row => row.id === "open")!.value!, /Work.*Paused/);
   assert.match(detail.find(row => row.id === "lifecycle")!.description!, /Messages may wait while paused/);
   assert.ok(!detail.some(row => ["chats", "group-link", "move"].includes(row.id)));
@@ -457,7 +457,7 @@ test("Sessions displays a paused sibling and confirms only that exact assignment
     calls.push(scope);
   } });
   const [, details, sessions] = await inspect("710", "sessions", "202");
-  assert.match(details.find(row => row.id === "sessions")!.value!, /2 connected/);
+  assert.match(details.find(row => row.id === "sessions")!.value!, /2 assigned · 0 dormant/);
   assert.match(sessions.find(row => row.id === "202")!.value!, /Paused/);
   assert.match(sessions.find(row => row.id === "202")!.description!, /Blocked/i);
   assert.match(prompts[0], /Session b.*Submitted requests may finish/s);
@@ -810,13 +810,13 @@ test("shared setup, connection and paused details remain accessible after resizi
     }
   } });
   const signal = new AbortController().signal;
-  expected = /Shared.*Herepaused.*1connected/;
+  expected = /Shared.*Herepaused.*1assigned/;
   await selectSettingsAction(b.ctx, signal, "Pi Bots settings › Telegram · Changes apply immediately", list, "710");
   expected = /Work.*Paused.*https:\/\/t.me\/example_bot\/101/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "open");
   expected = /Typingindicator.*Off.*workstartedelsewhere.*Requiresoutgoingmessages&feedback/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", session, "typing");
-  expected = /Sessions.*1connected.*Inspectassignments/;
+  expected = /Sessions.*1assigned.*1dormant.*Assignedincludesofflinesessions/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", rows, "sessions");
   expected = /RemovefromPiBots.*Allsessions.*Localtokenandsettings/;
   await selectSettingsAction(b.ctx, signal, "Shared · @example_bot", manage, "remove");
